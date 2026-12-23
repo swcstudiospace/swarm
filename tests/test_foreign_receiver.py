@@ -124,10 +124,12 @@ def test_expired_deadline_refused_e_timeout_pre_dispatch():
     ],
 )
 def test_malformed_envelopes_refused_e_contract(env):
+    # Malformed shape collapses to the generic pre-auth refusal (F-30):
+    # a typed E-CONTRACT here would let a peer probe field rules pre-auth.
     cap = FixtureCapability()
-    with pytest.raises(fd.ForeignEnvelopeError) as ei:
+    with pytest.raises(fd.ForeignAuthError) as ei:
         _receiver(cap).receive(env)
-    _assert_code(ei, ErrorCode.E_CONTRACT)
+    _assert_code(ei, ErrorCode.E_POLICY)
     assert cap.calls == []
 
 
@@ -566,7 +568,7 @@ def test_lone_surrogate_refused_typed_not_unicode_crash():
             _receiver(cap).receive(env)
     env = _envelope()
     env["signature"] = "\ud800"
-    with pytest.raises(fd.ForeignEnvelopeError):
+    with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(env)
     assert cap.calls == []
 
@@ -647,3 +649,47 @@ def test_clock_failure_in_final_fallback_does_not_brick_receiver():
         recv.receive(_envelope(payload={"lane": "alpha", "replicas": 2}))
     # Admission was cleaned up: a fresh dispatch succeeds (clock now stable).
     assert recv.receive(_envelope(payload={"lane": "beta", "replicas": 1}))["status"] == "completed"
+
+
+# ---- Round-5 findings (F-29..F-33) ------------------------------------------
+
+def test_huge_int_identity_and_field_names_typed_not_valueerror():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    for field in ("source", "operation", "signature"):
+        env = _envelope()
+        env[field] = 10 ** 5000
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(env)
+        with pytest.raises(fd.ForeignEnvelopeError):
+            fd._validate_receive_envelope(env)
+    env = _envelope()
+    env[10 ** 5000] = "x"  # non-string, beyond int_max_str_digits field name
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(env)
+    with pytest.raises(fd.ForeignEnvelopeError):
+        fd._validate_receive_envelope(env)
+    assert cap.calls == []
+
+
+def test_shared_replay_store_blocks_replay_to_fresh_instance():
+    cap = FixtureCapability()
+    store: dict = {}
+    env = _envelope()
+    assert _make(cap, replay_store=store).receive(env)["status"] == "completed"
+    with pytest.raises(fd.ForeignAuthError):
+        _make(cap, replay_store=store).receive(env)
+    assert len(cap.calls) == 1
+
+
+def test_four_arg_capability_receives_idempotency_key():
+    seen: dict = {}
+
+    def cap4(op, payload, cancel, idempotency_key):
+        seen["key"] = idempotency_key
+        return {"ok": True}
+
+    recv = _make(cap4, allowed={"realm-host": {"lane.attach"}})
+    env = _envelope()
+    assert recv.receive(env)["status"] == "completed"
+    assert seen["key"] == env["signature"]

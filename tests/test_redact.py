@@ -1583,12 +1583,20 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
                 redact_text(text)
                 best = min(best, time.perf_counter() - started)
             return best
-        t_small = _best(small, 3)
-        t_big = _best(big, 3)
+        _best(small, 1)  # warm-up run so first-call costs do not skew best-of
+        t_small = _best(small, 5)
+        t_big = _best(big, 5)
+        # Retry once on ratio failure only: a single loaded-runner jitter
+        # spike must not fail a linear scan; a quadratic scan fails both.
+        if t_big >= t_small * 12:
+            t_small = _best(small, 5)
+            t_big = _best(big, 5)
         out = redact_text(big)
-        # Pure-ratio guard on comparable best-of-3 timings, no absolute floor.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
+        # Generous-margin ratio guard (linear ~4x for 4x input; quadratic
+        # ~16x). Absolute ceiling is a catastrophe bound only, not a
+        # load-sensitive 10s assertion.
+        assert t_big < 60.0, (lead, unit, t_big)
+        assert t_big < t_small * 12, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

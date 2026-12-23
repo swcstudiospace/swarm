@@ -1,0 +1,338 @@
+{
+  "briefHash": "f15da0c1b7fe630a57ef41754c8a7a784c6ba93789ddf8c4f1f3455f7d288af1",
+  "verdict": {
+    "briefHash": "f15da0c1b7fe630a57ef41754c8a7a784c6ba93789ddf8c4f1f3455f7d288af1",
+    "repo": "swcstudiospace/swarm",
+    "pr": 201,
+    "headSha": "3ce7230f26f3827d37a0a12c7f795c3e83f41ddc",
+    "round": 4,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3ce7230f26f3827d37a0a12c7f795c3e83f41ddc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "The abandon-grace fix converts the documented single-slot race protection into concurrent execution and unbounded zombie accumulation: a timed-out worker is overwritten while still alive, and each fur",
+        "body": "The abandon-grace fix converts the documented single-slot race protection into concurrent execution and unbounded zombie accumulation: a timed-out worker is overwritten while still alive, and each further hanging dispatch can abandon its predecessor in turn.\n\nChain: 1. A malicious authorised source, or an attacker who submits a captured validly signed envelope first, dispatches a payload that makes the capability hang beyond its deadline. 2. On timeout receive() marks the worker detached; a two-argument capability never received the cancel event and a non-cooperative capability may ignore it, so the daemon worker keeps running. 3. After abandon_grace_s (default 0.5s) admission treats the live zombie as abandoned and overwrites _active_worker, starting the next dispatch concurrently with the zombie despite the receive() docstring stating E-CAPACITY refusal exists so a timed-out worker cannot race later dispatches. 4. Both workers now mutate the capability's shared external state (e.g. lane.attach/checkpoint.pair targets) concurrently, corrupting or duplicating effects neither dispatch alone would cause. 5. Repeating step 1 each grace interval abandons each predecessor, so indefinitely many live daemon zombies and payload copies accumulate with no cap on abandoned workers, achieving thread/memory exhaustion plus racing side effects from one hanging-operation source.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff: admission code explicitly overwrites the slot once now >= _active_detached_at + _abandon_grace_s while active.is_alive(), and test_uncooperative_timeout_blocks_next_until_worker_exits asserts a new dispatch completes while the stubborn zombie still hangs.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3ce7230f26f3827d37a0a12c7f795c3e83f41ddc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "Generic pre-auth refusal text does not remove the timing oracle, and the resulting CPU delay composes with timeout-discarded late effects and single-use signatures to force a duplicate state-changing ",
+        "body": "Generic pre-auth refusal text does not remove the timing oracle, and the resulting CPU delay composes with timeout-discarded late effects and single-use signatures to force a duplicate state-changing execution.\n\nChain: 1. An unauthenticated attacker probes (source, operation) pairs: unknown sources are refused at the secret lookup, while known allowlisted pairs proceed through _check_payload_bounds, _freeze_json_like, canonicalisation and HMAC before compare_digest, leaking valid pairs by elapsed time despite the identical ForeignAuthError message. 2. With a confirmed pair the attacker floods maximum-bound payloads with invalid signatures; each call performs the bounded freeze/canonical/HMAC work pre-authentication with no rate limit, starving the host process. 3. A legitimate signed envelope is admitted just before its deadline but its capability is CPU-starved past the deadline; receive() raises E-TIMEOUT and discards the result, while the detached worker may already have completed its external side effect, which cannot be rolled back and for which two-argument capabilities received no cancellation. 4. The original signature was consumed into _seen_signatures at admission, so a verbatim retry is refused as replay. 5. Once the zombie exits or is abandoned the legitimate caller must re-sign under a fresh deadline, producing a new signature that no replay/idempotency check can link to the timed-out attempt; neither envelope nor capability arguments carry an invocation key, so the state-changing operation executes a second time.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff: the receive() comment states freeze work is bounded by the pre-scan for known allowlisted sources, test_unknown_source_refused_before_payload_freeze confirms unknown sources skip that work, and _run passes only operation, deepcopy(payload) and optionally cancel with no invocation identifier.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3ce7230f26f3827d37a0a12c7f795c3e83f41ddc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "Replay protection is a per-instance in-memory dict consumed before execution, so capture-and-first-submit denies the legitimate original while a restart or replica receiver accepts the same captured e",
+        "body": "Replay protection is a per-instance in-memory dict consumed before execution, so capture-and-first-submit denies the legitimate original while a restart or replica receiver accepts the same captured envelope again.\n\nChain: 1. An attacker passively captures a valid signed envelope (source, operation, payload, deadline, signature) from transit or logs without knowing the per-source secret. 2. The attacker submits it to a receiver instance before the legitimate original arrives; it passes envelope, policy, deadline and HMAC checks. 3. At admission the signature is inserted into that instance's _seen_signatures before the worker starts, so the later legitimate original is refused as a replay even though it never executed. 4. If the captured payload hangs the capability, the timeout/abandon path additionally blocks or races dispatches for other sources sharing the receiver. 5. Because _seen_signatures exists only in the constructed ForeignReceiver's memory, submitting the identical envelope before its deadline to a restarted receiver or a second replica configured with the same secrets starts with an empty store and re-passes every check, executing the state-changing capability again without the attacker ever knowing the secret.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff: _seen_signatures is initialised as a plain instance dict in __init__ with pruning only at admission and no persistence or cross-instance store, and RECEIVE_FIELDS permits no nonce or invocation identifier beyond the replayable signature itself.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043426784,
+    "signature": "8c864a82f6eb4f31bb33ecd3015c08ac6b788127e6feed555dfd76c8bbdd3996"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/foreign_dispatch.py|security|Generic pre-auth refusal text does not remove the timing oracle, and the resulting CPU delay composes with timeout-disca",
+      "swarm/foreign_dispatch.py|security|Replay protection is a per-instance in-memory dict consumed before execution, so capture-and-first-submit denies the leg",
+      "swarm/foreign_dispatch.py|security|The abandon-grace fix converts the documented single-slot race protection into concurrent execution and unbounded zombie"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts calls process.exit() inside try; process.exit never returns in Node/Bun but passthrough(",
+      "swarm/foreign_dispatch.py|correctness|Timeout-path race in the join loop: after worker.join(slice) the code checks worker.is_alive() then self._now()>deadline",
+      "swarm/foreign_dispatch.py|correctness|_validate_receive_envelope still formats unbounded attacker values with {value!r} for non-matching types (e.g. source=10",
+      "swarm/foreign_dispatch.py|security|Pre-auth oracle remains: receive() still raises distinct paths before hmac.compare_digest — unknown source vs non-allowl",
+      "swarm/foreign_dispatch.py|security|Pre-auth timing still distinguishes allowlisted pairs despite the generic error collapse, and the bounded-but-repeatable",
+      "swarm/foreign_dispatch.py|security|Replay protection is per-instance in-memory only, so a captured validly signed envelope replayed to a restarted or repli",
+      "swarm/foreign_dispatch.py|security|Replay store is per-instance in-memory only (dict signature->deadline). A captured validly signed envelope replayed to a",
+      "swarm/foreign_dispatch.py|security|Single global admission slot: two-argument capabilities receive no cancellation event, and while _active_worker.is_alive",
+      "swarm/foreign_dispatch.py|security|Timeout-discarded execution now overlaps a forced fresh retry: the abandon grace frees the single slot while the uncoope",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time now uses best-of-3 for both sizes (improvement) but still asserts t_b"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-201-3ce7230f26f3",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
