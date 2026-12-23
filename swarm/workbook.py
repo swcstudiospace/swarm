@@ -320,7 +320,9 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         if state == "waived-by-gate":
             from . import loop_contract as _lc_gate2
 
-            if not _lc_gate2.gate_attested(entry.get("gate_ref"), entity_id=key):
+            if not _lc_gate2.gate_attested(entry.get("gate_ref"), entity_id=key,
+                                            workbook_digest=entry.get("digest") or digest,
+                                            step_id=entry.get("step_id")):
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {entry.get('step_id')} requires a signed gate-verdict attestation for state waived-by-gate",
@@ -338,7 +340,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     )
         from . import loop_contract as _lc_ev
 
-        if not _lc_ev.evidence_attested(entry.get("evidence")):
+        if not _lc_ev.evidence_attested(entry.get("evidence"), entity_id=key):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {entry.get('step_id')} requires evidence for state {state}",
@@ -361,6 +363,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         if not cited:
             continue
         context = {
+            "entity_id": key,
             "state": entry.get("state"),
             "evidence": entry.get("evidence"),
             "prior_states": [merged[k].get("state") for k in keys[: position[key]]],

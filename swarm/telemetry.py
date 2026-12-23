@@ -53,6 +53,24 @@ from .schema import load_schema, validate
 
 log = logging.getLogger("swarm.telemetry")
 
+_WAIT_KIND_KEY: bytes | None = None
+
+
+def _mint_wait_kind_proof(entity_id, event, wait_kind) -> str:
+    """Run-state owner mint (sole custody of the wait-kind key)."""
+    global _WAIT_KIND_KEY
+    import hashlib as _hl
+    import hmac as _hm
+
+    if _WAIT_KIND_KEY is None:
+        _WAIT_KIND_KEY = os.urandom(32)
+        from . import loop_contract as _lc
+
+        _lc._register_wait_kind_key(_WAIT_KIND_KEY)
+    msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
+                     sort_keys=True).encode("utf-8")
+    return _hm.new(_WAIT_KIND_KEY, msg, _hl.sha256).hexdigest()
+
 LIVE_SCHEMA = "swarm.live.v1"
 LIVE_FILE = "live.json"
 MAX_RUNS = 64  # runs listed in live.json
@@ -738,7 +756,7 @@ class Telemetry:
             guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
             wait_kind=current_kind,
             evidence=({"wait_kind": current_kind,
-                       "digest": loop_contract.wait_kind_proof(run.run_id, ev.value, current_kind)}
+                       "digest": _mint_wait_kind_proof(run.run_id, ev.value, current_kind)}
                       if before is RunState.WAITING and current_kind else None),
             root=self.root,
         )

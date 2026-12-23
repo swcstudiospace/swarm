@@ -1,53 +1,251 @@
 {
-  "briefHash": "47c140a157561b2037c2169458230ec533ef0ec4fdf83d8bff48cc6c7aeea3fb",
+  "briefHash": "b79f1e6411e838488eb5983a38e768daa135900ea63fc6d08266d8c96abea21b",
   "verdict": {
-    "briefHash": "47c140a157561b2037c2169458230ec533ef0ec4fdf83d8bff48cc6c7aeea3fb",
+    "briefHash": "b79f1e6411e838488eb5983a38e768daa135900ea63fc6d08266d8c96abea21b",
     "repo": "swcstudiospace/swarm",
     "pr": 187,
-    "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
+    "headSha": "0d92e8028a21c57dee4f54b308b26be35a714486",
     "round": 3,
     "score": {
-      "score": 3,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 4,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 2,
+      "minorDeduction": 1.5,
       "caps": [],
-      "missingStages": ["incumbent"],
+      "missingStages": [
+        "incumbent"
+      ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "0d92e8028a21c57dee4f54b308b26be35a714486",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "evidence_attested() takes only caller-supplied evidence: it requires a mapping with a path/file and a 64-hex digest, reads that file, and passes if sha256(current bytes) equals the supplied digest. It",
+        "body": "evidence_attested() takes only caller-supplied evidence: it requires a mapping with a path/file and a 64-hex digest, reads that file, and passes if sha256(current bytes) equals the supplied digest. It never binds the file to the step/entity/workbook digest, the check that supposedly ran, or a verifier identity, and workbook.py forwards entry evidence verbatim to both its pre-check and emit_transition. Any file the attacker can create or read in the workspace (e.g. a self-written log, or an unrelated existing file whose digest they compute) therefore satisfies workbook.evidence-required.\n\nChain: 1. Attacker controls a workbook result step in active/started state. 2. Attacker writes any junk file (or picks any readable file) and sets state=check-passed with evidence={\"path\": <that file>, \"verifier_digest\": sha256(file)}. 3. validate_workbook_steps pre-check and validate_event both call evidence_attested(evidence) with no entity/step binding, so the check passes. 4. emit_transition sinks check-passed with the fabricated evidence as provenance. 5. Downstream orchestration trusting check-passed/evidence-attached advances the step although no real check or verifier evidence was ever produced.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: tests _attested() in test_workbook_contract.py/test_loop_contract.py pass sha256 of the unrelated test file itself (__file__) as sufficient evidence, and evidence_attested signature accepts no entity/step parameter to bind against\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "0d92e8028a21c57dee4f54b308b26be35a714486",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "Gate attestations are replayable and a pass verdict doubles as a waiver. gate_attested() accepts verdict pass or waive for the waived-requires-gate-ref edge, checks only known gate name, entity bindin",
+        "body": "Gate attestations are replayable and a pass verdict doubles as a waiver. gate_attested() accepts verdict pass or waive for the waived-requires-gate-ref edge, checks only known gate name, entity binding (when an entity_id is supplied), and envelope signature, with no binding to the from-state, check attempt, freshness, or workbook digest in the shown validation. Worse, workbook.transition() calls gate_attested(gate_ref) with no entity_id at all, skipping the entity-binding check entirely despite the comment claiming seam agreement with the emit path.\n\nChain: 1. Attacker obtains one legitimate signed quality pass envelope for a step/entity (e.g. a step that genuinely passed once, or an unbound attestation minted without entity_id as in tests). 2. The same step later fails its check (check-failed), or attacker presents the envelope for a different step via workbook.transition. 3. Attacker reuses the envelope as gate_ref on check-failed -> waived-by-gate: gate_attested sees a known gate, verdict pass is allowed, signature verifies, and via transition() no entity binding is even checked; via emit the entity string still matches the original step. 4. validate admits waived-by-gate and sinks it. 5. Downstream treats the failed check as legitimately gate-waived and advances, although no gate ever waived this failure/attempt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: workbook.transition calls _lc_gate.gate_attested(gate_ref) without entity_id while validate_event and validate_workbook_steps pass entity_id, and gate_attested accepts verdict in (pass, waive) for the waive edge with no attempt/freshness binding\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "0d92e8028a21c57dee4f54b308b26be35a714486",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "evidence_attested() reads the entire caller-named path with Path.read_bytes() and hashes the in-memory bytes: no regular-file check, no size cap, and no streaming hash. The same unbounded read runs tw",
+        "body": "evidence_attested() reads the entire caller-named path with Path.read_bytes() and hashes the in-memory bytes: no regular-file check, no size cap, and no streaming hash. The same unbounded read runs twice on the workbook path (validate_workbook_steps pre-check, then emit_transition validate). A path naming an infinite or huge device/file such as /dev/zero never reaches the digest comparison.\n\nChain: 1. Attacker supplies a workbook step with state check-passed and evidence={\"path\": \"/dev/zero\", \"verifier_digest\": \"00\"*32} in the result JSON (workbook forwards entry evidence verbatim). 2. validate_workbook_steps pre-check calls evidence_attested -> _digest64 passes -> Path(\"/dev/zero\").read_bytes() reads endlessly, allocating without bound (a multi-GB regular file via symlink has the same effect). 3. The digest comparison is never reached and memory/CPU exhaust in the ingestion/validation worker. 4. Task ingestion hangs or the worker is OOM-killed, denying service for that task/pipeline.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: evidence_attested uses a single read_bytes() with only OSError caught and no is_file/size/streaming guard, and workbook.py invokes it in pre-check and again via emit_transition validate_event\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
-      {"stage": "kb-context", "status": "ran", "detail": "4 parts across 12 files"},
-      {"stage": "sca", "status": "ran", "detail": "no dependency manifest or lockfile changes"},
-      {"stage": "opengrep", "status": "ran", "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"}
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
     ],
     "panelComplete": false,
     "gateEligible": false,
-    "enforcement": {"stages": []},
-    "synthesisAt": 1798043153628,
-    "signature": ""
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043457417,
+    "signature": "61ea0fbbc199bb5e188b463d7ee307f54354a8e5c6485602ea57449d71917db6"
   },
   "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
     "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 4,
-    "openNits": 0,
-    "minorDeduction": 2,
-    "caps": [],
-    "missingStages": ["incumbent"],
-    "stagesComplete": false
-  },
-  "incumbentScore": {
-    "score": 0,
-    "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 10,
+    "openMinors": 9,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -55,16 +253,85 @@
     "stagesComplete": true
   },
   "incumbentStageRuns": [
-    {"stage": "incumbent", "status": "ran"},
-    {"stage": "opengrep", "status": "ran", "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"}
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (15 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
   ],
-  "diff": {"agreed": [], "panelOnly": [], "incumbentOnly": []},
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|evidence_attested() reads the entire caller-named path with Path.read_bytes() and hashes the in-memory bytes: no regular",
+      "swarm/loop_contract.py|security|evidence_attested() takes only caller-supplied evidence: it requires a mapping with a path/file and a 64-hex digest, rea",
+      "swarm/workbook.py|security|Gate attestations are replayable and a pass verdict doubles as a waiver. gate_attested() accepts verdict pass or waive f"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts dynamically imports passthrough.ts inside try, but a top-level side effect / syntax erro",
+      "swarm/loop_contract.py|security|emit_transition re-raises SwarmError on build/validate but returns None on any other Exception from validate_event, and ",
+      "swarm/loop_contract.py|security|evidence_attested accepts any existing file whose current sha256 matches a caller-supplied digest, with no binding to en",
+      "swarm/loop_contract.py|security|evidence_attested does Path(str(path)).read_bytes() with no is_file, size cap, or special-file exclusion, before any aut",
+      "swarm/loop_contract.py|security|evidence_attested(evidence) takes no entity_id, step_id, workbook digest, or verifier identity and only checks that a ca",
+      "swarm/loop_contract.py|security|wait_kind_proof is keyed only by a per-process secret stored as loop_contract._PROCESS_SECRET in the same process, and t",
+      "swarm/workbook.py|security|Signed gate envelopes are captured verbatim in emitted events but workbook.transition checks gate_attested(gate_ref) wit",
+      "swarm/workbook.py|security|evidence_attested is not entity/step bound and gate_attested's entity binding is bypassable by minting for the known ste",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time still masks quadratic blowup: t_big < t_small*8 with best-of-3 min ti"
+    ]
+  },
   "perLens": [
-    {"lens": "kb-context", "raised": 0, "matched": 0, "precision": 1, "recall": 0},
-    {"lens": "ember", "raised": 0, "matched": 0, "precision": 1, "recall": 0},
-    {"lens": "claude", "raised": 0, "matched": 0, "precision": 1, "recall": 0},
-    {"lens": "security", "raised": 4, "matched": 0, "precision": 0, "recall": 0},
-    {"lens": "adversary", "raised": 0, "matched": 0, "precision": 1, "recall": 0}
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
   ],
-  "spend": {"runId": "ci-swcstudiospace/swarm-187-05a6d7b049b0", "phase": "panel-shadow", "estimatedTokens": 96500}
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-187-0d92e8028a21",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
 }

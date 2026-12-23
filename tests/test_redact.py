@@ -1572,18 +1572,35 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
+    import statistics
     import time
+
+    def _per_run(text):
+        # Repeat until the measurement window is >=100ms so timer resolution
+        # and first-run warm-up cannot make t_small ~0; median (not min) of
+        # per-run averages over 5 windows is the robust central estimate.
+        _timed(text)  # warm-up, discarded
+        avgs = []
+        for _ in range(5):
+            reps, elapsed = 0, 0.0
+            while elapsed < 0.1:
+                t0 = time.perf_counter()
+                _timed(text)
+                elapsed += time.perf_counter() - t0
+                reps += 1
+            avgs.append(elapsed / reps)
+        return statistics.median(avgs)
+
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Best-of-3 timings + a pure ratio (no absolute slack): a quadratic
-        # scan of 4x input costs ~16x, linear ~4x, so *8 separates them even
-        # when the small run takes only a few milliseconds on a fast runner.
-        t_small = min(_timed(small) for _ in range(3))
-        t_big = min(_timed(big) for _ in range(3))
+        t_small = _per_run(small)
+        t_big = _per_run(big)
         out = redact_text(big)
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
+        # 4x input: linear ~4x, quadratic ~16x; *8 separates them on medians
+        # measured over >=100ms windows (no ~0 denominator, no min-of-3 bias).
+        assert t_small > 0 and t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

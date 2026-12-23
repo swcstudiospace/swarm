@@ -20,13 +20,17 @@ from swarm.taskstore import TaskStore
 from swarm.workbook import validate_workbook_steps
 
 
-def _attested():
+def _attested(entity_id="walk"):
     p = Path(__file__)
-    return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
+    return loop_contract.mint_evidence_attestation(entity_id, p, step_id=entity_id)
 
 
 def _wait_ev(entity_id, event, kind):
-    return {"wait_kind": kind, "digest": loop_contract.wait_kind_proof(entity_id, event, kind)} if kind else None
+    if not kind:
+        return None
+    from swarm.telemetry import _mint_wait_kind_proof
+
+    return {"wait_kind": kind, "digest": _mint_wait_kind_proof(entity_id, event, kind)}
 
 
 @pytest.fixture(autouse=True)

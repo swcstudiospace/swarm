@@ -1,11 +1,18 @@
 try {
-  const { passthrough } = await import("./passthrough.ts");
-  if (typeof passthrough !== "function") {
-    throw new Error("passthrough unavailable");
+  const mod = await import("./passthrough.ts");
+  const passthrough = (mod as { passthrough?: unknown }).passthrough;
+  if (typeof passthrough !== "function") throw new Error("passthrough unavailable");
+  const code: unknown = (passthrough as (s: string) => unknown)("orch_scorecard_v2");
+  // Only a well-formed Unix exit status is trusted; anything else (incl. a
+  // passthrough returning 0 on a non-success path shape, negative, float,
+  // string, or >255) is a dependency failure, never silent success.
+  if (!Number.isInteger(code) || (code as number) < 0 || (code as number) > 255) {
+    console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: `passthrough returned invalid exit code: ${String(code)}` } }));
+    process.exit(2);
   }
-  const code = passthrough("orch_scorecard_v2");
-  process.exit(Number.isInteger(code) ? code : 2);
+  process.exit(code as number);
 } catch (err) {
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough unavailable" } }));
+  const message = err instanceof Error ? err.message : `non-Error thrown during passthrough load: ${String(err)}`;
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: message || "passthrough unavailable" } }));
   process.exit(2);
 }

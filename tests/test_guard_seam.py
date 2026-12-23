@@ -30,9 +30,11 @@ from swarm import workbook
 from swarm.errors import ErrorCode, SwarmError
 
 
-def _attested() -> dict:
+def _attested(entity_id=None) -> dict:
     p = Path(__file__)
-    return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
+    if entity_id is None:
+        return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
+    return loop_contract.mint_evidence_attestation(entity_id, p, step_id=entity_id)
 
 
 def _both_layers(name: str, ctx: dict) -> dict:
@@ -154,8 +156,16 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
         loop_contract.validate_event(spoofed)
     with_ev = loop_contract.build_transition_event(
         table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-        frm="active", to="check-passed", evidence=_attested())
+        frm="active", to="check-passed", evidence=_attested("s1"))
     loop_contract.validate_event(with_ev)
+    # F-28: unsigned known-file evidence reusing this repo's own file fails.
+    _p = Path(__file__)
+    forged = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="check-passed",
+        evidence={"path": str(_p), "verifier_digest": hashlib.sha256(_p.read_bytes()).hexdigest()})
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(forged)
     no_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
         frm="waiting", to="queued", event="deps_satisfied")
@@ -173,10 +183,12 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
     with pytest.raises(SwarmError):
         loop_contract.validate_event(eventless)
     wk = "dependency"
+    from swarm.telemetry import _mint_wait_kind_proof
+
     loop_contract.validate_event(loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
         frm="waiting", to="queued", event="deps_satisfied", wait_kind=wk,
-        evidence={"wait_kind": wk, "digest": loop_contract.wait_kind_proof("r1", "deps_satisfied", wk)}))
+        evidence={"wait_kind": wk, "digest": _mint_wait_kind_proof("r1", "deps_satisfied", wk)}))
 
 
 def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
