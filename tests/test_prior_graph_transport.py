@@ -260,15 +260,61 @@ def test_similarity_request_snapshots_mix_and_huge_record_key_bounded():
         PriorGraphClient(_fixture()).similarity(forged)
 
 
-def test_wire_score_within_tolerance_accepted_and_recomputed():
+def test_wire_score_must_match_exact_or_float_score():
+    from fractions import Fraction
+
+    from swarm.graph_library import find_template
+
     shape = _shape("ok", ["req.spec"])  # expected 0.6 for {"req": 1}/"s"
-    class SlightlyOff:
+    for good_score in (0.6, Fraction(3, 5)):
+        class Exact:
+            def similarity(self, request, score=good_score):
+                return PriorGraphSimilarityResponse(
+                    ranked=(PriorGraphSimilarity(shape=shape, score=score),)
+                )
+        ranked = PriorGraphClient(Exact()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s")).ranked
+        assert ranked[0].score == pytest.approx(0.6, rel=1e-9)
+    for bad_score in (0.6 * (1 + 1e-7),):
+        class SlightlyOff:
+            def similarity(self, request, score=bad_score):
+                return PriorGraphSimilarityResponse(
+                    ranked=(PriorGraphSimilarity(shape=shape, score=score),)
+                )
+        with pytest.raises(PriorGraphRecordError):
+            PriorGraphClient(SlightlyOff()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    # Large magnitude: off by 1000 must not hide inside a relative tolerance.
+    large_exact = FixturePriorGraphTransport([shape_to_record(shape)]).similarity(
+        PriorGraphSimilarityRequest({"req": 10**9}, "s")
+    ).ranked[0].score
+    class LargeForged:
         def similarity(self, request):
             return PriorGraphSimilarityResponse(
-                ranked=(PriorGraphSimilarity(shape=shape, score=0.6 * (1 + 1e-7)),)
+                ranked=(PriorGraphSimilarity(shape=shape, score=large_exact + 1000),)
             )
-    ranked = PriorGraphClient(SlightlyOff()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s")).ranked
-    assert ranked[0].score == pytest.approx(0.6, rel=1e-9)
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(LargeForged()).similarity(PriorGraphSimilarityRequest({"req": 10**9}, "s"))
+
+
+def test_passed_only_outcome_negative_score_through_client():
+    shape = GraphShape(
+        source="good", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1,
+        outcome={"passed": 5, "failed": 0},
+    )
+    client = PriorGraphClient(FixturePriorGraphTransport([shape]))
+    assert client.similarity(PriorGraphSimilarityRequest({"req": 1}, "s")).ranked[0].score == -1.0
+    assert client.find_nearest({"req": 1}, "s").score == -1.0
+
+
+def test_find_template_tolerates_non_mapping_outcome():
+    from swarm.graph_library import find_template
+
+    for outcome in (None, "unknown", ["passed"], 42):
+        shape = GraphShape(
+            source="ok", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1, outcome=outcome,
+        )
+        result = find_template({"req": 1}, "s", [shape])
+        assert result.found is True
+        assert result.score == pytest.approx(0.6)
 
 
 def test_transport_limit_and_max_enforced():

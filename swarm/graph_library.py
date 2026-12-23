@@ -781,13 +781,21 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
 
 def _shape_sort_key(shape: GraphShape) -> tuple[Any, ...]:
     """Full deterministic tie-break key for a shape (source included first)."""
+    outcome = shape.outcome
+    # Legacy find_template shapes may carry a non-Mapping outcome, which
+    # _outcome_bonus scores neutrally; sort those as empty rather than crash.
+    outcome_key = (
+        tuple(sorted((str(k), _safe_repr(v)) for k, v in outcome.items()))
+        if isinstance(outcome, Mapping)
+        else ()
+    )
     return (
         shape.source,
         shape.size,
         shape.archetypes,
         shape.wave_sizes,
         shape.depth,
-        tuple(sorted((str(k), _safe_repr(v)) for k, v in shape.outcome.items())),
+        outcome_key,
     )
 
 
@@ -1105,9 +1113,7 @@ def _bounded_hit_fraction(score: Any) -> Fraction:
     if isinstance(score, float):
         if not math.isfinite(score):
             raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
-        if score < 0:
-            raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(score)}")
-        if score > _MAX_HIT_SCORE:
+        if abs(score) > _MAX_HIT_SCORE:
             raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
         return Fraction(score)
     if isinstance(score, int):
@@ -1131,9 +1137,7 @@ def _bounded_hit_fraction(score: Any) -> Fraction:
             frac = Fraction(numerator, denominator)
         except (OverflowError, ValueError, ZeroDivisionError) as exc:
             raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}") from exc
-    if frac < 0:
-        raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(score)}")
-    if frac > _MAX_HIT_SCORE:
+    if abs(frac) > _MAX_HIT_SCORE:
         raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
     return frac
 
@@ -1177,11 +1181,13 @@ class PriorGraphClient:
             validated_shape = _validate_shape_strict(hit.shape, "similarity")
             hit_score = _bounded_hit_fraction(hit.score)
             expected = _score(mix, lo, hi, validated_shape)
-            tolerance = max(
-                Fraction(1, 1_000_000) * max(abs(hit_score), abs(expected)),
-                Fraction(1, 1_000_000_000),
-            )
-            if abs(hit_score - expected) > tolerance:
+            # Accept only the exact score or its exact float rounding
+            # (FixturePriorGraphTransport returns _float_score(expected)):
+            # a relative tolerance would mask large absolute disagreements.
+            expected_float = _float_score(expected)
+            if hit_score != expected and not (
+                math.isfinite(expected_float) and hit_score == Fraction(expected_float)
+            ):
                 raise PriorGraphRecordError(
                     f"similarity: hit score {_safe_repr(hit.score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
