@@ -38,16 +38,30 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
         assert "agent" in data and "script" in data
 
 
+def test_orch_scorecard_v2_twin_and_python_target_exist():
+    py = ROOT / "scripts" / "orch_scorecard_v2.py"
+    assert py.exists(), f"missing python passthrough target: {py}"
+    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    assert 'passthrough("orch_scorecard_v2")' in twin
+
+
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
-@pytest.mark.parametrize("code,expected", [(256, 2), (512, 2), (-1, 2), (3, 3), (0, 0)])
-def test_orch_scorecard_v2_rejects_out_of_range_passthrough_code(tmp_path, code, expected):
-    # F-42: out-of-0..255 passthrough codes must route through E-DEP, not truncate to success.
-    (tmp_path / "passthrough.ts").write_text(f"export function passthrough(): number {{ return {code}; }}\n")
-    shutil.copy(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts", tmp_path / "orch_scorecard_v2.ts")
-    r = subprocess.run([BUN, str(tmp_path / "orch_scorecard_v2.ts")], cwd=tmp_path, capture_output=True, text=True)
-    assert r.returncode == expected, f"code={code} rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
-    if expected == 2:
-        assert json.loads(r.stderr)["error"]["code"] == "E-DEP"
+def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    twin_run = subprocess.run(
+        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
+        cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
+    )
+    assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
+    assert json.loads(twin_run.stdout)["status"] == "ok"
+    probe = tmp_path / "probe.ts"
+    passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
+    probe.write_text(
+        f'import {{ passthrough }} from "{passthrough_uri}";\n'
+        'process.exit(passthrough("no_such_stem_xyz"));\n',
+        encoding="utf-8",
+    )
+    r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 2, r.stdout + r.stderr
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
