@@ -571,3 +571,67 @@ def test_transport_band_representation_mutation_rejected():
     with pytest.raises(PriorGraphRecordError) as excinfo:
         PriorGraphClient(MutatingBand()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
     assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_huge_hit_score_and_counter_bounded():
+    from fractions import Fraction
+
+    from swarm.graph_library import find_template
+
+    shape = _shape("ok", ["req.spec"])
+    for bad_score in (10**50000, Fraction(10**50000, 1), Fraction(1, 10**50000)):
+        class HugeScore:
+            def similarity(self, request, score=bad_score):
+                return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=score),))
+
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            PriorGraphClient(HugeScore()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+        assert len(str(excinfo.value)) < 500
+    good = GraphShape(source="good", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1,
+                      outcome={"passed": 10**100000, "failed": 1})
+    bad = GraphShape(source="bad", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1,
+                     outcome={"passed": True, "failed": float("inf")})
+    huge = find_template({"req": 1}, "s", [bad, good])
+    assert huge.shape is not None and huge.shape.source == "good"
+
+
+def test_stored_snapshot_is_sole_mix_for_stateful_mapping():
+    from collections.abc import Mapping
+
+    class TogglingMix(Mapping):
+        def __init__(self):
+            self.calls = 0
+
+        def __getitem__(self, key):
+            return {"req": 1}[key]
+
+        def __iter__(self):
+            return iter({"req": 1})
+
+        def __len__(self):
+            return 1
+
+        def items(self):
+            self.calls += 1
+            data = {"req": 99} if self.calls % 2 else {"req": 1}
+            return iter(data.items())
+
+    shape = _shape("ok", ["req.spec"])
+    forged = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged, "archetype_mix", TogglingMix())
+    object.__setattr__(forged, "_validated_mix", (("req", 1),))
+    object.__setattr__(forged, "size_band", "s")
+    object.__setattr__(forged, "limit", None)
+    ranked = FixturePriorGraphTransport([shape]).similarity(forged).ranked
+    assert ranked[0].score == pytest.approx(0.6)
+    assert forged.archetype_mix.calls == 0
+
+
+def test_long_source_and_archetype_errors_bounded():
+    base = {"source": "ok", "size": 1, "archetypes": {"req": 1}, "wave_sizes": [1], "depth": 1, "outcome": {"status": "unknown"}}
+    for mutated in ({**base, "source": "x" * 5000}, {**base, "archetypes": {b"x" * 5000: 1}}):
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            record_to_shape(mutated)
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+        assert len(str(excinfo.value)) < 500

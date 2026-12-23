@@ -267,12 +267,34 @@ class TemplateResult:
     detail: Mapping[str, object] = field(default_factory=dict)
 
 
+# Counter ints beyond this bit width are clamped (sign preserved) before
+# any Fraction arithmetic: Fraction(10**100000) would materialise a
+# 100k-digit numerator on every _score call via the legacy find_template
+# path, which accepts unvalidated GraphShape outcomes. 128 bits keeps
+# exact ordering far beyond float precision while bounding the work.
+_MAX_COUNTER_BITS = 128
+_MAX_COUNTER_MAGNITUDE = (1 << _MAX_COUNTER_BITS) - 1
+
+
 def _exact_counter(value: object) -> Fraction:
     """Exact Fraction for a counter, else 0 (bool/non-finite/non-numeric ignored)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return Fraction(0)
     if isinstance(value, float) and not math.isfinite(value):
         return Fraction(0)
+    if isinstance(value, int):
+        try:
+            bits = int.bit_length(value)
+        except Exception:
+            return Fraction(0)
+        if bits > _MAX_COUNTER_BITS:
+            positive = int.__gt__(value, 0)
+            magnitude = Fraction(_MAX_COUNTER_MAGNITUDE)
+            return magnitude if positive else -magnitude
+        try:
+            return Fraction(int(value))
+        except (OverflowError, ValueError, ZeroDivisionError):
+            return Fraction(0)
     try:
         return Fraction(value)
     except (OverflowError, ValueError, ZeroDivisionError):
@@ -603,9 +625,7 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     if not _is_bounded_token(source, _MAX_SOURCE_LENGTH, _SOURCE_TOKEN_RE):
         raise PriorGraphRecordError(
             f"prior-graph record: source must be a string of at most {_MAX_SOURCE_LENGTH} "
-            "identifier characters ([A-Za-z0-9._-]), got "
-            f"{_safe_repr(source)}" if not isinstance(source, str) or len(source) <= 64 else
-            f"prior-graph record: source must be a string of at most {_MAX_SOURCE_LENGTH} identifier characters ([A-Za-z0-9._-])"
+            f"identifier characters ([A-Za-z0-9._-]), got {_safe_repr(source)}"
         )
     size = _nonneg_int(record["size"], "size")
     depth = _nonneg_int(record["depth"], "depth")
@@ -629,10 +649,8 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     for key, value in archetype_items:
         if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphRecordError(
-                "prior-graph record: archetype key must be a string of at most "
+                f"prior-graph record: archetype key must be a string of at most "
                 f"{_MAX_ARCHETYPE_LENGTH} identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(key)}"
-                if not isinstance(key, str) or len(key) <= 64 else
-                f"prior-graph record: archetype key must be a string of at most {_MAX_ARCHETYPE_LENGTH} identifier characters ([A-Za-z0-9._@:-])"
             )
         archetypes[key] = _nonneg_int(value, f"archetypes[{_safe_repr(key)}]")
     wave_raw = record["wave_sizes"]
@@ -867,40 +885,87 @@ def _stored_mix(request: Any) -> Counter[str] | None:
     return None
 
 
+def _validated_stored_mix(request: Any) -> Counter[str] | None:
+    """Validated immutable snapshot mix, or None when no snapshot is present.
+
+    A present-but-malformed snapshot is a mutation, never silently
+    ignored in favour of re-reading the mutable archetype_mix.
+    """
+    stored = getattr(request, "_validated_mix", None)
+    if not isinstance(stored, tuple):
+        return None
+    if len(stored) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
+    mix: Counter[str] = Counter()
+    for item in stored:
+        try:
+            key, value = item
+        except (TypeError, ValueError) as exc:
+            raise PriorGraphInputError("similarity: archetype_mix was mutated after construction") from exc
+        if (
+            not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE)
+            or isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= _MAX_COUNT
+        ):
+            raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
+        mix[key] += value
+        if mix[key] > _MAX_COUNT:
+            raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
+    return mix
+
+
+def _plain_mutable_mix(request: Any) -> Counter[str] | None:
+    """Mix of a plain (exact-type) mutable field, else None (do not read).
+
+    Only exact Counter/dict/list/tuple fields -- whose storage cannot
+    toggle between iterations -- are compared against the snapshot.
+    Any other Mapping/sequence (e.g. a stateful items() that yields a
+    different mix per read) is never invoked when a validated snapshot
+    exists: the snapshot is the sole validated mix.
+    """
+    mutable = getattr(request, "archetype_mix", None)
+    mutable_type = type(mutable)
+    if mutable_type is Counter:
+        return mutable  # type: ignore[return-value]
+    if mutable_type in (dict, list, tuple):
+        return _normalize_mix(mutable)
+    return None
+
+
 def _snapshot_similarity_checked(request: Any) -> tuple[Counter[str], tuple[int, int], int | None]:
     """Validate a similarity request once and return its scoring snapshot.
 
-    The mix is taken from that single normalization (or the immutable
-    stored snapshot when present), never re-derived from the mutable
-    archetype_mix afterwards: a hostile Mapping whose items() change on
-    a second iteration, or a concurrent in-place Counter mutation, must
-    not substitute a different mix between check and scoring.
+    When a validated stored snapshot is present it is the sole mix:
+    the mutable archetype_mix is not re-normalized (a stateful Mapping
+    toggling back to the stored value on a comparison read must not
+    influence -- or evade detection for -- scoring), except for a
+    plain exact-type field compared directly for mutation. Without a
+    snapshot the mutable field is normalized exactly once and frozen.
     """
     if not isinstance(request, PriorGraphSimilarityRequest):
         raise PriorGraphInputError(f"similarity: request must be PriorGraphSimilarityRequest, got {type(request).__name__}")
     _check_limit(request.limit, "similarity")
-    if not isinstance(request.archetype_mix, (Mapping, Counter, list, tuple)):
-        raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(request.archetype_mix).__name__}")
-    normalized = _normalize_mix(request.archetype_mix)
     try:
         band = _strict_band_range(request.size_band)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(request.size_band)}: {exc}") from exc
-    stored = _stored_mix(request)
+    stored = _validated_stored_mix(request)
     if stored is not None:
-        if normalized != stored:
+        plain = _plain_mutable_mix(request)
+        if plain is not None and plain != stored:
             raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
-        mix = stored
-    else:
-        mix = Counter(normalized)
-        # Forged request (no __post_init__ snapshot): freeze the mix just
-        # validated so a later re-read/mutation cannot substitute another.
-        try:
-            object.__setattr__(request, "_validated_mix", tuple(sorted(normalized.items())))
-            object.__setattr__(request, "archetype_mix", Counter(normalized))
-        except Exception:
-            pass
-    return mix, band, request.limit
+        return Counter(stored), band, request.limit
+    archetype_mix = getattr(request, "archetype_mix", None)
+    if not isinstance(archetype_mix, (Mapping, Counter, list, tuple)):
+        raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}")
+    normalized = _normalize_mix(archetype_mix)
+    try:
+        object.__setattr__(request, "_validated_mix", tuple(sorted(normalized.items())))
+        object.__setattr__(request, "archetype_mix", Counter(normalized))
+    except Exception:
+        pass
+    return Counter(normalized), band, request.limit
 
 
 def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
@@ -929,19 +994,20 @@ def _ensure_similarity_unmutated(
 ) -> None:
     mix, band, limit = snapshot
     try:
-        current_mix = _normalize_mix(request.archetype_mix)
         current_band = _strict_band_range(request.size_band)
+        stored = _validated_stored_mix(request)
+        if stored is not None:
+            # Stored snapshot is sole validated mix: never re-normalize a
+            # non-plain mutable field (stateful Mapping toggle evasion).
+            plain = _plain_mutable_mix(request)
+            mutated = stored != mix or (plain is not None and plain != mix)
+        else:
+            mutated = _normalize_mix(request.archetype_mix) != mix
     except Exception as exc:
         raise PriorGraphRecordError(
             f"similarity: transport mutated the request: {type(exc).__name__}"
         ) from exc
-    stored = _stored_mix(request)
-    if (
-        current_mix != mix
-        or current_band != band
-        or request.limit != limit
-        or (stored is not None and stored != mix)
-    ):
+    if mutated or current_band != band or request.limit != limit:
         raise PriorGraphRecordError("similarity: transport mutated the request")
 
 
@@ -1024,6 +1090,54 @@ class FixturePriorGraphTransport:
         return PriorGraphSimilarityResponse(ranked=tuple(ranked))
 
 
+# Hit scores are recomputed from validated shapes/mixes, so any
+# legitimate score is far below this cap; bounding magnitude (by
+# bit_length, before any Fraction conversion or tolerance arithmetic)
+# keeps a hostile 10**50000 int/Fraction from forcing giant allocations.
+_MAX_HIT_SCORE_BITS = 128
+_MAX_HIT_SCORE = 1 << 64
+
+
+def _bounded_hit_fraction(score: Any) -> Fraction:
+    """Exact Fraction for a transport hit score, magnitude-bounded first."""
+    if isinstance(score, bool) or not isinstance(score, (int, float, Fraction)):
+        raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+    if isinstance(score, float):
+        if not math.isfinite(score):
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+        if score < 0:
+            raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(score)}")
+        if score > _MAX_HIT_SCORE:
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+        return Fraction(score)
+    if isinstance(score, int):
+        if int.bit_length(score) > _MAX_HIT_SCORE_BITS:
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+        frac = Fraction(int(score))
+    else:  # Fraction (incl. subclasses): bound numerator/denominator first
+        try:
+            numerator, denominator = score.numerator, score.denominator
+        except Exception as exc:
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}") from exc
+        if (
+            isinstance(numerator, bool) or not isinstance(numerator, int)
+            or isinstance(denominator, bool) or not isinstance(denominator, int)
+            or int.bit_length(numerator) > _MAX_HIT_SCORE_BITS
+            or int.bit_length(denominator) > _MAX_HIT_SCORE_BITS
+            or int.bit_length(numerator) - int.bit_length(denominator) > 64
+        ):
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+        try:
+            frac = Fraction(numerator, denominator)
+        except (OverflowError, ValueError, ZeroDivisionError) as exc:
+            raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}") from exc
+    if frac < 0:
+        raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(score)}")
+    if frac > _MAX_HIT_SCORE:
+        raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(score)}")
+    return frac
+
+
 class PriorGraphClient:
     """Typed consumer facade over a PriorGraphTransport.
 
@@ -1061,18 +1175,7 @@ class PriorGraphClient:
             if not isinstance(hit, PriorGraphSimilarity):
                 raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit")
             validated_shape = _validate_shape_strict(hit.shape, "similarity")
-            if (
-                isinstance(hit.score, bool)
-                or not isinstance(hit.score, (int, float, Fraction))
-                or (isinstance(hit.score, float) and not math.isfinite(hit.score))
-            ):
-                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}")
-            if hit.score < 0:
-                raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(hit.score)}")
-            try:
-                hit_score = Fraction(hit.score)
-            except (OverflowError, ValueError, TypeError) as exc:
-                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}") from exc
+            hit_score = _bounded_hit_fraction(hit.score)
             expected = _score(mix, lo, hi, validated_shape)
             tolerance = max(
                 Fraction(1, 1_000_000) * max(abs(hit_score), abs(expected)),
