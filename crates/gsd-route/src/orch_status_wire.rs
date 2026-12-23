@@ -12,7 +12,8 @@ use gsd_codes::ErrorCode;
 
 use crate::{
     check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get, parse_json,
-    parse_json_no_duplicates, presence_for, push_indent, push_latest, py_float, satisfied_ids,
+    parse_json_no_duplicates, parse_json_request, presence_for, push_indent, push_latest, py_float,
+    satisfied_ids,
     status_list, status_row, to_python_json, write_str, write_value, Fields, Json, LatestRow,
     Reply, SeamError, StatusRow, Task, MAX_JSON_DEPTH,
 };
@@ -86,14 +87,13 @@ fn list_of_named<'a>(
 }
 
 fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
-    // Depth-bounded like ``reject_deep_or_nonfinite``: branches deeper than
-    // MAX_JSON_DEPTH are pruned here and rejected by that check, which
-    // callers run first, so a 100k-deep programmatic value is not walked
-    // twice and encode's ``ensure_finite_at`` still rejects it afterwards.
+    // A branch deeper than MAX_JSON_DEPTH reports true (invalid JSON) here
+    // rather than being silently pruned, so encode's duplicate check does
+    // not mask a depth fault behind ``ensure_finite_at`` running later.
     let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
     while let Some((item, depth)) = stack.pop() {
         if depth > MAX_JSON_DEPTH {
-            continue;
+            return true;
         }
         match item {
             Json::Obj(fields) => {
@@ -116,18 +116,58 @@ fn has_duplicate_keys(value: &Json) -> bool {
     has_duplicate_keys_at(value, 0)
 }
 
+const KNOWN_REQUEST_FIELDS: [&str; 12] = [
+    "mode",
+    "agent",
+    "script",
+    "correlation",
+    "db_path",
+    "swarm_dir",
+    "events",
+    "tasks",
+    "verdicts",
+    "history",
+    "now_wall",
+    "event_walls",
+];
+
+/// Whole-value wire checks over known fields only: unknown top-level keys
+/// are ignored entirely, wire checks included, as they historically were
+/// for field semantics. A non-object request is checked whole (depth 0).
+fn reject_known_fields(request: &Json) -> Result<(), SeamError> {
+    match request {
+        Json::Obj(fields) => {
+            let mut seen = std::collections::HashSet::new();
+            for (key, value) in fields {
+                if KNOWN_REQUEST_FIELDS.contains(&key.as_str()) {
+                    if !seen.insert(key.as_str()) {
+                        reject_duplicate_keys_at(value, 1)?;
+                        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+                    }
+                    reject_deep_or_nonfinite_at(value, 1)?;
+                    reject_duplicate_keys_at(value, 1)?;
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            reject_deep_or_nonfinite_at(request, 0)?;
+            reject_duplicate_keys_at(request, 0)
+        }
+    }
+}
+
 /// Mirrors Python ``_check_i64`` on the decode path: every node deeper than
-/// [`MAX_JSON_DEPTH`] and every non-finite float, anywhere in the value, is
-/// ``invalid JSON``, so a programmatic value Python's ``decode_request``
-/// refuses upfront is refused here instead of failing later at encode time.
-/// The scan covers the whole value, unknown fields included, and callers run
-/// it before field validation: "unknown keys ignored" in the schema means
-/// ignored for field semantics only, never exempt from this wire check (or
-/// the duplicate-key check likewise). An overflow literal such as ``1e999``
-/// parses to a non-finite float, so it is rejected here too.
+/// [`MAX_JSON_DEPTH`] and every non-finite float in the value is
+/// ``invalid JSON``. An overflow literal such as ``1e999`` parses to a
+/// non-finite float, so it is rejected here too.
 fn reject_deep_or_nonfinite(value: &Json) -> Result<(), SeamError> {
+    reject_deep_or_nonfinite_at(value, 0)
+}
+
+fn reject_deep_or_nonfinite_at(value: &Json, depth: usize) -> Result<(), SeamError> {
     let invalid = || SeamError::new(ErrorCode::Input, "invalid JSON");
-    let mut stack: Vec<(&Json, usize)> = vec![(value, 0)];
+    let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
     while let Some((item, depth)) = stack.pop() {
         if depth > MAX_JSON_DEPTH {
             return Err(invalid());
@@ -283,8 +323,7 @@ fn latest_for(verdicts: &Verdicts<'_>, task_id: &str) -> Result<Vec<LatestRow>, 
 /// A row is a JSON object keyed by the Task Store column names. Its `task_id` must pass
 /// [`check_safe_id`] in history mode; an absent task row is an `E-INPUT` `unknown task` error.
 pub fn orch_status_reply(request: &Json) -> Result<Reply, SeamError> {
-    reject_deep_or_nonfinite(request)?;
-    reject_duplicate_keys(request)?;
+    reject_known_fields(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let header = Header {
@@ -397,7 +436,11 @@ fn encode_reply(reply: &Reply) -> String {
 pub fn orch_status_invoke(input: &[u8]) -> Result<Vec<u8>, SeamError> {
     let text = std::str::from_utf8(input)
         .map_err(|_| SeamError::new(ErrorCode::Input, "request is not valid UTF-8"))?;
-    let request = parse_json_no_duplicates(text)?;
+    // Unknown top-level fields are ignored entirely on this path too
+    // (duplicate keys, excess depth and oversize ints in them included);
+    // known-field faults still reject, via the parser here and the scoped
+    // wire checks in orch_status_reply.
+    let request = parse_json_request(text)?;
     let reply = orch_status_reply(&request)?;
     Ok(encode_reply(&reply).into_bytes())
 }
@@ -501,8 +544,7 @@ pub struct OrchStatusRequest<'a> {
 /// in history mode). Semantic checks (safe ids, row columns, unknown task) stay with the
 /// engine; this is the structural typed form of the schema.
 pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError> {
-    reject_deep_or_nonfinite(request)?;
-    reject_duplicate_keys(request)?;
+    reject_known_fields(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let agent = str_of(fields, "agent")?;
@@ -617,6 +659,9 @@ fn nonfinite_error() -> SeamError {
 fn ensure_finite_at(root: &Json, depth: usize) -> Result<(), SeamError> {
     let mut stack: Vec<(&Json, usize)> = vec![(root, depth)];
     while let Some((value, depth)) = stack.pop() {
+        if matches!(value, Json::Float(number) if !number.is_finite()) {
+            return Err(nonfinite_error());
+        }
         if depth > MAX_JSON_DEPTH {
             return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
         }
@@ -1773,6 +1818,53 @@ mod tests {
             message(orch_status_reply(&req).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_top_level_fields_are_ignored_entirely() -> TestResult {
+        let mut deep = Json::Int(1);
+        for _ in 0..200 {
+            deep = Json::Arr(vec![deep]);
+        }
+        let Json::Obj(mut fields) = request("list", Vec::new(), Vec::new(), Json::Null) else {
+            return Err("request is not an object".to_string());
+        };
+        fields.push(("extra".to_string(), Json::Float(f64::INFINITY)));
+        fields.push(("extra_deep".to_string(), deep));
+        fields.push(("extra".to_string(), Json::Float(f64::NAN)));
+        let req = Json::Obj(fields);
+        decode_request(&req).map_err(message)?;
+        orch_status_reply(&req).map_err(message)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invoke_ignores_unknown_field_faults_but_rejects_known_ones() -> TestResult {
+        let base = to_python_json(&request("list", Vec::new(), Vec::new(), Json::Null));
+        let inject = |extra: &str| {
+            let trimmed = base.trim_end();
+            format!("{}, {extra}}}", &trimmed[..trimmed.len() - 1])
+        };
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let text = inject(&format!("\"extra\": 1e999, \"extra\": {deep}, \"extra\": 99999999999999999999999"));
+        orch_status_invoke(text.as_bytes()).map_err(message)?;
+        for extra in [
+            "\"mode\": \"list\"".to_string(),
+            "\"now_wall\": 1e999".to_string(),
+            "\"now_wall\": 99999999999999999999999".to_string(),
+            format!("\"tasks\": [{{\"n\": {deep}}}]"),
+        ] {
+            // The tasks case duplicates the known tasks key; every case is
+            // a known-field fault and must stay E-INPUT invalid JSON. The
+            // deep-tasks injection replaces via duplicate detection.
+            let text = inject(&extra);
+            assert_eq!(
+                message(orch_status_invoke(text.as_bytes()).err().ok_or("expected an error")?),
+                "E-INPUT: invalid JSON",
+                "{extra}"
+            );
+        }
         Ok(())
     }
 

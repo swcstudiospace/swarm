@@ -126,8 +126,9 @@ def test_decode_history_fields():
 
 def test_oversize_int_anywhere_is_invalid_json_on_every_path():
     big = 2**63
+    # Unknown top-level keys are ignored entirely, oversize ints included.
+    assert decode_request({**LIST_REQUEST, "unknown": big}).mode == "list"
     for payload in (
-        {**LIST_REQUEST, "unknown": big},
         {**LIST_REQUEST, "tasks": [{**LIST_REQUEST["tasks"][0], "n": big}]},
         {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [{"ts": big}]}]},
         {**HISTORY_REQUEST, "tasks": [{"n": big}]},
@@ -158,7 +159,6 @@ def test_nonfinite_and_overflow_are_invalid_json_on_every_path():
         {**LIST_REQUEST, "event_walls": {"T-A": [inf]}},
         {**LIST_REQUEST, "tasks": [{**LIST_REQUEST["tasks"][0], "n": inf}]},
         {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [{"ts": inf}]}]},
-        {**LIST_REQUEST, "unknown": inf},
         {**HISTORY_REQUEST, "history": {**HISTORY_REQUEST["history"], "task": {"n": inf}}},
     ):
         with pytest.raises(OrchStatusCodecError) as excinfo:
@@ -234,9 +234,8 @@ def test_shared_dag_and_hostile_mapping_are_bounded():
         with pytest.raises(OrchStatusCodecError) as excinfo:
             encode_request(bad)
         assert str(excinfo.value) == "E-INPUT: invalid JSON"
-    with pytest.raises(OrchStatusCodecError) as excinfo:
-        decode_request({**LIST_REQUEST, "unknown": Hostile()})
-    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    # A hostile unknown top-level value is never even read.
+    assert decode_request({**LIST_REQUEST, "unknown": Hostile()}).mode == "list"
 
 
 def test_encode_rejects_non_json_row_values():
@@ -340,13 +339,11 @@ def test_schema_qualifies_unknown_keys_for_wire_checks():
     schema = json.loads(
         (Path(__file__).parent.parent / "schemas" / "orch_status_invoke.v1.json").read_text()
     )
-    # "unknown keys ignored" is field-validation semantics only; the
-    # whole-value wire checks (depth, duplicate keys, oversize ints,
-    # non-finite floats) still cover unknown values, as decode does.
-    assert "unknown keys ignored." not in schema["description"]
+    # Unknown keys are ignored entirely, wire checks included.
+    assert "unknown keys ignored entirely" in schema["description"]
     request = schema["$defs"]["request"]["description"]
-    assert "unknown keys are ignored." not in request
-    assert "for field validation only" in request
+    assert "unknown keys are ignored entirely" in request
+    assert "for field validation only" not in request
     assert "Whole-value wire checks run first" in request
     assert "1e999" in request and "'invalid JSON'" in request
 
@@ -448,8 +445,10 @@ def test_deep_mapping_is_bounded_and_identity_preserved():
     deep: object = 1
     for _ in range(300):
         deep = [deep]
+    # Unknown-field depth is ignored entirely.
+    decode_request({**LIST_REQUEST, "unknown": deep})
     with pytest.raises(OrchStatusCodecError) as excinfo:
-        decode_request({**LIST_REQUEST, "unknown": deep})
+        decode_request({**LIST_REQUEST, "tasks": [{"nested": deep}]})
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
     row = {"task_id": "T-A", "nested": {"y": 1}}
     request = decode_request({**LIST_REQUEST, "tasks": [row]})
@@ -639,11 +638,12 @@ def test_scalar_at_depth_129_is_invalid_json():
             value = [value]
         return value
 
-    # Root object is depth 0 and the unknown value sits at depth 1, so 127
-    # lists put the scalar at depth 128 (accepted) and 128 at depth 129.
-    decode_request({**LIST_REQUEST, "unknown": nested(127)})
+    # Root object is depth 0, tasks list depth 1, row depth 2 and its "n"
+    # value depth 3, so 125 lists put the scalar at depth 128 (accepted)
+    # and 126 at depth 129.
+    decode_request({**LIST_REQUEST, "tasks": [{"n": nested(125)}]})
     with pytest.raises(OrchStatusCodecError) as excinfo:
-        decode_request({**LIST_REQUEST, "unknown": nested(128)})
+        decode_request({**LIST_REQUEST, "tasks": [{"n": nested(126)}]})
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
 
 
@@ -687,6 +687,32 @@ def test_encode_rejects_malformed_containers_as_bad_fields():
 
 def test_encode_validation_order_and_nonfinite_message_match_rust():
     list_base = decode_request(LIST_REQUEST)
+    # Row object-ness beats a bad scalar (events as a string): Rust encode
+    # phase 1 reports the row, so Python must too.
+    bad_scalar_row = OrchStatusRequest(
+        **{**list_base.__dict__, "events": "3", "tasks": (1,)}
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad_scalar_row)
+    assert str(excinfo.value) == "E-INPUT: request field tasks is missing or has the wrong type"
+    # A shared subtree first visited deep (pruned) must not mask a
+    # non-string key on its shallow revisit: phase 1 invalid JSON beats
+    # the later duplicate-verdict-id check.
+    shared: dict = {1: "x"}
+    deep_chain: object = shared
+    for _ in range(130):
+        deep_chain = [deep_chain]
+    dag_row = {"shallow": shared, "deep": deep_chain}
+    bad_dag = OrchStatusRequest(
+        **{
+            **list_base.__dict__,
+            "tasks": (dag_row,),
+            "verdicts": list_base.verdicts * 2,
+        }
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad_dag)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
     # Row object-ness (Rust encode phase 1) beats the list-mode history
     # opposite-field check, and verdict rows beat duplicate verdict ids.
     bad = OrchStatusRequest(

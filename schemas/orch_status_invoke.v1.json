@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "orch_status_invoke.v1",
   "title": "orch_status_invoke v1",
-  "description": "Bytes boundary of crates/gsd-route/src/orch_status_wire.rs::orch_status_invoke (and the reply side decode_reply_wire). Documents the wire exactly as it is today; it does not redesign it. Request: one JSON object rendered as Python json.dumps(value, indent=2) with ensure_ascii, keys in any order, unknown keys ignored for field validation only (the whole-value wire checks still cover them: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats such as 1e999 anywhere, unknown values included, are E-INPUT 'invalid JSON'). Reply: the wire object below. Errors: Err(SeamError) whose message() is 'CODE: message'; SeamError::to_json() renders the Error definition here. Write modes dispatched by invoke::core_invoke (transition, ingest, reconcile, plan, approval, catalog) are NOT modes of this boundary: orch_status_invoke rejects them with the unknown-mode input error, and their shapes belong to their own wire modules.",
+  "description": "Bytes boundary of crates/gsd-route/src/orch_status_wire.rs::orch_status_invoke (and the reply side decode_reply_wire). Documents the wire exactly as it is today; it does not redesign it. Request: one JSON object rendered as Python json.dumps(value, indent=2) with ensure_ascii, keys in any order, unknown keys ignored entirely (the whole-value wire checks cover known-field values only: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats such as 1e999 in a known-field value are E-INPUT 'invalid JSON'). Reply: the wire object below. Errors: Err(SeamError) whose message() is 'CODE: message'; SeamError::to_json() renders the Error definition here. Write modes dispatched by invoke::core_invoke (transition, ingest, reconcile, plan, approval, catalog) are NOT modes of this boundary: orch_status_invoke rejects them with the unknown-mode input error, and their shapes belong to their own wire modules. Top-level schema is the request (in) direction only, so a reply-shaped object cannot validate as a request. The reply wire contract is '$defs/replyWire'; the '$defs' above are the normative per-shape contracts.",
   "$defs": {
     "row": {
       "type": "object",
@@ -45,7 +45,7 @@
         "now_wall": {"type": ["number", "null"], "description": "Optional in every mode: host system time in epoch seconds. Absent or null reads as 0.0 (no signals)."},
         "event_walls": {"type": ["object", "null"], "additionalProperties": {"type": "array", "items": {"type": "number"}}, "description": "Optional in every mode: heartbeat/activity walls per lane. Absent or null reads as no signals."}
       },
-      "description": "Top-level keys may arrive in any order and unknown keys are ignored for field validation only. Whole-value wire checks run first, over known and unknown values alike: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats (including overflow literals such as 1e999) anywhere are E-INPUT 'invalid JSON'. Field validation order (first fault wins): request object, mode (string), agent, script, correlation, db_path, swarm_dir, events, now_wall, event_walls, verdicts (incl. duplicate task_id), then the mode value itself, then per-mode fields (tasks items in list; history/task/transitions in history).",
+      "description": "Top-level keys may arrive in any order and unknown keys are ignored entirely. Whole-value wire checks run first, over known-field values only: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats (including overflow literals such as 1e999) in a known-field value are E-INPUT 'invalid JSON'. Field validation order (first fault wins): request object, mode (string), agent, script, correlation, db_path, swarm_dir, events, now_wall, event_walls, verdicts (incl. duplicate task_id), then the mode value itself, then per-mode fields (tasks items in list; history/task/transitions in history).",
       "allOf": [
         {
           "if": {"properties": {"mode": {"const": "history"}}, "required": ["mode"]},
@@ -79,6 +79,5 @@
       "description": "SeamError::to_json() shape. At the bytes boundary the guest returns Err; the host sees code + message."
     }
   },
-  "$ref": "#/$defs/request",
-  "description": "Top-level schema is the request (in) direction only, so a reply-shaped object cannot validate as a request. The reply wire contract is '$defs/replyWire'; the '$defs' above are the normative per-shape contracts."
+  "$ref": "#/$defs/request"
 }

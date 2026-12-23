@@ -19,9 +19,8 @@ mode) with the corresponding bad-field error, rather than ignoring it; absent/nu
 re-encoded in canonical host form (``tasks: []`` / ``history: null``), so byte identity
 holds for canonical host requests. Oversize integers and non-finite floats (including
 overflow literals such as ``1e999``, which ``json.loads`` parses to ``inf``) are checked
-over the whole value on every input path (bytes, text or mapping), matching the guest,
-which rejects an out-of-i64 integer or a non-finite float anywhere -- including inside
-row or unknown values -- as invalid JSON.
+over known-field values on every input path (bytes, text or mapping), matching the guest;
+unknown top-level keys are ignored entirely, wire checks included.
 """
 
 from __future__ import annotations
@@ -123,7 +122,35 @@ class _TooDeep(Exception):
 _MAX_DEPTH = 128
 
 
-def _check_i64(value: Any) -> Any:
+_KNOWN_FIELDS = frozenset(
+    {
+        "mode",
+        "agent",
+        "script",
+        "correlation",
+        "db_path",
+        "swarm_dir",
+        "events",
+        "tasks",
+        "verdicts",
+        "history",
+        "now_wall",
+        "event_walls",
+    }
+)
+
+
+def _check_known_fields(fields: Mapping[str, Any]) -> None:
+    """Whole-value wire checks over known fields only, at wire depth 1."""
+    try:
+        items = [(key, fields[key]) for key in fields if key in _KNOWN_FIELDS]
+    except Exception:
+        raise OverflowError("unreadable mapping") from None
+    for _key, value in items:
+        _check_i64(value, 1)
+
+
+def _check_i64(value: Any, depth: int = 0) -> Any:
     """Reject out-of-i64 integers and non-finite floats.
 
     Iterative and bounded like the Rust parser, and validation only: the value
@@ -132,7 +159,7 @@ def _check_i64(value: Any) -> Any:
     encode path refuses non-finite floats with ``E-INPUT``, so decode refuses
     them here as invalid JSON too.
     """
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    stack: list[tuple[Any, int]] = [(value, depth)]
     seen: set[tuple[int, int]] = set()
     while stack:
         item, depth = stack.pop()
@@ -183,21 +210,23 @@ class _NonFinite(Exception):
     """A float with no JSON spelling (NaN/Infinity) in an encode row or wall."""
 
 
-def _has_non_string_key(value: Any) -> bool:
-    # Depth-pruned and cycle-safe: a self-referential container is descended
-    # only to _MAX_DEPTH (and each container once), so this terminates where
-    # an unbounded walk would hang. The depth-bounded _check_finite_at phase
-    # then rejects the cyclic/too-deep row as invalid JSON in its own order.
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    seen: set[int] = set()
+def _has_non_string_key(value: Any, depth: int = 0) -> bool:
+    # Depth-aware like Rust has_duplicate_keys_at: prune per (container,
+    # depth), never per container alone, so a shared DAG child first seen
+    # shallow (or pruned deep) does not mask a fault on a deeper/shallower
+    # revisit. A branch deeper than _MAX_DEPTH reports True here (invalid
+    # JSON) instead of being silently pruned, mirroring Rust.
+    stack: list[tuple[Any, int]] = [(value, depth)]
+    seen: set[tuple[int, int]] = set()
     while stack:
         item, depth = stack.pop()
         if depth > _MAX_DEPTH:
-            continue
+            return True
         if isinstance(item, Mapping):
-            if id(item) in seen:
+            marker = (id(item), depth)
+            if marker in seen:
                 continue
-            seen.add(id(item))
+            seen.add(marker)
             try:
                 if any(not isinstance(key, str) for key in item):
                     return True
@@ -206,9 +235,10 @@ def _has_non_string_key(value: Any) -> bool:
                 return True
             stack.extend((child, depth + 1) for child in children)
         elif isinstance(item, (list, tuple)):
-            if id(item) in seen:
+            marker = (id(item), depth)
+            if marker in seen:
                 continue
-            seen.add(id(item))
+            seen.add(marker)
             try:
                 children = list(item)
             except Exception:
@@ -228,6 +258,10 @@ def _check_finite_at(value: Any, depth: int) -> None:
     seen: set[tuple[int, int]] = set()
     while stack:
         item, item_depth = stack.pop()
+        # A non-finite float is the distinct encode fault even past the
+        # depth bound; classify it before the depth check (Rust likewise).
+        if isinstance(item, float) and not math.isfinite(item):
+            raise _NonFinite()
         if item_depth > _MAX_DEPTH:
             raise _TooDeep()
         if _is_int(item):
@@ -262,7 +296,9 @@ def _check_finite_at(value: Any, depth: int) -> None:
             stack.extend((child, item_depth + 1) for child in children)
 
 
-def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str) -> Any:
+def _loads(
+    data: bytes | str, *, code: str, utf8_message: str, json_message: str, known_only: bool = False
+) -> Any:
     if isinstance(data, (bytes, bytearray)):
         try:
             text = bytes(data).decode("utf-8")
@@ -286,6 +322,9 @@ def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str
         value = json.loads(
             text, parse_constant=_reject_constant, object_pairs_hook=_object_pairs
         )
+        if known_only and isinstance(value, Mapping):
+            _check_known_fields(value)
+            return value
         return _check_i64(value)
     except (ValueError, OverflowError, RecursionError, _TooDeep):
         raise OrchStatusCodecError(code, json_message) from None
@@ -356,7 +395,8 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     """
     if isinstance(data, Mapping):
         try:
-            fields = _check_i64(data)
+            _check_known_fields(data)
+            fields = data
         except (OverflowError, RecursionError, _TooDeep):
             raise OrchStatusCodecError("E-INPUT", "invalid JSON") from None
     elif isinstance(data, (bytes, bytearray, str)):
@@ -365,6 +405,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
             code="E-INPUT",
             utf8_message="request is not valid UTF-8",
             json_message="invalid JSON",
+            known_only=True,
         )
         if not isinstance(value, dict):
             raise _bad_field("request")
@@ -461,6 +502,52 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     # scalar/container type checks stand where the guest's field reads do.
     if not isinstance(request, OrchStatusRequest):
         raise _bad_field("request")
+    def _rows(rows: Any, name: str, depth: int) -> tuple[dict[str, Any], ...]:
+        if not isinstance(rows, (list, tuple)):
+            raise _bad_field(name)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise _bad_field(name)
+            if _has_non_string_key(row, depth):
+                raise _input("invalid JSON")
+            out.append(row if isinstance(row, dict) else dict(row))
+        return tuple(out)
+
+    tasks_value = _rows(request.tasks, "tasks", 2)
+    if not isinstance(request.verdicts, (list, tuple)):
+        raise _bad_field("verdicts")
+    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
+    for entry in request.verdicts:
+        if not isinstance(entry, VerdictEntry):
+            raise _bad_field("verdicts")
+        if not isinstance(entry.task_id, str):
+            raise _bad_field("task_id")
+        verdicts_validated.append((entry.task_id, _rows(entry.rows, "verdicts rows", 4)))
+    history_value: Any = None
+    history_task: dict[str, Any] | None = None
+    transitions_value: tuple[dict[str, Any], ...] = ()
+    if request.history is not None:
+        if not isinstance(request.history, HistoryRequest):
+            raise _bad_field("history")
+        if not isinstance(request.history.task_id, str):
+            raise _bad_field("history.task_id")
+        task_row = request.history.task
+        if task_row is not None:
+            if not isinstance(task_row, Mapping):
+                raise _bad_field("history.task")
+            if _has_non_string_key(task_row, 2):
+                raise _input("invalid JSON")
+            task_row = task_row if isinstance(task_row, dict) else dict(task_row)
+        history_task = task_row
+        transitions_value = _rows(request.history.transitions, "history.transitions", 3)
+        history_value = {
+            "task_id": request.history.task_id,
+            "task": task_row,
+            "transitions": transitions_value,
+        }
+    # Scalar type checks stand after the row phase (Rust encode phase 1),
+    # so a bad scalar plus a bad row reports the row first, as the guest does.
     if not isinstance(request.mode, str):
         raise _bad_field("mode")
     if not isinstance(request.agent, str):
@@ -477,51 +564,6 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         raise _bad_field("events")
     if not _is_number(request.now_wall):
         raise _bad_field("now_wall")
-
-    def _rows(rows: Any, name: str) -> tuple[dict[str, Any], ...]:
-        if not isinstance(rows, (list, tuple)):
-            raise _bad_field(name)
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            if not isinstance(row, Mapping):
-                raise _bad_field(name)
-            if _has_non_string_key(row):
-                raise _input("invalid JSON")
-            out.append(row if isinstance(row, dict) else dict(row))
-        return tuple(out)
-
-    tasks_value = _rows(request.tasks, "tasks")
-    if not isinstance(request.verdicts, (list, tuple)):
-        raise _bad_field("verdicts")
-    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
-    for entry in request.verdicts:
-        if not isinstance(entry, VerdictEntry):
-            raise _bad_field("verdicts")
-        if not isinstance(entry.task_id, str):
-            raise _bad_field("task_id")
-        verdicts_validated.append((entry.task_id, _rows(entry.rows, "verdicts rows")))
-    history_value: Any = None
-    history_task: dict[str, Any] | None = None
-    transitions_value: tuple[dict[str, Any], ...] = ()
-    if request.history is not None:
-        if not isinstance(request.history, HistoryRequest):
-            raise _bad_field("history")
-        if not isinstance(request.history.task_id, str):
-            raise _bad_field("history.task_id")
-        task_row = request.history.task
-        if task_row is not None:
-            if not isinstance(task_row, Mapping):
-                raise _bad_field("history.task")
-            if _has_non_string_key(task_row):
-                raise _input("invalid JSON")
-            task_row = task_row if isinstance(task_row, dict) else dict(task_row)
-        history_task = task_row
-        transitions_value = _rows(request.history.transitions, "history.transitions")
-        history_value = {
-            "task_id": request.history.task_id,
-            "task": task_row,
-            "transitions": transitions_value,
-        }
     seen_task_ids: set[str] = set()
     for task_id, _rows_value in verdicts_validated:
         if task_id in seen_task_ids:
