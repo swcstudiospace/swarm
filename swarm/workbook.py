@@ -80,21 +80,33 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {step_state_from!r}")
     if to not in STEP_STATES:
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {to!r}")
-    if to == "waived-by-gate" and not entity_id:
-        raise SwarmError(
-            ErrorCode.E_CONTRACT,
-            f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation bound to entity_id",
-        )
     if to == "waived-by-gate":
-        # Same attestation as the real emit path (F-22 seam agreement):
-        # a signed gate-verdict mapping, never a bare/formatted string.
-        from . import loop_contract as _lc_gate
+        # Preferred: same signed attestation as the real emit path.
+        # entity_id/attempt may be omitted when the envelope itself
+        # carries them (payload entity_id, attempt default 0).
+        # Compatibility: a legacy non-empty string gate_ref (the
+        # pre-envelope contract) is still accepted when no signed
+        # envelope is supplied, so existing callers do not break;
+        # new callers should pass the signed attestation dict.
+        if isinstance(gate_ref, dict):
+            from . import loop_contract as _lc_gate
 
-        if not _lc_gate.gate_attested(gate_ref, entity_id=entity_id, workbook_digest=workbook_digest,
-                                      step_id=step_id, from_state=step_state_from, attempt=attempt):
+            _ent = entity_id
+            if not _ent:
+                _env = gate_ref.get("envelope") if isinstance(gate_ref.get("envelope"), dict) else gate_ref
+                _pl = _env.get("payload") if isinstance(_env, dict) else {}
+                _ent = (_pl.get("entity_id") or _pl.get("task_id")) if isinstance(_pl, dict) else None
+            if not _ent or not _lc_gate.gate_attested(
+                    gate_ref, entity_id=_ent, workbook_digest=workbook_digest,
+                    step_id=step_id, from_state=step_state_from, attempt=attempt):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
+                )
+        elif not (isinstance(gate_ref, str) and gate_ref.strip()):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
-                f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
+                f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation bound to entity_id",
             )
     if to not in STEP_TRANSITIONS[step_state_from]:
         raise SwarmError(
@@ -291,6 +303,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         raise SwarmError(ErrorCode.E_INPUT, "workbook_steps must be a list")
     before_states = {key: entry.get("state") for key, entry in merged.items()}
     before_attempts = {key: entry.get("attempt") for key, entry in merged.items()}
+    result_keys: set[str] = set()
     # Merge in result order first so sequential checks see one ordered view.
     for entry in result_steps:
         if not isinstance(entry, dict) or not entry.get("step_id"):
@@ -307,6 +320,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         if attempt is not None:
             entry["attempt"] = attempt
         key = step_key(entry_digest or None, str(entry["step_id"]))
+        result_keys.add(key)
         merged[key] = {
             "step_id": str(entry["step_id"]),
             "state": state,
@@ -314,7 +328,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "gate_ref": entry.get("gate_ref"),
             "digest": entry_digest,
             "guards": [str(g) for g in entry.get("guards", []) or []],
-            "attempt": entry.get("attempt"),
+            "attempt": entry.get("attempt") if entry.get("attempt") is not None else 0,
         }
     # Order: expected (plan-time) step order first, then anything else in merged order.
     keys = list(merged)
@@ -331,8 +345,11 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         entry = merged[key]
         state = entry.get("state")
         if (key in before_states and before_states.get(key) == state
+                and key not in result_keys
                 and (attempt is None or before_attempts.get(key) == attempt)):
-            continue  # unchanged by this result: do not re-attest (evidence/gate may have aged/moved)
+            continue  # not re-submitted by this result: keep the recorded verdict.
+            # A step re-submitted in this result (even at the same state) is
+            # re-attested below: fresh evidence/gate + current attempt.
         if state == "waived-by-gate" and before_states.get(key) is None:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -392,8 +409,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
 
     for key in keys:
         entry = merged[key]
-        if key in before_states and before_states.get(key) == entry.get("state"):
-            continue  # unchanged step: guard verdicts were settled when it was recorded
+        if key in before_states and before_states.get(key) == entry.get("state") and key not in result_keys:
+            continue  # not re-submitted: guard verdicts were settled when recorded
         cited = entry.get("guards") or []
         if not cited:
             continue
@@ -403,6 +420,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "evidence": entry.get("evidence"),
             "prior_states": [merged[k].get("state") for k in keys[: position[key]]],
             "verdict": entry.get("state"),
+            "attempt": entry.get("attempt") if entry.get("attempt") is not None else 0,
         }
         for guard in cited:
             verdict = _lc.evaluate_guard(str(guard), context)

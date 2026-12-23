@@ -73,15 +73,15 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
 
 _ENT = "d" * 8 + ":s1"
 def _attested() -> dict:
-    return loop_contract._mint_evidence_attestation(_ENT, Path(__file__))
+    return loop_contract._mint_evidence_attestation(_ENT, Path(__file__), attempt=0)
 
 
 CORPUS = [
     ("workbook.evidence-required", {"state": "check-passed", "evidence": None}, "fail"),
-    ("workbook.evidence-required", {"state": "check-passed", "evidence": _attested(), "entity_id": _ENT}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": _attested(), "entity_id": _ENT, "attempt": 0}, "pass"),
     ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "fail"),
     ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "fail"),
-    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": _attested(), "entity_id": _ENT}, "pass"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": _attested(), "entity_id": _ENT, "attempt": 0}, "pass"),
     ("workbook.evidence-required", {"state": "started", "evidence": None}, "pass"),
     ("workbook.evidence-required", {"state": "check-failed", "evidence": None}, "pass"),
     ("workbook.sequential-order", {"state": "check-passed", "prior_states": []}, "pass"),

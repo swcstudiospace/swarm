@@ -16,7 +16,7 @@ from swarm.workbook import (
 )
 
 def _gate(frm):
-    return loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state=frm)
+    return loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state=frm, attempt=0)
 
 LEGAL = {
     ("pending", "active"), ("pending", "started"),
@@ -149,11 +149,12 @@ def test_validate_old_states_unchanged():
 
 def test_transition_entity_bound_gate_ref():
     # F-38/F-40: transition honours entity binding when supplied.
-    mine = loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="check-failed")
-    assert transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-1") == "waived-by-gate"
+    mine = loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="check-failed", attempt=0)
+    assert transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-1", attempt=0) == "waived-by-gate"
+    assert transition("check-failed", "waived-by-gate", gate_ref=mine) == "waived-by-gate"  # entity/attempt derived
     with pytest.raises(SwarmError):
         transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-2")
-    _pass = loop_contract._mint_gate_attestation("quality", "pass", "ent-1", from_state="check-failed")
+    _pass = loop_contract._mint_gate_attestation("quality", "pass", "ent-1", from_state="check-failed", attempt=0)
     with pytest.raises(SwarmError):
         transition("check-failed", "waived-by-gate", gate_ref=_pass, entity_id="ent-1")
 
@@ -180,8 +181,11 @@ def test_validate_unchanged_recorded_steps_are_not_reattested():
     merged = validate_workbook_steps([{"step_id": "s3", "state": "pending"}], recorded, digest="d" * 8)
     assert merged["d" * 8 + ":s1"]["state"] == "check-passed"
     assert merged["d" * 8 + ":s2"]["state"] == "waived-by-gate"
+    # Re-submitting a step at its recorded state re-attests (fresh + attempt).
+    with pytest.raises(SwarmError):
+        validate_workbook_steps([{"step_id": "s1", "state": "check-passed", "evidence": "run.log"}], recorded, digest="d" * 8)
     # F-78: creation directly into waived-by-gate is refused even with a gate envelope.
-    gate = loop_contract._mint_gate_attestation("quality", "waive", "d" * 8 + ":s9", from_state="active")
+    gate = loop_contract._mint_gate_attestation("quality", "waive", "d" * 8 + ":s9", from_state="active", attempt=0)
     with pytest.raises(SwarmError):
         validate_workbook_steps(
             [{"step_id": "s9", "state": "waived-by-gate", "gate_ref": gate}], {}, digest="d" * 8)

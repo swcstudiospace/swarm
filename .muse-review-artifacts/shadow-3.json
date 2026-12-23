@@ -1,1 +1,1 @@
-{"verdict":"stale-superseded","headSha":"586481fca8410e683e442c211fcb75c858eb0ad5","note":"Regenerated placeholder; prior artifact described superseded head 0d92e802 and must not be used as review provenance for this head."}
+{"superseded": true, "note": "Stale shadow review artifact; not authoritative for any head SHA. Do not use as review provenance.", "headSha": "f6c23204b3e5db3829d2d50b37a43c2a9655958d"}

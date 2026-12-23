@@ -133,7 +133,7 @@ def test_steps_stored_in_notes_on_ingest(tmp_path):
     ev_path = tmp_path / "evidence.log"
     ev_path.write_text("evidence", encoding="utf-8")
     from swarm import loop_contract as _lc
-    evidence = _lc._mint_evidence_attestation("a" * 64 + ":s1", ev_path)
+    evidence = _lc._mint_evidence_attestation("a" * 64 + ":s1", ev_path, attempt=1)
     result = {"task_id": "T-1", "state": "IN_PROGRESS",
               "workbook_steps": [{"step_id": "s1", "state": "check-passed", "evidence": evidence},
                                  {"step_id": "s2", "state": "started"}]}

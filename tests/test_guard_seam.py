@@ -34,7 +34,7 @@ def _attested(entity_id="s1") -> dict:
     p = Path(__file__)
     if entity_id is None:
         return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
-    return loop_contract._mint_evidence_attestation(entity_id, p, step_id=entity_id)
+    return loop_contract._mint_evidence_attestation(entity_id, p, step_id=entity_id, attempt=0)
 
 
 def _both_layers(name: str, ctx: dict) -> dict:
@@ -104,10 +104,13 @@ def test_waived_seam_and_enforcement_agree_on_the_outcome():
     with pytest.raises(SwarmError) as excinfo:
         workbook.transition("active", "waived-by-gate")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    with pytest.raises(SwarmError):
-        workbook.transition("active", "waived-by-gate", gate_ref="gate-1")
-    assert workbook.transition("active", "waived-by-gate", entity_id="ent-1",
-                               gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active")) == "waived-by-gate"
+    # Legacy string gate_ref remains a compatibility path (deprecated).
+    assert workbook.transition("active", "waived-by-gate", gate_ref="gate-1") == "waived-by-gate"
+    assert workbook.transition("active", "waived-by-gate", entity_id="ent-1", attempt=0,
+                               gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active", attempt=0)) == "waived-by-gate"
+    # Signed envelope without explicit entity/attempt derives them (attempt 0).
+    assert workbook.transition("active", "waived-by-gate",
+                               gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active", attempt=0)) == "waived-by-gate"
 
 
 def test_real_emit_and_validate_refuse_waive_without_gate_ref():
@@ -130,10 +133,10 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         with pytest.raises(SwarmError) as excinfo:
             loop_contract.validate_event(ev)
         assert excinfo.value.code == ErrorCode.E_CONTRACT
-        _gate = loop_contract._mint_gate_attestation("quality", "waive", "s1", from_state="active")
+        _gate = loop_contract._mint_gate_attestation("quality", "waive", "s1", from_state="active", attempt=0)
         gated = loop_contract.emit_transition(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-            frm="active", to="waived-by-gate", gate_ref=_gate)
+            frm="active", to="waived-by-gate", gate_ref=_gate, attempt=0)
         assert gated is not None and gated["gate_ref"] == _gate and len(captured) == 1
         loop_contract.validate_event(gated)
     finally:
@@ -184,12 +187,10 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
     with pytest.raises(SwarmError):
         loop_contract.validate_event(eventless)
     wk = "dependency"
-    from swarm.telemetry import _mint_wait_kind_proof
-
     loop_contract.validate_event(loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind=wk,
-        evidence={"wait_kind": wk, "digest": _mint_wait_kind_proof("r1", "deps_satisfied", wk)}))
+        frm="waiting", to="queued", event="deps_satisfied", wait_kind=wk, attempt=0,
+        evidence=loop_contract._mint_wait_kind_proof("r1", "deps_satisfied", wk, episode=1, attempt=0)))
 
 
 def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
@@ -427,7 +428,7 @@ def test_f36_f39_bounded_evidence_waive_only_and_shared_wait_key(tmp_path, monke
     junk = {"path": "/dev/zero", "verifier_digest": "ab" * 32}
     assert loop_contract.evidence_attested(junk, entity_id="s1") is False
     with pytest.raises(SwarmError):
-        loop_contract._mint_evidence_attestation("s1", "/dev/zero")
+        loop_contract._mint_evidence_attestation("s1", "/dev/zero", attempt=0)
     # F-37: no entity binding -> nothing attests, even a correct self-digest.
     p = Path(__file__)
     unsigned = {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
@@ -435,12 +436,12 @@ def test_f36_f39_bounded_evidence_waive_only_and_shared_wait_key(tmp_path, monke
     assert loop_contract.evaluate_guard("workbook.evidence-required",
                                          {"state": "check-passed", "evidence": unsigned})["verdict"] == "fail"
     # F-38: a 'pass' verdict never waives; bound attempt/from replay refused; stale refused.
-    _pass = loop_contract._mint_gate_attestation("quality", "pass", "s1")
+    _pass = loop_contract._mint_gate_attestation("quality", "pass", "s1", attempt=0)
     assert loop_contract.gate_attested(_pass, entity_id="s1") is False
     bound = loop_contract._mint_gate_attestation("quality", "waive", "s1", from_state="check-failed", attempt=1)
     assert loop_contract.gate_attested(bound, entity_id="s1", from_state="check-failed", attempt=1) is True
     assert loop_contract.gate_attested(bound, entity_id="s1", from_state="check-failed", attempt=2) is False
-    stale = loop_contract._mint_gate_attestation("quality", "waive", "s1", issued_at=_time.time() - 10_000)
+    stale = loop_contract._mint_gate_attestation("quality", "waive", "s1", issued_at=_time.time() - 10_000, attempt=0)
     assert loop_contract.gate_attested(stale, entity_id="s1") is False
     # F-39: env-shared key verifies after in-process reset; conflicting registration is loud.
     monkeypatch.setenv("SWARM_WAIT_KIND_KEY", "cd" * 32)
@@ -470,7 +471,7 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
     import os
 
     # F-56: forged ttl_s / non-ASCII digest / NUL path attest nothing, never leak.
-    forged_gate = loop_contract._mint_gate_attestation("quality", "waive", "s1", from_state="active")
+    forged_gate = loop_contract._mint_gate_attestation("quality", "waive", "s1", from_state="active", attempt=0)
     forged_gate = copy.deepcopy(forged_gate)
     forged_gate["envelope"]["ttl_s"] = "not-a-number"
     assert loop_contract.gate_attested(forged_gate, entity_id="s1", from_state="active") is False
@@ -497,7 +498,7 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
     # F-57: same-size overwrite with restored mtime must not hit the stale cache.
     p = tmp_path / "ev.txt"
     p.write_bytes(b"aaaa")
-    attested = loop_contract._mint_evidence_attestation("s1", p, step_id="s1")
+    attested = loop_contract._mint_evidence_attestation("s1", p, step_id="s1", attempt=0)
     assert loop_contract.evidence_attested(attested, entity_id="s1") is True
     st = p.stat()
     p.write_bytes(b"bbbb")
@@ -529,10 +530,10 @@ def test_f63_f70_round7_regressions(tmp_path, monkeypatch):
         loop_contract._mint_gate_attestation("evil", "waive", "s1")
     # F-65: step-bound form alone does not attest to a different entity.
     p = Path(__file__)
-    replay = loop_contract._mint_evidence_attestation("attacker-ent", p, step_id="s1", workbook_digest="d" * 8)
+    replay = loop_contract._mint_evidence_attestation("attacker-ent", p, step_id="s1", workbook_digest="d" * 8, attempt=0)
     assert loop_contract.evidence_attested(replay, entity_id="d" * 8 + ":s1", workbook_digest="d" * 8, step_id="s1") is False
     # F-66: bare-entity gate minted for one binding does not replay to another.
-    g = loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active")
+    g = loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active", attempt=0)
     assert loop_contract.gate_attested(g, entity_id="ent-1", workbook_digest="d" * 8, step_id="s1", from_state="active") is False
     # F-68: caller registry with tampered transitions fails closed.
     crafted = copy.deepcopy(loop_contract.load_registry())

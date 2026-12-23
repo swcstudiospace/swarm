@@ -56,13 +56,10 @@ log = logging.getLogger("swarm.telemetry")
 _WAIT_KIND_KEY: bytes | None = None
 
 
-def _mint_wait_kind_proof(entity_id, event, wait_kind) -> str:
-    """Run-state owner mint: delegates to loop_contract's shared
-    (env/file-persisted) wait-kind key custody so proofs verify across
-    processes, workers and restarts sharing the same state dir."""
-    from . import loop_contract as _lc
-
-    return _lc._wait_kind_digest(entity_id, event, wait_kind)
+# No importable wait-kind mint lives here: the run-state owner path
+# (_Run/_apply below) calls loop_contract._mint_wait_kind_proof with the
+# run's current waiting episode + attempt, so proofs are episode-bound
+# and fresh rather than deterministic bearer digests.
 
 LIVE_SCHEMA = "swarm.live.v1"
 LIVE_FILE = "live.json"
@@ -612,6 +609,7 @@ class _Run:
         self.parent: str | None = None
         self.finished_emitted = False
         self.wait_detail: dict[str, Any] | None = None  # SW-9: the foreign state attached to a wait
+        self.wait_episode = 1 if state is RunState.WAITING else 0  # increments per waiting episode
 
 
 class Telemetry:
@@ -734,13 +732,17 @@ class Telemetry:
             correlation_id=self.correlation_id,
             guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
             wait_kind=current_kind,
-            evidence=({"wait_kind": current_kind,
-                       "digest": _mint_wait_kind_proof(run.run_id, ev.value, current_kind)}
+            evidence=(loop_contract._mint_wait_kind_proof(
+                          run.run_id, ev.value, current_kind,
+                          episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
                       if before is RunState.WAITING and current_kind else None),
+            attempt=run.attempt,
             root=self.root,
         )
         run.state = after
         run.state_mono = now
+        if after is RunState.WAITING and before is not RunState.WAITING:
+            run.wait_episode = getattr(run, "wait_episode", 0) + 1
         run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
         run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:

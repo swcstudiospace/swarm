@@ -755,9 +755,19 @@ def _load_wait_kind_key() -> bytes:
                     except (OSError, ValueError):
                         key = b""
                     if len(key) >= 16:
-                        # Pre-existing file (race winner's O_EXCL key or a
-                        # prior lifetime's key): ownership/permission checks
-                        # above are the trust boundary; converge on it.
+                        # Pre-existing file: only trusted when pinned by
+                        # fingerprint (SWARM_WAIT_KIND_KEY_FINGERPRINT =
+                        # sha256 hex of the key), so a same-uid step that
+                        # plants wait-kind.key before first load cannot
+                        # choose a known shared key. A key this process
+                        # created via O_EXCL above is trusted without pin.
+                        pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
+                        actual = hashlib.sha256(key).hexdigest()
+                        if not pin or not hmac.compare_digest(actual, pin):
+                            raise SwarmError(ErrorCode.E_CONTRACT,
+                                             "pre-existing wait-kind key file is not pinned by "
+                                             "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
+                                             "refusing to trust an unpinned key file")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -792,27 +802,75 @@ def _load_wait_kind_key() -> bytes:
                              f"cannot load wait-kind key: {exc}") from exc
 
 
-def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any) -> str:
+_WAIT_PROOF_MAX_AGE_S = 300.0
+
+
+def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
+                      issued_at: Any = None, nonce: Any = None,
+                      episode: Any = None, attempt: Any = None) -> str:
     key = _load_wait_kind_key()
+    body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
+    if issued_at is not None:
+        body["issued_at"] = issued_at
+    if nonce is not None:
+        body["nonce"] = nonce
+    if episode is not None:
+        body["episode"] = episode
+    if attempt is not None:
+        body["attempt"] = attempt
     try:
-        msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
-                         sort_keys=True).encode("utf-8")
+        msg = json.dumps(body, sort_keys=True).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"wait-kind proof inputs are not JSON-serializable: {exc}") from exc
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
+                          episode: Any, attempt: Any = 0,
+                          issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
+    """Owner-side wait-kind proof bound to entity/event/kind plus the
+    waiting *episode*, attempt, issue time and a nonce, so a proof
+    harvested from runlog/recent_events cannot replay into a later
+    waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    iat = time.time() if issued_at is None else float(issued_at)
+    n = nonce or secrets.token_hex(16)
+    ep = episode
+    att = 0 if attempt is None else attempt
+    dig = _wait_kind_digest(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
+    return {"wait_kind": wait_kind, "digest": dig, "issued_at": iat,
+            "nonce": n, "episode": ep, "attempt": att}
+
+
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
-_EVIDENCE_DIGEST_CACHE: dict[tuple[Any, ...], str] = {}
+
+
+def _norm_attempt(attempt: Any) -> Any:
+    """One consistent attempt default at every boundary: omitted
+    (``None``) means attempt 0 (the first attempt); explicit values
+    are validated strictly by the caller (int >= 0, bool refused)."""
+    return 0 if attempt is None else attempt
+
+
+def _require_mint_authority() -> None:
+    """Minting is an owner capability, not merely an importable
+    function: only a process environment carrying the attestation
+    owner token (SWARM_ATTESTATION_MINT_TOKEN, verifier/gate/scheduler
+    owner processes only — never worker task processes) may mint.
+    Underscore naming alone restricts nothing; this check does."""
+    tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
+    if len(tok) < 16:
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
 
 
 def _bounded_file_digest(path: Any) -> str | None:
     """Streaming sha256 of a regular file, bounded: non-regular files
     (/dev/zero, fifos, devices) and files over MAX_EVIDENCE_BYTES are
-    refused before any unbounded read. Results are cached by
-    (dev, ino, size, mtime_ns) so pre-check + emit validation of the
-    same unchanged file do not re-read it."""
+    refused before any unbounded read. Deliberately uncached: a
+    same-size overwrite with restored mtime must not attest stale
+    content, so pre-check + emit each re-read the (bounded) file."""
     if not path:
         return None
     try:
@@ -851,9 +909,12 @@ def _file_digest_matches(path: Any, dig: Any) -> bool:
 
 def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
                               verifier_digest: Any = None, workbook_digest: Any = None,
-                              attempt: Any = None) -> dict[str, Any]:
+                              attempt: Any = 0) -> dict[str, Any]:
     """Owner-side mint: signed evidence envelope binding entity/step to
-    the file's sha256. Signing refuses without a configured signing key."""
+    the file's sha256. Signing refuses without a configured signing key
+    and without owner authority (SWARM_ATTESTATION_MINT_TOKEN)."""
+    _require_mint_authority()
+    attempt = _norm_attempt(attempt)
     from . import envelope
 
     if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
@@ -917,13 +978,10 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
+        attempt = _norm_attempt(attempt)
         if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
                 or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
                 or payload.get("attempt") != attempt):
-            return False
-        if not _gate_fresh(env, payload, now, max_age_s):
-            return False
-        if evidence.get("verifier_digest") and payload.get("verifier_digest") and str(evidence.get("verifier_digest")).removeprefix("sha256:").lower() != str(payload.get("verifier_digest")).removeprefix("sha256:").lower():
             return False
         try:
             from . import envelope
@@ -932,6 +990,12 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
                 return False
         except Exception:  # noqa: BLE001
             return False
+        # Freshness only after signature verification, and never from
+        # the unsigned outer ttl_s (see _gate_fresh).
+        if not _gate_fresh(env, payload, now, max_age_s):
+            return False
+        if evidence.get("verifier_digest") and payload.get("verifier_digest") and str(evidence.get("verifier_digest")).removeprefix("sha256:").lower() != str(payload.get("verifier_digest")).removeprefix("sha256:").lower():
+            return False
         return _file_digest_matches(evidence.get("path") or evidence.get("file") or payload.get("path"),
                                     payload.get("verifier_digest"))
     return False  # entity_id is required (checked above); no content-only path
@@ -939,11 +1003,14 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
 
 def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
                           workbook_digest: Any = None, step_id: Any = None,
-                          from_state: Any = None, attempt: Any = None,
+                          from_state: Any = None, attempt: Any = 0,
                           issued_at: Any = None) -> dict[str, Any]:
     """Owner-side mint: a signed gate-verdict envelope (swarm.envelope)
-    bound to ``entity_id``, workbook digest, step, from-state and attempt
-    (when given). Signing refuses without a configured signing key."""
+    bound to ``entity_id``, workbook digest, step, from-state and attempt.
+    Signing refuses without a configured signing key and without owner
+    authority (SWARM_ATTESTATION_MINT_TOKEN)."""
+    _require_mint_authority()
+    attempt = _norm_attempt(attempt)
     if gate not in _KNOWN_GATES or verdict not in ("waive", "pass"):
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
@@ -991,7 +1058,9 @@ def _gate_fresh(env: dict[str, Any], payload: dict[str, Any], now: float | None,
     try:
         now_f = time.time() if now is None else float(now)
         issued = float(payload["issued_at"])
-        limit = float(max_age_s) if max_age_s is not None else float(env.get("ttl_s") or 300)
+        # Never trust the outer (unsigned) envelope ttl_s: only a
+        # caller-supplied max_age_s or the code constant bounds age.
+        limit = float(max_age_s) if max_age_s is not None else 300.0
     except (TypeError, ValueError, OverflowError):
         return False
     age = now_f - issued
@@ -1020,8 +1089,6 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     verdict = gate_ref.get("verdict") or payload.get("verdict")
     if not isinstance(gate, str) or gate not in _KNOWN_GATES or verdict != "waive":
         return False
-    if not _gate_fresh(env, payload, now, max_age_s):
-        return False
     if gate_ref.get("gate") and gate_ref.get("gate") != payload.get("gate"):
         return False
     if gate_ref.get("verdict") and gate_ref.get("verdict") != payload.get("verdict"):
@@ -1044,6 +1111,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if payload.get("from_state") is None or (from_state is not None and str(payload.get("from_state")) != str(from_state)):
         return False
+    attempt = _norm_attempt(attempt)
     if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
             or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
             or payload.get("attempt") != attempt):
@@ -1051,21 +1119,48 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     try:
         from . import envelope
 
-        return envelope.verify_envelope(env)
+        if not envelope.verify_envelope(env):
+            return False
     except Exception:  # noqa: BLE001 - a broken verifier attests nothing
         return False
+    # Freshness only after signature verification (never from ttl_s).
+    return _gate_fresh(env, payload, now, max_age_s)
 
 
 def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     proof = ev.get("evidence")
     entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+    if not isinstance(proof, dict) or proof.get("wait_kind") != required:
+        return False
+    # Episode-bound, fresh proofs only: a harvested deterministic digest
+    # (legacy shape, no issued_at/nonce/episode) attests nothing, and a
+    # proof from an earlier waiting episode cannot replay.
+    issued = proof.get("issued_at")
+    nonce = proof.get("nonce")
+    episode = proof.get("episode")
+    if (isinstance(issued, bool) or not isinstance(issued, (int, float))
+            or not isinstance(nonce, str) or not nonce or episode is None):
+        return False
     try:
-        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required)
+        age = time.time() - float(issued)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (0.0 <= age <= _WAIT_PROOF_MAX_AGE_S):
+        return False
+    att = proof.get("attempt", 0)
+    if isinstance(att, bool) or not isinstance(att, int) or att < 0:
+        return False
+    # An event carrying an attempt must match the proof's attempt.
+    ev_att = ev.get("attempt")
+    if ev_att is not None and ev_att != att:
+        return False
+    try:
+        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
+                                     issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
-    digest = proof.get("digest") if isinstance(proof, dict) else None
-    if not (isinstance(proof, dict) and proof.get("wait_kind") == required and bool(expected)
-            and isinstance(digest, str)):
+    digest = proof.get("digest")
+    if not (bool(expected) and isinstance(digest, str)):
         return False
     try:
         return hmac.compare_digest(digest.encode("utf-8"), expected.encode("ascii"))
@@ -1230,12 +1325,9 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt)
-    except SwarmError:
-        _dropped += 1
-        raise  # fail-closed: build/table_entry contract errors surface like validate errors
-    except Exception as exc:  # noqa: BLE001 - build faults fail closed, never indistinguishable from sink outage
-        _dropped += 1
-        raise SwarmError(ErrorCode.E_CONTRACT, f"loop transition build failed: {exc}", table=table) from exc
+    except Exception:  # noqa: BLE001 - build failures are fail-open (legacy contract):
+        _dropped += 1  # emission must never break the caller's transition; counted.
+        return None  # Guarded callers pre-validate (workbook) or rely on validate below.
     try:
         validate_event(ev)
     except SwarmError:

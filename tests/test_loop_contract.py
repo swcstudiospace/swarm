@@ -22,15 +22,13 @@ from swarm.workbook import validate_workbook_steps
 
 def _attested(entity_id="walk"):
     p = Path(__file__)
-    return loop_contract._mint_evidence_attestation(entity_id, p, step_id=entity_id)
+    return loop_contract._mint_evidence_attestation(entity_id, p, step_id=entity_id, attempt=0)
 
 
 def _wait_ev(entity_id, event, kind):
     if not kind:
         return None
-    from swarm.telemetry import _mint_wait_kind_proof
-
-    return {"wait_kind": kind, "digest": _mint_wait_kind_proof(entity_id, event, kind)}
+    return loop_contract._mint_wait_kind_proof(entity_id, event, kind, episode=1, attempt=0)
 
 
 @pytest.fixture(autouse=True)
@@ -113,8 +111,8 @@ def test_envelope_walk_every_transition_of_every_table():
             for frm, to in pairs:
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
-                    evidence=_attested(),
-                    gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "walk", from_state=frm) if to == "waived-by-gate" else None)
+                    evidence=_attested(), attempt=0,
+                    gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "walk", from_state=frm, attempt=0) if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":
