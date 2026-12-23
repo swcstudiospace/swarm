@@ -359,10 +359,20 @@ mod tests {
     use std::time::Instant;
 
     fn sample(operation: &str, scheduler: &str) -> HistogramSample {
-        histogram_snapshot()
-            .into_iter()
-            .find(|s| s.operation == operation && s.scheduler == scheduler)
-            .expect("bounded series must exist in snapshot")
+        // histogram_snapshot() may drop a contended series or return early
+        // at its 1ms deadline (F-2/F-3); retry briefly so callers assert
+        // histogram invariants on a complete snapshot instead of panicking
+        // spuriously on a loaded runner.
+        for _ in 0..2_000 {
+            if let Some(found) = histogram_snapshot()
+                .into_iter()
+                .find(|s| s.operation == operation && s.scheduler == scheduler)
+            {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("bounded series {operation}/{scheduler} must exist in snapshot")
     }
 
     #[test]
