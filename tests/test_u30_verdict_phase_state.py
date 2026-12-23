@@ -464,6 +464,40 @@ def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
     assert store.get_phase_state("10")["stage"] == "planned"
 
 
+def test_fresh_alias_stage_and_digest_plant_and_same_stage_hold_removal_fenced(store):
+    # F10: alias verdict-as-state stage cannot seed a fresh row either.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "8", "stage": "passed_with_debt",
+                               "verdict": "unverified", "correlation_id": "x"})
+    assert ei.value.code is ErrorCode.E_POLICY
+    # F7: a digest cannot be planted on a pre-verdict row by raw put.
+    store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "unverified",
+                               "correlation_id": "seed2",
+                               "evidence": {"verifier_digest": "a" * 64}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    # F11: holds cannot be dropped by a same-stage raw put on a hold row.
+    store.put_phase_state({"phase_id": "10", "stage": "blocked_hold", "verdict": "gaps_found",
+                           "correlation_id": "seed",
+                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "10", "stage": "blocked_hold",
+                               "verdict": "gaps_found", "correlation_id": "seed2", "holds": []})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("10")["holds"] == [{"kind": "blocked_hold", "reason": "B2"}]
+    # F8: alias verdict spelling is not a verdict change on a seated row.
+    store.put_phase_state({"phase_id": "11", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("11", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
+                        evidence_digest=DIGEST, debt=DEBT)
+    got = store.put_phase_state({"phase_id": "11", "stage": "passed_with_recorded_debt",
+                                 "verdict": "passed_with_debt", "correlation_id": "c1",
+                                 "evidence": {"verifier_digest": DIGEST}, "debt": DEBT})
+    assert got["verdict"] == "passed_with_debt"
+
+
 def test_new_transition_preserves_unflushed_pending_event(store, monkeypatch):
     from swarm import loop_contract
 

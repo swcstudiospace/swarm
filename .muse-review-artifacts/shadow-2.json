@@ -1,16 +1,16 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "f0b9dd618d30a9657f2ce54d89f1cf026310474fc82bc3394c886e8991c89459",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "f0b9dd618d30a9657f2ce54d89f1cf026310474fc82bc3394c886e8991c89459",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 208,
+    "headSha": "bcf54310c3dd9f3e4c35300d5abb8ac2e61d97ab",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 0,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,13 +24,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "pr": 208,
+        "headSha": "bcf54310c3dd9f3e4c35300d5abb8ac2e61d97ab",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "Raw put_phase_state can plant a self-chosen verifier_digest on a pre-verdict row at a non-mapped stage, and the later owner transitions preserve it into a passed verdict without evidence_digest ever b",
+        "body": "Raw put_phase_state can plant a self-chosen verifier_digest on a pre-verdict row at a non-mapped stage, and the later owner transitions preserve it into a passed verdict without evidence_digest ever being supplied through the typed parameter.\n\nChain: 1) On an existing stage=executing/verdict=unverified row, call put_phase_state with the same stage/verdict and evidence.verifier_digest='a'*64: _check_put_fence's same-stage evidence fence is gated on existing stage == mapped stage (verification for unverified), so it is skipped for executing, and _check_guards('unverified') does not validate the digest. 2) Call transition_phase(verification): verification is not in _STAGE_TO_VERDICT, so the own path runs nxt=dict(current), preserving the planted evidence verbatim, and _check_guards on the unchanged unverified verdict passes. 3) Call apply_verdict(PASSED) with evidence_digest=None: nxt=dict(current) inherits the planted digest (only overwritten if a typed digest is given), _check_guards('passed') passes on the format-only hex64 match, the row becomes stage=passed/verdict=passed, and _flush_pending emits the transition with guard phase.evidence-digest-required despite no verifier ever producing the digest.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of the mapped-stage gate in _check_put_fence vs the dict(current) evidence-preserving merge in transition_phase and the evidence inheritance in apply_verdict in swarm/phase_state_store.py (no deterministic finding this round)\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,72 +45,17 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 208,
+        "headSha": "bcf54310c3dd9f3e4c35300d5abb8ac2e61d97ab",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/phase_state_store.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "A same-stage raw put on a hold row whose stage differs from its verdict's mapped stage can rewrite holds, correlation_id and evidence (including a self-invented ruling_ref and verifier_digest) with no",
+        "body": "A same-stage raw put on a hold row whose stage differs from its verdict's mapped stage can rewrite holds, correlation_id and evidence (including a self-invented ruling_ref and verifier_digest) with no fence check; the invented ruling then satisfies the different-stage hold-exit check, laundering a forged passed verdict as an ordinary verification->passed transition.\n\nChain: 1) On a legitimately created stage=blocked_hold/verdict=gaps_found row, same-stage raw put_phase_state (verdict unchanged) with holds=[], attacker correlation_id, and evidence={ruling_ref:'invented', verifier_digest:'a'*64}: mapped stage for gaps_found is gaps_found, not blocked_hold, so _check_put_fence's same-stage mapped-stage checks (digest/ruling/awaiting/debt/correlation_id/holds/evidence) are all skipped and it returns before the hold-exit ruling check, which lives only in the different-stage branch. 2) Raw put (or transition_phase) to verification succeeds: the hold-exit check only requires a non-empty ruling_ref taken from the attacker's own supplied evidence/parameter, with no verification against any ruling authority, and the cleared holds defeat the held-never-runnable check. 3) apply_verdict(PASSED) with no typed evidence_digest/ruling_ref inherits both planted values via nxt=dict(current), passes _check_guards, and because from_state is now verification (not a hold stage) no phase.hold-exit-requires-ruling guard is recorded on the emitted transition: a phase exits its hold and is marked passed with forged ruling and verifier evidence, with the hold exit laundered out of the audit trail.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of the same-stage early return and mapped-stage gate in _check_put_fence vs the self-supplied ruling_ref check in its different-stage branch and evidence inheritance in apply_verdict/transition_phase in swarm/phase_state_store.py (no deterministic finding this round)\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +68,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -144,12 +93,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,14 +202,14 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1798042589421,
+    "signature": "1ceda1b9abab98c58cc5f7667c531ae5b403e6c26cee2677325192247d3471b0"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 0,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -271,13 +220,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 4,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +244,29 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/phase_state_store.py|security|A same-stage raw put on a hold row whose stage differs from its verdict's mapped stage can rewrite holds, correlation_id",
+      "swarm/phase_state_store.py|security|Raw put_phase_state can plant a self-chosen verifier_digest on a pre-verdict row at a non-mapped stage, and the later ow"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "swarm/phase_state_store.py|correctness|Fresh-put fence is alias-incomplete for stages: _FRESH_PUT_REST_STAGES contains only canonical mapped stages (e.g. passe",
+      "swarm/phase_state_store.py|correctness|Fresh-row fence also rejects legitimate hold seeding used by this PR's own tests: put_phase_state with new row stage=blo",
+      "swarm/phase_state_store.py|correctness|Stage-change branch rejects any move to a verdict_states stage != mapped before the legal-transition/hold-exit checks, i",
+      "swarm/phase_state_store.py|correctness|_check_put_fence compares verdict by raw string equality (verdict != existing['verdict']), so put with verdict='passed_w",
+      "swarm/phase_state_store.py|security|Hold-exit via raw put is only checked on the stage-change path after alias/verdict-state gating, and the same-stage bran",
+      "swarm/phase_state_store.py|security|Raw put_phase_state accepts the passed_with_debt alias stage on a fresh row because _FRESH_PUT_REST_STAGES contains only",
+      "swarm/phase_state_store.py|security|_check_put_fence same-stage evidence protection only applies when the row is already seated at its mapped stage (existin",
+      "tests/test_redact.py|test-quality|Weakened timing guard in test_quote_noise_floods_are_scanned_in_linear_time: bound t_big < t_small*6+0.25 with warm/min "
     ]
   },
   "perLens": [
@@ -327,9 +279,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -355,7 +307,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-208-bcf54310c3dd",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

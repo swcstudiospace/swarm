@@ -1577,20 +1577,15 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # warm-up: a first-call t_small is inflated and weakens the ratio bound
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = min(t_small, time.perf_counter() - started)
-        started = time.perf_counter()
+        t_small = _best_seconds(small, 3)
+        t_big = _best_seconds(big, 2)
         out = redact_text(big)
-        t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input costs ~4x linear, ~16x quadratic.
-        # Warm/min t_small, a <6x ratio bound, and the 3s absolute cap for
-        # 1 MB together catch a super-linear regression.
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 6 + 0.25, (lead, unit, t_small, t_big)
+        # Best-of timings for BOTH sizes (no single-run big, no inflated
+        # small) and no absolute slack the ratio can hide behind: a
+        # quadratic scan at 4x breaches 6x regardless of absolute speed.
+        assert t_big < 2.0, (lead, unit, t_big)
+        assert t_big < t_small * 6 + 0.02, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

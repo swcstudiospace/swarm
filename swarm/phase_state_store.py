@@ -135,10 +135,13 @@ _PAYLOAD_FIELDS = frozenset({"holds", "awaiting", "debt"})
 #: (F4): parking there manufactures a terminal verdict row with only
 #: format-level guard checks; the legal predecessor edge must be taken
 #: through apply_verdict/transition_phase instead.
-_FRESH_PUT_REST_STAGES = frozenset(
-    VERDICT_TO_PHASE_STATE[v] for v in PhaseVerdict
-    if v not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN))
+_FRESH_PUT_REST_STAGES = frozenset(_STAGE_TO_VERDICT)
 _FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
+
+#: Stages that park a row mid-hold (intermediate, not verdict-as-state):
+#: a fresh row there may carry a REST verdict as its last-known verdict
+#: (hold seeding), because the mapped verdict stage is not claimed.
+_HOLD_STAGES = frozenset({"blocked_hold", "conflict_hold"})
 
 
 def _now() -> str:
@@ -296,15 +299,72 @@ class PhaseStateStore:
     def _check_put_fence(existing: dict[str, Any], stage: str, verdict: str,
                          state: dict[str, Any] | None = None) -> None:
         """Single-writer fence for raw puts on an existing row (in-tx)."""
-        if verdict != existing["verdict"]:
+        # Canonical comparison: alias spellings of the same verdict
+        # (passed_with_debt == passed_with_recorded_debt) are not a
+        # verdict change — _check_guards/_resolve_verdict treat them alike.
+        _new_v = _resolve_verdict(verdict)
+        _old_v = _resolve_verdict(existing["verdict"])
+        if (_new_v != _old_v if _new_v is not None and _old_v is not None
+                else verdict != existing["verdict"]):
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "phase verdict changes must go through "
                 "PhaseStateStore.apply_verdict (single verdict writer)",
                 field="verdict")
+        # Canonicalize an alias stage spelling to its mapped stage so
+        # stage comparisons below see the same stage _STAGE_TO_VERDICT sees.
+        if stage in _STAGE_TO_VERDICT:
+            stage = VERDICT_TO_PHASE_STATE[_STAGE_TO_VERDICT[stage]]
+        _existing_stage = existing["stage"]
+        if _existing_stage in _STAGE_TO_VERDICT:
+            _existing_stage = VERDICT_TO_PHASE_STATE[_STAGE_TO_VERDICT[_existing_stage]]
         _existing_verdict = _resolve_verdict(existing["verdict"])
         mapped = VERDICT_TO_PHASE_STATE[_existing_verdict] if _existing_verdict else None
-        if stage == existing["stage"]:
+        if stage == _existing_stage:
+            if state is not None:
+                _new_ev = state.get("evidence") or {}
+                _stored_ev = existing.get("evidence") or {}
+                # F7: never plant/change a verifier_digest via raw put —
+                # on a pre-verdict row it would be inherited verbatim by a
+                # later apply_verdict(PASSED, evidence_digest=None).
+                _planted = _new_ev.get("verifier_digest")
+                if _planted and _planted != _stored_ev.get("verifier_digest"):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant evidence.verifier_digest; "
+                        "verifier evidence is owned by apply_verdict",
+                        field="evidence")
+                # F11: a same-stage raw put cannot drop a stored hold
+                # (additions are fine); otherwise a later put/transition
+                # to executing would no longer see the hold at all.
+                _new_holds = list(state.get("holds") or [])
+                if any(h not in _new_holds for h in (existing.get("holds") or [])):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot remove holds at the same stage; "
+                        "leaving a hold requires a ruling via "
+                        "transition_phase/apply_verdict",
+                        field="holds")
+                if _existing_stage in _HOLD_STAGES:
+                    # F11: a hold-parked row's guard payload is not
+                    # free-form either — rewriting it at the same stage
+                    # must not quietly unpark the row.
+                    if state.get("awaiting") != existing.get("awaiting"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite awaiting of a hold row",
+                            field="awaiting")
+                    if list(state.get("debt") or []) != list(existing.get("debt") or []):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite debt of a hold row",
+                            field="debt")
+                    if _new_ev.get("ruling_ref") != _stored_ev.get("ruling_ref"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite evidence.ruling_ref "
+                            "of a hold row at the same stage",
+                            field="ruling_ref")
             # F3: an unchanged stage/verdict raw put must not rewrite the
             # guard evidence that justified a verdict-parked row. The
             # guard-justifying fields (digest, ruling, awaiting, debt)
@@ -354,39 +414,61 @@ class PhaseStateStore:
                             "verdict-parked row; verdict evidence is owned "
                             "by apply_verdict", field="evidence")
             return
-        verdict_states = set(VERDICT_TO_PHASE_STATE.values())
-        if mapped is not None and existing["stage"] == mapped:
+        if mapped is not None and _existing_stage == mapped:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "stage of a verdict-parked row is bound to its verdict; "
                 "stage/verdict changes must go through apply_verdict or "
                 "transition_phase",
                 field="stage")
-        if stage in verdict_states and stage != mapped:
+        # Only REST (verdict-as-state) stages are barred here; pre-verdict
+        # mapped stages (verification/undiscussed) are ordinary targets
+        # subject to the legal-edge and hold-exit checks below (F9).
+        if stage in _STAGE_TO_VERDICT and stage != mapped:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 f"raw put cannot move stage to verdict-as-state {stage!r} "
                 "without the matching verdict; use apply_verdict",
                 field="stage")
-        if (existing["stage"], stage) not in LEGAL_TRANSITIONS:
+        if (_existing_stage, stage) not in LEGAL_TRANSITIONS:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 f"raw put cannot move stage {existing['stage']} -> {stage} "
                 "(illegal transition); use transition_phase",
                 field="stage")
-        # F1: a legal-table edge out of a hold still needs a ruling, and
+        # F7 (stage-change): a raw put may not introduce/change a digest.
+        _new_ev2 = (state or {}).get("evidence") or {}
+        _planted2 = _new_ev2.get("verifier_digest")
+        if _planted2 and _planted2 != (existing.get("evidence") or {}).get("verifier_digest"):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                "raw put cannot plant evidence.verifier_digest; "
+                "verifier evidence is owned by apply_verdict",
+                field="evidence")
+        # F1/F11: a legal-table edge out of a hold still needs a ruling, and
         # a held phase is never runnable — the same guards
         # apply_verdict/transition_phase enforce, checked here so a raw
         # put cannot exit a hold (or enter executing while held) by
         # keeping the verdict unchanged.
-        if existing["stage"] in ("blocked_hold", "conflict_hold"):
-            ruling = ((state or {}).get("evidence") or {}).get("ruling_ref")
-            if not ruling:
+        _ruling = None
+        if _existing_stage in _HOLD_STAGES:
+            _ruling = _new_ev2.get("ruling_ref")
+            if not _ruling:
                 raise SwarmError(
                     ErrorCode.E_POLICY,
                     "leaving hold via raw put requires evidence.ruling_ref; "
                     "use transition_phase/apply_verdict with ruling_ref",
                     field="ruling_ref")
+        # F11 (stage-change): holds may only be dropped when leaving a
+        # hold stage with a ruling (checked above); otherwise dropping a
+        # hold here would hide it from every later check.
+        _new_holds2 = list((state or {}).get("holds") or [])
+        if not _ruling and any(h not in _new_holds2 for h in (existing.get("holds") or [])):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                "raw put cannot remove holds without leaving the hold "
+                "stage with a ruling_ref",
+                field="holds")
         if stage == "executing":
             kinds = {h.get("kind") for h in (existing.get("holds") or []) if isinstance(h, dict)}
             kinds |= {h.get("kind") for h in ((state or {}).get("holds") or []) if isinstance(h, dict)}
@@ -425,13 +507,27 @@ class PhaseStateStore:
                     # row, but never manufacture a verdict-parked row —
                     # that takes the legal predecessor edge (from the
                     # undiscussed default) via apply_verdict.
-                    if stage in _FRESH_PUT_REST_STAGES or verdict in _FRESH_PUT_REST_VERDICTS:
+                    _resolved_fresh = _resolve_verdict(verdict)
+                    _is_rest_fresh = _resolved_fresh is not None and _resolved_fresh not in (
+                        PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN)
+                    # F6: hold stages are intermediate — seeding
+                    # blocked_hold/conflict_hold carrying a REST verdict
+                    # (the last-known verdict) claims no verdict-as-state.
+                    # F10: _FRESH_PUT_REST_STAGES includes alias stages.
+                    if stage in _FRESH_PUT_REST_STAGES or (
+                            _is_rest_fresh and stage not in _HOLD_STAGES):
                         raise SwarmError(
                             ErrorCode.E_POLICY,
                             "raw put cannot create a fresh phase in verdict "
                             f"state stage={stage!r} verdict={verdict!r}; "
                             "use apply_verdict from a legal predecessor stage",
                             field="stage" if stage in _FRESH_PUT_REST_STAGES else "verdict")
+                    if (state.get("evidence") or {}).get("verifier_digest"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot plant evidence.verifier_digest; "
+                            "verifier evidence is owned by apply_verdict",
+                            field="evidence")
                 self._check_guards(verdict, state)
                 # F1: preserve any unflushed outbox payload — a raw put
                 # carries no new transition event of its own, so erasing
@@ -608,6 +704,23 @@ class PhaseStateStore:
                     if ruling_ref:
                         ev = dict(nxt.get("evidence") or {})
                         ev["ruling_ref"] = ruling_ref
+                        nxt["evidence"] = ev
+                    # F7: guard payload must be supplied by this call, not
+                    # inherited from the stored row (a digest/debt/awaiting
+                    # planted on a pre-verdict row must not manufacture
+                    # the verdict) — mirrors _check_redelivery.
+                    if value == "passed" and not evidence_digest:
+                        raise SwarmError(ErrorCode.E_CONTRACT,
+                                         "passed requires evidence_digest", field="evidence")
+                    if value == PhaseVerdict.PASSED_WITH_DEBT.value and "debt" not in fields:
+                        raise SwarmError(ErrorCode.E_CONTRACT,
+                                         "passed_with_recorded_debt requires debt", field="debt")
+                    if value == "human_needed" and "awaiting" not in fields:
+                        raise SwarmError(ErrorCode.E_CONTRACT,
+                                         "human_needed requires awaiting", field="awaiting")
+                    if not evidence_digest:
+                        ev = dict(nxt.get("evidence") or {})
+                        ev.pop("verifier_digest", None)
                         nxt["evidence"] = ev
                     nxt["updated_at"] = _now()
                     self._check_guards(value, nxt)
