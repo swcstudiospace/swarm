@@ -1,0 +1,297 @@
+{
+  "briefHash": "88e99ab9ba55bf0a604b0e1f485615d49ad6ba1968384dc57d05a90a7e337d51",
+  "verdict": {
+    "briefHash": "88e99ab9ba55bf0a604b0e1f485615d49ad6ba1968384dc57d05a90a7e337d51",
+    "repo": "swcstudiospace/swarm",
+    "pr": 188,
+    "headSha": "fdf94cfd0e74fe15be0fab64eb0c39128bfcf916",
+    "round": 7,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "fdf94cfd0e74fe15be0fab64eb0c39128bfcf916",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "find_dependency_prose_candidates does not stop hardlink escapes: a planted hardlink inside the scanned tree to an outside text file passes every symlink/regular-file check and its matching lines are r",
+        "body": "find_dependency_prose_candidates does not stop hardlink escapes: a planted hardlink inside the scanned tree to an outside text file passes every symlink/regular-file check and its matching lines are returned verbatim, disclosing out-of-tree content the caller believed was excluded by the named root.\n\nChain: 1) Attacker with write access to a tree the victim scans (but no read access to a same-filesystem outside .md/.markdown/.txt file, where hardlink creation is permitted) plants root/planted.md as a hardlink to the outside file. 2) Victim calls find_dependency_prose_candidates([root]); os.walk lists planted.md, is_symlink() is false and lstat shows a regular file, so it is collected. 3) _open_no_symlink_traversal pins the directory components with O_NOFOLLOW dirfds, but the final hardlink component is a regular file, so the open succeeds and fstat (regular file, within the 16MB cap) passes; directory pinning does not establish inode provenance. 4) The outside content is decoded and any line matching 'depends on'/'blocked by' is returned in the candidate text and can reach format_prose_dependency_report/logs. 5) Result: disclosure of out-of-root file content despite the symlink/containment protections, an impact no single symlink check shows.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the prose scan pins directory entries by dirfd/O_NOFOLLOW and checks final-component type/size, but never checks link count or inode origin, unlike the directory-containment checks applied to pathnames\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798044258664,
+    "signature": "da7a167a5f22443d24241728d0ba6e68b0833c4f3a57915ffa4a5eb516973f73"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 5,
+    "openNits": 2,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|find_dependency_prose_candidates does not stop hardlink escapes: a planted hardlink inside the scanned tree to an outsid"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts uses top-level await dynamic import inside try/catch, but static analysis / some runners",
+      "swarm/workbook.py|correctness|serialize_workbook always emits depends_on even for legacy steps, changing canonical bytes/digest for workbooks that pre",
+      "swarm/workbook.py|correctness|verify_workbook now rejects bool ids and empty string ids but accepts int 0 via str(raw_id) while validate_step_dependen",
+      "swarm/workbook.py|security|_open_pinned_directory opens the anchor without O_NOFOLLOW (correct for /) but then each component; however _open_no_sym",
+      "swarm/workbook.py|security|backfill_depends_on_file still captures trusted identity from the pathname-resolved write_target before pinning is fully",
+      "swarm/workbook.py|security|find_dependency_prose_candidates does not reject hardlinks (st_nlink > 1). A same-filesystem hardlink planted inside the",
+      "swarm/workbook.py|security|find_dependency_prose_candidates explicitly trusts symlinked ancestors and re-derives stop_at via resolve(): for an expl",
+      "swarm/workbook.py|security|find_dependency_prose_candidates trusts an explicitly passed file's resolved parent as stop_at, so a file enumerated und",
+      "tests/test_redact.py|test-quality|test_redact.py change renames text to big and asserts t_big<3.0 after asserting hunter2 not in out, removing the origina"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-188-fdf94cfd0e74",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

@@ -223,21 +223,25 @@ def validate_step_dependencies(steps: Any) -> None:
 
 
 def serialize_workbook(workbook: Workbook) -> bytes:
-    """Canonical workbook bytes for a Workbook (the inverse of the verify parse)."""
-    doc = {
-        "steps": [
-            {
-                "id": step.id,
-                "tools": list(step.tools),
-                "skills": list(step.skills),
-                "checks": list(step.checks),
-                "acceptance": step.acceptance,
-                "guards": list(step.guards),
-                "depends_on": list(step.depends_on),
-            }
-            for step in workbook.steps
-        ]
-    }
+    """Canonical workbook bytes for a Workbook (the inverse of the verify parse).
+
+    ``depends_on`` is omitted when empty so legacy steps keep their
+    pre-depends_on canonical bytes/digest; verify defaults it to ``()``.
+    """
+    steps_doc = []
+    for step in workbook.steps:
+        entry = {
+            "id": step.id,
+            "tools": list(step.tools),
+            "skills": list(step.skills),
+            "checks": list(step.checks),
+            "acceptance": step.acceptance,
+            "guards": list(step.guards),
+        }
+        if step.depends_on:
+            entry["depends_on"] = list(step.depends_on)
+        steps_doc.append(entry)
+    doc = {"steps": steps_doc}
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -386,6 +390,10 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     """
     absolute = Path(os.path.abspath(source))
     stop = Path(os.path.abspath(stop_at))
+    # Lexical root only: a symlinked component in stop_at itself (or in
+    # source below it) is refused, never collapsed via resolve() first.
+    if _any_symlinked_prefix(stop) or _any_symlinked_prefix(absolute):
+        return None
     try:
         relative = absolute.relative_to(stop)
     except ValueError:
@@ -577,13 +585,25 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
+    if _any_symlinked_prefix(_allowed_parent):
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: path traverses a symlinked directory",
+        )
     try:
         write_target = target.resolve()
-        # Resolve the allowed root only after the symlink check above has
-        # refused a symlinked parent itself: resolving now collapses only
-        # ancestors above the caller-named directory (e.g. /tmp -> /private/tmp),
-        # which are not an escape from that directory.
         allowed_root = _allowed_parent.resolve()
+        # Anchor identity to the pre-resolve pinned lexical parent: if a
+        # swap shifted the resolved root into another directory, its inode
+        # differs from the pinned parent and the write is refused.
+        _root_info = allowed_root.stat()
+        if (_root_info.st_dev, _root_info.st_ino) != _pinned_parent_identity:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: changed before replace",
+            )
+    except SwarmError:
+        raise
     except (OSError, RuntimeError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -869,13 +889,11 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            # Caller-named root: ancestors above it (e.g. a symlinked
-            # system /tmp) are trusted as named; symlinks below it are
-            # filtered by the walk and refused by the pinned open.
-            try:
-                stop_at = absolute.resolve()
-            except (OSError, RuntimeError):
+            # Lexical stop_at: symlinked components in the caller-named
+            # root itself are refused by the pinned open, never resolved away.
+            if _any_symlinked_prefix(absolute):
                 continue
+            stop_at = absolute
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
                 root_path = Path(root)
@@ -893,23 +911,14 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
                         continue
                     walked.append(p)
             for p in sorted(walked):
-                try:
-                    files.append((p, Path(os.path.abspath(p)).resolve(), stop_at))
-                except (OSError, RuntimeError):
-                    continue
+                files.append((p, Path(os.path.abspath(p)), stop_at))
         else:
-            # Explicitly named file: its parent (resolved) is the trusted
-            # root, so symlinked ancestors above it do not silently
-            # suppress the scan; the final component itself is still
-            # refused if it is a symlink (checked above, O_NOFOLLOW below).
-            try:
-                files.append((
-                    candidate,
-                    absolute.resolve(),
-                    absolute.parent.resolve(),
-                ))
-            except (OSError, RuntimeError):
+            # Explicitly named file: lexical parent is the stop root, so a
+            # symlinked ancestor (e.g. root/linkdir/sub/secret.md) is
+            # refused by the pinned open, not resolved into /outside.
+            if _any_symlinked_prefix(absolute):
                 continue
+            files.append((candidate, absolute, absolute.parent))
     candidates: list[dict[str, Any]] = []
     for source, open_path, stop_at in files:
         # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
@@ -1025,7 +1034,15 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step.get('id')!r} field {field_name!r} must be a list of strings",
             )
-        return tuple(str(item) for item in value)
+        coerced: list[str] = []
+        for item in value:
+            if isinstance(item, bool) or item is None or not isinstance(item, (str, int)):
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"workbook step {step.get('id')!r} field {field_name!r} entries must be strings, got {item!r}",
+                )
+            coerced.append(item if isinstance(item, str) else str(item))
+        return tuple(coerced)
 
     parsed_steps: list[WorkbookStep] = []
     for s in steps_raw:
@@ -1034,16 +1051,20 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
         raw_id = s.get("id")
-        if (
-            isinstance(raw_id, bool)
-            or not isinstance(raw_id, (str, int))
-            or (isinstance(raw_id, str) and not raw_id)
-        ):
+        if not isinstance(raw_id, str) or not raw_id:
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
-        step_id = raw_id if isinstance(raw_id, str) else str(raw_id)
-        acceptance = str(s.get("acceptance") or "")
+        step_id = raw_id
+        raw_acceptance = s.get("acceptance", "")
+        if raw_acceptance is None:
+            raw_acceptance = ""
+        if isinstance(raw_acceptance, bool) or not isinstance(raw_acceptance, (str, int)):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step_id!r} field 'acceptance' must be a string, got {raw_acceptance!r}",
+            )
+        acceptance = raw_acceptance if isinstance(raw_acceptance, str) else str(raw_acceptance)
         parsed_steps.append(
             WorkbookStep(
                 id=step_id,

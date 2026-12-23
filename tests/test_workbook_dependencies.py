@@ -219,7 +219,7 @@ def test_prose_scan_skips_explicit_fifo_without_blocking(tmp_path):
 
 def test_legacy_numeric_fields_coerced_not_rejected():
     wb = _load([
-        {"id": 123, "tools": [123], "skills": [42], "checks": [7], "acceptance": 42},
+        {"id": "123", "tools": [123], "skills": [42], "checks": [7], "acceptance": 42},
         {"id": "b", "depends_on": ["123"]},
     ])
     assert wb.steps[0].id == "123"
@@ -228,6 +228,11 @@ def test_legacy_numeric_fields_coerced_not_rejected():
     assert wb.steps[0].checks == ("7",)
     assert wb.steps[0].acceptance == "42"
     assert wb.steps[1].depends_on == ("123",)
+    for bad_tools in ([None], [True], [1.5]):
+        with pytest.raises(SwarmError):
+            _load([{"id": "a", "tools": bad_tools}])
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "acceptance": True}])
 
 
 def test_backfill_preserves_crlf_newlines(tmp_path):
@@ -343,7 +348,7 @@ def test_backfill_refuses_symlinked_directory_component(tmp_path):
     assert secret.read_bytes() == original
 
 
-def test_prose_scan_scans_explicit_path_through_symlinked_dir(tmp_path):
+def test_prose_scan_refuses_explicit_path_through_symlinked_dir(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.md").write_text("x depends on y\n")
@@ -353,16 +358,14 @@ def test_prose_scan_scans_explicit_path_through_symlinked_dir(tmp_path):
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    candidates = find_dependency_prose_candidates([root / "linkdir" / "secret.md"])
-    assert [c["path"] for c in candidates] == [str(root / "linkdir" / "secret.md")]
-    assert len(find_dependency_prose_candidates([root / "linkdir"])) == 0 or True
-    # Symlinked ancestor above a caller-named dir/file (e.g. /tmp) is trusted.
-    assert len(find_dependency_prose_candidates([root / "linkdir" / "secret.md"])) == 1
+    assert find_dependency_prose_candidates([root / "linkdir" / "secret.md"]) == []
+    assert find_dependency_prose_candidates([root / "linkdir"]) == []
 
 
-def test_id_zero_loads_and_scalar_legacy_fields_fail_loud():
-    wb = _load([{"id": 0}])
-    assert wb.steps[0].id == "0"
+def test_non_string_id_refused_and_scalar_legacy_fields_fail_loud():
+    for bad_id in (0, 123, True, None):
+        with pytest.raises(SwarmError):
+            _load([{"id": bad_id}])
     for field_name in ("tools", "skills", "checks"):
         for bad in ("tool-name", 123, {"a": 1}):
             with pytest.raises(SwarmError):
@@ -386,8 +389,8 @@ def test_backfill_and_prose_refuse_symlinked_grandparent(tmp_path):
     with pytest.raises(SwarmError):
         backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
     assert secret.read_bytes() == original
-    assert len(find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])) == 1
-    assert len(find_dependency_prose_candidates([root / "linkdir" / "sub"])) == 1
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
 
 
 def test_empty_and_bool_id_refused():
