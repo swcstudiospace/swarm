@@ -394,6 +394,19 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
 
     from . import loop_contract
 
+    # Pre-validate every emission before emitting any: a late
+    # SwarmError must not leave earlier events emitted while the
+    # merged state is discarded.
+    for entry in result_steps:
+        _k = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
+        _ns = str(entry.get("state") or "")
+        if before_states.get(_k) != _ns:
+            loop_contract.validate_event(loop_contract.build_transition_event(
+                table="swarm.workbook", entity_kind="workbook-step", entity_id=_k,
+                frm=before_states.get(_k), to=_ns, evidence=entry.get("evidence"),
+                gate_ref=entry.get("gate_ref"), attempt=entry.get("attempt"),
+                guards=("workbook.evidence-required", "workbook.sequential-order")
+                if _ns in PASS_STATES else ()))
     for entry in result_steps:
         key = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
         new_state = str(entry.get("state") or "")

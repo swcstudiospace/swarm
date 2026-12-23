@@ -1,0 +1,341 @@
+{
+  "briefHash": "fa9e298f9c84eb5fc945e54321e40668dbf0baa42c642dcda5aaf2b6812d9047",
+  "verdict": {
+    "briefHash": "fa9e298f9c84eb5fc945e54321e40668dbf0baa42c642dcda5aaf2b6812d9047",
+    "repo": "swcstudiospace/swarm",
+    "pr": 187,
+    "headSha": "66f0ff83f040951c56685b2b68b6d9e7d7890c85",
+    "round": 7,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "66f0ff83f040951c56685b2b68b6d9e7d7890c85",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "validate_event with a caller-supplied registry checks only guards catalogue equality and edge_guards records equality against code, then honours the supplied registry's states/transitions (comment: 'p",
+        "body": "validate_event with a caller-supplied registry checks only guards catalogue equality and edge_guards records equality against code, then honours the supplied registry's states/transitions (comment: 'pin/states/transitions' honoured). An added transition edge therefore has guard=None in _normalised_edges(entry) even though edge_guards match fresh code exactly.\n\nChain: 1. Attacker influences a registry document passed to validate_event/build_transition_event (the API/tests treat supplied registries as untrusted). 2. Attacker keeps edge_guards and guards byte-identical to code but adds a transition such as pending->check-passed or active->waived-by-gate in the crafted table, with the crafted entry's version/digest strings pinned into the event by build_transition_event. 3. validate_event's registry branch passes the guards/edge_guards drift checks, legal check uses the crafted transitions, and the edge_guard lookup over _normalised_edges(crafted entry) finds guard=None for the new edge. 4. No evidence/gate/wait-kind check runs and the illegal-by-code transition validates/sinks. 5. simulate_walk with a registry does the exact entry==fresh check, so this bypass is specific to the real validate path.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: simulate_walk rejects any registry where entry != fresh_entry, while validate_event's else-branch only compares _edge_guard_records and GUARD_CATALOGUE before using entry states/transitions\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "66f0ff83f040951c56685b2b68b6d9e7d7890c85",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key, and telemetry._mint_wait_kind_proof delegates to the same _wait_kind_digest. The",
+        "body": "_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key, and telemetry._mint_wait_kind_proof delegates to the same _wait_kind_digest. There is no ownership/fingerprint pinning of that file beyond readability.\n\nChain: 1. Before the worker first loads the wait-kind key, attacker with write access to the shared swarm state dir (or control of SWARM_WAIT_KIND_KEY_FILE target) plants wait-kind.key containing a known >=16-byte hex key via O_EXCL creation. 2. Worker _load_wait_kind_key reads the pre-existing file and registers the attacker-known key for the process and peer workers sharing the dir. 3. Attacker harvests a waiting run's entity_id from live.json/runlog and computes hmac-sha256 with the planted key over {entity_id,event,wait_kind} locally, building evidence={wait_kind:dependency,digest:...}. 4. validate_event/_wait_attested recomputes with the planted key and admits waiting->queued (deps_satisfied) although dependencies are not satisfied. 5. Downstream execution trusting the wait-kind guard runs the work prematurely.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _register_wait_kind_key only rejects a *different* key later in the same process, and the FileExistsError branch in _load_wait_kind_key accepts any readable >=16-byte hex content on first load\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "66f0ff83f040951c56685b2b68b6d9e7d7890c85",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "On the workbook creation path, from_state/attempt binding is omittable end-to-end: validate_workbook_steps passes from_state=before_states.get(key) (None for a new step) and attempt=entry.get('attempt",
+        "body": "On the workbook creation path, from_state/attempt binding is omittable end-to-end: validate_workbook_steps passes from_state=before_states.get(key) (None for a new step) and attempt=entry.get('attempt') (None when omitted), gate_attested skips the from_state check when the caller value is None and only requires str(payload attempt)==str(None), and emit_transition with frm=None hits validate_event's entry-event early return before any edge-guard check.\n\nChain: 1. Attacker obtains one legitimate signed gate waive envelope for the target step key minted without from_state/attempt fields (generic mint as used in tests), still within its ttl freshness window. 2. Attacker submits a workbook result *creating* the step directly in waived-by-gate with no attempt field and that envelope as gate_ref. 3. validate_workbook_steps pre-check calls gate_attested(from_state=None, attempt=None): entity binding and signature pass, from_state check is skipped, and omitted payload attempt matches omitted caller attempt. 4. Merge loop calls emit_transition(frm=before_states.get(key)=None, to='waived-by-gate'); validate_event returns early as an entry event, so workbook.waived-requires-gate-ref is never evaluated on the emit path. 5. The step is merged/stored as waived-by-gate and downstream advances it although no gate waived this creation, from-state, or attempt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: validate_event passes from_state=frm and attempt on real transitions, but workbook.py supplies from_state=before_states.get(key) which is None for new keys, and loop_contract validate_event early-returns when frm is None before the guard block\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798044682102,
+    "signature": "ec004a4f5a39966af75c8ef68df41de4610b83a8e7b2ac746b677b1c1cd7fc17"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 11,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (18 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key, ",
+      "swarm/loop_contract.py|security|validate_event with a caller-supplied registry checks only guards catalogue equality and edge_guards records equality ag",
+      "swarm/workbook.py|security|On the workbook creation path, from_state/attempt binding is omittable end-to-end: validate_workbook_steps passes from_s"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|security|orch_scorecard_v2.ts leaks internal exception text verbatim into JSON error output (message from err.message / String(er",
+      "swarm/loop_contract.py|correctness|validate_event with caller-supplied registry honours pin/states/transitions from the supplied registry (only guards/edge",
+      "swarm/loop_contract.py|security|Attempt binding is omittable on both evidence and gate paths: evidence_attested/gate_attested compare str(payload.attemp",
+      "swarm/loop_contract.py|security|Public owner-side minters exported in __all__ (mint_gate_attestation/mint_evidence_attestation) have no caller authoriza",
+      "swarm/loop_contract.py|security|Wait-kind key custody trusts any pre-existing key file: _load_wait_kind_key accepts any >=16-byte hex key already at SWA",
+      "swarm/loop_contract.py|security|_bounded_file_digest caches by (realpath, dev, ino, size, mtime_ns, ctime_ns) in a process-global dict, but evidence_att",
+      "swarm/loop_contract.py|security|_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key w",
+      "swarm/loop_contract.py|security|evidence_attested accepts step-bound envelopes by suffix matching via _bound_form: payload workbook_digest+step_id match",
+      "swarm/loop_contract.py|security|mint_evidence_attestation and mint_gate_attestation are exported in __all__ and callable by any in-process caller with o",
+      "swarm/loop_contract.py|security|validate_event honours a caller-supplied registry for pin/states/transitions (only guards/edge_guards drift is checked i",
+      "swarm/telemetry.py|correctness|emit_transition re-raises SwarmError from build and validate (fail-closed) but telemetry.transition() and workbook.valid",
+      "swarm/workbook.py|security|gate_attested and evidence_attested only compare attempt when payload carries it in some paths, and validate_event passe",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time timing guard (t_big < t_small*20 with median-of-averages, 250ms windo"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-187-66f0ff83f040",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

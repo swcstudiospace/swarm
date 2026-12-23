@@ -61,7 +61,7 @@ __all__ = [
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
-    "evidence_attested", "gate_attested", "mint_gate_attestation", "mint_evidence_attestation",
+    "evidence_attested", "gate_attested",
 ]
 
 CONTRACT_NAME = "loop-contract"
@@ -740,6 +740,11 @@ def _load_wait_kind_key() -> bytes:
                 try:
                     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
+                    _kst = key_file.stat()
+                    if (not stat.S_ISREG(_kst.st_mode) or (_kst.st_mode & 0o077)
+                            or (hasattr(os, "geteuid") and _kst.st_uid != os.geteuid())):
+                        raise SwarmError(ErrorCode.E_CONTRACT,
+                                         "wait-kind key file has insecure ownership/permissions; refusing to trust it")
                     try:
                         txt = key_file.read_text(encoding="utf-8").strip()
                         key = bytes.fromhex(txt)
@@ -760,6 +765,8 @@ def _load_wait_kind_key() -> bytes:
                     os.close(fd)
                 _WAIT_KIND_KEY = key
                 return key
+        except SwarmError:
+            raise
         except Exception:  # noqa: BLE001 - read-only state dir: ephemeral per-process fallback
             pass
         _WAIT_KIND_KEY = secrets.token_bytes(32)
@@ -797,10 +804,6 @@ def _bounded_file_digest(path: Any) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
             return None
-        cache_key = (os.path.realpath(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        cached = _EVIDENCE_DIGEST_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
         h = hashlib.sha256()
         total = 0
         while True:
@@ -811,11 +814,7 @@ def _bounded_file_digest(path: Any) -> str | None:
             if total > MAX_EVIDENCE_BYTES:
                 return None
             h.update(chunk)
-        digest = h.hexdigest()
-        if len(_EVIDENCE_DIGEST_CACHE) > 128:
-            _EVIDENCE_DIGEST_CACHE.clear()
-        _EVIDENCE_DIGEST_CACHE[cache_key] = digest
-        return digest
+        return h.hexdigest()
     except (OSError, ValueError, TypeError):
         return None
     finally:
@@ -842,6 +841,9 @@ def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
         if not _digest64(verifier_digest):
             raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest must be 64 hex chars")
         dig = str(verifier_digest).strip().removeprefix("sha256:").lower()
+        _actual = _bounded_file_digest(path) if path else None
+        if _actual is not None and _actual != dig:
+            raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest does not match the file at path; refusing to mint")
     else:
         dig_or_none = _bounded_file_digest(path)
         if dig_or_none is None:
@@ -882,10 +884,7 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
         _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
         _exp_step = str(step_id) if step_id is not None else _dstep
         _exact = str(payload.get("entity_id") or "") == str(entity_id)
-        _bound_form = bool(_exp_wb and _exp_step and payload.get("workbook_digest") is not None
-                           and str(payload.get("workbook_digest")) == _exp_wb
-                           and payload.get("step_id") is not None and str(payload.get("step_id")) == _exp_step)
-        if not (_exact or _bound_form):
+        if not _exact:
             return False
         if _exp_wb is not None and str(payload.get("workbook_digest") or "") != _exp_wb:
             return False
@@ -916,6 +915,8 @@ def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
     """Owner-side mint: a signed gate-verdict envelope (swarm.envelope)
     bound to ``entity_id``, workbook digest, step, from-state and attempt
     (when given). Signing refuses without a configured signing key."""
+    if gate not in _KNOWN_GATES or verdict not in ("waive", "pass"):
+        raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
@@ -997,11 +998,12 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     _dwb, _dstep = _entity_gate_binding(entity_id)
     _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
     _exp_step = str(step_id) if step_id is not None else _dstep
+    if _exp_wb is None and payload.get("workbook_digest") is not None:
+        return False
+    if _exp_step is None and payload.get("step_id") is not None and str(payload.get("step_id")) != str(entity_id):
+        return False
     _exact = str(payload.get("entity_id") or payload.get("task_id") or "") == str(entity_id)
-    _bound_form = bool(_exp_wb and _exp_step and payload.get("workbook_digest") is not None
-                       and str(payload.get("workbook_digest")) == _exp_wb
-                       and payload.get("step_id") is not None and str(payload.get("step_id")) == _exp_step)
-    if not (_exact or _bound_form):
+    if not _exact:
         return False
     if _exp_wb is not None and str(payload.get("workbook_digest") or "") != _exp_wb:
         return False
@@ -1048,20 +1050,12 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     fresh_entry = extract_tables().get(str(ev["table"]))
     if fresh_entry is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"unknown table {ev['table']}", table=str(ev["table"]))
-    if registry is None:
-        if entry != fresh_entry:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"registry table {ev['table']} drifted from code; refusing to validate",
-                             table=str(ev["table"]))
-    else:
-        # Caller-supplied registry is honoured (pin/states/transitions), but
-        # guards/edge_guards tampering still fails closed.
-        if registry.get("guards") is not None and registry.get("guards") != GUARD_CATALOGUE:
-            raise SwarmError(ErrorCode.E_CONTRACT, "registry guards drifted from GUARD_CATALOGUE", table=str(ev["table"]))
-        if _edge_guard_records(entry) != _edge_guard_records(fresh_entry):
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"registry table {ev['table']} edge_guards drifted from code; refusing to validate against an unverified registry",
-                             table=str(ev["table"]))
+    if registry is not None and registry.get("guards") is not None and registry.get("guards") != GUARD_CATALOGUE:
+        raise SwarmError(ErrorCode.E_CONTRACT, "registry guards drifted from GUARD_CATALOGUE", table=str(ev["table"]))
+    if entry != fresh_entry:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"registry table {ev['table']} drifted from code; refusing to validate",
+                         table=str(ev["table"]))
     if ev["table_version"] != entry["version"] or ev["table_digest"] != entry["digest"]:
         raise SwarmError(
             ErrorCode.E_CONTRACT,

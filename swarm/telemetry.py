@@ -724,6 +724,21 @@ class Telemetry:
         after = next_state(before, event, wait_kind=current_kind)
         ev = RunEvent(event)
         now = self.clock.monotonic()
+        from . import loop_contract
+
+        # Fail-closed before any mutation: emit/validate first, so a
+        # SwarmError leaves run state untouched (ledger and state agree).
+        loop_contract.emit_transition(
+            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+            frm=before.value, to=after.value, event=ev.value,
+            correlation_id=self.correlation_id,
+            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+            wait_kind=current_kind,
+            evidence=({"wait_kind": current_kind,
+                       "digest": _mint_wait_kind_proof(run.run_id, ev.value, current_kind)}
+                      if before is RunState.WAITING and current_kind else None),
+            root=self.root,
+        )
         run.state = after
         run.state_mono = now
         run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
@@ -737,22 +752,6 @@ class Telemetry:
             self._t_end = now if all(r.end_mono is not None for r in self._runs.values()) else None
         self.emit("swarm.run.state", {"run_id": run.run_id, "agent": run.agent, "from": before.value, "to": after.value,
                               "event": ev.value, "reason": reason, "wait_kind": run.wait_kind}, task_id=run.task_id)
-        from . import loop_contract
-
-        # Fail-closed: a SwarmError from emit_transition surfaces. The
-        # wait-kind proof is bound to this run's stored wait_kind, which
-        # next_state already validated above before any mutation.
-        loop_contract.emit_transition(
-            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
-            correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
-            wait_kind=current_kind,
-            evidence=({"wait_kind": current_kind,
-                       "digest": _mint_wait_kind_proof(run.run_id, ev.value, current_kind)}
-                      if before is RunState.WAITING and current_kind else None),
-            root=self.root,
-        )
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,

@@ -1580,8 +1580,9 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         # cannot make the small-size time ~0; median of per-run averages
         # over 5 windows is the robust central estimate. Sizes differ 8x:
         # linear ~8x time, quadratic ~64x, at large absolute times on any
-        # machine — the ratio threshold below (20x, near sqrt(8*64))
-        # separates them without hiding behind a small denominator.
+        # machine — the ratio threshold below (10x, just above linear)
+        # separates them; fixed overhead only lowers the linear ratio,
+        # so a quadratic regression (64x on the scaling term) cannot hide.
         _timed(text)  # warm-up, discarded
         avgs = []
         for _ in range(5):
@@ -1601,7 +1602,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         t_big = _per_run(big)
         out = redact_text(big)
         assert t_small >= 0.02, (lead, unit, t_small)  # absolute floor: ratio is meaningless near timer noise
-        assert t_big < t_small * 20, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 10, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

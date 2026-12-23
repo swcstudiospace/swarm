@@ -11,8 +11,7 @@ try {
     process.exit(2);
   }
   process.exit(code as number);
-} catch (err) {
-  const message = err instanceof Error ? err.message : `non-Error thrown during passthrough load: ${String(err)}`;
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: message || "passthrough unavailable" } }));
+} catch (_err) {
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough unavailable" } }));
   process.exit(2);
 }

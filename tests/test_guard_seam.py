@@ -516,3 +516,39 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
         loop_contract.validate_event(loop_contract.build_transition_event(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
             frm="active", to="check-passed", evidence=ev1, attempt=2))
+
+
+def test_f63_f70_round7_regressions(tmp_path, monkeypatch):
+    import copy, os, stat as _stat
+    # F-70: mint callables are not public exports; unknown gates refuse.
+    assert "mint_evidence_attestation" not in loop_contract.__all__
+    assert "mint_gate_attestation" not in loop_contract.__all__
+    with pytest.raises(SwarmError):
+        loop_contract.mint_gate_attestation("evil", "waive", "s1")
+    # F-65: step-bound form alone does not attest to a different entity.
+    p = Path(__file__)
+    replay = loop_contract.mint_evidence_attestation("attacker-ent", p, step_id="s1", workbook_digest="d" * 8)
+    assert loop_contract.evidence_attested(replay, entity_id="d" * 8 + ":s1", workbook_digest="d" * 8, step_id="s1") is False
+    # F-66: bare-entity gate minted for one binding does not replay to another.
+    g = loop_contract.mint_gate_attestation("quality", "waive", "ent-1", from_state="active")
+    assert loop_contract.gate_attested(g, entity_id="ent-1", workbook_digest="d" * 8, step_id="s1", from_state="active") is False
+    # F-68: caller registry with tampered transitions fails closed.
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["tables"]["swarm.workbook"]["transitions"]["pending"] = ["check-passed"]
+    ev = loop_contract.build_transition_event(table="swarm.workbook", entity_kind="workbook-step", entity_id="s1", frm="pending", to="check-passed")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(ev, crafted)
+    # F-67: pre-planted world-readable wait-kind key is not trusted.
+    kf = tmp_path / "wait-kind.key"
+    kf.write_text("cd" * 32)
+    os.chmod(kf, 0o644)
+    monkeypatch.setenv("SWARM_WAIT_KIND_KEY_FILE", str(kf))
+    monkeypatch.delenv("SWARM_WAIT_KIND_KEY", raising=False)
+    orig = loop_contract._WAIT_KIND_KEY
+    try:
+        loop_contract._WAIT_KIND_KEY = None
+        with pytest.raises(SwarmError):
+            loop_contract._load_wait_kind_key()
+    finally:
+        loop_contract._WAIT_KIND_KEY = orig
+    assert _stat.S_IMODE(kf.stat().st_mode) == 0o644
