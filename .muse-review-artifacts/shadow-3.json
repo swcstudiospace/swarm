@@ -1,19 +1,19 @@
 {
-  "briefHash": "2032777062e3cbf7d153cea6f3ad4aad432b0d1f0319796be80dc915632cb020",
+  "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
   "verdict": {
-    "briefHash": "2032777062e3cbf7d153cea6f3ad4aad432b0d1f0319796be80dc915632cb020",
+    "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
     "repo": "swcstudiospace/swarm",
-    "pr": 197,
-    "headSha": "58c3425cf06508964df2d0aa855b167817dfdbbd",
+    "pr": 189,
+    "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
     "round": 3,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record",
+        "body": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record branch of _recover_pending_locked accepts init/external anchors lagging at exactly seq-1 and then _write_anchor_locked re-MACs all anchors to the pending head. An attacker who watched one legitimate append can therefore truncate the chain in place back to that record, restore the captured lagging anchors, and re-anchor the captured record as current, erasing every later superseding record, without any store reset or bootstrap (so generation rotation and the .gen bootstrap guard never trigger).\n\nChain: 1) Attacker with write/watch access to the store directory and the external-anchor directory (no signing key) watches a legitimate append of record N: they copy the transient MAC-valid .pending, record line N, and the .init/external anchors as they stood at seq N-1 just before the append. 2) Later history advances to seq M (e.g. an OPEN snapshot superseding an ANSWERED snapshot N, or new gates records). Attacker opens the JSONL in place and truncates it to the start offset of record N (same inode, prefix 1..N-1 bytes untouched), appends captured line N, plants the captured .pending, and replaces .init and the external anchor with the captured seq N-1 copies. 3) Next store read: file is non-empty so _locked does not bootstrap and generation is unchanged; _pending_mac recomputes identically (same store, parent, file inode, generation, start, prev_hash), records 1..N parse and actual_start matches. 4) The landed branch calls _check_recovery_target_locked with lagging_ok=(N-1, prev_hash), which accepts the restored lagging init/external anchors, then _write_anchor_locked re-MACs init/head/external to head N and clears .pending. 5) _check_anchor_locked now passes for the truncated chain; _winners/ledger_view fold resurrected record N and gate() honours it as if it were the latest decision, silently erasing records N+1..M.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: plain-read _check_external_anchor_locked rejects a lagging external anchor, but _recover_pending_locked's landed branch explicitly permits init/external at (seq-1, prev_hash) and advances them via _write_anchor_locked (see test_lagging_external_anchor_with_valid_pending_is_repaired)\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 12 files"
+        "detail": "4 parts across 14 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1798058379639,
-    "signature": "8cdfe67c5d7caf5affebdbc83d90cebcaf1fda9b60990a87f565a0ee0e0842a3"
+    "synthesisAt": 1798057503212,
+    "signature": "b6964b5cce84b78055a2a785b5a881f4e3ca8b6068374a89ac3bcd8b20b67928"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,11 +203,11 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 10,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -205,32 +227,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and pre"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif/src/telemetry.rs|correctness|histogram_snapshot() drops contended cells, so telemetry_snapshot() can return a partial array omitting live series. Con",
-      "crates/gsd-nif/src/telemetry.rs|correctness|read_consistent() checks Instant::now() >= deadline before every attempt, and histogram_snapshot() breaks early when the",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|The snapshot test retries up to 2000 times with 1ms sleeps to find a series, masking the production drop-on-contention b",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|concurrent_snapshot_never_torn only asserts invariants on series that histogram_snapshot() chose to return; dropped seri",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|label_cardinality_is_bounded_by_closed_enums retries histogram_snapshot() for up to ~2s until 36 series appear. This hid",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|measured_instrumentation_overhead_within_budget creates a separate Instant, calls record() directly, and asserts every c",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|record_and_snapshot_consistent computes bucket_delta by summing (after-before) per bucket and asserting the total is 2. ",
-      "crates/gsd-nif/src/telemetry.rs|test-quality|sum_saturates_instead_of_wrapping stores u64::MAX directly into sum_ns without the seqlock, then calls record(). A concu",
-      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|The Elixir wildcard gate reads GSD_NIF_CALLER_PROJECTS from the BEAM process environment, while the authoritative NIF-si",
-      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|numeric_measurement/2 returns 0 for any non-numeric or missing sample value, silently fabricating a zero latency measure",
-      "elixir/swarm_control/test/telemetry_snapshot_test.exs|test-quality|TelemetrySandbox test asserts the wildcard path returns {:ok, samples} with a list, but does not assert that the samples",
-      "tests/test_redact.py|test-quality|The timing guard t_big < t_small * 8 + 0.05 is flaky in the opposite direction: on a loaded runner t_small can be inflat",
-      "tests/test_ts_scripts.py|test-quality|The twin test sends --dry-run --json to orch_scorecard_v2.ts but asserts only returncode 0 and status==ok. It does not c",
-      "tests/test_ts_scripts.py|test-quality|test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed asserts only that the unknown-stem probe exits with"
+      ".muse-review-artifacts/shadow-1.json|correctness|Stale live verdict: shadow-1.json (and shadow-2.json) remain non-superseded signed verdicts bound to head f870c69c31eaae",
+      ".muse-review-artifacts/shadow-2.json|correctness|Stale live verdict: shadow-2.json remains a non-superseded signed verdict bound to head bac0090d89d524695e8ae1b93e5e306c",
+      "swarm/hitl_ledger_store.py|security|Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _locked's bootstrap guard tre",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore auto-mints credentials: _bound_migrator replaces a missing or bare-static migrator proof with a freshly minte",
+      "tests/test_ts_scripts.py|test-quality|The orch_scorecard_v2.ts exit-code bounds and thrown-object exitCode preservation are not behaviorally tested: the exist"
     ]
   },
   "perLens": [
@@ -257,9 +272,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -271,7 +286,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-58c3425cf065",
+    "runId": "ci-swcstudiospace/swarm-189-d17cabc7aad3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
