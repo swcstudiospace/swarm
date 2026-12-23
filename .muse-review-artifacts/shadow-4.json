@@ -1,16 +1,16 @@
 {
-  "briefHash": "75f0c529579fef39c8ee2c06ccc6da021373118e5f4eef8b6d5c8e6eea232979",
+  "briefHash": "8e8bf95f42884246139a38e150e37abaea3923f047a074120bbd4f8038e8fd62",
   "verdict": {
-    "briefHash": "75f0c529579fef39c8ee2c06ccc6da021373118e5f4eef8b6d5c8e6eea232979",
+    "briefHash": "8e8bf95f42884246139a38e150e37abaea3923f047a074120bbd4f8038e8fd62",
     "repo": "swcstudiospace/swarm",
-    "pr": 199,
-    "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
+    "pr": 189,
+    "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
     "round": 4,
     "score": {
-      "score": 4,
+      "score": 1,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 3,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,17 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 199,
-        "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/observability.py"
-        },
-        "title": "build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore.get()'s no-scope protection and persisting the global aggregate to the fossil.",
-        "body": "build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore.get()'s no-scope protection and persisting the global aggregate to the fossil.\n\nChain: 1. A caller with a missing/unset correlation calls build_swarm_state() (corr=None by default) or derive_swarm_state(corr=None). 2. derive_swarm_state computes scope=None for corr=None, so it calls ts.list() over every correlation in the shared Task Store instead of the _NO_SCOPE_CORR fail-closed derivation used for corr='' and by get(corr=None) with no fossil correlation. 3. If unrelated correlations are predominantly DONE, the result is COMPLETED with global done/total/active counts, disclosing aggregate state across correlations. 4. build_swarm_state then persists that result via store.update(corr=None) into the single global swarm-state.json fossil, so legacy-mode get() (the default) returns the poisoned global view verbatim to later readers gating on swarm_state. 5. parity_report(corr=None) with a corr=None fossil likewise derives globally and can report parity ok, certifying the global view as comparable.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: SwarmStateStore.get() lines guard corr=None-with-no-fossil and corr='' to the impossible-correlation EMPTY/ERROR derivation, while observability.build_swarm_state calls derive_swarm_state(root, corr=corr) directly with corr defaulting to None\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 189,
+        "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked: landed/torn pending recovery accepts init/external anchors lagging at exactly (seq-1, prev_hash) via lagging_ok/_allowed and rewrites them with _wri",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked: landed/torn pending recovery accepts init/external anchors lagging at exactly (seq-1, prev_hash) via lagging_ok/_allowed and rewrites them with _write_anchor_locked, while _pending_mac does not bind the current external/head seq. Capturing a transient valid .pending and line N plus the seq N-1 anchors, then truncating the JSONL in place to N and restoring those anchors, re-anchors N and silently erases later records N+1..M in the same inode/generation.",
         "disposition": {
           "status": "open",
           "round": 4
@@ -45,17 +41,72 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 199,
-        "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
+        "pr": 189,
+        "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py generation rotation: _generation_mac binds only (store, gen) in the mutable .gen file and _plant_generation_locked(rotate=True) runs only at bootstrap, with no external/mono",
+        "body": "swarm/hitl_ledger_store.py generation rotation: _generation_mac binds only (store, gen) in the mutable .gen file and _plant_generation_locked(rotate=True) runs only at bootstrap, with no external/monotonic binding. Restoring a captured .gen after a reset/bootstrap (keeping the data-file inode via in-place truncation) makes a previous-incarnation .pending MAC verify again, defeating the F-41/F-8 rotation.",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-3.json: added as a non-superseded live signed verdict with headSha d17cabc7aad337d7e5b024f6eea7012bf69ea500, not the reviewed head b83e511acf947f9fb592b3449195289d1bf9ce5",
+        "body": ".muse-review-artifacts/shadow-3.json: added as a non-superseded live signed verdict with headSha d17cabc7aad337d7e5b024f6eea7012bf69ea500, not the reviewed head b83e511acf947f9fb592b3449195289d1bf9ce56; unlike shadow-1/2/4-8 it is not marked superseded, so consumers can ingest stale scores/findings for the wrong head (F-37).",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/state_store.py"
+          "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids never match, so every call fires; empty ids coalesce distinct triggers into one.",
-        "body": "TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids never match, so every call fires; empty ids coalesce distinct triggers into one.\n\nChain: 1. A trigger source propagates a missing trigger id as explicit None (record() sentinel logic distinguishes absent from explicit None and only absent raises TypeError) or as ''. 2. record(None) warns and delegates to seen_trigger(None), which binds SQL NULL: the SELECT for id=NULL matches no existing row (NULL equality), so it inserts a fresh row and returns False (fire) on every call. 3. Downstream spawn/execution therefore repeats indefinitely for the same logical trigger, exhausting resources and defeating the idempotency guard. 4. Symmetrically, record('') check-sets a single shared empty-id row, so the first empty-id trigger suppresses all later distinct empty-id triggers (lost firings/DoS).",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: record() docstring states explicit trigger_id=None delegates and binds SQL NULL, and tests/test_u36_fossil_state_migration.py codifies '' as a valid delegating trigger id (test_record_empty_string_id_delegates_consistently) while seen_trigger relies on SQL equality for its check-set\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Same-incarnation rollback-and-replay via the valid-pending landed branch: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the then-current latest head",
+        "body": "Same-incarnation rollback-and-replay via the valid-pending landed branch: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the then-current latest head beyond that prev_hash. _recover_pending_locked accepts init/external anchors lagging at exactly seq-1 and _write_anchor_locked then re-MACs all anchors to the pending head, so captured transient state can erase later superseding records without a store reset or bootstrap.\n\nChain: 1) Attacker with write/watch access to the store and external-anchor directories (no signing key) watches a legitimate append of record N, capturing the transient MAC-valid .pending, record line N, and the .init/external anchors as they stood at seq N-1. 2) After history advances to seq M, e.g. an OPEN snapshot superseding an ANSWERED snapshot N or new gates, attacker truncates the JSONL in place to record N's start offset (same inode), appends captured line N, plants captured .pending, and restores the captured seq N-1 .init and external anchors. 3) Next read does not bootstrap because the file is non-empty and generation is unchanged; _pending_mac recomputes identically and records 1..N parse with actual_start matching. 4) The landed branch calls _check_recovery_target_locked with lagging_ok=(N-1, prev_hash), accepts the restored lagging anchors, then _write_anchor_locked re-MACs init/head/external to head N and clears .pending. 5) _check_anchor_locked passes for the truncated chain; _winners/ledger_view fold resurrected record N and gate() honours it as the latest decision, silently erasing records N+1..M. The torn/not-landed pending branches similarly permit lagging evidence a step further behind before rewriting anchors.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: plain-read _check_external_anchor_locked rejects a lagging external anchor, but _recover_pending_locked's landed branch explicitly permits init/external at (seq-1, prev_hash) and advances them via _write_anchor_locked, exercised by test_lagging_external_anchor_with_valid_pending_is_repaired.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b83e511acf947f9fb592b3449195289d1bf9ce56",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _generation_locked validates only that the generation MAC matches this store/key, with no monotonic external ",
+        "body": "Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _generation_locked validates only that the generation MAC matches this store/key, with no monotonic external binding. Restoring the previous incarnation's .gen, together with a preserved file inode and parent directory, makes a captured pending marker verify again in the new incarnation.\n\nChain: 1) Attacker with store-directory write access preserves the previous incarnation's .gen, a hardlink to the JSONL inode, parent directory, captured pending marker for record N, its record line, and lagging seq N-1 anchors. 2) Victim resets/re-bootstraps the store: _bootstrap_locked rotates .gen and writes genesis anchors, and identical re-migration recreates the same record hashes and start offsets for records 1..N-1. 3) Attacker overwrites the new .gen with the captured .gen (MAC still valid for this store/key), replaces the JSONL path with the preserved inode truncated in place to N's start and appends captured line N, plants the captured .pending, and restores lagging N-1 anchors. 4) _pending_mac now matches again because store path, parent dev/ino, file dev/ino, generation, start and prev_hash are all restored to captured values. 5) The landed branch accepts lagging_ok=(N-1, prev_hash) and _write_anchor_locked re-MACs all anchors to N, legitimising a replayed decision from the prior incarnation as current and erasing intervening history, despite bootstrap rotation intending to invalidate it.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: _bootstrap_locked calls _plant_generation_locked(rotate=True), but _generation_locked/_generation_mac accept any MAC-valid .gen for this store with no external monotonic record, and _locked's bootstrap guard is bypassed once attacker-restored sidecars make the store non-fresh.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 4
@@ -68,12 +119,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "4 parts across 14 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 3 confidence 0.72"
       },
       {
         "stage": "claude",
@@ -93,7 +144,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -202,14 +253,14 @@
         }
       ]
     },
-    "synthesisAt": 1798043137317,
-    "signature": "fb92257dec523b6a31b12240493ca1c30e814afe8ced3d31de05c7c2c3bd57ee"
+    "synthesisAt": 1798057802528,
+    "signature": "fda0f9d9d84a3a98679fcbbd038c4d7e5410471e929654f9f9e6eb59947af468"
   },
   "panelScore": {
-    "score": 4,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 3,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -220,13 +271,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openMajors": 2,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -244,23 +295,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/observability.py|security|build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore",
-      "swarm/state_store.py|security|TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids neve"
+      "swarm/hitl_ledger_store.py|security|Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _generation_locked validates ",
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback-and-replay via the valid-pending landed branch: _pending_mac binds store path, parent/file ino",
+      "|correctness|.muse-review-artifacts/shadow-3.json: added as a non-superseded live signed verdict with headSha d17cabc7aad337d7e5b024f",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked: landed/torn pending recovery accepts init/external anchors lagging a",
+      "|correctness|swarm/hitl_ledger_store.py generation rotation: _generation_mac binds only (store, gen) in the mutable .gen file and _pl"
     ],
     "incumbentOnly": [
-      "swarm/state_store.py|correctness|Derivation is correct under the stated no-scope policy, but get() in derived mode silently drops fossil extras (e.g. con",
-      "tests/test_redact.py|test-quality|The linear-scaling guard can pass a quadratic implementation at small scales: t_big < t_small*8 + 0.05 is dominated by t"
+      "swarm/hitl_ledger_store.py|security|Cross-incarnation pending replay by restoring a captured generation marker: .gen is self-authenticating (any captured ge",
+      "swarm/hitl_ledger_store.py|security|Generation rotation on bootstrap is defeated by restoring a captured .gen file: _locked only bootstraps (and _bootstrap_",
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback via captured pending/anchor replay: the landed-pending recovery branch accepts init/external a",
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback-and-replay remains exploitable: _recover_pending_locked's landed branch accepts init/external ",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore auto-mints credentials: _bound_migrator falls back to the construction-time _presented_migrator_proof when a ",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time calls _best_seconds, which is not defined anywhere in this diff/file'"
     ]
   },
   "perLens": [
@@ -273,9 +331,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -301,7 +359,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-199-346d4353db60",
+    "runId": "ci-swcstudiospace/swarm-189-b83e511acf94",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
