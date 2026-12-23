@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest  # type: ignore[import-not-found, unused-ignore]  # absent from a mypy environment that is not this interpreter's
 
+from seeded_harness import seeded_rng
 import swarm.claims as C
 from swarm._native_loader import NATIVE_API_VERSION
 from swarm.claims import EXCLUSIVE, SHARED, Claim, ClaimConflict, ClaimResult, ClaimTable, NativeClaimTable, make_claim_table
@@ -593,7 +594,6 @@ def test_an_empty_request_holds_nothing_and_a_held_snapshot_is_not_changed_by_la
 OWNERS = ["A", "B", "C", "D", "E", "F"]
 PATTERNS = ["src/**", "src/a.py", "src/*.py", "src/tools", "lib/**", "lib/x/**", "docs/", "*.md", "README.md", "src/[ab]/*", "src/tools/x.py",
             "lib", "a", "a/b", "?", "**"]
-SEED = 20261029
 
 
 def random_script(rng: random.Random, length: int) -> list[tuple[Any, ...]]:
@@ -613,7 +613,7 @@ def random_script(rng: random.Random, length: int) -> list[tuple[Any, ...]]:
 def test_seeded_random_sequences_agree_with_the_oracle_in_every_result_and_every_held_view(
     real: types.ModuleType, caplog: pytest.LogCaptureFixture
 ) -> None:
-    rng = random.Random(SEED)
+    rng = seeded_rng("claims_engine", cases=2400)
     steps = refused = multi = mixed = both_modes = 0
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         for _ in range(60):
