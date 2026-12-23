@@ -372,13 +372,14 @@ def test_non_string_id_refused_and_scalar_legacy_fields_fail_loud():
                 _load([{"id": "a", field_name: bad}])
 
 
-def test_backfill_and_prose_refuse_symlinked_grandparent(tmp_path):
+def test_backfill_and_prose_traverse_symlinked_ancestor_above_named_root(tmp_path):
+    # F-36: a symlinked ancestor above the caller-named root (allowed
+    # parent / scanned root) is traversed as named, like a symlinked /tmp.
     outside = tmp_path / "outside"
     outside.mkdir()
-    secret = outside / "wb.json"
-    original = _wb_bytes([{"id": "a"}])
-    secret.write_bytes(original)
-    (outside / "sub").mkdir()
+    secret = outside / "sub" / "wb.json"
+    (outside / "sub").mkdir(parents=True)
+    secret.write_bytes(_wb_bytes([{"id": "a"}]))
     (outside / "sub" / "secret.md").write_text("x depends on y\n")
     root = tmp_path / "root"
     root.mkdir()
@@ -386,11 +387,10 @@ def test_backfill_and_prose_refuse_symlinked_grandparent(tmp_path):
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    with pytest.raises(SwarmError):
-        backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
-    assert secret.read_bytes() == original
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
+    assert backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json") is True
+    assert json.loads(secret.read_bytes())["steps"][0]["depends_on"] == []
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"])
 
 
 def test_empty_and_bool_id_refused():
@@ -409,3 +409,34 @@ def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):
     path = tmp_path / "big.md"
     path.write_text("x depends on y\n")
     assert find_dependency_prose_candidates([path]) == []
+
+
+def test_prose_scan_skips_hardlink_to_outside_file(tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("x depends on y\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "real.md").write_text("real depends on it\n")
+    try:
+        os.link(outside, root / "planted.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("hardlinks unavailable")
+    candidates = find_dependency_prose_candidates([root])
+    assert [c["path"] for c in candidates] == [str(root / "real.md")]
+
+
+@pytest.mark.parametrize("const", ["NaN", "Infinity", "-Infinity"])
+def test_strict_json_refuses_nonstandard_constants(tmp_path, const):
+    for body in [
+        f'{{"steps": [{{"id": "a", "x": {const}}}]}}'.encode(),
+        f'{{"steps": [{{"id": "a"}}], "x": {const}}}'.encode(),
+    ]:
+        ref = {"digest": hashlib.sha256(body).hexdigest(), "handle": "wb"}
+        with pytest.raises(SwarmError):
+            verify_workbook(ref, fetch=lambda r, b=body: b)
+    path = tmp_path / "wb.json"
+    original = f'{{"steps": [{{"id": "a", "x": {const}}}]}}'
+    path.write_text(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_text() == original

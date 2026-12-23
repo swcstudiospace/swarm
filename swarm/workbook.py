@@ -128,8 +128,16 @@ def _object_pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant {value!r}")
+
+
 def _loads_strict(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_object_pairs_no_duplicates)
+    return json.loads(
+        text,
+        object_pairs_hook=_object_pairs_no_duplicates,
+        parse_constant=_reject_json_constant,
+    )
 
 
 def _workbook_bytes(raw: Any) -> bytes:
@@ -390,9 +398,10 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     """
     absolute = Path(os.path.abspath(source))
     stop = Path(os.path.abspath(stop_at))
-    # Lexical root only: a symlinked component in stop_at itself (or in
-    # source below it) is refused, never collapsed via resolve() first.
-    if _any_symlinked_prefix(stop) or _any_symlinked_prefix(absolute):
+    # Only components strictly below stop_at are refused: ancestors at
+    # or above stop_at are the caller-named root's own and are traversed
+    # as named (e.g. a symlinked system /tmp above the named root).
+    if _any_symlinked_prefix(absolute, stop_at=stop):
         return None
     try:
         relative = absolute.relative_to(stop)
@@ -408,11 +417,10 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     dir_fds: list[int] = []
     file_fd = -1
     try:
-        # Pin stop_at itself component-by-component with O_NOFOLLOW: a
-        # stop_at that is (or contains) a symlink is refused, not silently
-        # followed. Resolved stop paths (prose scan) pass; symlinks below
-        # stop_at are refused by the loop below.
-        current_fd = _open_pinned_directory(stop)
+        # Pin stop_at component-by-component, following symlinks at or
+        # above it (traversed as named) and refusing them below it via
+        # the O_NOFOLLOW loop below.
+        current_fd = _open_pinned_directory(stop, stop_at=stop)
         dir_fds.append(current_fd)
         for part in relative.parts[:-1]:
             next_fd = os.open(part, dir_flags, dir_fd=current_fd)
@@ -441,27 +449,35 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
                 pass
 
 
-def _open_pinned_directory(path: Path) -> int:
-    """Open a resolved directory by dirfd chain from the anchor, NOFOLLOW per component.
+def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
+    """Open a directory by dirfd chain from the anchor.
 
-    Swapping any intermediate component for a symlink after earlier
-    pathname checks fails closed with ELOOP instead of pinning the
-    outside directory. Raises OSError on failure; caller owns the fd.
+    Components strictly below ``stop_at`` are opened with ``O_NOFOLLOW``
+    (a swap to a symlink after earlier pathname checks fails closed);
+    components at or above ``stop_at`` are traversed as named, so a
+    symlinked system ancestor above the caller-named root is followed.
+    Without ``stop_at`` every component is NOFOLLOW. Raises OSError on
+    failure; caller owns the fd.
     """
     absolute = Path(os.path.abspath(path))
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
+    stop = Path(os.path.abspath(stop_at)) if stop_at is not None else None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fds: list[int] = []
     try:
-        current_fd = os.open(
-            absolute.anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
+        current_fd = os.open(absolute.anchor, base_flags)
         fds.append(current_fd)
+        prefix = Path(absolute.anchor)
         for part in absolute.parts[1:]:
-            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
+            prefix = prefix / part
+            # Follow while prefix is at or above stop (stop is at/below
+            # prefix); NOFOLLOW once strictly below stop.
+            follow = (
+                stop is not None
+                and (prefix == stop or prefix in stop.parents or stop == prefix)
+            )
+            flags = base_flags if follow else base_flags | nofollow
+            next_fd = os.open(part, flags, dir_fd=current_fd)
             fds.append(next_fd)
             current_fd = next_fd
         result = current_fd
@@ -564,19 +580,20 @@ def backfill_depends_on_file(path: Any) -> bool:
     # collapse a symlinked directory component (e.g. linkdir -> /outside)
     # into its target, making the resolved file look contained.
     _allowed_parent = Path(os.path.abspath(target)).parent
-    if _any_symlinked_prefix(_allowed_parent):
+    # Only the allowed parent itself (below its parent) is refused when
+    # symlinked; ancestors at/above its parent are traversed as named
+    # (e.g. a symlinked system /tmp above the named directory).
+    _allowed_boundary = _allowed_parent.parent
+    if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_boundary):
         raise SwarmError(
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: path traverses a symlinked directory",
         )
-    # Pin the caller-named lexical parent by dirfd chain (O_NOFOLLOW per
-    # component) and capture its inode identity before resolving: a swap
-    # of an intermediate component to a symlink (or another directory)
-    # after this pin makes every later re-pin fail or mismatch, so the
-    # resolved write target can never silently move outside the parent
-    # the caller actually named.
+    # Pin the caller-named lexical parent by dirfd chain and capture its
+    # inode identity before resolving: a swap of an intermediate component
+    # below the boundary after this pin makes later re-pins fail/mismatch.
     try:
-        _pin_fd = _open_pinned_directory(_allowed_parent)
+        _pin_fd = _open_pinned_directory(_allowed_parent, stop_at=_allowed_boundary)
         try:
             _pinned_parent_identity = _fstat_identity(_pin_fd)
         finally:
@@ -585,7 +602,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
-    if _any_symlinked_prefix(_allowed_parent):
+    if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_boundary):
         raise SwarmError(
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: path traverses a symlinked directory",
@@ -643,7 +660,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         # fails (O_NOFOLLOW) or mismatches the pinned identity, so the
         # read can never be redirected to an outside file whose inode
         # would then be trusted.
-        _parent_fd = _open_pinned_directory(_allowed_parent)
+        _parent_fd = _open_pinned_directory(_allowed_parent, stop_at=_allowed_boundary)
         try:
             if _fstat_identity(_parent_fd) != _pinned_parent_identity:
                 raise SwarmError(
@@ -793,7 +810,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         # pins the directory inode, so swapping a path component for a
         # symlink after the identity check cannot redirect the replace
         # outside it, and rename never follows a swapped final symlink.
-        _parent_fd = _open_pinned_directory(_allowed_parent)
+        _parent_fd = _open_pinned_directory(_allowed_parent, stop_at=_allowed_boundary)
         try:
             if _fstat_identity(_parent_fd) != _pinned_parent_identity:
                 raise SwarmError(
@@ -889,11 +906,11 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            # Lexical stop_at: symlinked components in the caller-named
-            # root itself are refused by the pinned open, never resolved away.
-            if _any_symlinked_prefix(absolute):
+            # Refuse a symlinked caller-named root itself; ancestors
+            # at/above its parent are traversed as named.
+            if _any_symlinked_prefix(absolute, stop_at=absolute.parent):
                 continue
-            stop_at = absolute
+            stop_at = absolute.parent
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
                 root_path = Path(root)
@@ -913,12 +930,12 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             for p in sorted(walked):
                 files.append((p, Path(os.path.abspath(p)), stop_at))
         else:
-            # Explicitly named file: lexical parent is the stop root, so a
-            # symlinked ancestor (e.g. root/linkdir/sub/secret.md) is
-            # refused by the pinned open, not resolved into /outside.
-            if _any_symlinked_prefix(absolute):
+            # Explicitly named file: refuse a symlinked parent itself;
+            # ancestors at/above the grandparent are traversed as named.
+            _boundary = absolute.parent.parent
+            if _any_symlinked_prefix(absolute, stop_at=_boundary):
                 continue
-            files.append((candidate, absolute, absolute.parent))
+            files.append((candidate, absolute, _boundary))
     candidates: list[dict[str, Any]] = []
     for source, open_path, stop_at in files:
         # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
@@ -930,7 +947,11 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES
+            ):
                 continue
             with os.fdopen(fd, "rb") as handle:
                 fd = -1
