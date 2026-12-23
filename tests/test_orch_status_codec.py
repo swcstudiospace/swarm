@@ -238,6 +238,35 @@ def test_shared_dag_and_hostile_mapping_are_bounded():
     assert decode_request({**LIST_REQUEST, "unknown": Hostile()}).mode == "list"
 
 
+def test_huge_int_literal_in_unknown_field_is_ignored_but_known_field_rejected():
+    big = b"9" * 5000
+    raw = _wire({**LIST_REQUEST, "unknown": 1}).replace(b'"unknown": 1', b'"unknown": ' + big)
+    assert decode_request(raw).mode == "list"
+    nested = _wire({**LIST_REQUEST, "unknown": {"deep": [1]}}).replace(b"[1]", b"[" + big + b"]")
+    assert decode_request(nested).mode == "list"
+    known = _wire(LIST_REQUEST).replace(b'"events": 3', b'"events": ' + big)
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(known)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as reply_exc:
+        decode_reply_wire(b'{"exit_code": ' + big + b', "stdout": "x"}')
+    assert str(reply_exc.value) == "E-CONTRACT: reply is not valid JSON"
+
+
+def test_encode_rejects_exponentially_shared_dag_but_allows_small_sharing():
+    base = decode_request(LIST_REQUEST)
+    dag: object = [1]
+    for _ in range(60):
+        dag = [dag, dag]
+    bad = OrchStatusRequest(**{**base.__dict__, "tasks": ({"n": dag},)})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    shared = [1, 2]
+    ok = OrchStatusRequest(**{**base.__dict__, "tasks": ({"a": shared, "b": shared},)})
+    assert decode_request(encode_request(ok)).tasks[0] == {"a": [1, 2], "b": [1, 2]}
+
+
 def test_decode_rejects_non_json_row_values():
     import datetime
     from decimal import Decimal

@@ -154,6 +154,30 @@ class _RawObject(list):
     """Parsed JSON object as raw (key, value) pairs, duplicates preserved."""
 
 
+class _ParsedBigInt:
+    """Integer literal beyond the i64 range, kept unconverted by ``parse_int``.
+
+    ``int()`` refuses literals over ``sys.get_int_max_str_digits()`` (4300
+    digits) with ``ValueError`` during ``json.loads``, before the scoped
+    checks can ignore an unknown field the way the guest parser does. Such
+    literals are out of i64 range by construction, so this sentinel carries
+    them through parsing: strict known-field walks reject it as overflow,
+    the depth-only unknown-field walk ignores it like any other scalar.
+    """
+
+    __slots__ = ("literal",)
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+
+
+def _parse_int_literal(text: str) -> Any:
+    digits = text[1:] if text.startswith("-") else text
+    if len(digits.lstrip("0") or "0") > 19:
+        return _ParsedBigInt(text)
+    return int(text)
+
+
 def _check_parsed_strict(value: Any, depth: int) -> None:
     """Strict raw-parse walk: depth, duplicates, i64 range and finiteness."""
     stack: list[tuple[Any, int]] = [(value, depth)]
@@ -161,6 +185,8 @@ def _check_parsed_strict(value: Any, depth: int) -> None:
         item, item_depth = stack.pop()
         if item_depth > _MAX_DEPTH:
             raise _TooDeep()
+        if isinstance(item, _ParsedBigInt):
+            raise OverflowError(item.literal)
         if _is_int(item):
             if not (_I64_MIN <= item <= _I64_MAX):
                 raise OverflowError(item)
@@ -299,6 +325,8 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
         # rows are accepted/rejected identically on all three paths.
         if depth > _MAX_DEPTH:
             raise _TooDeep()
+        if isinstance(item, _ParsedBigInt):
+            raise OverflowError(item.literal)
         if _is_int(item):
             if not (_I64_MIN <= item <= _I64_MAX):
                 raise OverflowError(item)
@@ -466,7 +494,10 @@ def _loads(
     try:
         _check_text_depth(text)
         value = json.loads(
-            text, parse_constant=_reject_constant, object_pairs_hook=_object_pairs
+            text,
+            parse_int=_parse_int_literal,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_object_pairs,
         )
         if known_only:
             return _check_and_convert_request(value)
@@ -871,6 +902,43 @@ def encode_request(request: OrchStatusRequest) -> bytes:
     except (OverflowError, RecursionError, _TooDeep):
         raise _input("invalid JSON") from None
     try:
+        # The pruned checks above validate a shared DAG in linear time, but
+        # json.dumps expands sharing: [dag, dag] repeated ~60 levels would
+        # hang/OOM exponentially. Bound the expanded node count, computed
+        # once per distinct container (saturating early), before rendering.
+        _memo: dict[int, int] = {}
+        _active: set[int] = set()
+
+        def _expanded(item: Any, depth: int) -> int:
+            if depth > _MAX_DEPTH:
+                raise OverflowError("expanded size")
+            if isinstance(item, Mapping):
+                source: Any = item
+                try:
+                    children: Any = list(source.values())
+                except Exception:
+                    raise OverflowError("expanded size") from None
+                is_container = True
+            elif isinstance(item, (list, tuple)):
+                children = list(item)
+                is_container = True
+            else:
+                return 1
+            if key_in_memo := (key := id(item)) in _memo:
+                return _memo[key]
+            if key in _active:
+                raise OverflowError("expanded size")
+            _active.add(key)
+            total = 1
+            for child in children:
+                total += _expanded(child, depth + 1)
+                if total > 1_000_000:
+                    raise OverflowError("expanded size")
+            _active.discard(key)
+            _memo[key] = total
+            return total
+
+        _expanded(value, 0)
         return json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, OverflowError, RecursionError):
         # Non-JSON row values (sets, bytes, custom objects, nested

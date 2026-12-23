@@ -1,38 +1,92 @@
 {
-  "briefHash": "aa7db88f25deb6565e64e2f03a9e537efa44d1615445c5730e01526c248568c0",
+  "briefHash": "a35aae9a17a9cd8f32355634ed8b87d294a3dee35a28d7ceb17280e9be6187f4",
   "verdict": {
-    "briefHash": "aa7db88f25deb6565e64e2f03a9e537efa44d1615445c5730e01526c248568c0",
+    "briefHash": "a35aae9a17a9cd8f32355634ed8b87d294a3dee35a28d7ceb17280e9be6187f4",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "b29e33b8d8c999d3658a42d4a996881b957557e4",
+    "headSha": "f0868e81407df66ee0c504678997245a8419b9a9",
     "round": 4,
     "score": {
-      "score": 4,
+      "score": 2.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 0,
+      "openMajors": 2,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 0.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "f0868e81407df66ee0c504678997245a8419b9a9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/orch_status_codec.py _loads: json.loads uses default int parsing, so an unknown top-level integer with >4300 digits raises ValueError before _check_and_convert_request can ignore it; decode_requ",
+        "body": "swarm/orch_status_codec.py _loads: json.loads uses default int parsing, so an unknown top-level integer with >4300 digits raises ValueError before _check_and_convert_request can ignore it; decode_request(bytes) rejects E-INPUT invalid JSON whereas Rust parse_json_request consumes/discards unknown overflow integers (and the Python mapping path accepts), violating documented unknown-field parity.",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "f0868e81407df66ee0c504678997245a8419b9a9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: bound t_big < t_small*8+1.0 does not establish linear scaling for 250k->1M inputs; on a fast runner t_small=0.05 allows t_big u",
+        "body": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: bound t_big < t_small*8+1.0 does not establish linear scaling for 250k->1M inputs; on a fast runner t_small=0.05 allows t_big up to 1.4s, so quadratic 16x cost (~0.8s) passes, weakening the regression guard.",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "f0868e81407df66ee0c504678997245a8419b9a9",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/orch_status_codec.py"
+        },
+        "title": "Python encode_request's validation walks prune shared containers per (id, depth), but the final json.dumps does not prune, so a shared-DAG row that passes every bounded check expands exponentially dur",
+        "body": "Python encode_request's validation walks prune shared containers per (id, depth), but the final json.dumps does not prune, so a shared-DAG row that passes every bounded check expands exponentially during serialization and exhausts CPU/memory in the host.\n\nChain: 1. Attacker who controls a programmatic OrchStatusRequest row (or a mapping passed to decode_request, which preserves row identity) supplies a DAG such as dag=[1]; repeat dag=[dag,dag] 60 times inside a task row: only ~61 distinct containers, depth ~61, all values finite i64 scalars. 2. _has_non_string_key, _check_finite_at and _check_i64 each prune revisits per (container, depth), so validation completes in linear distinct-node time and accepts the row. 3. encode_request then calls json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False), which does not prune shared identity and traverses both branches at every level, expanding toward 2^60 leaves. 4. The host hangs/OOMs building the output string instead of returning E-INPUT invalid JSON, a DoS that no depth, finiteness or duplicate check catches.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in-diff: the decode-side DAG test/code explicitly prunes shared containers per (id, depth) to bound validation, while encode_request terminates in an unbounded json.dumps call on the same shared structure.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "6 parts across 11 files"
+        "detail": "6 parts across 21 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 3 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -42,7 +96,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +106,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +215,31 @@
         }
       ]
     },
-    "synthesisAt": 1798044493821,
-    "signature": "2172f31ece92fc961df994aa7a8987c528286e719f9a8bea494a070496250f42"
+    "synthesisAt": 1798056955800,
+    "signature": "e3d5a5b07fcbd18960e3e09a5d6d8eefe0a536780a2fdec4f30c59f54d69bd39"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 0,
+    "openMajors": 2,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 0.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 3,
+    "openMajors": 3,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +257,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/orch_status_codec.py|security|Python encode_request's validation walks prune shared containers per (id, depth), but the final json.dumps does not prun",
+      "|correctness|swarm/orch_status_codec.py _loads: json.loads uses default int parsing, so an unknown top-level integer with >4300 digit",
+      "|correctness|tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: bound t_big < t_small*8+1.0 does not establish "
+    ],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|Rust encode_request does not validate consistency of the split wall representation: wall_text_int returns int_value when",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|has_duplicate_keys_at prunes branches deeper than MAX_JSON_DEPTH instead of reporting duplicates, so decode_request/orch",
-      "scripts/ts/orch_scorecard_v2.ts|security|The E-DEP guard is defeated for import failures: the top-level `import { passthrough }` is outside the try/catch, so a m",
-      "swarm/orch_status_codec.py|correctness|Python encode_request does not validate scalar field types (agent/script/db_path/swarm_dir/correlation/events/verdict ta"
+      "swarm/orch_status_codec.py|correctness|Python _loads uses json.loads with the default int conversion: an integer literal with >4300 digits in an unknown top-le",
+      "swarm/orch_status_codec.py|runtime|_request_value, _check_finite_at and the final _check_i64 all prune shared containers per (id, depth), but json.dumps in",
+      "swarm/orch_status_codec.py|security|Python encode_request validates rows with per-(id,depth) pruning in _has_non_string_key, _check_finite_at and _check_i64",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time adds `t_big < t_small * 8 + 1.0`: with e.g. t_small=0.05s the bound a"
     ]
   },
   "perLens": [
@@ -233,9 +289,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -247,9 +303,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +317,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-b29e33b8d8c9",
+    "runId": "ci-swcstudiospace/swarm-190-f0868e81407d",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
