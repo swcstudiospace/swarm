@@ -533,8 +533,8 @@ def test_a_backslash_in_a_bare_value_is_still_consumed_unless_it_starts_an_escap
 @pytest.mark.parametrize("filler", ['\\"' * 500_000, "\\" * 1_000_000, '"\\' * 500_000, 'a=\\"' * 250_000])
 def test_escaped_quote_floods_scan_in_bounded_time(filler):
     # 500k quote marks: the quote lexer keeps five arrays and a stack per mark (about 1 us each); the documented budget is 3 s per MB
-    assert _timed("DB_PASSWORD=" + filler) < 3.0
-    assert _timed("--password " + filler) < 3.0
+    assert _timed("DB_PASSWORD=" + filler) < 2.0
+    assert _timed("--password " + filler) < 2.0
 
 
 # ---- randomized option lists: a benign assignment must never hide a later sensitive one ---------------------------------
