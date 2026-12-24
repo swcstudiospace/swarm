@@ -250,6 +250,13 @@ def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
         loop_contract.validate_registry(extra_key)
 
 
+def test_simulate_walk_guarded_evidence_edge_blocked_without_signed_evidence():
+    result = loop_contract.simulate_walk(
+        "swarm.workbook", "active", {"evidence": "x"}, steps=[{"to": "evidence-attached"}])
+    assert result["status"] == "blocked"
+    assert result["blocked_at"]["guard"] == "workbook.evidence-required"
+
+
 def test_greedy_walk_allows_revisiting_states():
     result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"})
     assert result["status"] == "terminal"

@@ -126,6 +126,7 @@ def test_envelope_walk_every_transition_of_every_table():
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk",
                     frm=row["from"], to=row["to"], event=row["event"],
+                    episode=1, attempt=0,
                     wait_kind={"deps_satisfied": "dependency",
                                "input_received": "input"}.get(row["event"]),
                     evidence=_wait_ev("walk", row["event"],
@@ -216,3 +217,43 @@ def test_emission_is_fail_open(_capture_sink):
         frm="CREATED", to="VALIDATED")
     assert ev is not None and ev["to"] == "VALIDATED"
     assert loop_contract.dropped_events() == before + 1
+
+
+def test_wait_proof_requires_event_episode_and_attempt_binding():
+    proof = _wait_ev("walk", "deps_satisfied", "dependency")
+    unbound = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="walk",
+        frm="waiting", to="queued", event="deps_satisfied",
+        wait_kind="dependency", evidence=proof)
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(unbound)
+    bound = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="walk",
+        frm="waiting", to="queued", event="deps_satisfied",
+        wait_kind="dependency", evidence=proof, episode=1, attempt=0)
+    loop_contract.validate_event(bound)
+
+
+def test_wait_kind_digest_requires_mint_authority(monkeypatch):
+    monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    with pytest.raises(SwarmError):
+        loop_contract._wait_kind_digest("walk", "deps_satisfied", "dependency",
+                                        issued_at=1.0, nonce="n", episode=1, attempt=0)
+
+
+def test_preexisting_wait_kind_key_file_requires_fingerprint_pin(tmp_path, monkeypatch):
+    import secrets as _secrets
+
+    key_file = tmp_path / "wait-kind.key"
+    key_file.write_text(_secrets.token_hex(32), encoding="utf-8")
+    key_file.chmod(0o600)
+    monkeypatch.setenv("SWARM_WAIT_KIND_KEY_FILE", str(key_file))
+    monkeypatch.delenv("SWARM_WAIT_KIND_KEY", raising=False)
+    monkeypatch.delenv("SWARM_WAIT_KIND_KEY_FINGERPRINT", raising=False)
+    orig = loop_contract._WAIT_KIND_KEY
+    loop_contract._WAIT_KIND_KEY = None
+    try:
+        with pytest.raises(SwarmError):
+            loop_contract._load_wait_kind_key()
+    finally:
+        loop_contract._WAIT_KIND_KEY = orig

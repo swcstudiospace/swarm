@@ -929,11 +929,11 @@ def _load_wait_kind_key() -> bytes:
                         # must still match.
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
-                        if pin and not hmac.compare_digest(actual, pin):
+                        if not pin or not hmac.compare_digest(actual, pin):
                             raise SwarmError(ErrorCode.E_CONTRACT,
-                                             "pre-existing wait-kind key file does not match "
-                                             "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
-                                             "refusing to trust it")
+                                             "pre-existing wait-kind key file requires a matching "
+                                             "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key) pin; "
+                                             "refusing to trust an unpinned same-uid key file")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -972,10 +972,14 @@ _WAIT_PROOF_MAX_AGE_S = 300.0
 _CONSUMED_WAIT_NONCES: set[str] = set()
 
 
-def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
-                      issued_at: Any = None, nonce: Any = None,
-                      episode: Any = None, attempt: Any = None) -> str:
-    key = _load_wait_kind_key()
+def _wait_kind_digest_with_key(key: bytes, entity_id: Any, event: Any, wait_kind: Any, *,
+                               issued_at: Any = None, nonce: Any = None,
+                               episode: Any = None, attempt: Any = None) -> str:
+    """Internal HMAC over an explicitly supplied key. Verification
+    (:func:`_wait_attested`) uses this directly; it must never be the
+    mint entry point — that is :func:`_wait_kind_digest`, gated on
+    owner mint authority, so importing this module's digest helper
+    cannot forge a proof without satisfying _require_mint_authority."""
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
         body["issued_at"] = issued_at
@@ -991,6 +995,71 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"wait-kind proof inputs are not JSON-serializable: {exc}") from exc
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
+                      issued_at: Any = None, nonce: Any = None,
+                      episode: Any = None, attempt: Any = None) -> str:
+    """Mint-side digest: requires owner authority (_require_mint_authority)
+    exactly like _mint_wait_kind_proof, so a same-uid worker importing
+    this private helper cannot compute fresh proofs bypassing the gate.
+    Verifier-side _wait_attested uses _wait_kind_digest_with_key."""
+    _require_mint_authority()
+    return _wait_kind_digest_with_key(_load_wait_kind_key(), entity_id, event, wait_kind,
+                                      issued_at=issued_at, nonce=nonce, episode=episode, attempt=attempt)
+
+
+def _wait_nonce_store_path() -> Path:
+    raw = os.environ.get("SWARM_WAIT_KIND_CONSUMED_FILE") or ""
+    if raw:
+        return Path(raw)
+    key_file_env = os.environ.get("SWARM_WAIT_KIND_KEY_FILE") or ""
+    if key_file_env:
+        return Path(key_file_env).parent / "wait-kind-consumed-nonces"
+    from .paths import swarm_dir
+
+    return swarm_dir() / "wait-kind-consumed-nonces"
+
+
+def _persisted_consumed_wait_nonces() -> set[str]:
+    """Cross-process consumed-nonce set (append-only file beside the key):
+    replay protection must not end at the validating process's memory."""
+    try:
+        lines = _wait_nonce_store_path().read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return set()
+    out: set[str] = set()
+    for line in lines:
+        parts = line.split()
+        if parts:
+            out.add(parts[0])
+    return out
+
+
+def _consume_wait_nonce(nonce: str, issued_at: Any = None) -> bool:
+    """Burn a nonce in-process and in the shared append-only store.
+    Returns False when already consumed (replay). A store write
+    failure raises SwarmError (fail closed) rather than silently
+    leaving cross-process replay open."""
+    if nonce in _CONSUMED_WAIT_NONCES or nonce in _persisted_consumed_wait_nonces():
+        return False
+    _CONSUMED_WAIT_NONCES.add(nonce)
+    try:
+        path = _wait_nonce_store_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"{nonce} {issued_at if issued_at is not None else ''}\n".encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise SwarmError(ErrorCode.E_DEP,
+                         f"cannot persist consumed wait-kind nonce to {_wait_nonce_store_path()}: {exc}") from exc
+    return True
 
 
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
@@ -1341,7 +1410,7 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     if (isinstance(issued, bool) or not isinstance(issued, (int, float))
             or not isinstance(nonce, str) or not nonce or episode is None):
         return False
-    if nonce in _CONSUMED_WAIT_NONCES:
+    if nonce in _CONSUMED_WAIT_NONCES or nonce in _persisted_consumed_wait_nonces():
         return False
     try:
         age = time.time() - float(issued)
@@ -1349,21 +1418,21 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
         return False
     if not (0.0 <= age <= _WAIT_PROOF_MAX_AGE_S):
         return False
-    att = proof.get("attempt", 0)
+    att = proof.get("attempt")
     if isinstance(att, bool) or not isinstance(att, int) or att < 0:
         return False
-    # An event carrying an attempt must match the proof's attempt.
+    # Episode and attempt are mandatory on the event (not bound only
+    # when present): a proof minted for another waiting episode or
+    # attempt must not replay into an event that omits them.
     ev_att = ev.get("attempt")
-    if ev_att is not None and ev_att != att:
+    if ev_att is None or isinstance(ev_att, bool) or not isinstance(ev_att, int) or ev_att != att:
         return False
-    # Bind to the current episode carried in the event (when present):
-    # a proof minted for an earlier waiting episode must not replay.
     ev_ep = ev.get("episode")
-    if ev_ep is not None and ev_ep != episode:
+    if ev_ep is None or ev_ep != episode:
         return False
     try:
-        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
-                                     issued_at=issued, nonce=nonce, episode=episode, attempt=att)
+        expected = _wait_kind_digest_with_key(_load_wait_kind_key(), entity.get("id"), ev.get("event"), required,
+                                              issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
     digest = proof.get("digest")
@@ -1572,7 +1641,11 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     if isinstance(_evd, dict) and isinstance(_evd.get("nonce"), str) and _evd.get("nonce"):
         # Burn the wait-kind nonce and never publish the bearer proof
         # (digest/nonce) to the ring/runlog audit trail (F-26).
-        _CONSUMED_WAIT_NONCES.add(_evd["nonce"])
+        if not _consume_wait_nonce(_evd["nonce"], _evd.get("issued_at")):
+            _dropped += 1
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "wait-kind proof nonce already consumed; replay refused",
+                             table=table)
         ev["evidence"] = {"wait_kind": _evd.get("wait_kind"), "redacted": True}
     _RING.append(ev)
     try:
@@ -1765,6 +1838,19 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                        "to": edge["to"], "event": edge["event"]}, registry)
         else:
             verdict = {"guard": None, "verdict": "pass", "reason": "no guard on edge"}
+        if name == "workbook.evidence-required":
+            # Direct content check mirroring validate_event, never the
+            # evaluate_guard state shortcut: a guarded edge must not
+            # pass merely because its destination is outside the spec's
+            # states list (e.g. ->evidence-attached without signed evidence).
+            _entity_id = ctx.get("entity_id") or ctx.get("step_key")
+            if not _entity_id and isinstance(ctx.get("entity"), dict):
+                _entity_id = ctx["entity"].get("id")
+            _ewb, _estep = _entity_gate_binding(_entity_id)
+            if not evidence_attested(ctx.get("evidence"), entity_id=_entity_id,
+                                     workbook_digest=_ewb, step_id=_estep, attempt=ctx.get("attempt")):
+                verdict = {"guard": name, "verdict": "fail",
+                           "reason": "guarded edge requires entity-bound signed evidence (direct check)"}
         if verdict["verdict"] != "pass":
             return {"state": edge["from"], "to": edge["to"], "guard": name,
                     "verdict": verdict["verdict"], "reason": verdict["reason"]}
@@ -1835,11 +1921,20 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         if not candidates:
             return result("incomplete")
         first_blocked = None
+        blocked_dests: set[Any] = set()
         for cand in candidates:
+            # Never fall back to an alternate edge to a destination whose
+            # edge was just guard-blocked at this step: reaching that
+            # destination via an unguarded event would report terminal/
+            # completed for a destination the intended guarded edge
+            # never proved. Other destinations may still be explored.
+            if cand["to"] in blocked_dests:
+                continue
             blocked = take(cand)
             if blocked is None:
                 break
             skipped_log.append(blocked)
+            blocked_dests.add(cand["to"])
             if first_blocked is None:
                 first_blocked = blocked
         else:

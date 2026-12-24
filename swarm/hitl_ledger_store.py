@@ -768,8 +768,22 @@ class HitlLedgerStore:
                     fh.truncate(local_size)
                     fh.flush()
                     os.fsync(fh.fileno())
-            except OSError:
-                pass
+                if self._hwm_path.stat().st_size != local_size:
+                    raise HitlStoreCorruptError(
+                        f"{self._hwm_path}: local high-water rollback did not restore size {local_size}; "
+                        "local HWM is ahead of the external anchor and the store must be repaired before use")
+            except HitlStoreCorruptError:
+                raise
+            except OSError as trunc_exc:
+                # Never swallow rollback failure: a local HWM left at the
+                # new seq/head while external/chain anchors rolled back
+                # bricks _check_anchor_locked permanently, and the caller
+                # must learn the store is corrupt instead of seeing only
+                # the original external-anchor E-DEP.
+                raise HitlStoreCorruptError(
+                    f"{self._hwm_path}: local high-water rollback after external anchor failure "
+                    f"also failed ({trunc_exc}); local HWM may be ahead of the external anchor "
+                    "and the store must be repaired before use") from trunc_exc
             raise HitlStoreError(ErrorCode.E_DEP,
                 f"{self._external_hwm_path}: external high-water anchor unavailable ({exc}); "
                 "refusing to commit without the external monotonic anchor") from exc
