@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -103,11 +104,15 @@ class SandboxBinding:
         return record
 
 
+_STATE_REPLY = re.compile(rf"(?:state\s*:\s*)?({'|'.join(sorted(_KNOWN_STATES))})")
+
+
 def _parse_status(stdout: str) -> Mapping[str, Any]:
     """Best-effort parse of `realm status` stdout into a raw answer dict.
 
     The CLI prints the daemon's `status` reply; without a daemon it prints
-    `disconnected`. Replies that are not JSON are read for a known state word.
+    `disconnected`. A reply that is not JSON must be exactly a known state word (or `state: <word>`):
+    matching inside prose would read `inactive` as `active`.
     """
     text = (stdout or "").strip()
     if text:
@@ -117,10 +122,9 @@ def _parse_status(stdout: str) -> Mapping[str, Any]:
                 return parsed
         except ValueError:
             pass
-    lowered = text.lower()
-    for state in ("disconnected", "active", "unbound", "connecting", "stopping", "error", "stopped"):
-        if state in lowered:
-            return {"state": state}
+    word = _STATE_REPLY.fullmatch(text.lower())
+    if word:
+        return {"state": word.group(1)}
     if not text:
         raise RealmUnavailable("empty realm status reply")
     raise RealmUnavailable(f"unparseable realm status reply: {text[:120]!r}")

@@ -2021,6 +2021,8 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
             acceptance=acceptance or [],
             now=datetime.now(timezone.utc),
             ttl_s=ttl,
+            rework_loops=int(task.get("rework_loops") or 0),
+            claim_window_s=float(getattr(args, "foreign_wait_s", 0) or 0),
         )
     except SwarmError as exc:
         return "", {"returncode": 1, "foreign_error": str(exc)}
@@ -2031,12 +2033,16 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     wait_s = float(getattr(args, "foreign_wait_s", 0) or envelope["lease"]["ttl_s"])
     deadline = time.monotonic() + wait_s
     result = None
-    while True:
-        watch.check("", {})
-        result = surface.result_of(dispatch_id)
-        if result is not None or time.monotonic() >= deadline:
-            break
-        time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+    try:
+        while True:
+            watch.check("", {})
+            result = surface.result_of(dispatch_id)
+            if result is not None or time.monotonic() >= deadline:
+                break
+            time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+    finally:
+        if result is None:  # wait bound, cancel or lost lease: a later worker must not run this offer
+            surface.withdraw(dispatch_id, now=datetime.now(timezone.utc))
 
     def _text(payload: dict) -> str:
         return "foreign dispatch " + dispatch_id + "\n```json\n" + json.dumps(payload) + "\n```"

@@ -126,6 +126,47 @@ def test_status_derives_expired_from_the_lease_clock(tmp_path):
     assert surface.status(env["dispatch_id"], now=NOW + timedelta(seconds=31)) == "expired"
 
 
+def test_rework_gets_its_own_dispatch_and_not_the_old_result(tmp_path):
+    """SwarmAuditCore-5: a rework keeps the attempt, so the loop must make the id."""
+    surface = fd.OutboxSurface(tmp_path / "out")
+    first = surface.offer(_envelope())
+    surface.claim(first["dispatch_id"], "worker-1", now=NOW)
+    surface.complete(first["dispatch_id"], "worker-1", {"state": "completed"}, now=NOW)
+    again = surface.offer(_envelope(rework_loops=1, brief="fix the findings"))
+    assert again["dispatch_id"] != first["dispatch_id"]
+    assert surface.result_of(again["dispatch_id"]) is None
+
+
+def test_withdrawn_or_aged_offers_cannot_be_claimed(tmp_path):
+    surface = fd.OutboxSurface(tmp_path / "out")
+    env = surface.offer(_envelope())
+    assert surface.claim(env["dispatch_id"], "late", now=NOW + timedelta(days=30)) is None
+    surface.withdraw(env["dispatch_id"], now=NOW)
+    assert surface.claim(env["dispatch_id"], "worker-1", now=NOW) is None
+    assert surface.list_dispatch_ids() == [env["dispatch_id"]]
+
+
+def test_an_expired_claim_is_taken_over_within_the_window(tmp_path):
+    surface = fd.OutboxSurface(tmp_path / "out")
+    env = surface.offer(_envelope())
+    did = env["dispatch_id"]
+    surface.claim(did, "dead", now=NOW, ttl_s=30)
+    assert surface.claim(did, "worker-2", now=NOW + timedelta(seconds=10)) is None
+    taken = surface.claim(did, "worker-2", now=NOW + timedelta(seconds=31))
+    assert taken is not None and surface.claim_of(did)["claimed_by"] == "worker-2"
+    with pytest.raises(SwarmError):
+        surface.complete(did, "dead", {"state": "completed"}, now=NOW + timedelta(seconds=32))
+
+
+def test_executor_reports_a_missing_binary_as_failed(tmp_path):
+    surface = fd.OutboxSurface(tmp_path / "out")
+    env = surface.offer(_envelope(now=datetime.now(timezone.utc),
+                                  executor={"kind": "external", "command": [str(tmp_path / "nope")]}))
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "foreign_executor.py"), "--outbox", str(surface.root),
+                    "--workdir", str(tmp_path), "--once"], capture_output=True, timeout=60, check=True)
+    assert surface.status(env["dispatch_id"], now=datetime.now(timezone.utc)) == "failed"
+
+
 # ---- taxonomy (SPE-45262) ---------------------------------------------------
 
 def test_foreign_wait_attaches_the_foreign_state(tmp_path):
@@ -216,3 +257,6 @@ def test_foreign_stall_is_blocked_with_the_wait_attached(tmp_path, runner, monke
     assert wait["state"] == "waiting-on-foreign" and wait["foreign_state"] == "offered"
     assert wait["executor"] == {"kind": "realm", "target": "machine-1"}
     assert "foreign.waiting" in [t for t, _ in events]
+    # The abandoned offer is withdrawn: a worker started later never runs it.
+    surface = fd.OutboxSurface(tmp_path / "outbox")
+    assert surface.claim(wait["dispatch_id"], "late", now=datetime.now(timezone.utc)) is None

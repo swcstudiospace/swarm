@@ -8,7 +8,13 @@ from types import SimpleNamespace
 import pytest
 from conftest import ROOT, run_script
 
-from swarm.blast_radius import merge_branches, normalize_slices, parallel_rows, prepare_slice_worktree
+from swarm.blast_radius import (
+    join_result_text,
+    merge_branches,
+    normalize_slices,
+    parallel_rows,
+    prepare_slice_worktree,
+)
 from swarm.errors import ErrorCode, SwarmError
 from swarm.taskstore import TaskStore
 
@@ -91,6 +97,7 @@ def test_parallel_plan_repeats_one_agent_and_reviews_once_after_join(tmp_path):
     assignments = list((tmp_path / ".swarm" / "assignments").glob("X-*.md"))
     text = {path.name.split(".a")[0]: path.read_text(encoding="utf-8") for path in assignments}
     assert "You are one replica of your agent" in text["X-api"]
+    assert "Commit your work on this branch" in text["X-api"]
     assert "swarm/X/api" in text["X-api"] and "swarm/" in text["X-api"]
     assert "Greptile review" in text["X-rev"]
     assert "swarm/X/cli" in text["X-join"]
@@ -194,6 +201,44 @@ def test_lanes_get_worktrees_and_the_join_merges_them(tmp_path):
         raise AssertionError("conflicting lane merged")
     assert not (clash / ".git" / "MERGE_HEAD").exists()
     assert (clash / "same.txt").read_text(encoding="utf-8") == "left\n"
+
+
+def test_join_refuses_a_lane_with_uncommitted_work(tmp_path):
+    """SwarmAuditCore-1: merging an unchanged branch succeeds, so uncommitted lane work would silently be left out."""
+    repo = _repo(tmp_path)
+    api = prepare_slice_worktree(repo, tmp_path / "wt-api", "swarm/X/api")
+    cli = prepare_slice_worktree(repo, tmp_path / "wt-cli", "swarm/X/cli")
+    _commit(api, "api.txt", "api\n")
+    (cli / "cli.txt").write_text("cli\n", encoding="utf-8")
+    task = {"task_id": "X-join", "capability": "ci.pipeline",
+            "notes_json": {"merge_branches": ["swarm/X/api", "swarm/X/cli"]}}
+    with pytest.raises(SwarmError, match="swarm/X/cli") as refused:
+        join_result_text(repo, task)
+    assert refused.value.code == ErrorCode.E_CONTRACT
+    assert not (repo / "api.txt").exists()  # every lane is checked before the first merge
+    _git(cli, "add", "cli.txt")
+    _git(cli, "commit", "-m", "cli")
+    join_result_text(repo, task)
+    assert (repo / "api.txt").exists() and (repo / "cli.txt").exists()
+
+
+def test_join_never_aborts_a_merge_it_did_not_start(tmp_path):
+    """SwarmAuditCore-2: a hand-resolved merge in the checkout survives the refused join."""
+    repo = _repo(tmp_path)
+    _git(repo, "branch", "other")
+    _git(repo, "branch", "lane")
+    _commit(repo, "f.txt", "ours\n")
+    _git(repo, "checkout", "other")
+    _commit(repo, "f.txt", "theirs\n")
+    _git(repo, "checkout", "main")
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(repo, "merge", "other")
+    (repo / "f.txt").write_text("resolved by hand\n", encoding="utf-8")
+    _git(repo, "add", "f.txt")
+    with pytest.raises(SwarmError, match="unfinished merge"):
+        merge_branches(repo, ["lane"])
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+    assert (repo / "f.txt").read_text(encoding="utf-8") == "resolved by hand\n"
 
 
 def test_prepare_slice_worktree_refuses_existing_worktree_on_other_branch(tmp_path):

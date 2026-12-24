@@ -242,7 +242,7 @@ fn lane_note(notes: &Map<String, Value>) -> Option<String> {
                 .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             let branch = notes.get("branch").and_then(Value::as_str).unwrap_or("");
-            Some(format!("\n## Blast radius\nEdit only these paths: {paths}\nBranch: {branch}\nYou are one replica of your agent. Other replicas are running other blast radii at the same time, each in its own worktree. Stay inside this radius and this branch. Do not review this branch and do not merge it. The join merges every lane, then one Greptile review covers the merged branch.\n"))
+            Some(format!("\n## Blast radius\nEdit only these paths: {paths}\nBranch: {branch}\nYou are one replica of your agent. Other replicas are running other blast radii at the same time, each in its own worktree. Stay inside this radius and this branch. Do not review this branch and do not merge it. The join merges every lane, then one Greptile review covers the merged branch.\nCommit your work on this branch before you report IN_REVIEW. The join refuses a lane worktree with uncommitted changes.\n"))
         }
         Some("join") => {
             let branches = notes.get("merge_branches").and_then(Value::as_array)

@@ -47,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from swarm.atomic_file import write_text_atomic
+from swarm.atomic_file import dir_lock, write_text_atomic
 from swarm.errors import ErrorCode, SwarmError
 from swarm.lease_contract import DEFAULT_TTL_S, MAX_TTL_S, MIN_TTL_S
 
@@ -85,10 +85,10 @@ def clamp_ttl(ttl_s: int) -> int:
     return max(MIN_TTL_S, min(MAX_TTL_S, ttl_s))
 
 
-def dispatch_id_for(correlation_id: str, node_id: str, attempt: int) -> str:
-    """The deterministic dispatch id for one attempt of one node."""
+def dispatch_id_for(correlation_id: str, node_id: str, attempt: int, rework_loops: int = 0) -> str:
+    """The deterministic dispatch id for one attempt of one node. A rework keeps the attempt, so it adds its loop."""
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in f"{node_id}")
-    return f"fd-{safe}-a{attempt}"
+    return f"fd-{safe}-a{attempt}" + (f".r{rework_loops}" if rework_loops else "")
 
 
 def build_dispatch(
@@ -102,8 +102,12 @@ def build_dispatch(
     acceptance: Any = (),
     now: datetime,
     ttl_s: int = DEFAULT_TTL_S,
+    rework_loops: int = 0,
+    claim_window_s: float = 0,
 ) -> dict[str, Any]:
-    """Validate inputs and build one dispatch envelope (fail-closed)."""
+    """Validate inputs and build one dispatch envelope (fail-closed).
+
+    The offer can be claimed for the lease TTL after `now`, or for `claim_window_s` when that is longer."""
     if not isinstance(executor, Mapping):
         raise SwarmError(ErrorCode.E_INPUT, "executor must be a mapping naming a foreign executor")
     kind = executor.get("kind")
@@ -120,7 +124,7 @@ def build_dispatch(
     ttl = clamp_ttl(ttl_s)
     return {
         "contract": CONTRACT_VERSION,
-        "dispatch_id": dispatch_id_for(correlation_id, node_id, attempt),
+        "dispatch_id": dispatch_id_for(correlation_id, node_id, attempt, rework_loops),
         "correlation_id": str(correlation_id),
         "graph_id": str(graph_id) if graph_id is not None else None,
         "node_id": str(node_id),
@@ -132,6 +136,7 @@ def build_dispatch(
             "command": command,
         },
         "lease": {"ttl_s": ttl},
+        "claim_window_s": max(ttl, math.ceil(claim_window_s)),
         "offered_at": _iso(now),
     }
 
@@ -168,6 +173,9 @@ class OutboxSurface:
     def _result_path(self, dispatch_id: str) -> Path:
         return self.root / f"{dispatch_id}.result.json"
 
+    def _withdrawn_path(self, dispatch_id: str) -> Path:
+        return self.root / f"{dispatch_id}.withdrawn.json"
+
     @staticmethod
     def _read_json(path: Path) -> dict[str, Any] | None:
         try:
@@ -195,20 +203,32 @@ class OutboxSurface:
         if not self.root.is_dir():
             return []
         return sorted(p.name[:-len(".json")] for p in self.root.glob("*.json")
-                      if not p.name.endswith((".claim.json", ".result.json")))
+                      if not p.name.endswith((".claim.json", ".result.json", ".withdrawn.json")))
 
     def envelope(self, dispatch_id: str) -> dict[str, Any] | None:
         got = self._read_json(self._envelope_path(dispatch_id))
         return got if got is not None else None
 
+    def withdraw(self, dispatch_id: str, *, now: datetime) -> None:
+        """Swarm stopped waiting: nobody may claim this offer any more."""
+        write_text_atomic(self._withdrawn_path(dispatch_id),
+                          json.dumps({"dispatch_id": dispatch_id, "withdrawn_at": _iso(now)}) + "\n")
+
     # -- foreign side -----------------------------------------------
     def claim(self, dispatch_id: str, claimed_by: str, *, now: datetime,
               ttl_s: int | None = None) -> dict[str, Any] | None:
-        """Claim a dispatch (first claim wins). None when not claimable."""
+        """Claim a dispatch (first claim wins; an expired claim may be taken over). None when not claimable."""
         envelope = self.envelope(dispatch_id)
         if envelope is None or self._read_json(self._result_path(dispatch_id)) is not None:
             return None
-        ttl = clamp_ttl(ttl_s if ttl_s is not None else envelope.get("lease", {}).get("ttl_s", DEFAULT_TTL_S))
+        if self._withdrawn_path(dispatch_id).exists():
+            return None
+        lease_ttl = envelope.get("lease", {}).get("ttl_s", DEFAULT_TTL_S)
+        offered = _parse_iso(envelope.get("offered_at"))
+        window = envelope.get("claim_window_s", lease_ttl)
+        if offered is None or now > offered + timedelta(seconds=window):
+            return None
+        ttl = clamp_ttl(ttl_s if ttl_s is not None else lease_ttl)
         claim = {
             "dispatch_id": dispatch_id,
             "claimed_by": str(claimed_by),
@@ -216,26 +236,34 @@ class OutboxSurface:
             "expires_at": _iso(now + timedelta(seconds=ttl)),
             "ttl_s": ttl,
         }
+        text = json.dumps(claim, indent=2, ensure_ascii=False) + "\n"
         try:
             fd = os.open(self._claim_path(dispatch_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            return None
+            with dir_lock(self.root):  # one taker per expired claim; a holder's heartbeat or result waits
+                held = self._read_json(self._claim_path(dispatch_id))
+                expires = _parse_iso((held or {}).get("expires_at"))
+                if expires is None or now <= expires or self._result_path(dispatch_id).exists():
+                    return None
+                write_text_atomic(self._claim_path(dispatch_id), text)
+            return claim
         except OSError:
             return None
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
+            handle.write(text)
         return claim
 
     def heartbeat(self, dispatch_id: str, claimed_by: str, *, now: datetime) -> dict[str, Any] | None:
         """Extend the claim's expiry (holder only). None when not held."""
-        claim = self._read_json(self._claim_path(dispatch_id))
-        if claim is None or claim.get("claimed_by") != claimed_by:
-            return None
-        raw_ttl = claim.get("ttl_s")
-        ttl = int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else DEFAULT_TTL_S
-        claim["expires_at"] = _iso(now + timedelta(seconds=ttl))
-        claim["last_heartbeat_at"] = _iso(now)
-        write_text_atomic(self._claim_path(dispatch_id), json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
+        with dir_lock(self.root):
+            claim = self._read_json(self._claim_path(dispatch_id))
+            if claim is None or claim.get("claimed_by") != claimed_by:
+                return None
+            raw_ttl = claim.get("ttl_s")
+            ttl = int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else DEFAULT_TTL_S
+            claim["expires_at"] = _iso(now + timedelta(seconds=ttl))
+            claim["last_heartbeat_at"] = _iso(now)
+            write_text_atomic(self._claim_path(dispatch_id), json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
         return claim
 
     def complete(self, dispatch_id: str, claimed_by: str, result: Mapping[str, Any], *,
@@ -258,7 +286,10 @@ class OutboxSurface:
             "completed_by": claimed_by,
             "completed_at": _iso(now),
         }
-        write_text_atomic(self._result_path(dispatch_id), json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+        with dir_lock(self.root):
+            if (self._read_json(self._claim_path(dispatch_id)) or {}).get("claimed_by") != claimed_by:
+                raise SwarmError(ErrorCode.E_CONTRACT, f"dispatch {dispatch_id} is not held by {claimed_by!r}")
+            write_text_atomic(self._result_path(dispatch_id), json.dumps(record, indent=2, ensure_ascii=False) + "\n")
         return record
 
     # -- shared reads -------------------------------------------------
