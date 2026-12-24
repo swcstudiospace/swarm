@@ -306,11 +306,6 @@
      "event": "finish_error",
      "from": "waiting",
      "to": "failed"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting",
-     "to": "failed"
     }
    ],
    "version": "1"

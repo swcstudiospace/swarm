@@ -48,10 +48,8 @@ def _migrator_proof(name: str) -> str:
 def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str | None = None) -> str:
     payload: dict = {
         "kind": "answer", "idempotency_key": key, "item_id": item_id,
-        "answer": answer, "approver": name}
-    if store is not None:
-        payload["store"] = store
-    return approval_token(_KEY, name, payload=payload)
+        "answer": answer}
+    return approval_token(_KEY, name, payload=payload, store=store)
 
 
 def _bound_migrator_proof(name: str, ledger, store: str | None = None) -> str:
@@ -917,8 +915,8 @@ def test_static_and_replayed_and_expired_proofs_are_rejected(tmp_path: Path):
     assert excinfo.value.code is ErrorCode.E_POLICY
     expired = approval_token(_KEY, "alice", payload={
         "kind": "answer", "idempotency_key": "k-exp", "item_id": "HITL-01",
-        "answer": "yes", "approver": "alice",
-        "store": _store_id(tmp_path / "hitl.jsonl")}, expires_at=1)
+        "answer": "yes"},
+        store=_store_id(tmp_path / "hitl.jsonl"), expires_at=1)
     with pytest.raises(SwarmError) as excinfo:
         plain.record_answer("HITL-01", "yes", "alice", "k-exp", approver_proof=expired)
     assert excinfo.value.code is ErrorCode.E_POLICY
@@ -1227,13 +1225,13 @@ def test_mixed_case_padded_key_proofs_verify_end_to_end(tmp_path: Path):
         ledger, migrator="alice",
         migrator_proof=migrator_token(key, "alice", payload=migrator_payload)) > 0
     answer_payload = {"kind": "answer", "idempotency_key": "k-mixed", "item_id": "HITL-01",
-                      "answer": "yes", "approver": "alice", "store": _store_id(path)}
+                      "answer": "yes"}
     # str and bytes spellings of the same padded/mixed-case key mint identical proofs.
-    assert approval_token(key, "alice", payload=answer_payload) == \
-        approval_token(key.encode(), "alice", payload=answer_payload)
+    assert approval_token(key, "alice", payload=answer_payload, store=_store_id(path)) == \
+        approval_token(key.encode(), "alice", payload=answer_payload, store=_store_id(path))
     decision = store.record_answer(
         "HITL-01", "yes", "alice", "k-mixed",
-        approver_proof=approval_token(key, "alice", payload=answer_payload))
+        approver_proof=approval_token(key, "alice", payload=answer_payload, store=_store_id(path)))
     assert not decision.already_recorded
     assert store.get_answer("HITL-01") is not None
 
@@ -1304,3 +1302,29 @@ def test_genesis_head_without_external_anchor_fails_closed_f9(tmp_path: Path):
     store._external_anchor_path.unlink()
     with pytest.raises(HitlStoreCorruptError):
         store.records()
+
+
+def test_round3_reserved_payload_storeless_and_sidecar_deletion_refused(tmp_path: Path):
+    # F-39: reserved payload keys refuse instead of silently dropping binding.
+    for reserved in ("store", "expires_at", "payload_digest", "approver", "purpose"):
+        with pytest.raises(ValueError):
+            approval_token(_KEY, "alice", payload={reserved: "x"})
+    path = tmp_path / "hitl.jsonl"
+    raw = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    ledger = default_ledger()
+    # F-40: store-less migrator/answer tokens never verify on any store.
+    with pytest.raises(SwarmError):
+        raw.migrate_ledger(ledger, migrator="alice",
+                           migrator_proof=_bound_migrator_proof("alice", ledger))
+    raw.migrate_ledger(ledger, migrator="alice",
+                       migrator_proof=_bound_migrator_proof("alice", ledger, store=_store_id(path)))
+    with pytest.raises(SwarmError):
+        raw.record_answer("HITL-01", "yes", "alice", "k-storeless",
+                          approver_proof=_bound_proof("alice", "HITL-01", "yes", "k-storeless"))
+    # F-36: deleting both .init/.external on a modern store fails closed.
+    raw.record_answer("HITL-01", "yes", "alice", "k-sidecar",
+                      approver_proof=_bound_proof("alice", "HITL-01", "yes", "k-sidecar", store=_store_id(path)))
+    (tmp_path / "hitl.jsonl.init").unlink()
+    raw._external_anchor_path.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        raw.records()
