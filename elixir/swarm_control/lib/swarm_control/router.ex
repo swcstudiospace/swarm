@@ -60,6 +60,9 @@ defmodule SwarmControl.Router do
         ProjectController,
         :get_result
 
+    # F-35: inside the authenticated :api pipeline (Auth + NativeGuard), never public.
+    get "/projects/:project/polling-hits", ProjectController, :polling_hits
+
     get "/projects/:project/circuit", ProjectController, :circuit_status
     post "/projects/:project/circuit/reset", ProjectController, :circuit_reset
   end

@@ -54,7 +54,7 @@ def test_filters_narrow(tmp_path: Path):
 
 @pytest.mark.parametrize("kwargs", [
     {"limit": 0}, {"limit": -1}, {"limit": 1001}, {"limit": "two"}, {"limit": 2.5}, {"limit": True},
-    {"offset": -1}, {"offset": "x"},
+    {"offset": -1}, {"offset": "x"}, {"offset": 2**63}, {"offset": 10**20},
     {"state": "NOPE"}, {"state": ""}, {"state": 3},
     {"correlation_id": ""}, {"correlation_id": "   "}, {"correlation_id": 3},
 ])
@@ -110,3 +110,52 @@ def test_cli_list_history_and_typed_error(tmp_path: Path, capsys):
 
     assert main(["--store", str(db), "--limit", "0"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"limit": "--5"}, {"limit": "²"}, {"limit": "9" * 5000}, {"offset": "--1"},
+    {"offset": "²"}, {"offset": "9" * 5000},
+])
+def test_malformed_integer_strings_are_typed_e_input(tmp_path: Path, kwargs, capsys):
+    db = _seed(tmp_path)
+    with pytest.raises(SwarmError) as ei:
+        list_tasks(db, **kwargs)
+    assert str(ei.value).startswith("E-INPUT")
+    # Real CLI forms: separate-token and '=' values starting with '--' are
+    # values, not options, and must fail typed E-INPUT (never argparse exit 2).
+    assert main(["--store", str(db), "--limit", "--5"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), f"--limit=--5"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), "--task-id", "--help"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), "--task-id=--store"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+
+
+def test_pagination_partitions_equal_timestamp_rows(tmp_path: Path):
+    import sqlite3
+    db = _seed(tmp_path)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET dag_depth=0, created_at=1.0")
+    pages = [list_tasks(db, limit=2, offset=o) for o in (0, 2, 4)]
+    seen = [tid for p in pages for tid in _ids(p)]
+    assert seen == [f"T-{i}" for i in range(1, 6)]  # task_id tiebreaker, disjoint + complete
+    with TaskStore(db, read_only=True) as store:
+        assert seen == [t["task_id"] for t in store.list()]
+
+
+def test_missing_store_error_does_not_leak_path(tmp_path: Path):
+    with pytest.raises(SwarmError) as ei:
+        list_tasks(tmp_path / "absent.db")
+    assert str(ei.value).startswith("E-DEP")
+    assert str(tmp_path) not in str(ei.value)
+
+
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": -5}, {"offset": -1}, {"offset": 2**63}, {"limit": 2**63}])
+def test_store_list_rejects_bad_limit_offset(tmp_path: Path, kwargs):
+    db = _seed(tmp_path)
+    with TaskStore(db, read_only=True) as store:
+        with pytest.raises(SwarmError) as ei:
+            store.list(**kwargs)
+    assert str(ei.value).startswith("E-INPUT")

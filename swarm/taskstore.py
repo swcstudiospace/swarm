@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   depends_on TEXT DEFAULT '[]', assigned_to TEXT, notes TEXT,
   created_at REAL, updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_order ON tasks(dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_order ON tasks(correlation_id, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_order ON tasks(state, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_state_order ON tasks(correlation_id, state, dag_depth, created_at, task_id);
 CREATE TABLE IF NOT EXISTS transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, from_state TEXT, to_state TEXT,
   actor TEXT, reason TEXT, ts REAL, table_version TEXT
@@ -662,7 +666,20 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown task {task_id}")
         return self._row(row)
 
-    def list(self, *, correlation_id: str | None = None, state: str | None = None) -> builtins.list[TaskRow]:
+    def list(self, *, correlation_id: str | None = None, state: str | None = None,
+             limit: int | None = None, offset: int = 0) -> builtins.list[TaskRow]:
+        # SQLite treats LIMIT 0 as empty and negative LIMIT as unlimited; guard the
+        # public contract instead of silently accepting either.
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise SwarmError(ErrorCode.E_INPUT, f"limit must be a positive integer or None, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset must be a non-negative integer, got {offset!r}")
+        # SQLite binds int64 only: reject larger values typed instead of
+        # letting the driver raise OverflowError on bind.
+        if limit is not None and limit > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"limit is out of range, got {limit!r}")  # F-33: task_read caps API pages; direct callers keep large limits
+        if offset > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset is out of range, got {offset!r}")
         q, args = "SELECT * FROM tasks", []
         conds = []
         if correlation_id:
@@ -673,8 +690,27 @@ class TaskStore:
             args.append(state)
         if conds:
             q += " WHERE " + " AND ".join(conds)
-        q += " ORDER BY dag_depth, created_at"
+        q += " ORDER BY dag_depth, created_at, task_id"
+        if limit is not None:
+            q += " LIMIT ? OFFSET ?"
+            args += [limit, offset]
+        elif offset:
+            q += " LIMIT -1 OFFSET ?"
+            args.append(offset)
         return [self._row(r) for r in self.conn.execute(q, args)]
+
+    def count(self, *, correlation_id: str | None = None, state: str | None = None) -> int:
+        q, args = "SELECT COUNT(*) FROM tasks", []
+        conds = []
+        if correlation_id:
+            conds.append("correlation_id=?")
+            args.append(correlation_id)
+        if state:
+            conds.append("state=?")
+            args.append(state)
+        if conds:
+            q += " WHERE " + " AND ".join(conds)
+        return int(self.conn.execute(q, args).fetchone()[0])
 
     # ---- workpools (SWU-1) ------------------------------------------------
     def create_workpool(self, pool_id: str, correlation_id: str, *, graph_id: str | None = None,
