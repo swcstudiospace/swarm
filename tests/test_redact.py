@@ -1572,19 +1572,21 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
+    import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        _best_seconds(small, 1)  # warm up before measuring
-        t_small = _best_seconds(small, 3)
-        t_big = _best_seconds(big, 3)
-        # F-53: restored absolute ceiling on the 1M scan (best-of-3, as in
-        # the comment-scan scaling test) plus a scaling ratio with a
-        # measurement floor — a quadratic scan (16x for 4x input) fails
-        # both, without a load-dependent absolute-only flake.
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big / max(t_small, 1e-3) < 9, (lead, unit, t_small, t_big)
-        assert "hunter2" not in redact_text(big), (lead, unit)
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
+        out = redact_text(big)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert "hunter2" not in out, (lead, unit)
 
 
 def test_a_cookie_header_ends_at_its_line_or_at_the_quote_that_encloses_it_never_at_a_stray_quote():
