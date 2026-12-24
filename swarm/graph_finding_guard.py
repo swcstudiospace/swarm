@@ -196,7 +196,7 @@ def _signature(finding: dict[str, Any], key_bytes: bytes) -> str:
 
 def sign_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -> dict[str, Any]:
     """Return a signed copy of ``finding`` (input is not mutated; any old sig is dropped)."""
-    fid = _require_id(finding)
+    _require_id(finding)
     key_bytes = _resolve_key(key)
     signed = copy.deepcopy({k: v for k, v in finding.items() if k != "sig"})
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
@@ -713,9 +713,8 @@ def require_phase_exit(
         for finding in findings:
             fid = _finding_id_of(finding)
             sig = finding["sig"]
-            idem_key = _anchor_idempotency_key(fid, sig)
             try:
-                outcome = _anchor_verified_finding(
+                _anchor_verified_finding(
                     finding, key_bytes=key_bytes, client=hitl_client,
                     approver=approver,
                     approver_proof=_resolve_finding_proof(approver_proof, fid, sig),

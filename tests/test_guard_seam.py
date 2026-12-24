@@ -522,7 +522,9 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
 
 
 def test_f63_f70_round7_regressions(tmp_path, monkeypatch):
-    import copy, os, stat as _stat
+    import copy
+    import os
+    import stat as _stat
     # F-70: mint callables are not public exports; unknown gates refuse.
     assert "mint_evidence_attestation" not in loop_contract.__all__
     assert "mint_gate_attestation" not in loop_contract.__all__
@@ -593,7 +595,8 @@ def test_f76_f78_f79_f80_f81_round8_regressions(monkeypatch):
 
 
 def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
-    import copy, os
+    import copy
+    import os
     from swarm import workbook as _wb
     # F-1: supplied verifier_digest fail-opens when path is un-digestible.
     with pytest.raises(SwarmError):

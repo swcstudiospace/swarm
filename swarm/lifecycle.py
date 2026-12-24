@@ -462,7 +462,7 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
         allowed = [e.value for e in allowed_events(st, wait_kind=wait_kind)]
         why = ""
         if st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) not in TRANSITIONS:
-            why = f" (direct resolution from legacy 'waiting' is illegal: refine via its await_* entry into the kind state first)"
+            why = " (direct resolution from legacy 'waiting' is illegal: refine via its await_* entry into the kind state first)"
         elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
         elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \

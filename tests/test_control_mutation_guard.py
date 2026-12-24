@@ -327,7 +327,7 @@ def test_canonical_bytes_mirror_jason_html_safe_escaping():
 def test_canonical_trim_and_escapes_mirror_elixir_white_space_and_jason():
     # U+001C-U+001F are NOT Unicode White_Space: preserved by both
     # String.trim (Elixir) and the guard's explicit trim set, unlike
-    # argument-less str.strip(). U+0008/U+000C encode as \/ 
+    # argument-less str.strip(). U+0008/U+000C encode as \/
     # on both sides (Jason), never \b/\f.
     signed = sign_control_mutation(
         {**_entry(), "approver": "\x1cop\x08\x0c\x1f"}, key=_KEY)

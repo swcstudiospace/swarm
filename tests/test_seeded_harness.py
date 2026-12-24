@@ -259,7 +259,7 @@ def test_sealed_pins_refuse_mid_session_reset_and_reresolution(monkeypatch):
     monkeypatch.delenv(h.SEED_ENV, raising=False)
     h._reset_seed_cache()
     h._seal_pins()
-    pinned = h.resolved_base_seed()
+    h.resolved_base_seed()
     try:
         with pytest.raises(h.SeededHarnessError, match="sealed"):
             h.reset_seed_cache()
@@ -500,7 +500,8 @@ def test_watchdog_interrupts_hanging_threaded_block_promptly():
             outcome.append("budget")
     started = h.time.monotonic()
     t = h.threading.Thread(target=worker)
-    t.start(); t.join(timeout=3)
+    t.start()
+    t.join(timeout=3)
     assert outcome == ["budget"] and h.time.monotonic() - started < 2
 
 
@@ -508,7 +509,8 @@ def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeyp
     # F-47: first breach raises; later calls do not re-raise it.
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.3))
     def slow(rng):
-        h.time.sleep(0.2); return [1, 2, 3]
+        h.time.sleep(0.2)
+        return [1, 2, 3]
     h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
     with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
         h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
@@ -520,7 +522,8 @@ def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeyp
 def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
     # F-48: direct cache mutation while sealed raises instead of silent pin.
     monkeypatch.delenv(h.SEED_ENV, raising=False)
-    h._reset_seed_cache(); h._seal_pins()
+    h._reset_seed_cache()
+    h._seal_pins()
     try:
         pinned = h.resolved_base_seed()
         h._cached_base_seed = pinned + 1
@@ -534,8 +537,10 @@ def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
 def test_overlapping_suites_not_double_charged_since_test_start():
     # F-72: each overlapping suite keeps its own segment since its open;
     # folding one must not erase (or steal) the other's elapsed.
-    h.note_test_start(); h._test_start_at -= 20
-    h.seeded_rng("loop_guard"); h.seeded_rng("retry_limiter")
+    h.note_test_start()
+    h._test_start_at -= 20
+    h.seeded_rng("loop_guard")
+    h.seeded_rng("retry_limiter")
     h.check_windows()
     assert 20 <= h._elapsed["loop_guard"] < 21
     assert 20 <= h._elapsed["retry_limiter"] < 21

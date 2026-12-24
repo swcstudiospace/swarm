@@ -1015,7 +1015,8 @@ def encode_request(request: OrchStatusRequest) -> bytes:
                 return 24
             else:
                 return 8
-            if key_in_memo := (key := id(item)) in _memo:
+            key = id(item)
+            if key in _memo:
                 return _memo[key]
             if key in _active:
                 raise OverflowError("expanded size")

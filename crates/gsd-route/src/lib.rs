@@ -16,7 +16,10 @@ pub mod pydumps;
 pub mod pyline;
 pub mod transition_plan;
 
-pub use orch_status_wire::{decode_reply_wire, decode_request, encode_reply_wire, encode_request, orch_status_invoke, orch_status_reply, HistoryRequest, OrchStatusMode, OrchStatusRequest, VerdictEntry};
+pub use orch_status_wire::{
+    decode_reply_wire, decode_request, encode_reply_wire, encode_request, orch_status_invoke,
+    orch_status_reply, HistoryRequest, OrchStatusMode, OrchStatusRequest, VerdictEntry,
+};
 
 /// Ordered columns of one Task Store row, typed as SQLite stored them (Python `dict(row)`).
 pub type Fields = Vec<(String, Json)>;
@@ -378,7 +381,7 @@ impl Parser<'_> {
             self.eat(b':')?;
             let value = self.value(depth + 1)?;
             match index.get(&key) {
-                Some(&at) if self.reject_duplicates => return None,
+                Some(_) if self.reject_duplicates => return None,
                 Some(_) if self.preserve_duplicates => fields.push((key, value)),
                 Some(&at) => fields[at].1 = value,
                 None => {

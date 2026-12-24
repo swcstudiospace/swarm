@@ -24,7 +24,8 @@ use telemetry::{Operation, SchedulerClass};
 
 /// Bounded-cardinality latency histograms for this edge (see [`telemetry`]).
 pub use telemetry::{
-    histogram_snapshot, HistogramSample, HISTOGRAM_SNAPSHOT_DEADLINE, NIF_TELEMETRY_OVERHEAD_BUDGET_US,
+    histogram_snapshot, HistogramSample, HISTOGRAM_SNAPSHOT_DEADLINE,
+    NIF_TELEMETRY_OVERHEAD_BUDGET_US,
 };
 
 use gsd_failure::BreakerConfig;

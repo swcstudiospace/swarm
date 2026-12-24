@@ -125,7 +125,7 @@ def test_malformed_integer_strings_are_typed_e_input(tmp_path: Path, kwargs, cap
     # values, not options, and must fail typed E-INPUT (never argparse exit 2).
     assert main(["--store", str(db), "--limit", "--5"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
-    assert main(["--store", str(db), f"--limit=--5"]) == 1
+    assert main(["--store", str(db), "--limit=--5"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
     assert main(["--store", str(db), "--task-id", "--help"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")

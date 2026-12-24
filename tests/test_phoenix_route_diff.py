@@ -468,7 +468,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
     # primary file is therefore rejected outright, regardless of use.
     for _f, _code, _label in ((ENDPOINT, endpoint_code, "endpoint.ex"), (ROUTER, "\n".join(router_code_lines), "router.ex")):
         if len(re.findall(r"\bdefmodule\b", _code)) != 1:
-            raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[l.strip() for l in _code.splitlines() if 'defmodule' in l]!r}")
+            raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[line.strip() for line in _code.splitlines() if 'defmodule' in line]!r}")
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         # F-69: any socket whose quoted path is not a plain literal on the
         # socket line (interpolated/variable/multi-line) is uninventoriable.

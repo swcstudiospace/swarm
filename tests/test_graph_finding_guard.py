@@ -12,7 +12,7 @@ from swarm.graph_finding_guard import (
     verify_finding,
 )
 from swarm.hitl_ledger_store import (
-    AnswerRequest, HitlDecision, _attestation, _record_hash, answer_approval_token,
+    AnswerRequest, HitlDecision, answer_approval_token,
     approval_token, ledger_content_digest, migrate_approval_token,
 )
 
