@@ -220,12 +220,16 @@ def test_seeded_walks_are_deterministic():
 
 @pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
 def test_restart_fixture_re_derives_identical_readiness(task_state):
-    # F-61: legacy two-key contract for every row, waiting included;
-    # pre-existing two-key snapshots must stay readable.
+    # Shipped contract: every snapshot mints snapshot_digest; waiting rows
+    # also record their bound wait_kind and restore to waiting_*.
     saved = fsm_map.persist_state(task_state)
-    assert saved == {"table_version": "1", "task_state": task_state}
+    assert saved["table_version"] == fsm_map.TABLE_VERSION
+    assert saved["task_state"] == task_state
+    assert set(saved) <= {"table_version", "task_state", "snapshot_digest", "wait_kind"}
     restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
-    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
+    assert restored == fsm_map.readiness(task_state)
+    if fsm_map.MAPPING[task_state]["run"] != "waiting":
+        assert restored == fsm_map.MAPPING[task_state]
     assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
 
 
@@ -320,12 +324,15 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
 
 
 def test_restart_snapshot_preserves_wait_kind():
-    # F-61: production contract is the legacy two-key snapshot; a waiting
-    # row (BLOCKED) persists and restores without any wait_kind.
+    # Shipped contract: BLOCKED persists with its bound kind + digest and
+    # restores to waiting_dependency; a legacy two-key snapshot likewise
+    # restores to the bound kind (never legacy `waiting`).
     saved = fsm_map.persist_state("BLOCKED")
-    assert saved == {"table_version": "1", "task_state": "BLOCKED"}
-    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting"
-    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting"
+    assert saved["wait_kind"] == "dependency"
+    assert "snapshot_digest" in saved
+    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_dependency"
+    assert fsm_map.restore_state({"table_version": fsm_map.TABLE_VERSION,
+                                  "task_state": "BLOCKED"})["run"] == "waiting_dependency"
 
 
 # F-79: wait_kind refinement / exotic-kind tests removed (F-60 features

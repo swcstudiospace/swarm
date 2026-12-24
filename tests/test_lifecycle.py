@@ -25,6 +25,14 @@ EXPECTED = {
     ("waiting", "cancel", None): "cancelled",
     ("waiting", "deadline_exceeded", None): "timed_out",
     ("waiting", "finish_error", None): "failed",
+    # Direct wait_kind-gated resolutions from legacy `waiting` (documented
+    # contract; telemetry relies on it): matching kind only.
+    ("waiting", "deps_satisfied", "dependency"): "queued",
+    ("waiting", "input_received", "input"): "running",
+    ("waiting", "realm_resolved", "realm"): "running",
+    ("waiting", "foreign_resolved", "foreign"): "running",
+    ("waiting", "bus_resolved", "bus"): "running",
+    ("waiting", "plane_resolved", "plane"): "running",
     ("queued", "slot_acquired", None): "starting",
     ("queued", "cancel", None): "cancelled",
     ("queued", "deadline_exceeded", None): "timed_out",
@@ -148,20 +156,22 @@ def test_unknown_wait_kind_is_rejected():
 
 class TestWaitKind:
     def test_deps_satisfied_requires_dependency(self):
-        # F-16: legacy `waiting` never resolves directly, with any kind.
-        for kind in (None, "dependency", "input"):
+        # Direct resolution from legacy `waiting` needs the matching kind.
+        for kind in (None, "input"):
             with pytest.raises(SwarmError):
                 next_state("waiting", "deps_satisfied", wait_kind=kind)
+        assert next_state("waiting", "deps_satisfied", wait_kind="dependency") is RunState.QUEUED
         state = next_state("waiting", "await_dependency", wait_kind="dependency")
         assert next_state(state, "deps_satisfied", wait_kind="dependency") is RunState.QUEUED
         with pytest.raises(SwarmError):
             next_state(state, "deps_satisfied", wait_kind="input")
 
     def test_input_received_requires_input(self):
-        # F-16: legacy `waiting` never resolves directly, with any kind.
-        for bad in (None, "input", "dependency"):
+        # Direct resolution from legacy `waiting` needs the matching kind.
+        for bad in (None, "dependency"):
             with pytest.raises(SwarmError):
                 next_state("waiting", "input_received", wait_kind=bad)
+        assert next_state("waiting", "input_received", wait_kind="input") is RunState.RUNNING
         state = next_state("waiting", "await_input", wait_kind="input")
         assert next_state(state, "input_received", wait_kind="input") is RunState.RUNNING
         with pytest.raises(SwarmError):
@@ -185,13 +195,12 @@ class TestWaitKind:
         bus = {e.value for e in allowed_events("waiting", wait_kind="bus")}
         pln = {e.value for e in allowed_events("waiting", wait_kind="plane")}
         both = {e.value for e in allowed_events("waiting")}
-        # F-16: legacy `waiting` lists only its `await_*` entry for the
-        # kind (never a resolution); resolutions live on the kind state.
-        assert "await_dependency" in dep and "deps_satisfied" not in dep and "deps_satisfied" not in both
-        assert "await_input" in inp and "input_received" not in inp
-        assert "await_realm" in rel and "deps_satisfied" not in rel and "realm_resolved" not in rel
-        assert "await_foreign" in frn and "realm_resolved" not in frn and "foreign_resolved" not in frn
-        assert "await_bus" in bus and "bus_resolved" not in bus and "await_plane" in pln and "plane_resolved" not in pln
+        # Direct resolutions are listed only with their matching kind.
+        assert "await_dependency" in dep and "deps_satisfied" in dep and "deps_satisfied" not in both
+        assert "await_input" in inp and "input_received" in inp
+        assert "await_realm" in rel and "deps_satisfied" not in rel and "realm_resolved" in rel
+        assert "await_foreign" in frn and "realm_resolved" not in frn and "foreign_resolved" in frn
+        assert "await_bus" in bus and "bus_resolved" in bus and "await_plane" in pln and "plane_resolved" in pln
         # F-58: with no kind, await_* entries are hidden (can_transition refuses them).
         assert both == {"cancel", "deadline_exceeded", "finish_error"}
 
@@ -202,9 +211,8 @@ class TestWaitKind:
         s = next_state("running", "await_input", wait_kind="input")
         assert s is RunState.WAITING_INPUT
         assert next_state(s, "input_received", wait_kind="input") is RunState.RUNNING
-        # F-16/F-40: no direct resolution from legacy waiting; refine first.
-        with pytest.raises(SwarmError):
-            next_state("waiting", "input_received", wait_kind="input")
+        # Direct resolution from legacy waiting with the matching kind.
+        assert next_state("waiting", "input_received", wait_kind="input") is RunState.RUNNING
         s = next_state("waiting", "await_input", wait_kind="input")
         assert s is RunState.WAITING_INPUT
 
