@@ -791,7 +791,48 @@ pub(crate) async fn open_store(swarm: &Path) -> Result<SqlitePool, SeamError> {
             .map_err(store_err)?;
     }
     migrate_verdicts(&pool).await?;
+    migrate_transition_stamps(&pool).await?;
     Ok(pool)
+}
+
+/// Mirrors `TaskStore._migrate_transition_stamps` for the `transitions`
+/// table: add `table_version` iff absent, create the NULL partial index,
+/// and stamp unstamped rows with the `swarm.taskstore` registry version
+/// ("1", loop_contract TABLE_VERSIONS).
+async fn migrate_transition_stamps(pool: &SqlitePool) -> Result<(), SeamError> {
+    let columns = sqlx::query("PRAGMA table_info(transitions)")
+        .fetch_all(pool)
+        .await
+        .map_err(store_err)?;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let mut names: Vec<String> = Vec::new();
+    for row in &columns {
+        names.push(row.try_get::<String, _>("name").map_err(store_err)?);
+    }
+    if !names.iter().any(|name| name == "table_version") {
+        if let Err(error) = sqlx::query("ALTER TABLE transitions ADD COLUMN table_version TEXT")
+            .execute(pool)
+            .await
+        {
+            if !error.to_string().contains("duplicate column") {
+                return Err(store_err(error));
+            }
+        }
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_transitions_table_version_null          ON transitions(table_version) WHERE table_version IS NULL",
+    )
+    .execute(pool)
+    .await
+    .map_err(store_err)?;
+    sqlx::query("UPDATE transitions SET table_version = ? WHERE table_version IS NULL")
+        .bind("1")
+        .execute(pool)
+        .await
+        .map_err(store_err)?;
+    Ok(())
 }
 
 /// Adds the signed-envelope columns to a v1 `verdicts` table, idempotently (`TaskStore._migrate_verdicts`).
