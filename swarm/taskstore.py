@@ -680,7 +680,8 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_INPUT, f"limit is out of range, got {limit!r}")  # F-33: task_read caps API pages; direct callers keep large limits
         if offset > 2**63 - 1:
             raise SwarmError(ErrorCode.E_INPUT, f"offset is out of range, got {offset!r}")
-        q, args = "SELECT * FROM tasks", []
+        q = "SELECT * FROM tasks"
+        args: list[Any] = []
         conds = []
         if correlation_id:
             conds.append("correlation_id=?")
