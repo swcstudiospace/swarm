@@ -57,7 +57,7 @@ export type ScriptRequest = Omit<BridgeRequest, "script"> & { script: string };
 
 const DEFAULT_TIMEOUT_MS = 600_000;
 const KILL_GRACE_MS = 3_000;
-/** OSA-03: how long a child that exited 0 on its own may wait for its pipes to close before its JSON result settles. */
+/** OSA-03: how long after a child's exit its pipes may stay open before a JSON result settles without their EOF. */
 const EXIT_PIPE_GRACE_MS = 500;
 const TAIL = 400;
 const SCRIPT_NAME = /^[a-z][a-z0-9_]*$/;
@@ -125,11 +125,11 @@ function parseObject(stdout: string): Record<string, unknown> | undefined {
 }
 
 /** Accumulates a child pipe as it arrives, so a settled exit reads what has arrived instead of waiting for EOF. */
-function collect(stream: ReadableStream<Uint8Array>): { text: () => string; done: Promise<void> } {
+function collect(stream: ReadableStream<Uint8Array>): { text: () => string; done: Promise<void>; cancel: () => void } {
   const decoder = new TextDecoder();
   let text = "";
+  const reader = stream.getReader();
   const done = (async () => {
-    const reader = stream.getReader();
     for (;;) {
       const { done: ended, value } = await reader.read();
       if (ended) break;
@@ -138,7 +138,7 @@ function collect(stream: ReadableStream<Uint8Array>): { text: () => string; done
     text += decoder.decode();
   })();
   done.catch(() => {}); // a stream error still surfaces through `await done`; a settled exit need not await it
-  return { text: () => text, done };
+  return { text: () => text, done, cancel: () => void reader.cancel().catch(() => {}) };
 }
 
 /**
@@ -190,9 +190,11 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
   const pid = child.pid;
   let stopped: StopReason | undefined;
   let killTimer: TimerHandle | undefined;
+  const { promise: halted, resolve: halt } = Promise.withResolvers<void>();
   const stop = (why: StopReason) => {
     if (stopped) return;
     stopped = why;
+    halt();
     killGroup(pid, "SIGTERM");
     // escalate if SIGTERM is ignored; cleared once the child has exited, so it never hits a reused pgid (WR-02)
     killTimer = timers.setTimeout(() => killGroup(pid, "SIGKILL"), KILL_GRACE_MS);
@@ -207,18 +209,23 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
     const out = collect(child.stdout);
     const err = collect(child.stderr);
     const eof = Promise.all([out.done, err.done]);
-    const code = await child.exited;
-    if (!stopped && code === 0 && !signal?.aborted) {
-      // OSA-03: a grandchild that left the process group can hold the pipes after the child exited 0 on its own.
-      // Give the pipes a bounded grace; if stdout already holds a JSON result, settle on the exit with what arrived.
-      const { promise: grace, resolve: graceElapsed } = Promise.withResolvers<void>();
-      const graceTimer = timers.setTimeout(graceElapsed, EXIT_PIPE_GRACE_MS);
-      await Promise.race([eof, grace]);
+    const eofWithin = async (ms: number) => {
+      const { promise: elapsed, resolve: elapse } = Promise.withResolvers<void>();
+      const graceTimer = timers.setTimeout(elapse, ms);
+      await Promise.race([eof, elapsed]);
       timers.clearTimeout(graceTimer);
-      if (!parseObject(out.text())) await eof; // not a JSON result yet: read the whole output, as before
-    } else {
-      await eof; // a stopped child keeps the full-EOF wait, so a same-group grandchild still yields E-TIMEOUT / cancel
+    };
+    const code = await child.exited;
+    // OSA-03: a grandchild can hold the pipes after the child is gone, so no exit waits for EOF without a bound.
+    if (!stopped) {
+      await eofWithin(EXIT_PIPE_GRACE_MS);
+      // not a JSON result yet: read the whole output, until the deadline or a cancel stops the run
+      if (!parseObject(out.text())) await Promise.race([eof, halted]);
     }
+    // a stopped run waits long enough for the SIGKILL escalation to reach a grandchild in the group, never longer
+    if (stopped) await eofWithin(KILL_GRACE_MS + EXIT_PIPE_GRACE_MS);
+    out.cancel();
+    err.cancel();
     const stdout = out.text();
     const stderr = err.text();
     // D-07: never return after a cancellation — omp would record a half-applied mutation as success.

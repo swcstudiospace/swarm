@@ -63,7 +63,7 @@ closed: every `/api` request answers 401, so the control plane never runs unauth
 | `GET` | `/api/version` | — | `200 {"api":"swarm.nif.v1","crate":"<version>"}` | Native handshake payload (auth required) |
 | `GET` | `/api/projects/:project/workpool` | — | `200 {"name","runtime_state","transitions","breaker":{...}}` | Runtime state plus native breaker summary (`state`, `live_tickets`, ...); `404` unknown project |
 | `GET` | `/api/hitl/queue` | — | `200 {"configured":bool,"open_blocking":n,"items":[...]}` | OPEN blocking items from the HITL ledger JSON; missing file -> `configured:false`; malformed -> `503 E-CONTRACT` |
-| `POST` | `/api/hitl/queue/:item_id/answer` | `{"answer":"...","approver":"..."}` | `200 {"item_id","answer","approver","idempotency_key","seq","prev_hash","hash","already_recorded"}` | Records the answer through the append-only HITL ledger client (`python3 -m swarm.hitl_queue_answer`; idempotency key `queue-answer:<item_id>`, identical retry returns the winner with `already_recorded:true`); unauthorized approver -> `403 E-POLICY` (refusal audited beside the store), unconfigured store/root -> `503 E-DEP` |
+| `POST` | `/api/hitl/queue/:item_id/answer` | `{"answer":"...","approver":"...","approver_proof":"..."}` | `200 {"item_id","answer","approver","idempotency_key","seq","prev_hash","hash","already_recorded"}` | `approver_proof` is the lowercase hex HMAC-SHA256, under the approver's key in `SWARM_CONTROL_MUTATION_APPROVER_KEYS`, of the canonical JSON `{"answer":"...","approver":"...","item_id":"..."}` (sorted keys, no spaces, trimmed values); a missing or wrong proof -> `403 E-POLICY` with nothing written. Records the answer through the append-only HITL ledger client (`python3 -m swarm.hitl_queue_answer`; idempotency key `queue-answer:<item_id>`, identical retry returns the winner with `already_recorded:true`); approver outside the allowlist -> `403 E-POLICY` (refusal audited beside the store), unconfigured store/root -> `503 E-DEP` |
 
 Error bodies are `{"error":"E-...: message"}`. Native wire codes map to HTTP statuses: `E-INPUT`
 400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429, `E-CIRCUIT` 503 (with `Retry-After` and
@@ -178,6 +178,9 @@ override after fixing the upstream failure).
 registry (a `Registry` with unique keys; project names are validated strings, never atoms from request
 input). Lifecycle states are `running`, `paused` and `stopped`: `running -> paused`, `paused -> running`
 and `running | paused -> stopped` are legal; every other move answers `409 {"error":"invalid transition"}`.
+While a project is paused or stopped, opening a thread and submitting a message answer
+`409 {"error":"project is paused"}` or `409 {"error":"project is stopped"}`; results of earlier messages can
+still be polled.
 `DELETE /api/projects/:project` also best-effort terminates the project's runtime.
 
 ## 5.2 Native lifecycle owner
