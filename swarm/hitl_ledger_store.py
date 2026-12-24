@@ -1041,28 +1041,22 @@ class HitlLedgerStore:
             try:
                 _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
             except FileExistsError:
-                existed = True
+                pass
             else:
                 os.close(_fd)
-                existed = False
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                # Recheck under the flock: `existed` predates the lock and another
-                # instance may have bootstrapped (and appended) while we waited.
-                # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
-                # a missing JSONL with surviving sidecars is a rollback, not fresh.
+                # Decide bootstrap under the flock, never from a pre-lock
+                # existence probe: a concurrent creator may have made the
+                # empty file but not yet bootstrapped when this opener
+                # wins the flock. An empty ledger with no sidecars and no
+                # external HWM is fresh under the lock, so converge on
+                # bootstrap; surviving sidecars block it (rollback).
                 fh.seek(0, 2)
-                # Bootstrap only a file this open("a+b") just created: a
-                # pre-existing empty file with no sidecars may be a ledger
-                # truncated to empty with its sidecars deleted, so it must
-                # fall through to _check_anchor_locked's E-CONTRACT rollback
-                # refusal instead of being silently re-bootstrapped as fresh.
-                # Surviving sidecars likewise block bootstrap.
                 if (
-                    not existed
-                    and fh.tell() == 0
+                    fh.tell() == 0
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()

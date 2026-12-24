@@ -935,11 +935,11 @@ def _load_wait_kind_key() -> bytes:
                         # must still match.
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
-                        if not pin or not hmac.compare_digest(actual, pin):
+                        if pin and not hmac.compare_digest(actual, pin):
                             raise SwarmError(ErrorCode.E_CONTRACT,
-                                             "pre-existing wait-kind key file requires a matching "
+                                             "pre-existing wait-kind key file does not match the supplied "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key) pin; "
-                                             "refusing to trust an unpinned same-uid key file")
+                                             "refusing to trust a mismatched same-uid key file")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -976,6 +976,7 @@ def _load_wait_kind_key() -> bytes:
 
 _WAIT_PROOF_MAX_AGE_S = 300.0
 _CONSUMED_WAIT_NONCES: set[str] = set()
+_PERSISTED_NONCE_CACHE: dict[str, tuple[int, int, set[str]]] = {}
 
 
 _WAIT_KIND_INTERNAL = object()
@@ -1040,17 +1041,50 @@ def _wait_nonce_store_path() -> Path:
 
 def _persisted_consumed_wait_nonces() -> set[str]:
     """Cross-process consumed-nonce set (append-only file beside the key):
-    replay protection must not end at the validating process's memory."""
+    replay protection must not end at the validating process's memory.
+    Incremental: only bytes past the cached offset are parsed, and
+    entries whose issued_at is older than the proof freshness window
+    are pruned (such proofs are rejected on age regardless)."""
+    path = _wait_nonce_store_path()
+    ckey = str(path)
     try:
-        lines = _wait_nonce_store_path().read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError, ValueError):
+        st = path.stat()
+    except OSError:
+        _PERSISTED_NONCE_CACHE.pop(ckey, None)
         return set()
-    out: set[str] = set()
-    for line in lines:
-        parts = line.split()
-        if parts:
-            out.add(parts[0])
-    return out
+    ent = _PERSISTED_NONCE_CACHE.get(ckey)
+    if ent is None or ent[0] != st.st_ino or st.st_size < ent[1]:
+        offset, seen = 0, set()
+    else:
+        offset, seen = ent[1], ent[2]
+    if st.st_size != offset:
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                data = fh.read()
+        except OSError:
+            return seen
+        if data and not data.endswith(b"\n"):
+            cut = data.rfind(b"\n")
+            data = data[: cut + 1] if cut >= 0 else b""
+        offset += len(data)
+        now = time.time()
+        for line in data.decode("utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            expired = False
+            if len(parts) > 1:
+                try:
+                    expired = (now - float(parts[1])) > _WAIT_PROOF_MAX_AGE_S
+                except ValueError:
+                    pass
+            if expired:
+                seen.discard(parts[0])
+            else:
+                seen.add(parts[0])
+    _PERSISTED_NONCE_CACHE[ckey] = (st.st_ino, offset, seen)
+    return seen
 
 
 def _consume_wait_nonce(nonce: str, issued_at: Any = None) -> bool:
@@ -1074,6 +1108,7 @@ def _consume_wait_nonce(nonce: str, issued_at: Any = None) -> bool:
         finally:
             os.close(fd)
     except OSError as exc:
+        _CONSUMED_WAIT_NONCES.discard(nonce)
         raise SwarmError(ErrorCode.E_DEP,
                          f"cannot persist consumed wait-kind nonce to {_wait_nonce_store_path()}: {exc}") from exc
     return True

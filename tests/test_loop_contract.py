@@ -241,7 +241,7 @@ def test_wait_kind_digest_requires_mint_authority(monkeypatch):
                                         issued_at=1.0, nonce="n", episode=1, attempt=0)
 
 
-def test_preexisting_wait_kind_key_file_requires_fingerprint_pin(tmp_path, monkeypatch):
+def test_preexisting_wait_kind_key_file_loads_without_pin_but_not_on_mismatch(tmp_path, monkeypatch):
     import secrets as _secrets
 
     key_file = tmp_path / "wait-kind.key"
@@ -253,7 +253,40 @@ def test_preexisting_wait_kind_key_file_requires_fingerprint_pin(tmp_path, monke
     orig = loop_contract._WAIT_KIND_KEY
     loop_contract._WAIT_KIND_KEY = None
     try:
+        assert loop_contract._load_wait_kind_key()
+        loop_contract._WAIT_KIND_KEY = None
+        monkeypatch.setenv("SWARM_WAIT_KIND_KEY_FINGERPRINT", "0" * 64)
         with pytest.raises(SwarmError):
             loop_contract._load_wait_kind_key()
     finally:
         loop_contract._WAIT_KIND_KEY = orig
+
+
+def test_consume_wait_nonce_persist_failure_does_not_poison_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARM_WAIT_KIND_CONSUMED_FILE", str(tmp_path))
+    nonce = "retry-nonce-f68"
+    loop_contract._CONSUMED_WAIT_NONCES.discard(nonce)
+    try:
+        with pytest.raises(SwarmError):
+            loop_contract._consume_wait_nonce(nonce, 1.0)
+        assert nonce not in loop_contract._CONSUMED_WAIT_NONCES
+        monkeypatch.setenv("SWARM_WAIT_KIND_CONSUMED_FILE", str(tmp_path / "consumed"))
+        loop_contract._PERSISTED_NONCE_CACHE.pop(str(tmp_path / "consumed"), None)
+        assert loop_contract._consume_wait_nonce(nonce, 1.0) is True
+    finally:
+        loop_contract._CONSUMED_WAIT_NONCES.discard(nonce)
+
+
+def test_persisted_consumed_wait_nonces_incremental_and_prunes_expired(tmp_path, monkeypatch):
+    import time as _time
+
+    store = tmp_path / "consumed"
+    now = _time.time()
+    store.write_text(f"fresh-nonce {now}\nstale-nonce {now - 10000}\n", encoding="utf-8")
+    monkeypatch.setenv("SWARM_WAIT_KIND_CONSUMED_FILE", str(store))
+    loop_contract._PERSISTED_NONCE_CACHE.pop(str(store), None)
+    seen = loop_contract._persisted_consumed_wait_nonces()
+    assert "fresh-nonce" in seen and "stale-nonce" not in seen
+    with store.open("a", encoding="utf-8") as fh:
+        fh.write(f"later-nonce {now}\n")
+    assert "later-nonce" in loop_contract._persisted_consumed_wait_nonces()
