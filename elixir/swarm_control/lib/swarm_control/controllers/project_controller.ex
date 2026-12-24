@@ -365,6 +365,9 @@ defmodule SwarmControl.ProjectController do
 
   defp respond_status(conn, {:ok, status}), do: json(conn, status_json(status))
 
+  # F-70: a plug-consumed signature is NEVER released on controller
+  # failure (404/409/other). Single-use means single attempt; a retry
+  # requires a freshly signed entry.
   defp respond_status(conn, {:error, :not_found}) do
     conn |> put_status(:not_found) |> json(%{"error" => "unknown project"})
   end
@@ -449,22 +452,24 @@ defmodule SwarmControl.ProjectController do
   """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
+    SwarmControl.PollingHits.hit()
+    conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
     msg_id = path_param(conn, "msg_id")
 
     case Projects.poll(project, thread_id, msg_id) do
       {:ok, %{"status" => "pending"}} ->
-        mark_polling(conn) |> put_status(:accepted) |> json(%{"pending" => true})
+        conn |> put_status(:accepted) |> json(%{"pending" => true})
 
       {:ok, %{"status" => "ok", "payload" => payload}} ->
-        conn |> mark_polling() |> json(%{"payload" => payload})
+        json(conn, %{"payload" => payload})
 
       {:ok, %{"status" => "failed", "error" => error}} ->
-        conn |> mark_polling() |> json(%{"failed" => error})
+        json(conn, %{"failed" => error})
 
       {:ok, %{"status" => "cancelled"}} ->
-        conn |> mark_polling() |> json(%{"cancelled" => true})
+        json(conn, %{"cancelled" => true})
 
       {:ok, %{"status" => "unknown"}} ->
         conn |> put_status(:not_found) |> json(%{"error" => "unknown ticket"})
@@ -493,31 +498,7 @@ defmodule SwarmControl.ProjectController do
   """
   @spec polling_hits(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def polling_hits(conn, _params) do
-    json(conn, polling_hits_snapshot())
-  end
-
-  # PollingHits is optional at runtime: an absent/raising counter must never
-  # 500 the deprecated endpoint (F-8).
-  # F-19: only a validated, known-ticket poll counts as a polling hit and
-  # carries the deprecation signal; malformed/unknown/error polls do not.
-  defp mark_polling(conn) do
-    record_polling_hit()
-    put_resp_header(conn, "deprecation", "true")
-  end
-
-  defp record_polling_hit do
-    if Code.ensure_loaded?(SwarmControl.PollingHits) and function_exported?(SwarmControl.PollingHits, :hit, 0) do
-      try do SwarmControl.PollingHits.hit() rescue _ -> :ok catch _, _ -> :ok end
-    end
-    :ok
-  end
-
-  defp polling_hits_snapshot do
-    if Code.ensure_loaded?(SwarmControl.PollingHits) and function_exported?(SwarmControl.PollingHits, :snapshot, 0) do
-      try do SwarmControl.PollingHits.snapshot() rescue _ -> %{"hits" => 0} catch _, _ -> %{"hits" => 0} end
-    else
-      %{"hits" => 0, "route" => "get_result"}
-    end
+    json(conn, SwarmControl.PollingHits.snapshot())
   end
 
   @spec circuit_status(Plug.Conn.t(), map()) :: Plug.Conn.t()

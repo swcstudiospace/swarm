@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "888bd8c6fba7e79af654de4b682bd838b01aa0a7c4bbd5bf2ee8573bd0222dd2",
+ "digest": "e7c79bbbd8d870adb882182b5684065828822e9c69937e7091da7a6d2acaed3e",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -156,7 +156,21 @@
  "project": "agent-swarm",
  "tables": {
   "swarm.lifecycle": {
-   "digest": "86a7058f56c298680f8241392300bb0cf3ecfdc960fd609e374e48b973b084be",
+   "digest": "b583a20aee1d7d333cc981b9caa681e38ac7894c782460292343b0ed66c32766",
+   "edge_guards": [
+    {
+     "event": "deps_satisfied",
+     "from": "waiting",
+     "guard": "lifecycle.wait-kind",
+     "to": "queued"
+    },
+    {
+     "event": "input_received",
+     "from": "waiting",
+     "guard": "lifecycle.wait-kind",
+     "to": "running"
+    }
+   ],
    "events": [
     "await_input",
     "begin_handoff",
@@ -420,7 +434,59 @@
    "version": "1"
   },
   "swarm.workbook": {
-   "digest": "196273743bf6a884075ab831dc5f9c0ff43597c84bfe3afed6ecef47e0c7b8b0",
+   "digest": "10d1e572e3f344ed05ba5e3e06864424c0f5cca5d09aa217c9a69184c82ad183",
+   "edge_guards": [
+    {
+     "from": "active",
+     "guard": "workbook.evidence-required",
+     "to": "check-passed"
+    },
+    {
+     "from": "active",
+     "guard": "workbook.evidence-required",
+     "to": "evidence-attached"
+    },
+    {
+     "from": "active",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    },
+    {
+     "from": "check-failed",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    },
+    {
+     "from": "check-passed",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    },
+    {
+     "from": "evidence-attached",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    },
+    {
+     "from": "pending",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    },
+    {
+     "from": "started",
+     "guard": "workbook.evidence-required",
+     "to": "check-passed"
+    },
+    {
+     "from": "started",
+     "guard": "workbook.evidence-required",
+     "to": "evidence-attached"
+    },
+    {
+     "from": "started",
+     "guard": "workbook.waived-requires-gate-ref",
+     "to": "waived-by-gate"
+    }
+   ],
    "kind": "state-successors",
    "pass_states": [
     "check-passed",
