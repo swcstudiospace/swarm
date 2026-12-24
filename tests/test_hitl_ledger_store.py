@@ -1279,13 +1279,23 @@ def test_replayed_pending_from_previous_incarnation_not_legitimised(tmp_path: Pa
 
 
 def test_surviving_generation_is_prior_incarnation_evidence_f8(tmp_path: Path):
-    # F-8: wipe everything except .gen (in-place truncate keeps the inode);
-    # the store must fail closed, not re-bootstrap under the surviving
-    # generation and later legitimise a captured pending marker.
+    # F-8/F-91: wipe everything except .gen (in-place truncate keeps the
+    # inode). A MAC-valid gen-only empty store completes its interrupted
+    # bootstrap under the surviving generation, but that completion must
+    # not legitimise a captured pending marker/record from the prior
+    # incarnation: planting them still fails closed.
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
     store.record_answer("HITL-01", "yes", "alice", "k-f8", approver_proof=_proof("alice"))
     path = tmp_path / "hitl.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    ans = store.records()[-1]
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    store._atomic_write_json_locked(store._pending_path, {
+        "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+        "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
+    captured_line = lines[-1]
+    captured_pending = (tmp_path / "hitl.jsonl.pending").read_bytes()
     inode_before = path.stat().st_ino
     path.write_bytes(b"")
     assert path.stat().st_ino == inode_before
@@ -1293,6 +1303,10 @@ def test_surviving_generation_is_prior_incarnation_evidence_f8(tmp_path: Path):
         (tmp_path / f"hitl.jsonl{suffix}").unlink(missing_ok=True)
     store._external_anchor_path.unlink(missing_ok=True)
     assert (tmp_path / "hitl.jsonl.gen").is_file()
+    assert store.records() == ()  # F-91: gen-only completion, no records erasable beyond the already-wiped file
+    with path.open("ab") as fh:
+        fh.write(captured_line)
+    (tmp_path / "hitl.jsonl.pending").write_bytes(captured_pending)
     with pytest.raises(HitlStoreCorruptError):
         store.records()
 
@@ -1337,3 +1351,57 @@ def test_round3_reserved_payload_storeless_and_sidecar_deletion_refused(tmp_path
     raw._external_anchor_path.unlink()
     with pytest.raises(HitlStoreCorruptError):
         raw.records()
+
+
+def test_empty_chain_seq0_head_only_heal_fails_closed_f89(tmp_path: Path):
+    # F-89: truncate to empty, restore a captured seq-0 .head, delete
+    # .init/.external/.gen (genesis survives): absent sidecars fail closed
+    # instead of being healed as a fresh empty store.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-f89", approver_proof=_proof("alice"))
+    (tmp_path / "hitl.jsonl").write_bytes(b"")
+    store._atomic_write_json_locked(store._anchor_path,
+        {"seq": 0, "head": "0" * 64, "mac": store._head_mac(0, "0" * 64)})
+    (tmp_path / "hitl.jsonl.init").unlink()
+    store._external_anchor_path.unlink()
+    store._generation_path.unlink()
+    assert (tmp_path / "hitl.jsonl.genesis").is_file()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_legacy_pending_marker_fails_closed_f90(tmp_path: Path):
+    # F-90: a purpose-only legacy pending MAC (legacy strip key, no gen or
+    # anchor binding) must not recover on a modern store.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-f90", approver_proof=_proof("alice"))
+    ans = store.records()[-1]
+    lines = (tmp_path / "hitl.jsonl").read_bytes().splitlines(keepends=True)
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    legacy_mac = _record_hash(
+        {"purpose": "hitl-pending", "seq": ans.seq, "head": ans.hash,
+         "prev_hash": ans.prev_hash, "start": start},
+        store._legacy_strip_key() or store._key())
+    (tmp_path / "hitl.jsonl.pending").write_text(json.dumps(
+        {"seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash,
+         "start": start, "mac": legacy_mac}, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert (tmp_path / "hitl.jsonl.pending").is_file()
+
+
+def test_gen_only_interrupted_bootstrap_completes_f91(tmp_path: Path):
+    # F-91: crash after the .gen write, before .head: the next open
+    # completes the bootstrap under the surviving generation.
+    store = _store(tmp_path)
+    assert store.records() == ()  # completed bootstrap
+    for suffix in (".head", ".genesis", ".init"):
+        (tmp_path / f"hitl.jsonl{suffix}").unlink()
+    store._external_anchor_path.unlink()
+    assert store._generation_id()
+    assert _store(tmp_path).records() == ()
+    assert (tmp_path / "hitl.jsonl.head").is_file()
+    assert (tmp_path / "hitl.jsonl.init").is_file()
+    assert store._external_anchor_path.is_file()
