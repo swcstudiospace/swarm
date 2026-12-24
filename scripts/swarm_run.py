@@ -87,7 +87,7 @@ sys.path.insert(0, str(ROOT))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
 from swarm.observability import emit_gsd_omp, stream_subagent_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
-from swarm.taskstore import TaskStore, TaskState as S  # noqa: E402
+from swarm.taskstore import LEGAL_TRANSITIONS, TaskStore, TaskState as S  # noqa: E402
 from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
@@ -102,6 +102,7 @@ from swarm.results import (parse_result, validate_result, apply_result, reconcil
                            agent_failed, agent_findings, agent_verdict, UsageProbe)
 from swarm import memory as swarm_memory, nested_graphs, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
+from swarm.hook_trigger import CONTROL_SECRET_ENV  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
 from swarm.limiter import AimdLimiter, detect_rate_limit, env_seconds  # noqa: E402
 from swarm.retry import backoff_s, is_transient  # noqa: E402
@@ -805,7 +806,7 @@ def headless_command(
     controller_env = dict(os.environ)
     deny_metadata = signer_deny_metadata(controller_env) if runtime == "omp" else None
     env, _source, _problem = workspace.child_env(
-        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k != SIGNER_DENY_PATHS}, repo, agent["id"]
+        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k not in CONTROL_SECRET_ENV and k != SIGNER_DENY_PATHS}, repo, agent["id"]
     )
     if deny_metadata is not None:
         env[SIGNER_DENY_PATHS] = deny_metadata
@@ -1410,6 +1411,7 @@ def dry_run_invocation(task: dict, agent: dict, repo: Path, sdir: Path, args) ->
     # for it before replay. When the agent has no credential, the runner's token is unset so replay does not borrow it.
     stripped = [
         *AGENT_SESSION_STRIPPED,
+        *CONTROL_SECRET_ENV,
         *sorted(k for k in os.environ if workspace.carries_token(k) and (token is not None and k != workspace.TOKEN or token is None)),
     ]
     unset = " ".join(f"-u {k}" for k in stripped)
@@ -2123,6 +2125,16 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
             leases.settle(task["task_id"])
 
 
+def _fail_attempt(store: TaskStore, tid: str, attempt: int, reason: str) -> str:
+    """FAIL the row only while it is still on `attempt`; a row that moved on keeps its state, which is returned."""
+    with store.transaction():
+        row = store.get(tid)
+        if row["attempt"] == attempt and S.FAILED in LEGAL_TRANSITIONS[S(row["state"])]:
+            store.transition(tid, S.FAILED, reason=reason)
+            return S.FAILED.value
+        return str(row["state"])
+
+
 def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     store = TaskStore(store_path)  # sqlite: one connection per thread
     sdir = store.path.parent
@@ -2139,18 +2151,47 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             ctx.emit(
                 "sandbox.refused", {"task_id": tid, "reason": str(e)[:500], **{k: v for k, v in e.details.items() if isinstance(v, str)}}
             )
-            # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
-            state = task["state"]
-            if state == S.CREATED.value:
-                store.transition(tid, S.VALIDATED, reason=f"sandbox lane pre-check: {e}"[:500])
-                state = S.VALIDATED.value
-            if state in (S.VALIDATED.value, S.RETRY.value):
-                store.transition(tid, S.PLANNED, reason=f"sandbox lane pre-check: {e}"[:500])
-            store.transition(tid, S.FAILED, reason=str(e)[:500])
+            with store.transaction():
+                row = store.get(tid)
+                if (row["state"], row["attempt"]) != (task["state"], task["attempt"]) or row["notes_json"].get("running") is not None:
+                    return tid, agent["id"], "SKIPPED"  # a peer runner has the row: it is not this one's to fail
+                # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
+                state = row["state"]
+                if state == S.CREATED.value:
+                    store.transition(tid, S.VALIDATED, reason=f"sandbox lane pre-check: {e}"[:500])
+                    state = S.VALIDATED.value
+                if state in (S.VALIDATED.value, S.RETRY.value):
+                    store.transition(tid, S.PLANNED, reason=f"sandbox lane pre-check: {e}"[:500])
+                store.transition(tid, S.FAILED, reason=str(e)[:500])
             return tid, agent["id"], "FAILED"
-    if task["state"] != S.IN_PROGRESS.value:
-        store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
-        store.transition(tid, S.IN_PROGRESS, reason="lease started")
+    # The claim and the running mark commit together, on the row as it is now: a PLANNED/RETRY task, or a rework
+    # (IN_PROGRESS with no running mark). Anything else belongs to a peer runner or moved on, and is left alone.
+    # A01 is the only writer of notes.dry_run: dry-run gate rows record and count only on flagged tasks,
+    # and a real dispatch clears a flag left by an earlier dry-run
+    # running_deadline is wall-clock time a later process can see. While it is in the future the task is live and
+    # another run leaves it alone; once it passes with notes.running still set, the runner that held it is gone
+    # (T-06-26) and recover_stranded fails it so the retry ladder can pick it up.
+    # A gate task spends one task_timeout in the session and a second in run_gate_script. Its deadline covers both,
+    # plus the grace. Every other task is one timeout plus the grace.
+    started = time.time()
+    timeouts = 2 if task["notes_json"].get("gate") else 1
+    with store.transaction():
+        row = store.get(tid)
+        rework = row["state"] == S.IN_PROGRESS.value and row["notes_json"].get("running") is None
+        if not rework:
+            if row["state"] not in (S.PLANNED.value, S.RETRY.value):
+                return tid, agent["id"], "SKIPPED"
+            store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
+            store.transition(tid, S.IN_PROGRESS, reason="lease started")
+        store.set_notes(
+            tid,
+            running=started,
+            running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
+            dry_run=bool(args.dry_run),
+            retry_after=None,
+        )
+        attempt = store.get(tid)["attempt"]
+    task["claimed"] = (attempt, started)  # what Scheduler._internal_failure may fail
     # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
     # against a digest-verified dispatch ticket, and its tools are released (claim state
     # ticketed -> tools-released) here, at claim time, before any session spawns. A ticket
@@ -2164,24 +2205,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             _wd.release_tools(store, store.get(tid))
         except SwarmError as e:
             ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
-            store.transition(tid, S.FAILED, reason=str(e)[:500])
-            return tid, agent["id"], "FAILED"
-    # A01 is the only writer of notes.dry_run: dry-run gate rows record and count only on flagged tasks,
-    # and a real dispatch clears a flag left by an earlier dry-run
-    # running_deadline is wall-clock time a later process can see. While it is in the future the task is live and
-    # another run leaves it alone; once it passes with notes.running still set, the runner that held it is gone
-    # (T-06-26) and recover_stranded fails it so the retry ladder can pick it up.
-    # A gate task spends one task_timeout in the session and a second in run_gate_script. Its deadline covers both,
-    # plus the grace. Every other task is one timeout plus the grace.
-    started = time.time()
-    timeouts = 2 if task["notes_json"].get("gate") else 1
-    store.set_notes(
-        tid,
-        running=started,
-        running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
-        dry_run=bool(args.dry_run),
-        retry_after=None,
-    )
+            outcome = _fail_attempt(store, tid, attempt, str(e)[:500])
+            store.set_notes(tid, running=None, running_deadline=None)
+            return tid, agent["id"], outcome
     _poll_child = None
     if _sandbox_binding is not None:
         # claim record gains sandbox provenance; the session-id event lets substrate S2 join graph -> Realm audit root
@@ -2336,8 +2362,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         write_evidence(sdir, tid, task["attempt"], e.text or "")
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": e.meta})
         store.set_notes(tid, meta=e.meta)
-        store.transition(tid, S.FAILED, reason="E-TIMEOUT: task_timeout exceeded")
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, "E-TIMEOUT: task_timeout exceeded")
     except LeaseStopped as e:
         # LEASE-06: the substrate says another session (or nobody) holds the node, or the task moved on elsewhere, so
         # this result is never applied, whether the stop came during the session, the gate script or before the write
@@ -2350,18 +2375,17 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         if state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
             outcome = state
         else:
-            store.transition(tid, S.FAILED, reason=e.reason[:500])
-            outcome = "FAILED"
+            outcome = _fail_attempt(store, tid, attempt, e.reason[:500])
     except subprocess.TimeoutExpired:
-        store.transition(tid, S.FAILED, reason="E-TIMEOUT: task_timeout exceeded")
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, "E-TIMEOUT: task_timeout exceeded")
     except SwarmError as e:
-        store.transition(tid, S.FAILED, reason=str(e)[:500])
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, str(e)[:500])
     finally:
         if leases is not None:
             leases.watch(tid, None)
-        store.set_notes(tid, running=None, running_deadline=None)
+        with store.transaction():
+            if store.get(tid)["notes_json"].get("running") == started:  # never a peer's mark
+                store.set_notes(tid, running=None, running_deadline=None)
     # X2 hindsight write-back: the ONE unit-close call site. Builds + offers the lane lesson
     # fail-open — memory down, a skipped offer and any error only record notes["hindsight"].
     try:
@@ -3470,15 +3494,20 @@ class Scheduler:
         try:
             store = TaskStore(self.store_path)
             with store.transaction():
-                state = store.get(tid)["state"]
-                if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
-                    store.transition(tid, S.CLAIMED, reason=f"claimed to record: {reason}"[:500])
-                    state = S.CLAIMED.value
-                if state in (S.CLAIMED.value, S.IN_PROGRESS.value):
-                    store.transition(tid, S.FAILED, reason=reason)
+                row = store.get(tid)
+                state = row["state"]
+                attempt, mark = task.get("claimed") or (task["attempt"], None)
+                if row["attempt"] != attempt or row["notes_json"].get("running") not in (None, mark):
+                    outcome = state  # a peer's claim or a newer attempt: not this worker's to fail or unmark
                 else:
-                    outcome = state  # the row moved on in another process: its state stands
-                store.set_notes(tid, running=None, running_deadline=None)
+                    if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
+                        store.transition(tid, S.CLAIMED, reason=f"claimed to record: {reason}"[:500])
+                        state = S.CLAIMED.value
+                    if state in (S.CLAIMED.value, S.IN_PROGRESS.value):
+                        store.transition(tid, S.FAILED, reason=reason)
+                    else:
+                        outcome = state  # the row moved on in another process: its state stands
+                    store.set_notes(tid, running=None, running_deadline=None)
         except Exception:  # noqa: BLE001 - the store itself is the fault: the failure is reported, not recorded
             _LOG.warning("task %s failure could not be recorded", tid, exc_info=True)
         finally:
@@ -3813,6 +3842,14 @@ def run(args, ctx) -> dict:
         )
     mode = scheduler_mode()
     engine = scheduler_engine()
+    delegated = os.environ.get(scheduler_delegate.ENV_FLAG, "").strip().lower() == "gsd-server"
+    if engine == "rust" and (delegated or _host_admission_enabled()):
+        # the native loop asks neither gsd-server nor the host probe before a dispatch: refuse, never bypass them
+        raise SwarmError(
+            ErrorCode.E_POLICY,
+            f"GSD_ENGINE=rust does not implement {scheduler_delegate.ENV_FLAG}=gsd-server or SWARM_HOST_ADMISSION=1; "
+            "use GSD_ENGINE=python or unset them",
+        )
     native = _native_scheduler() if engine == "rust" else None  # before any claim: an incomplete extension refuses here
     swarm_timeout = non_negative_seconds(getattr(args, "swarm_timeout", 0), "--swarm-timeout")
     args.swarm_timeout = swarm_timeout

@@ -17,6 +17,8 @@ import pytest
 
 from conftest import ROOT, _scrubbed_base_env, omp_calls, omp_grandchild, run_script, stub_omp
 
+from swarm.hook_trigger import CONTROL_SECRET_ENV
+
 FIXTURE = ROOT / "tests" / "fixtures" / "omp_agent_end.jsonl"
 KEY_VARS = ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY", "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_ATTESTATION_MINT_TOKEN")
 RESULT = {"task_id": "T-one", "state": "IN_REVIEW", "outputs": [{"kind": "code.backend", "uri": "file://x", "version": "1", "digest": ""}],
@@ -401,7 +403,7 @@ def test_dry_run_prints_omp_invocation(tmp_path):
     while tokens[i] == "-u":
         unset.append(tokens[i + 1])
         i += 2
-    assert set(unset) == {*KEY_VARS, "SWARM_TASK_ID", "SWARM_CORRELATION_ID"}
+    assert set(unset) == {*KEY_VARS, *CONTROL_SECRET_ENV, "SWARM_TASK_ID", "SWARM_CORRELATION_ID"}
     while "=" in tokens[i]:
         i += 1
     argv, (redirect, stdin) = tokens[i:-2], tokens[-2:]

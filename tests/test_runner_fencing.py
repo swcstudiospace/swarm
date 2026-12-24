@@ -1,0 +1,87 @@
+"""Per-attempt fencing of claims and results between two runners, and the secrets kept out of agent sessions."""
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import ROOT
+
+from swarm import hook_trigger
+from swarm.results import apply_result
+from swarm.taskstore import TaskState as S, TaskStore
+
+SECRETS = ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_HITL_LEDGER_KEY",
+           "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY", "SWARM_WAIT_KIND_KEY",
+           "SWARM_WAIT_KIND_KEY_FILE")
+AGENT = {"id": "A05", "slug": "a05-backend"}
+
+
+def _runner():
+    spec = importlib.util.spec_from_file_location("swarm_run_fencing_under_test", ROOT / "scripts" / "swarm_run.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _planned(path: Path) -> TaskStore:
+    store = TaskStore(path)
+    store.create(task_id="T1", correlation_id="c1", capability="code.backend")
+    store.transition("T1", S.VALIDATED)
+    store.transition("T1", S.PLANNED)
+    return store
+
+
+def _peer_claims(path: Path) -> None:
+    peer = TaskStore(path)
+    peer.transition("T1", S.CLAIMED)
+    peer.transition("T1", S.IN_PROGRESS)
+    peer.set_notes("T1", running=123.0)
+
+
+def test_a_claim_lost_to_a_peer_is_skipped_and_leaves_its_task_alone(tmp_path):
+    mod = _runner()
+    store = _planned(tmp_path / "tasks.db")
+    stale = store.get("T1")
+    _peer_claims(store.path)
+    ctx = SimpleNamespace(emit=lambda *a, **k: None)
+    args = SimpleNamespace(dry_run=True, task_timeout=30)
+
+    assert mod.execute_one(store.path, stale, AGENT, args, ctx, tmp_path) == ("T1", "A05", "SKIPPED")
+    runner = SimpleNamespace(_internal={}, store_path=store.path, ctx=ctx, leases=None)
+    mod.Scheduler._internal_failure(runner, stale, AGENT, RuntimeError("boom"))
+
+    row = store.get("T1")
+    assert (row["state"], row["notes_json"]["running"]) == ("IN_PROGRESS", 123.0)
+
+
+@pytest.mark.parametrize("outputs", [[], [{"kind": "code.patch", "uri": "file://x"}]], ids=["result", "failing-intake"])
+def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_path, outputs):
+    store = _planned(tmp_path / "tasks.db")
+    store.transition("T1", S.CLAIMED)
+    store.transition("T1", S.IN_PROGRESS)
+    old = store.get("T1")
+    store.transition("T1", S.FAILED)
+    store.transition("T1", S.RETRY)
+    store.transition("T1", S.CLAIMED)
+    store.transition("T1", S.IN_PROGRESS)
+    newer = store.get("T1")
+
+    state = apply_result(store, old, agent_id="A05", meta={}, emit=lambda *a, **k: None, mode="headless",
+                         result={"task_id": "T1", "state": "IN_REVIEW", "outputs": outputs})
+
+    assert state == "IN_PROGRESS" and store.get("T1") == newer
+
+
+def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch):
+    mod = _runner()
+    for name in SECRETS:
+        monkeypatch.setenv(name, "s" * 64)
+    args = SimpleNamespace(runtime="claude", claude_bin="claude", model=None, max_turns=1, allowed_tools="",
+                           permission_mode="default", approval_mode="write")
+
+    _argv, env, _cwd = mod.headless_command("claude", AGENT, tmp_path, tmp_path / ".swarm", args)
+
+    assert [n for n in SECRETS if n in env] == []
+    assert [n for n in SECRETS if n in hook_trigger._follow_on_env()] == []

@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 
 JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SCHEMA_NAME = "task.result.v1"
+_STALE_ATTEMPT = "E-CONTRACT: result of an earlier attempt; the task has moved on"
 # Emitter callers differ: Ctx.emit takes `task_id=`; the batch reconcile emitter does not (reachable only with approve=False).
 Emit = Callable[..., object]
 
@@ -500,6 +501,8 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
             kinds = [f["kind"] for f in intake_findings]
             sig = intake_gate.signature(intake_findings)
             with store.transaction():
+                if mode == "headless" and store.get(tid)["attempt"] != task["attempt"]:
+                    return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                 store.append_feedback(tid, {"gate": "intake", "source": "intake", "findings": intake_findings})
                 prior = store.get(tid)["notes_json"].get("intake_failures")
                 failures = dict(prior) if isinstance(prior, dict) else {}
@@ -534,6 +537,9 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
         try:
             with store.transaction():
                 fresh = store.get(tid)
+                # a headless result belongs to the attempt that was dispatched, never to a newer one (as in reject)
+                if mode == "headless" and fresh["attempt"] != task["attempt"]:
+                    return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                 digest = result_digest(result)
                 # A replay is skipped only where the state machine would accept the move today; an illegal one
                 # (IN_REVIEW → IN_REVIEW, anything from DONE) falls through and is refused by `transition` as before.
