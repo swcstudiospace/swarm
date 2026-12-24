@@ -368,3 +368,58 @@ def test_graph_planner_frontier_and_health_delegate() -> None:
     assert planner.frontier(nodes, states) == frontier(nodes, states)
     assert planner.graph_health(nodes, states) == graph_health(nodes, states)
     assert planner.frontier(nodes) == frontier(nodes)
+
+
+# --- review round 1: frontier cycles, empty native call, pure-Python ---
+
+
+def test_frontier_cycle_among_non_terminal_classifies_as_blocked() -> None:
+    nodes = [
+        {"id": "a", "dependencies": ["b"]},
+        {"id": "b", "dependencies": ["a"]},
+        {"id": "c", "dependencies": ["a"]},
+        {"id": "d"},
+    ]
+    result = frontier(nodes)
+    assert result.ready == ("d",)
+    assert result.blocked == (
+        BlockedNode(node_id="a", blockers=(Blocker(node_id="b", state="queued"),)),
+        BlockedNode(node_id="b", blockers=(Blocker(node_id="a", state="queued"),)),
+        BlockedNode(node_id="c", blockers=(Blocker(node_id="a", state="queued"),)),
+    )
+    assert result.terminal == ()
+    assert graph_health(nodes) == GraphHealth(total=4, ready_count=1, blocked_count=3, terminal_count=0)
+    # A cycle through a terminal node classifies normally.
+    through_terminal = frontier(
+        [{"id": "x", "dependencies": ["y"]}, {"id": "y", "dependencies": ["x"]}],
+        {"y": "done"},
+    )
+    assert through_terminal.ready == ("x",) and through_terminal.terminal == ("y",)
+
+
+def test_empty_and_all_terminal_skip_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    import swarm.graph_planner as gp
+
+    def _boom():  # native binding must not be consulted for empty input
+        raise AssertionError("native consulted for empty graph")
+
+    monkeypatch.setattr(gp, "_native_module", _boom)
+    assert plan_graph([]).waves == ()
+    assert frontier([]) == Frontier(ready=(), blocked=(), terminal=())
+    assert frontier([{"id": "a"}], {"a": "done"}).terminal == ("a",)
+
+
+def test_pure_python_fallback_without_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    import swarm.graph_planner as gp
+
+    monkeypatch.setattr(gp, "_native_module", lambda: None)
+    nodes = [
+        {"id": "c", "dependencies": ["b"], "duration": 2},
+        {"id": "a", "duration": 1},
+        {"id": "b", "dependencies": ["a"], "duration": 4},
+    ]
+    plan = plan_graph(nodes)
+    assert plan.waves == (("a",), ("b",), ("c",)) and plan.makespan == 7.0
+    assert frontier(nodes, {"a": "running"}).ready == ("a",)
+    with pytest.raises(CycleError):
+        plan_graph([{"id": "a", "dependencies": ["b"]}, {"id": "b", "dependencies": ["a"]}])

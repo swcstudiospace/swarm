@@ -64,6 +64,7 @@ const REQUIRED_SCHEMA: [(&str, &[&str]); 4] = [
             "actor",
             "reason",
             "ts",
+            "table_version",
         ],
     ),
     (
@@ -505,7 +506,7 @@ impl Tx {
         #[cfg(feature = "fault-injection")]
         self.faults.hit(PausePoint::AfterStateUpdate).await;
         sqlx::query(
-            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts, table_version) VALUES (?,?,?,?,?,?,?)",
         )
         .bind(change.task_id)
         .bind(change.from)
@@ -513,6 +514,7 @@ impl Tx {
         .bind(change.actor)
         .bind(change.reason)
         .bind(change.ts)
+        .bind("1")
         .execute(&mut *self.tx)
         .await
         .map_err(|error| failure(true, ErrorKind::Database, format!("task store audit insert: {error}")))?;
@@ -628,7 +630,7 @@ impl Tx {
         .await
         .map_err(|error| failure(true, ErrorKind::Database, format!("task store task insert: {error}")))?;
         sqlx::query(
-            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts, table_version) VALUES (?,?,?,?,?,?,?)",
         )
         .bind(row.task_id)
         .bind(None::<&str>)
@@ -636,6 +638,7 @@ impl Tx {
         .bind("system")
         .bind("created")
         .bind(row.now)
+        .bind("1")
         .execute(&mut *self.tx)
         .await
         .map_err(|error| failure(true, ErrorKind::Database, format!("task store audit insert: {error}")))?;

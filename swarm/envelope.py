@@ -279,6 +279,26 @@ def insecure_dev_key() -> str | None:
     return "dev-insecure-key"
 
 
+def _require_mint_authority() -> None:
+    """Minting requires owner authority: the process must carry
+    SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
+    owner processes only — never worker task processes), and when a
+    signing key is configured via SWARM_SIGNING_KEY the token must
+    match that trusted secret (constant-time compare); an arbitrary
+    self-set 16-char value does not satisfy the check when a signing
+    key is configured."""
+    tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
+    if len(tok) < 16:
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
+    _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
+    if _signing and not hmac.compare_digest(tok, _signing):
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+
+
 def real_key_configured() -> bool:
     """True when a non-dev signing key is configured (loadable Ed25519 seed or HMAC secret)."""
     hmac_key = os.environ.get("SWARM_SIGNING_KEY")

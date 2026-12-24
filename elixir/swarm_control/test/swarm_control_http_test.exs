@@ -19,6 +19,42 @@ defmodule SwarmControl.HttpTest do
     |> post(path, Jason.encode!(body))
   end
 
+  defp mutation_key, do: Application.get_env(:swarm_control, :control_mutation_key)
+
+  defp signed_body(action, project) do
+    base = %{
+      "action" => action,
+      "target" => project,
+      "approver" => "operator-1",
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(action) <>
+        ",\"approver\":" <> Jason.encode!(base["approver"]) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
+  end
+
+  defp signed_post(conn, path, action, project),
+    do: post_json(conn, path, signed_body(action, project))
+
   defp open_thread(project, thread_id, subagent_type \\ "a01-orchestrator") do
     post_json(
       authed_conn(),
@@ -134,7 +170,8 @@ defmodule SwarmControl.HttpTest do
     assert is_map(snapshot)
     assert snapshot["state"] == "closed"
 
-    reset_conn = post(authed_conn(), "/api/projects/#{project}/circuit/reset")
+    reset_conn =
+      signed_post(authed_conn(), "/api/projects/#{project}/circuit/reset", "circuit-reset", project)
     assert json_response(reset_conn, 200) == %{"reset" => true}
   end
 
@@ -170,5 +207,133 @@ defmodule SwarmControl.HttpTest do
     assert Projects.retry_after_ms("E-CIRCUIT: open; retry after 250ms") == 250
     assert Projects.retry_after_ms("E-CIRCUIT: open") == 0
     assert Projects.retry_after_ms("E-INPUT: retry after 99 ms") == 0
+  end
+
+  test "consumed signature remains replayed after seen-store restart" do
+    sig = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+    expires_at = System.os_time(:microsecond) + 300_000_000
+    assert :ok == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
+
+    # Supervisor.restart_child/2 refuses a running child
+    # ({:error, :running}); terminate first, then restart it so the
+    # new Agent re-derives its seen map from the persisted file.
+    case Supervisor.terminate_child(SwarmControl.Supervisor, SwarmControl.ControlMutationSeen) do
+      :ok -> :ok
+      other -> flunk("seen-store terminate failed: #{inspect(other)}")
+    end
+
+    case Supervisor.restart_child(SwarmControl.Supervisor, SwarmControl.ControlMutationSeen) do
+      {:ok, _pid} -> :ok
+      {:ok, _pid, _info} -> :ok
+      other -> flunk("seen-store restart failed: #{inspect(other)}")
+    end
+
+    assert {:error, "replayed"} == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
+  end
+
+  test "plug-consumed signature is not released on controller 404 (F-70)" do
+    body = signed_body("pause", "replay_404_project")
+    first = post_json(authed_conn(), "/api/projects/replay_404_project/pause", body)
+    assert json_response(first, 404) == %{"error" => "unknown project"}
+    second = post_json(authed_conn(), "/api/projects/replay_404_project/pause", body)
+    assert json_response(second, 403) == %{"error" => "control mutation refused: replayed"}
+  end
+
+  test "circuit reset accepts Jason-canonical approver with html-special and unicode" do
+    project = "circuit_unicode_project"
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    approver = "op<1>&é"
+
+    base = %{
+      "action" => "circuit-reset",
+      "target" => project,
+      "approver" => approver,
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(base["action"]) <>
+        ",\"approver\":" <> Jason.encode!(approver) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
+    conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
+    assert json_response(conn, 200) == %{"reset" => true}
+  end
+
+  test "circuit reset canonicalises only White_Space trim and Jason unicode escapes" do
+    project = "circuit_edge_project"
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    # U+001C/U+001F are not White_Space (preserved by String.trim);
+    # U+0008/U+000C canonicalise as \u0008/\u000c, never \b/\f.
+    approver = "\x1Cop\b\f\x1F"
+
+    base = %{
+      "action" => "circuit-reset",
+      "target" => project,
+      "approver" => approver,
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    approver_json = "\"" <> "\\u001c" <> "op" <> "\\u0008" <> "\\u000c" <> "\\u001f" <> "\""
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(base["action"]) <>
+        ",\"approver\":" <> approver_json <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
+    conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
+    assert json_response(conn, 200) == %{"reset" => true}
+  end
+
+  test "control-key holder naming an approver without its proof is refused (F-82)" do
+    project = "forged_approver_project"
+    body = signed_body("pause", project)
+    forged = Map.put(body, "approver_proof", String.duplicate("0", 64))
+    conn = post_json(authed_conn(), "/api/projects/#{project}/pause", forged)
+
+    assert json_response(conn, 403) == %{
+             "error" => "control mutation refused: bad-approver-proof"
+           }
+
+    conn =
+      post_json(authed_conn(), "/api/projects/#{project}/pause", Map.delete(body, "approver_proof"))
+
+    assert json_response(conn, 403) == %{
+             "error" => "control mutation refused: missing-approver_proof"
+           }
   end
 end

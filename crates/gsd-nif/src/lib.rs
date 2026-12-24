@@ -7,7 +7,9 @@
 //!
 //! Every entry point runs its body inside [`gsd_nif_core::tagged`] (the pure NIF leaf's
 //! `catch_unwind` wrapper), so a Rust panic is turned into a typed `E-INTERNAL` error instead of
-//! unwinding across the FFI boundary and aborting the BEAM node.
+//! unwinding across the FFI boundary and aborting the BEAM node. Each call is timed around
+//! that wrapper and recorded into the bounded-cardinality histograms in [`telemetry`]
+//! (operation × scheduler class only; see `NIF_TELEMETRY_OVERHEAD_BUDGET_US`).
 //!
 //! Scheduler classification (HITL-02 option a): only [`version`] (pure, bounded, lock-free) runs
 //! on a normal scheduler. Every other NIF is explicitly dirty: mutating/registry/lock paths use
@@ -15,6 +17,16 @@
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+mod telemetry;
+
+use telemetry::{Operation, SchedulerClass};
+
+/// Bounded-cardinality latency histograms for this edge (see [`telemetry`]).
+pub use telemetry::{
+    histogram_snapshot, HistogramSample, HISTOGRAM_SNAPSHOT_DEADLINE,
+    NIF_TELEMETRY_OVERHEAD_BUDGET_US,
+};
 
 use gsd_failure::BreakerConfig;
 use gsd_nif_core::{
@@ -37,6 +49,30 @@ const MAX_WORKERS: u32 = 512;
 
 /// The control plane shared by every project, initialised once by [`start`].
 static REGISTRY: OnceLock<Arc<ProjectRegistry>> = OnceLock::new();
+
+/// Runs `body` inside the existing [`tagged`] panic guard, timing it with
+/// [`Instant`] and recording the duration under its bounded
+/// `(operation, scheduler)` labels.
+///
+/// Recording is best-effort and off the result path (F-4/F-5/F-6): it runs
+/// from [`telemetry::RecordOnDrop`]'s `Drop`, which also fires while
+/// unwinding a panicking body (so failures are counted), and only calls
+/// `record_best_effort`, which catches its own panics — a telemetry fault
+/// can never turn a successful (already-committed) body into `E-INTERNAL`.
+/// The const-initialised histogram table needs no first-use init (F-5) and
+/// `record` never blocks (try-lock/drop, F-3), so this stays bounded on the
+/// normal scheduler too. Return values and error strings pass through
+/// unchanged; see [`telemetry`] for the budget and label sets.
+fn timed<T>(
+    operation: Operation,
+    scheduler: SchedulerClass,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    tagged(|| {
+        let _recording = telemetry::RecordOnDrop::new(operation, scheduler);
+        body()
+    })
+}
 
 /// Returns the started registry, or a wire-coded error when [`start`] has not run yet.
 fn registry() -> Result<Arc<ProjectRegistry>, String> {
@@ -92,6 +128,21 @@ fn authorize_caller(requested: &str) -> Result<(), String> {
     }
 }
 
+/// Authorizes access to the global (cross-project) telemetry aggregates.
+///
+/// The histograms carry no project dimension, so they cannot be filtered to
+/// the caller's projects the way `list_projects` is; exposing them to a
+/// project-scoped caller would leak every project's operation volumes and
+/// latencies. Only an explicit wildcard (`*`) caller identity may read them.
+fn authorize_global_telemetry() -> Result<(), String> {
+    let names = caller_project_names()?;
+    if names.iter().any(|name| name == "*") {
+        Ok(())
+    } else {
+        Err("E-POLICY: global telemetry snapshot requires wildcard caller identity (cross-project aggregates)".to_string())
+    }
+}
+
 /// Returns the named project, creating it on first use, or its wire-coded error.
 /// Creation is allowed only for a project named by the caller's configured identity.
 fn project(name: &str) -> Result<Arc<Project>, String> {
@@ -123,7 +174,7 @@ pub fn start(
     failure_threshold: Option<u32>,
     cooldown_ms: Option<u64>,
 ) -> Result<bool, String> {
-    tagged(|| {
+    timed(Operation::Start, SchedulerClass::DirtyCpu, || {
         let workers = worker_threads.unwrap_or(DEFAULT_WORKERS);
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(format!(
@@ -168,13 +219,13 @@ pub fn start(
 /// Returns the NIF wire contract version and crate version as JSON.
 #[rustler::nif]
 pub fn version() -> Result<String, String> {
-    tagged(version_payload)
+    timed(Operation::Version, SchedulerClass::Normal, version_payload)
 }
 
 /// Lists only the caller-identity projects' summaries as a JSON array.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn list_projects() -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::ListProjects, SchedulerClass::DirtyCpu, || {
         let allowed = caller_project_names()?;
         let allow_all = allowed.iter().any(|name| name == "*");
         let registry = registry()?;
@@ -190,7 +241,7 @@ pub fn list_projects() -> Result<String, String> {
 /// Returns one existing project's summary as JSON (never creates the project).
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn project_summary(project_name: &str) -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::ProjectSummary, SchedulerClass::DirtyCpu, || {
         let project = existing_project(project_name)?;
         serde_json::to_string(&project.summary()).map_err(|e| format!("E-INTERNAL: {e}"))
     })
@@ -203,7 +254,7 @@ pub fn open_thread(
     thread_id: &str,
     subagent_type: &str,
 ) -> Result<bool, String> {
-    tagged(|| {
+    timed(Operation::OpenThread, SchedulerClass::DirtyIo, || {
         check_id("thread_id", thread_id)?;
         check_id("subagent_type", subagent_type)?;
         let project = project(project_name)?;
@@ -226,7 +277,7 @@ pub fn submit(
     session_id: &str,
     payload: &str,
 ) -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::Submit, SchedulerClass::DirtyIo, || {
         check_id("thread_id", thread_id)?;
         check_id("msg_id", msg_id)?;
         check_id("session_id", session_id)?;
@@ -265,7 +316,7 @@ pub fn submit(
 /// `failed` or `cancelled`; `payload` and `error` are empty when not applicable.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::Poll, SchedulerClass::DirtyIo, || {
         check_id("thread_id", thread_id)?;
         check_id("msg_id", msg_id)?;
         let project = existing_project(project_name)?;
@@ -291,7 +342,7 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 /// Returns JSON `{"removed":[{"thread_id","msg_id"}],"signalled":[...]}`.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::CancelThread, SchedulerClass::DirtyIo, || {
         check_id("thread_id", thread_id)?;
         let project = existing_project(project_name)?;
         let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
@@ -312,7 +363,7 @@ pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, Stri
 /// Deletes a thread from a project. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
-    tagged(|| {
+    timed(Operation::DeleteThread, SchedulerClass::DirtyIo, || {
         check_id("thread_id", thread_id)?;
         let project = existing_project(project_name)?;
         project.delete_thread(thread_id).map_err(|e| e.message())?;
@@ -323,7 +374,7 @@ pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String
 /// Returns a project's circuit-breaker snapshot as JSON.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn circuit_status(project_name: &str) -> Result<String, String> {
-    tagged(|| {
+    timed(Operation::CircuitStatus, SchedulerClass::DirtyCpu, || {
         let project = existing_project(project_name)?;
         serde_json::to_string(&project.circuit()).map_err(|e| format!("E-INTERNAL: {e}"))
     })
@@ -332,7 +383,7 @@ pub fn circuit_status(project_name: &str) -> Result<String, String> {
 /// Resets a project's circuit breaker. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
-    tagged(|| {
+    timed(Operation::CircuitReset, SchedulerClass::DirtyCpu, || {
         let project = existing_project(project_name)?;
         project.reset_circuit();
         Ok(true)
@@ -342,10 +393,42 @@ pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
 /// Removes a caller-identity project from the registry; returns whether it existed.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn remove_project(project_name: &str) -> Result<bool, String> {
-    tagged(|| {
+    timed(Operation::RemoveProject, SchedulerClass::DirtyCpu, || {
         let name = validate_project_name(project_name)?;
         authorize_caller(&name)?;
         Ok(registry()?.remove(&name))
+    })
+}
+
+/// Returns the bounded-cardinality NIF latency histograms as a JSON array
+/// (always all 36 series or an `E-INTERNAL` deadline error; `operation`,
+/// `scheduler`, `count`, `dropped`, `sum_ns`, `max_ns`, `buckets` per
+/// series — `dropped` counts samples lost to write-lock contention).
+/// This is the production emission route
+/// for [`histogram_snapshot`]:
+/// the Elixir side (`SwarmControl.Projects.telemetry_snapshot/0`) decodes it
+/// and emits each series to `:telemetry`. Runs on a dirty scheduler because
+/// snapshot reads may retry under concurrent writes; it is not itself timed
+/// (there is no `Operation` label for the emitter, keeping cardinality at 12).
+#[rustler::nif(schedule = "DirtyCpu")]
+pub fn telemetry_snapshot() -> Result<String, String> {
+    tagged(|| {
+        authorize_global_telemetry()?;
+        let samples: Vec<_> = histogram_snapshot()?
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "operation": s.operation,
+                    "scheduler": s.scheduler,
+                    "count": s.count,
+                    "dropped": s.dropped,
+                    "sum_ns": s.sum_ns,
+                    "max_ns": s.max_ns,
+                    "buckets": s.buckets,
+                })
+            })
+            .collect();
+        serde_json::to_string(&samples).map_err(|e| format!("E-INTERNAL: {e}"))
     })
 }
 

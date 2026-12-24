@@ -462,7 +462,7 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
         try:
             workbook_steps_state = _workbook.validate_workbook_steps(
                 result["workbook_steps"], task["notes_json"].get("workbook_steps"), digest or None,
-                expected_order=task["notes_json"].get("workbook_step_ids"))
+                expected_order=task["notes_json"].get("workbook_step_ids"), attempt=task["attempt"])
         except SwarmError as step_err:
             if mode == "headless":
                 return reject(store, tid, attempt=task["attempt"], reason=str(step_err), mode=mode, emit=emit)

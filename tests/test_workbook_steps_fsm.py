@@ -3,8 +3,11 @@ started/active alias equivalence, waived-by-gate gate-ref guard, and
 validate_workbook_steps behavior for old states unchanged."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
+from swarm import loop_contract
 from swarm.errors import ErrorCode, SwarmError
 from swarm.workbook import (
     STEP_STATES,
@@ -14,7 +17,17 @@ from swarm.workbook import (
     validate_workbook_steps,
 )
 
-GATE = "gate:quality/v3"
+@pytest.fixture(autouse=True)
+def _mint_authority(monkeypatch):
+    # Gate-ref attestations mint under owner authority: token must match
+    # the per-test ephemeral signing key (conftest ephemeral_signing_key).
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN",
+                       os.environ.get("SWARM_SIGNING_KEY", ""))
+    yield
+
+
+def _gate(frm):
+    return loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state=frm, attempt=0)
 
 LEGAL = {
     ("pending", "active"), ("pending", "started"),
@@ -58,10 +71,10 @@ def test_terminals_have_no_outgoing_but_waive():
 def test_whole_table_legality(frm, to):
     """Every pair is either legal (returns its target) or refused — nothing else."""
     if (frm, to) in LEGAL:
-        assert transition(frm, to, gate_ref=GATE) == to
+        assert transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1") == to
     else:
         with pytest.raises(SwarmError):
-            transition(frm, to, gate_ref=GATE)
+            transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
 
 
 def test_table_matches_implementation():
@@ -77,12 +90,12 @@ def test_table_matches_implementation():
 def test_alias_equivalence_outgoing(to):
     """started behaves as active everywhere it leaves."""
     if (("active", to)) in LEGAL:
-        assert transition("started", to, gate_ref=GATE) == to
-        assert transition("active", to, gate_ref=GATE) == to
+        assert transition("started", to, gate_ref=_gate("started"), entity_id="ent-1") == to
+        assert transition("active", to, gate_ref=_gate("active"), entity_id="ent-1") == to
     else:
         for frm in ("active", "started"):
             with pytest.raises(SwarmError) as excinfo:
-                transition(frm, to, gate_ref=GATE)
+                transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
             assert excinfo.value.code == ErrorCode.E_CONTRACT
 
 
@@ -91,10 +104,10 @@ def test_alias_equivalence_incoming(frm):
     """check-failed rework accepts started exactly where it accepts active."""
     for to in ("active", "started"):
         if (frm, to) in LEGAL:
-            assert transition(frm, to, gate_ref=GATE) == to
+            assert transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1") == to
         else:
             with pytest.raises(SwarmError):
-                transition(frm, to, gate_ref=GATE)
+                transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
 
 
 @pytest.mark.parametrize("frm", list(STEP_STATES))
@@ -145,6 +158,18 @@ def test_validate_old_states_unchanged():
     assert "workbook step s1" in str(excinfo.value)
 
 
+def test_transition_entity_bound_gate_ref():
+    # F-38/F-40: transition honours entity binding when supplied.
+    mine = loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="check-failed", attempt=0)
+    assert transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-1", attempt=0) == "waived-by-gate"
+    assert transition("check-failed", "waived-by-gate", gate_ref=mine) == "waived-by-gate"  # entity/attempt derived
+    with pytest.raises(SwarmError):
+        transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-2")
+    _pass = loop_contract._mint_gate_attestation("quality", "pass", "ent-1", from_state="check-failed", attempt=0)
+    with pytest.raises(SwarmError):
+        transition("check-failed", "waived-by-gate", gate_ref=_pass, entity_id="ent-1")
+
+
 def test_validate_accepts_new_states():
     merged = validate_workbook_steps(
         [
@@ -155,3 +180,23 @@ def test_validate_accepts_new_states():
     )
     assert merged["d" * 8 + ":s1"]["state"] == "pending"
     assert merged["d" * 8 + ":s2"]["state"] == "active"
+
+
+def test_validate_unchanged_recorded_steps_are_not_reattested():
+    # F-77: a later unrelated result must not re-demand live evidence /
+    # fresh gate attestations for steps this result leaves unchanged.
+    recorded = {
+        "d" * 8 + ":s1": {"step_id": "s1", "state": "check-passed", "evidence": "run.log", "digest": "d" * 8},
+        "d" * 8 + ":s2": {"step_id": "s2", "state": "waived-by-gate", "gate_ref": "stale", "digest": "d" * 8},
+    }
+    merged = validate_workbook_steps([{"step_id": "s3", "state": "pending"}], recorded, digest="d" * 8)
+    assert merged["d" * 8 + ":s1"]["state"] == "check-passed"
+    assert merged["d" * 8 + ":s2"]["state"] == "waived-by-gate"
+    # Re-submitting a step at its recorded state re-attests (fresh + attempt).
+    with pytest.raises(SwarmError):
+        validate_workbook_steps([{"step_id": "s1", "state": "check-passed", "evidence": "run.log"}], recorded, digest="d" * 8)
+    # F-78: creation directly into waived-by-gate is refused even with a gate envelope.
+    gate = loop_contract._mint_gate_attestation("quality", "waive", "d" * 8 + ":s9", from_state="active", attempt=0)
+    with pytest.raises(SwarmError):
+        validate_workbook_steps(
+            [{"step_id": "s9", "state": "waived-by-gate", "gate_ref": gate}], {}, digest="d" * 8)
