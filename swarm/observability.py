@@ -71,27 +71,15 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
-        # F-47: store.update reads top-level extra["subagent_id"] for
-        # error_partial; mirror it here so the no-scope branch (and the
-        # scoped update) see the same value instead of None.
-        extra["subagent_id"] = subagent_id
     # No-scope (corr=None/'') is fail-closed EMPTY (F-72): it must not
     # persist to the single fossil, where it would clobber a real
     # correlation's projection (legacy get() would then return it and
     # derived get() would treat it as no-scope). Return the view only.
     if corr is None or corr == "":
-        # F-10: same shape store.update returns (incl. error_partial /
-        # error_agg derivations), without persisting it to the fossil.
         data = {**extra, "version": "1.0", "correlation_id": corr,
                 "swarm_state": state,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "progress": progress}
-        if state in ("FAILED", "ERROR") and extra.get("per_id_partial"):
-            _partial = extra.get("per_id_partial") if isinstance(extra.get("per_id_partial"), dict) else {}
-            # F-65: no error_agg input exists on this path, so no 'agg'
-            # derivation: a permanently-null agg must not be read as a
-            # real aggregation result.
-            data["error_partial"] = {"subagent_id": extra.get("subagent_id") or _partial.get("subagent_id")}
     else:
         try:
             data = store.update(state, corr=corr, progress=progress, extra=extra)
@@ -111,17 +99,13 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
     cdir = claude_state_dir(Path(swarm_dir(root, create=True)).parent / ".claude")
     cdir.mkdir(parents=True, exist_ok=True)
     p = cdir / "swarm-state.json"
-    if "correlation_id" in data and not data["correlation_id"]:
-        # F-10: a no-scope view-only dict must never be persisted to the
-        # single fossil (direct build_swarm_state callers included).
-        return p
     write_text_atomic(p, json.dumps(data, indent=2) + "\n")
     return p
 
 
 def update_from_events(corr: str | None = None, *, root: str | Path | None = None, slice_id: str | None = None, subagent_id: str | None = None) -> dict[str, Any]:
     """Update from events, wired to support slice, sub ID for gsd OMP visibility."""
-    data = build_swarm_state(corr=corr, root=root, slice_id=slice_id, subagent_id=subagent_id)
+    data = build_swarm_state(corr=corr, root=root, slice_id=slice_id)
     if corr:  # no-scope views are not persisted to the single fossil (F-72)
         write_claude_state(data, root=root)
     # emit gsd for OMP

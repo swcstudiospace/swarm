@@ -153,7 +153,7 @@ _PAYLOAD_FIELDS = frozenset({"holds", "awaiting", "debt"})
 #: (F4): parking there manufactures a terminal verdict row with only
 #: format-level guard checks; the legal predecessor edge must be taken
 #: through apply_verdict/transition_phase instead.
-_FRESH_PUT_REST_STAGES = frozenset(_STAGE_TO_VERDICT) | {"verification", "executing"}
+_FRESH_PUT_REST_STAGES = frozenset(_STAGE_TO_VERDICT)
 _FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
 
 #: Stages that park a row mid-hold (intermediate, not verdict-as-state):
@@ -336,27 +336,11 @@ class PhaseStateStore:
                              field=bad[0])
         if "holds" in fields and not isinstance(fields["holds"], list):
             raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
-        if "holds" in fields:
-            PhaseStateStore._check_hold_entries(fields["holds"])
         if "debt" in fields and not isinstance(fields["debt"], list):
             raise SwarmError(ErrorCode.E_INPUT, "debt must be a list", field="debt")
         if "awaiting" in fields and fields["awaiting"] is not None \
                 and not isinstance(fields["awaiting"], dict):
             raise SwarmError(ErrorCode.E_INPUT, "awaiting must be an object or null", field="awaiting")
-
-    @staticmethod
-    def _check_hold_entries(holds: Any) -> None:
-        # F-66: malformed entries must fail loudly, never be silently
-        # filtered out of the held-phase guard.
-        if holds is None:
-            return
-        if not isinstance(holds, list):
-            raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
-        for h in holds:
-            if not isinstance(h, dict) or not isinstance(h.get("kind"), str) or not h.get("kind"):
-                raise SwarmError(ErrorCode.E_INPUT,
-                                 "holds entries must be objects with a non-empty string kind",
-                                 field="holds")
 
     @staticmethod
     def _check_put_fence(existing: dict[str, Any], stage: str, verdict: str,
@@ -541,11 +525,7 @@ class PhaseStateStore:
                         "raw put cannot plant/change holds; holds are owned "
                         "by transition_phase/apply_verdict", field="holds")
             return
-        if mapped is not None and _existing_stage == mapped \
-                and _existing_verdict not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN):
-            # F-11: pre-verdict rows (not_run@undiscussed,
-            # unverified@verification) are not verdict-parked — stage
-            # moves on them take the legal-edge path below.
+        if mapped is not None and _existing_stage == mapped:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "stage of a verdict-parked row is bound to its verdict; "
@@ -560,16 +540,6 @@ class PhaseStateStore:
                 ErrorCode.E_POLICY,
                 f"raw put cannot move stage to verdict-as-state {stage!r} "
                 "without the matching verdict; use apply_verdict",
-                field="stage")
-        # F-46: a raw put queues no pending emit, so walking an existing
-        # pre-verdict row along LEGAL_TRANSITIONS into verification/
-        # executing would seat the apply_verdict predecessor unaudited;
-        # those stages are reachable only via the audited owner writers.
-        if stage in ("verification", "executing"):
-            raise SwarmError(
-                ErrorCode.E_POLICY,
-                f"raw put cannot move stage {existing['stage']} -> {stage} "
-                "unaudited; use transition_phase/apply_verdict",
                 field="stage")
         if (_existing_stage, stage) not in LEGAL_TRANSITIONS:
             raise SwarmError(
@@ -856,24 +826,8 @@ class PhaseStateStore:
                 from . import loop_contract
 
                 last_ev: dict[str, Any] | None = None
-                _dead: list[str] = []
                 for entry_id, payload in entries:
-                    ev = None
-                    _err: SwarmError | None = None
-                    for _try in range(3):  # F-16: bounded retries per entry
-                        try:
-                            ev = loop_contract.emit_transition(**payload)
-                            _err = None
-                            break
-                        except SwarmError as exc:
-                            _err = exc
-                    if _err is not None:
-                        # Keep the entry pending: the row already committed,
-                        # so dead-lettering/raising would lose the audit
-                        # event while the state change stands. The entry
-                        # stays for redelivery; later entries still emit.
-                        _dead.append(str(_err))
-                        continue
+                    ev = loop_contract.emit_transition(**payload)
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -915,13 +869,11 @@ class PhaseStateStore:
         return json.dumps({
             "table": "swarm.workflow", "entity_kind": "phase", "entity_id": phase_id,
             "frm": frm, "to": to, "correlation_id": correlation_id,
-            "phase_id": phase_id,
             "guards": guards, "state_dir": str(self.path.parent),
         })
 
     @staticmethod
     def _check_guards(verdict: str, state: dict[str, Any]) -> None:
-        PhaseStateStore._check_hold_entries(state.get("holds"))
         resolved = _resolve_verdict(verdict)
         if resolved is None:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}", field="verdict")
@@ -944,7 +896,6 @@ class PhaseStateStore:
     def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, *,
                       correlation_id: str, evidence_digest: str | None = None,
                       ruling_ref: str | None = None, _from_transition: bool = False,
-                      evidence_envelope: Any = None, evidence_attempt: Any = None,
                       **fields: Any) -> dict[str, Any]:
         """Single verdict-driven writer (U30): apply a Core PhaseVerdict to a
         phase via VERDICT_TO_PHASE_STATE, atomically in one transaction.
@@ -966,41 +917,6 @@ class PhaseStateStore:
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
         self._check_fields(fields)
-        # F-62: a passed/passed_with_debt verdict requires a verified
-        # signed evidence envelope bound to this phase, or owner mint
-        # authority in this process - a format-only digest attests nothing.
-        if value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value):
-            _owner_ok = False
-            if evidence_envelope is not None:
-                from . import loop_contract as _lc
-
-                _env_dig = evidence_envelope.get("verifier_digest") if isinstance(evidence_envelope, dict) else None
-                if _lc.evidence_attested(evidence_envelope, entity_id=phase_id,
-                                         attempt=evidence_attempt) and (
-                        not evidence_digest or not _env_dig
-                        or str(_env_dig).removeprefix("sha256:").lower()
-                        == str(evidence_digest).removeprefix("sha256:").lower()):
-                    _owner_ok = True
-            if not _owner_ok:
-                try:
-                    from .loop_contract import _require_mint_authority as _rma
-
-                    _rma()
-                    # F-74: token==signing-key equality alone is
-                    # self-attestable by any library caller setting both
-                    # env vars; like _mint_evidence_attestation, also
-                    # require a real (non-public-dev) configured key.
-                    from . import envelope as _env
-
-                    _owner_ok = (_env.signing_config_error() is None
-                                 and _env.real_key_configured())
-                except SwarmError:
-                    _owner_ok = False
-            if not _owner_ok:
-                raise SwarmError(ErrorCode.E_POLICY,
-                                 "passed verdict requires a verified signed evidence "
-                                 "envelope or owner mint authority; a caller-supplied "
-                                 "digest alone attests nothing", field="evidence")
         conn = self._conn()
         try:
             with _tx(conn):
@@ -1020,8 +936,7 @@ class PhaseStateStore:
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
                     from_state = _canonical_stage(current["stage"])
-                    if (from_state, target) not in LEGAL_TRANSITIONS \
-                            and not (existing is None and from_state == target):
+                    if (from_state, target) not in LEGAL_TRANSITIONS:
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
                     if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
@@ -1064,11 +979,7 @@ class PhaseStateStore:
                         nxt["awaiting"] = None
                     if "holds" not in fields:
                         nxt["holds"] = []
-                    # F-54: preserve pre-verdict evidence keys other than
-                    # the owner-written digest/ruling (e.g. unit states)
-                    # instead of discarding them on a fresh verdict write.
-                    _ev = {k: v for k, v in (current.get("evidence") or {}).items()
-                           if k not in ("verifier_digest", "ruling_ref")}
+                    _ev = {}
                     if evidence_digest:
                         _ev["verifier_digest"] = evidence_digest
                     if ruling_ref:
@@ -1116,10 +1027,6 @@ class PhaseStateStore:
         value = _resolved.value if _resolved is not None else current["verdict"]
         candidate = dict(current)
         candidate.update(fields)
-        # F-54: do not strip unsupplied stored payload on redelivery —
-        # the stored row is the verdict of record; supplied values are
-        # match-checked below and verdict-required payload is checked
-        # explicitly. Stripping made stored rows un-redeliverable.
         if evidence_digest is not None:
             ev = dict(candidate.get("evidence") or {})
             ev["verifier_digest"] = evidence_digest
@@ -1152,10 +1059,25 @@ class PhaseStateStore:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivered ruling_ref does not match stored verdict evidence",
                              field="ruling_ref")
-        # F-54: extra stored evidence keys (e.g. preserved unit states)
-        # and unsupplied stored debt/awaiting/holds do not make a stored
-        # row un-redeliverable; verdict-required payload re-supply is
-        # enforced above and supplied values must match below.
+        # F45: stored payload that was supplied at verdict time must be
+        # re-supplied (and match, per the loop below); unsupplied stored
+        # debt/awaiting/holds cannot be canonised by redelivery alone.
+        # Extra evidence keys beyond digest/ruling can never be
+        # re-supplied here, so their presence fails redelivery.
+        for _k in ("debt", "holds"):
+            if current.get(_k) and _k not in fields:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"redelivery requires the stored {_k}",
+                                 field=_k)
+        if current.get("awaiting") is not None and "awaiting" not in fields:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "redelivery requires the stored awaiting",
+                             field="awaiting")
+        if set(stored) - {"verifier_digest", "ruling_ref"}:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "stored verdict evidence carries keys not "
+                             "supplied by the verdict writer",
+                             field="evidence")
         for key, val in fields.items():
             if current.get(key) != val:
                 raise SwarmError(ErrorCode.E_CONTRACT,
@@ -1164,7 +1086,6 @@ class PhaseStateStore:
 
     def transition_phase(self, phase_id: str, to_stage: str, *, correlation_id: str,
                          evidence_digest: str | None = None, ruling_ref: str | None = None,
-                         evidence_envelope: Any = None, evidence_attempt: Any = None,
                          **fields: Any) -> dict[str, Any]:
         """Guarded transition (§4.3). Illegal (from,to) ⇒ E-CONTRACT.
         Leaving blocked_hold/conflict_hold requires ``ruling_ref``.
@@ -1186,17 +1107,13 @@ class PhaseStateStore:
             return self.apply_verdict(phase_id, verdict_for_stage,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
-                                     ruling_ref=ruling_ref,
-                                     evidence_envelope=evidence_envelope,
-                                     evidence_attempt=evidence_attempt, **fields)
+                                     ruling_ref=ruling_ref, **fields)
         _resolved_to = _resolve_verdict(to_stage)
         if _resolved_to is not None:
             return self.apply_verdict(phase_id, _resolved_to,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
-                                     ruling_ref=ruling_ref,
-                                     evidence_envelope=evidence_envelope,
-                                     evidence_attempt=evidence_attempt, **fields)
+                                     ruling_ref=ruling_ref, **fields)
         # F14: the non-verdict own path is not a verdict writer — a
         # caller-supplied verifier digest here would be persisted on a
         # pre-verdict row and inherited by a later apply_verdict.

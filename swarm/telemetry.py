@@ -726,31 +726,18 @@ class Telemetry:
 
         # Fail-closed before any mutation: emit/validate first, so a
         # SwarmError leaves run state untouched (ledger and state agree).
-        _episode = getattr(run, "wait_episode", 0)
-        _event_episode = _episode + 1 if (after is RunState.WAITING and before is not RunState.WAITING) else _episode
-        # F-61/F-72: mint only for exits whose event requires a wait-kind
-        # proof. Unguarded exits (cancel/deadline/finish_error) never mint.
-        # A mint failure FAILS CLOSED: SwarmError propagates before any
-        # mutation, so a run in waiting never exits deps_satisfied/
-        # input_received without a fresh episode-bound proof and the
-        # loop-contract audit record.
-        from .lifecycle import _WAIT_KIND_REQUIRED as _WKREQ
-
-        _needs_proof = before is RunState.WAITING and bool(current_kind) and ev in _WKREQ
-        _proof = None
-        if _needs_proof:
-            _proof = loop_contract._mint_wait_kind_proof(
-                run.run_id, ev.value, current_kind,
-                episode=_episode, attempt=run.attempt)
         _emitted = loop_contract.emit_transition(
             table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
             frm=before.value, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if _needs_proof else (),
+            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
             wait_kind=current_kind,
-            evidence=_proof,
+            evidence=(loop_contract._mint_wait_kind_proof(
+                          run.run_id, ev.value, current_kind,
+                          episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+                      if before is RunState.WAITING and current_kind else None),
             attempt=run.attempt,
-            episode=_event_episode,
+            episode=getattr(run, "wait_episode", 0),
             root=self.root,
         )
         if _emitted is None:
@@ -758,8 +745,8 @@ class Telemetry:
                              "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after
         run.state_mono = now
-        if after is RunState.WAITING:
-            run.wait_episode = _event_episode if before is not RunState.WAITING else getattr(run, "wait_episode", 0) + 1
+        if after is RunState.WAITING and before is not RunState.WAITING:
+            run.wait_episode = getattr(run, "wait_episode", 0) + 1
         run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
         run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:

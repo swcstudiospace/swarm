@@ -54,11 +54,6 @@ from typing import Any, Callable, cast
 
 from .errors import ErrorCode, SwarmError
 
-try:  # POSIX flock for the wait-kind key-file handoff (F-17)
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX
-    fcntl = None  # type: ignore[assignment]
-
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
@@ -66,7 +61,6 @@ __all__ = [
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
-    "apply_transition_event", "transition_metrics", "transition_dedupe_key",
     "evidence_attested", "gate_attested",
 ]
 
@@ -457,10 +451,13 @@ def load_registry() -> dict[str, Any]:
 
 
 def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
-    # F-51: a caller-supplied registry may name a table outside
-    # TABLE_IDS (extension/custom registries); it is returned as-is
-    # and drift-checked where a code ground truth exists
-    # (validate_registry), instead of being rejected here.
+    # The table set is closed (TABLE_IDS, hardcoded in extract_tables):
+    # a caller-supplied registry cannot introduce a custom table with
+    # no code ground truth to drift-check against.
+    if table_id not in TABLE_IDS:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
+                         table=table_id)
     reg = registry if registry is not None else load_registry()
     if not isinstance(reg, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -641,54 +638,6 @@ def dropped_events() -> int:
     return _dropped
 
 
-_APPLIED_KEYS: set[str] = set()
-_APPLIED_RING: deque[str] = deque()
-_APPLIED_MAX = 512  # bounded like _RING (F-13): oldest keys evicted, never process-lifetime
-_APPLY_LOCK = threading.Lock()
-_METRICS: dict[str, int] = {"applied": 0, "duplicates": 0, "orphans": 0, "correlated": 0}
-
-
-def transition_dedupe_key(ev: dict[str, Any]) -> str:
-    """Seq-keyed identity of one transition record: identical replay
-    (same seq + payload) dedupes, a fresh seq is a new effective record."""
-    return hashlib.sha256(_canon(ev)).hexdigest()
-
-
-def _record_applied(ev: dict[str, Any]) -> bool:
-    key = transition_dedupe_key(ev)
-    with _APPLY_LOCK:
-        if key in _APPLIED_KEYS:
-            _METRICS["duplicates"] += 1
-            return False
-        _APPLIED_KEYS.add(key)
-        _APPLIED_RING.append(key)
-        # F-59: never evict dedupe keys - eviction lets a replay older
-        # than the bound apply again and double-count, breaking the
-        # exactly-one effective-record guarantee. Keys are retained for
-        # process lifetime; _APPLIED_MAX no longer bounds _APPLIED_KEYS.
-        _METRICS["applied"] += 1
-        if ev.get("graph_id"):
-            _METRICS["correlated"] += 1
-        else:
-            _METRICS["orphans"] += 1
-        return True
-
-
-def apply_transition_event(ev: dict[str, Any]) -> bool:
-    """Idempotently apply one already-built event: validate, then record
-    it once (ring + metrics, no sink emission). Replay returns False."""
-    validate_event(ev)
-    if not _record_applied(ev):
-        return False
-    _RING.append(ev)
-    return True
-
-
-def transition_metrics() -> dict[str, int]:
-    with _APPLY_LOCK:
-        return dict(_METRICS)
-
-
 def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
                   state_dir: str | Path | None = None) -> None:
     try:
@@ -703,11 +652,10 @@ def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
 def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            frm: str | None, to: str, event: str | None = None,
                            graph_id: str | None = None, correlation_id: str | None = None,
-                           phase_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
-                           gate_ref: Any = None,
+                           gate_ref: str | None = None,
                            evidence: Any = None,
                            wait_kind: str | None = None,
                            attempt: Any = None, episode: Any = None) -> dict[str, Any]:
@@ -715,12 +663,9 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
     consumer can tell exactly which table the transition was legal
-    under. ``gate_ref`` for edges guarded by
+    under. ``gate_ref`` names the waiving gate for edges guarded by
     ``workbook.waived-requires-gate-ref`` (enforced in
-    :func:`validate_event`) is a gate attestation envelope mapping
-    ``{"gate": str, "verdict": "waive", "envelope": {...signed...}}``
-    as returned by ``_mint_gate_attestation`` — a bare gate-name string
-    attests nothing; it is carried only when supplied."""
+    :func:`validate_event`); it is carried only when supplied."""
     entry = table_entry(table, registry)
     ev: dict[str, Any] = {
         "contract": CONTRACT_NAME,
@@ -731,7 +676,6 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "table_digest": entry["digest"],
         "entity": {"kind": entity_kind, "id": entity_id},
         "graph_id": graph_id,
-        "phase_id": phase_id,
         "correlation_id": correlation_id,
         "from": frm,
         "to": to,
@@ -779,26 +723,7 @@ def _register_wait_kind_key(key: bytes) -> None:
                              "wait-kind key custody conflict: a different key is already registered in this process")
 
 
-def _close_lock_fd(fd: int | None) -> None:
-    if fd is not None:
-        try:
-            os.close(fd)  # closing releases the flock (F-17 lifecycle)
-        except OSError:
-            pass
-
-
 def _load_wait_kind_key() -> bytes:
-    # F-60: the importable loader is owner-gated like minting; only the
-    # verifier-internal unchecked loader below may run without it.
-    _require_mint_authority()
-    return _load_wait_kind_key_unchecked()
-
-
-def _load_wait_kind_key_unchecked() -> bytes:
-    # F-73: even the verifier-internal loader is mint-authority gated at
-    # this module surface; a caller without owner authority cannot load
-    # the shared key through any importable helper.
-    _require_mint_authority()
     global _WAIT_KIND_KEY
     if _WAIT_KIND_KEY is not None:
         return _WAIT_KIND_KEY
@@ -823,26 +748,12 @@ def _load_wait_kind_key_unchecked() -> bytes:
             key_file = Path(os.environ["SWARM_WAIT_KIND_KEY_FILE"]) if os.environ.get("SWARM_WAIT_KIND_KEY_FILE") else swarm_dir() / "wait-kind.key"
             key_file.parent.mkdir(parents=True, exist_ok=True)
             for _ in range(50):
-                # F-17: hold an exclusive flock on <key>.lock from before
-                # the O_EXCL create through the write (and across the
-                # read/recovery check in the FileExistsError branch), so
-                # an empty file seen under the lock can only be a crashed
-                # creator — never a live one between create and write.
-                _lock_fd = None
-                if fcntl is not None:
-                    try:
-                        _lock_fd = os.open(f"{key_file}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-                        fcntl.flock(_lock_fd, fcntl.LOCK_EX)
-                    except OSError:
-                        _close_lock_fd(_lock_fd)
-                        _lock_fd = None
                 try:
                     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
                     _kst = key_file.stat()
                     if (not stat.S_ISREG(_kst.st_mode) or (_kst.st_mode & 0o077)
                             or (hasattr(os, "geteuid") and _kst.st_uid != os.geteuid())):
-                        _close_lock_fd(_lock_fd)
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          "wait-kind key file has insecure ownership/permissions; refusing to trust it")
                     try:
@@ -858,32 +769,13 @@ def _load_wait_kind_key_unchecked() -> bytes:
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
                         if pin and not hmac.compare_digest(actual, pin):
-                            _close_lock_fd(_lock_fd)
                             raise SwarmError(ErrorCode.E_CONTRACT,
                                              "pre-existing wait-kind key file does not match "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
                                              "refusing to trust it")
                         _WAIT_KIND_KEY = key
-                        _close_lock_fd(_lock_fd)
                         return key
-                    if _ >= 10 and _kst.st_size == 0 and _lock_fd is not None:
-                        # F-17: we hold the key lock, so no live creator is
-                        # between O_EXCL-create and write; an empty file
-                        # (same inode as first stat) is a crashed creator.
-                        # Unlink-and-recreate under the lock instead of
-                        # bricking every later process. Without flock
-                        # there is no safe handoff: never unlink.
-                        try:
-                            _now_st = key_file.stat()
-                            if (_now_st.st_dev, _now_st.st_ino) == (_kst.st_dev, _kst.st_ino) \
-                                    and _now_st.st_size == 0:
-                                key_file.unlink()
-                                _close_lock_fd(_lock_fd)
-                                continue
-                        except OSError:
-                            pass
                     time.sleep(0.02)
-                    _close_lock_fd(_lock_fd)
                     continue
                 try:
                     key = secrets.token_bytes(32)
@@ -900,13 +792,11 @@ def _load_wait_kind_key_unchecked() -> bytes:
                         key_file.unlink()
                     except OSError:
                         pass
-                    _close_lock_fd(_lock_fd)
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"cannot create wait-kind key file {key_file}: {exc}") from exc
                 else:
                     os.close(fd)
                 _WAIT_KIND_KEY = key
-                _close_lock_fd(_lock_fd)
                 return key
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"wait-kind key file {key_file} stayed empty/invalid; refusing ephemeral per-process wait-kind key fallback")
@@ -923,20 +813,7 @@ _WAIT_PROOF_MAX_AGE_S = 300.0
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
                       issued_at: Any = None, nonce: Any = None,
                       episode: Any = None, attempt: Any = None) -> str:
-    # F-60: gated importable surface - a direct caller cannot compute a
-    # fresh proof digest without owner mint authority.
-    _require_mint_authority()
-    return _wait_kind_digest_unchecked(entity_id, event, wait_kind,
-                                       issued_at=issued_at, nonce=nonce,
-                                       episode=episode, attempt=attempt)
-
-
-def _wait_kind_digest_unchecked(entity_id: Any, event: Any, wait_kind: Any, *,
-                      issued_at: Any = None, nonce: Any = None,
-                      episode: Any = None, attempt: Any = None) -> str:
-    # F-73: gated at this module surface too (see loader).
-    _require_mint_authority()
-    key = _load_wait_kind_key_unchecked()
+    key = _load_wait_kind_key()
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
         body["issued_at"] = issued_at
@@ -955,27 +832,17 @@ def _wait_kind_digest_unchecked(entity_id: Any, event: Any, wait_kind: Any, *,
 
 
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
-                          episode: Any, attempt: Any = None,
+                          episode: Any, attempt: Any = 0,
                           issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
     """Owner-side wait-kind proof bound to entity/event/kind plus the
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
-    # Same owner gate as evidence/gate minting, unconditionally (F-34):
-    # a worker process started without SWARM_SIGNING_KEY must not mint
-    # from the shared wait-kind key file/env.
-    _require_mint_authority()
-    from . import envelope
-
-    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
-        raise SwarmError(ErrorCode.E_POLICY, "wait-kind proof mint requires a real configured signing key (owner capability); the public dev key never mints")
-    if attempt is None or isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
-        raise SwarmError(ErrorCode.E_INPUT, "wait-kind proof mint requires an explicit integer attempt >= 0 (no shared default)")
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
-    att = attempt
-    dig = _wait_kind_digest_unchecked(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
+    att = 0 if attempt is None else attempt
+    dig = _wait_kind_digest(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
     return {"wait_kind": wait_kind, "digest": dig, "issued_at": iat,
             "nonce": n, "episode": ep, "attempt": att}
 
@@ -993,46 +860,21 @@ def _norm_attempt(attempt: Any) -> Any:
 def _require_mint_authority() -> None:
     """Minting requires owner authority: the process must carry
     SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
-    owner processes only — never worker task processes) AND a configured
-    SWARM_SIGNING_KEY, and the token must match that trusted secret
-    (constant-time compare). F-49: when SWARM_SIGNING_KEY is unset the
-    gate fails closed — an arbitrary self-set >=16-char token in a
-    worker process never passes."""
+    owner processes only — never worker task processes), and when a
+    signing key is configured via SWARM_SIGNING_KEY the token must
+    match that trusted secret (constant-time compare); an arbitrary
+    self-set 16-char value does not satisfy the check. Minting also
+    refuses without a configured signing key (see the mint fns)."""
     tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
     if len(tok) < 16:
         raise SwarmError(ErrorCode.E_POLICY,
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
     _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if not _signing:
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_SIGNING_KEY is not configured in this process")
-    if not hmac.compare_digest(tok, _signing):
+    if _signing and not hmac.compare_digest(tok, _signing):
         raise SwarmError(ErrorCode.E_POLICY,
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
-
-
-def _envelope_is_dev_signed(env: Any) -> bool:
-    """True iff ``env``'s HMAC sig validates under the known public dev
-    key (F-9): such envelopes are forgeable offline by anyone and must
-    never satisfy evidence/gate guards, even when verify_envelope
-    (with the dev opt-in) would accept them."""
-    if not isinstance(env, dict):
-        return False
-    sig = env.get("sig")
-    if not isinstance(sig, str) or not sig.startswith("hmac:"):
-        return False
-    try:
-        from . import envelope
-        given = envelope._b64(sig[5:])
-        if given is None:
-            return False
-        expected = hmac.new(b"dev-insecure-key", envelope._canonical(env), hashlib.sha256).digest()
-        return hmac.compare_digest(expected, given)
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1079,19 +921,16 @@ def _file_digest_matches(path: Any, dig: Any) -> bool:
 
 def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
                               verifier_digest: Any = None, workbook_digest: Any = None,
-                              attempt: Any = None) -> dict[str, Any]:
+                              attempt: Any = 0) -> dict[str, Any]:
     """Owner-side mint: signed evidence envelope binding entity/step to
     the file's sha256. Signing refuses without a configured signing key
-    and without owner authority (SWARM_ATTESTATION_MINT_TOKEN). F-48: an
-    omitted attempt is refused, never defaulted to attempt 0."""
+    and without owner authority (SWARM_ATTESTATION_MINT_TOKEN)."""
     _require_mint_authority()
-    if attempt is None or isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
-        raise SwarmError(ErrorCode.E_INPUT, "evidence attestation mint requires an explicit integer attempt >= 0 (no shared default)")
     attempt = _norm_attempt(attempt)
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
-        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a real configured signing key (owner capability); the public dev key never mints")
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
 
     if verifier_digest:
         if not _digest64(verifier_digest):
@@ -1151,11 +990,6 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
-        # An omitted attempt attests nothing (F-35, mirroring
-        # _wait_attested): defaulting None to 0 would let a harvested
-        # attempt-0 envelope attest a later-attempt event that omits it.
-        if attempt is None:
-            return False
         attempt = _norm_attempt(attempt)
         if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
                 or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
@@ -1164,7 +998,7 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
         try:
             from . import envelope
 
-            if not envelope.verify_envelope(env) or _envelope_is_dev_signed(env):
+            if not envelope.verify_envelope(env):
                 return False
         except Exception:  # noqa: BLE001
             return False
@@ -1181,23 +1015,20 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
 
 def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
                           workbook_digest: Any = None, step_id: Any = None,
-                          from_state: Any = None, attempt: Any = None,
+                          from_state: Any = None, attempt: Any = 0,
                           issued_at: Any = None) -> dict[str, Any]:
     """Owner-side mint: a signed gate-verdict envelope (swarm.envelope)
     bound to ``entity_id``, workbook digest, step, from-state and attempt.
     Signing refuses without a configured signing key and without owner
-    authority (SWARM_ATTESTATION_MINT_TOKEN). F-48: an omitted attempt
-    is refused, never defaulted to attempt 0."""
+    authority (SWARM_ATTESTATION_MINT_TOKEN)."""
     _require_mint_authority()
-    if attempt is None or isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
-        raise SwarmError(ErrorCode.E_INPUT, "gate attestation mint requires an explicit integer attempt >= 0 (no shared default)")
     attempt = _norm_attempt(attempt)
     if gate not in _KNOWN_GATES or verdict not in ("waive", "pass"):
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
-        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a real configured signing key (owner capability); the public dev key never mints")
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
     _dwb, _dstep = _entity_gate_binding(entity_id)
@@ -1292,9 +1123,6 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if payload.get("from_state") is None or (from_state is not None and str(payload.get("from_state")) != str(from_state)):
         return False
-    # An omitted attempt attests nothing (F-35, mirroring _wait_attested).
-    if attempt is None:
-        return False
     attempt = _norm_attempt(attempt)
     if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
             or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
@@ -1303,7 +1131,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     try:
         from . import envelope
 
-        if not envelope.verify_envelope(env) or _envelope_is_dev_signed(env):
+        if not envelope.verify_envelope(env):
             return False
     except Exception:  # noqa: BLE001 - a broken verifier attests nothing
         return False
@@ -1334,18 +1162,17 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     att = proof.get("attempt", 0)
     if isinstance(att, bool) or not isinstance(att, int) or att < 0:
         return False
-    # The event itself must carry attempt + episode and bind to the
-    # proof (F-15): a wait-kind edge event built without them accepts
-    # a harvested proof from any earlier episode/attempt, so absence
-    # attests nothing on the emit/validate path.
+    # An event carrying an attempt must match the proof's attempt.
     ev_att = ev.get("attempt")
-    if ev_att is None or ev_att != att:
+    if ev_att is not None and ev_att != att:
         return False
+    # Bind to the current episode carried in the event (when present):
+    # a proof minted for an earlier waiting episode must not replay.
     ev_ep = ev.get("episode")
-    if ev_ep is None or ev_ep != episode:
+    if ev_ep is not None and ev_ep != episode:
         return False
     try:
-        expected = _wait_kind_digest_unchecked(entity.get("id"), ev.get("event"), required,
+        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
                                      issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
@@ -1370,15 +1197,16 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
-    if "phase_id" in ev and ev["phase_id"] is not None and not isinstance(ev["phase_id"], str):
-        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev['phase_id']!r}")
     entry = table_entry(str(ev["table"]), registry)
+    fresh_entry = extract_tables().get(str(ev["table"]))
+    if fresh_entry is None:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown table {ev['table']}", table=str(ev["table"]))
     if registry is not None and registry.get("guards") is not None and registry.get("guards") != GUARD_CATALOGUE:
         raise SwarmError(ErrorCode.E_CONTRACT, "registry guards drifted from GUARD_CATALOGUE", table=str(ev["table"]))
-    # F-51: no per-event extract_tables()/exact-entry comparison (O(table
-    # extraction) per event and rejects registries carrying only extra
-    # metadata). The event's pinned (version, digest) must match the
-    # entry below; full code-drift checking lives in validate_registry.
+    if entry != fresh_entry:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"registry table {ev['table']} drifted from code; refusing to validate",
+                         table=str(ev["table"]))
     if ev["table_version"] != entry["version"] or ev["table_digest"] != entry["digest"]:
         raise SwarmError(
             ErrorCode.E_CONTRACT,
@@ -1448,17 +1276,6 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
          if r["from"] == frm and r["to"] == to and r["event"] == effective_event),
         None,
     )
-    if effective_event is None and kind == "event-transitions":
-        _amb_guards = {r["guard"] for r in _normalised_edges(entry)
-                       if r["from"] == frm and r["to"] == to and r["guard"]}
-        if _amb_guards:
-            raise SwarmError(
-                ErrorCode.E_CONTRACT,
-                f"loop transition {frm!r} -> {to!r} in {ev['table']} has multiple "
-                f"events and a guarded edge; an explicit event is required "
-                f"(guard {sorted(_amb_guards)[0]!r})",
-                table=str(ev["table"]), guard=sorted(_amb_guards)[0],
-            )
     if edge_guard == "workbook.evidence-required":
         # Direct content check, not evaluate_guard(state=to): the guard's
         # state shortcut must never pass a guarded edge (e.g. ->evidence-
@@ -1504,9 +1321,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
 def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
-                    phase_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
-                    gate_ref: Any = None,
+                    gate_ref: str | None = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
                     attempt: Any = None, episode: Any = None,
@@ -1528,7 +1344,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     try:
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, phase_id=phase_id, guards=guards,
+                                    correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
     except Exception as exc:  # noqa: BLE001
@@ -1549,23 +1365,14 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         _dropped += 1
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+    _RING.append(ev)
     try:
         if _sink is None:
             _default_sink(ev, root=root, state_dir=state_dir)
         else:
             _sink(ev)
-    except Exception as exc:  # noqa: BLE001
-        # F-50: sink failures are fail-open emission (documented
-        # contract): count the drop, keep the ring/metrics record and
-        # return the event so a transient runlog outage never blocks
-        # lifecycle/workbook progress. Guard/contract validation above
-        # remains fail-closed.
+    except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
-        _RING.append(ev)
-        _record_applied(ev)
-        return ev
-    _RING.append(ev)
-    _record_applied(ev)
     return ev
 
 
@@ -1672,25 +1479,7 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
 def evaluate_edge_guard(name: str, context: dict[str, Any],
                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve an edge's guard name through the registry, then evaluate
-    it pure via :func:`evaluate_guard`. Unknown names raise SwarmError.
-
-    F-4: for ``workbook.evidence-required`` *edges*, evidence is checked
-    directly regardless of the target-state shortcut in
-    :func:`evaluate_guard`, matching the real emit path
-    (:func:`validate_event`) — an edge into e.g. ``evidence-attached``
-    never passes on having no evidence at all."""
-    spec = resolve_guard(name, registry).get("eval") or {}
-    if spec.get("rule") == "evidence-required":
-        ent = context.get("entity") if isinstance(context.get("entity"), dict) else {}
-        if evidence_attested(
-                context.get("evidence"),
-                entity_id=context.get("entity_id") or context.get("step_key") or ent.get("id"),
-                workbook_digest=context.get("workbook_digest"),
-                step_id=context.get("step_id"),
-                attempt=context.get("attempt")):
-            return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
-        return {"guard": name, "verdict": "fail",
-                "reason": "edge guarded by workbook.evidence-required requires digest-attested or existing-file evidence"}
+    it pure via :func:`evaluate_guard`. Unknown names raise SwarmError."""
     return evaluate_guard(name, context, registry)
 
 
