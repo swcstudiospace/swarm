@@ -20,7 +20,7 @@ from swarm.control_mutation_guard import (
     verify_control_mutation,
 )
 from swarm.errors import ErrorCode
-from swarm.hitl_ledger_store import answer_approval_token, approval_token, ledger_content_digest, migrate_approval_token
+from swarm.hitl_ledger_store import answer_approval_token, ledger_content_digest, migrate_approval_token
 
 # Ephemeral random per-run keys: never shipped, never production values.
 _KEY = secrets.token_hex(32).encode()
