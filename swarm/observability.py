@@ -17,11 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .atomic_file import write_text_atomic
 from .paths import swarm_dir
 from .runlog import emit
-from .state_store import claude_state_dir, get_swarm_state_store
-try:
-    from .state_store import derive_swarm_state
-except ImportError:  # derivation moved/absent: build_swarm_state reports ERROR, never crashes at import
-    derive_swarm_state = None  # type: ignore[assignment]
+from .state_store import claude_state_dir, derive_swarm_state, get_swarm_state_store
 from .lifecycle import TRANSITIONS, RunState, from_task_state
 
 if TYPE_CHECKING:
@@ -66,13 +62,7 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     store = get_swarm_state_store(root=root)
     # Derivation lives in state_store.derive_swarm_state (U36): single source
     # for the TaskStore-rows -> state+progress mapping.
-    try:
-        derived = derive_swarm_state(root, corr=corr) if derive_swarm_state is not None else None
-    except Exception:
-        derived = None
-    if not isinstance(derived, dict) or "swarm_state" not in derived or "progress" not in derived:
-        # Unreadable/missing derivation is an ERROR view, not a crash.
-        derived = {"swarm_state": "ERROR", "progress": {"done": 0, "total": 0, "active": 0}}
+    derived = derive_swarm_state(root, corr=corr)
     state = derived["swarm_state"]
     progress = derived["progress"]
     done, total, active = progress["done"], progress["total"], progress["active"]
@@ -81,14 +71,23 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
-    # Legacy single-fossil contract: every call (including no-scope)
-    # persists via store.update and appends the gsd lines.
+    # No-scope (corr=None/'') is fail-closed EMPTY (F-72): it must not
+    # persist to the single fossil, where it would clobber a real
+    # correlation's projection (legacy get() would then return it and
+    # derived get() would treat it as no-scope). Return the view only.
+    if corr is None or corr == "":
+        data = {**extra, "version": "1.0", "correlation_id": corr,
+                "swarm_state": state,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "progress": progress}
+    else:
+        try:
+            data = store.update(state, corr=corr, progress=progress, extra=extra)
+        except Exception:
+            data = {"swarm_state": state, "progress": progress}
+    # gsd append extended
     try:
-        data = store.update(state, corr=corr, progress=progress, extra=extra)
-    except Exception:
-        data = {"swarm_state": state, "progress": progress}
-    try:
-        store.append_gsd_line(f"{corr} {state} {done}/{total}", root=root, state=state)
+        store.append_gsd_line(f"{corr or 'no-corr'} {state} {done}/{total}", root=root, state=state)
         store.append_gsd_audit("build_swarm_state", subagent_id=subagent_id, task_slice=slice_id, state=state, identity=corr, root=root)
     except Exception:
         pass  # isolate
@@ -107,7 +106,8 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
 def update_from_events(corr: str | None = None, *, root: str | Path | None = None, slice_id: str | None = None, subagent_id: str | None = None) -> dict[str, Any]:
     """Update from events, wired to support slice, sub ID for gsd OMP visibility."""
     data = build_swarm_state(corr=corr, root=root, slice_id=slice_id)
-    write_claude_state(data, root=root)
+    if corr:  # no-scope views are not persisted to the single fossil (F-72)
+        write_claude_state(data, root=root)
     # emit gsd for OMP
     if subagent_id or slice_id:
         emit_gsd_omp("updated", subagent_id=subagent_id, task_id=None, corr=corr, root=root, task_slice=slice_id, state=data.get("swarm_state"))

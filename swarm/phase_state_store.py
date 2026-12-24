@@ -500,6 +500,30 @@ class PhaseStateStore:
                             "raw put cannot rewrite evidence of a "
                             "verdict-parked row; verdict evidence is owned "
                             "by apply_verdict", field="evidence")
+            # F48: a same-stage raw put on a pre-verdict row may not
+            # plant/change debt, awaiting or holds (additions included)
+            # that a later apply_verdict/transition would inherit;
+            # verdict payload is owner-supplied only. Evidence keys
+            # other than digest/ruling (checked above) stay free for
+            # unit-state updates — apply_verdict rebuilds evidence
+            # from its own parameters, so they cannot be inherited
+            # into a verdict row.
+            if state is not None:
+                if list(state.get("debt") or []) != list(existing.get("debt") or []):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change debt; verdict debt is "
+                        "owned by apply_verdict", field="debt")
+                if state.get("awaiting") != existing.get("awaiting"):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change awaiting; verdict "
+                        "awaiting is owned by apply_verdict", field="awaiting")
+                if list(state.get("holds") or []) != list(existing.get("holds") or []):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change holds; holds are owned "
+                        "by transition_phase/apply_verdict", field="holds")
             return
         if mapped is not None and _existing_stage == mapped:
             raise SwarmError(
@@ -586,10 +610,11 @@ class PhaseStateStore:
                 ErrorCode.E_POLICY,
                 "raw put cannot plant/change awaiting; verdict "
                 "awaiting is owned by apply_verdict", field="awaiting")
-        # Holds additions on a pre-verdict stage change are allowed:
-        # drops are refused above, and apply_verdict clears unsupplied
-        # holds, so scheduler hold-seeding via raw put cannot launder
-        # into a verdict row.
+        if _new_holds2 != list(existing.get("holds") or []):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                "raw put cannot plant/change holds; holds are owned "
+                "by transition_phase/apply_verdict", field="holds")
         if stage == "executing":
             kinds = {h.get("kind") for h in (existing.get("holds") or []) if isinstance(h, dict)}
             kinds |= {h.get("kind") for h in ((state or {}).get("holds") or []) if isinstance(h, dict)}
@@ -614,15 +639,6 @@ class PhaseStateStore:
         corr = state.get("correlation_id") or ""
         if not corr:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
-        if not isinstance(stage, str):
-            raise SwarmError(ErrorCode.E_INPUT, f"stage must be a string, got {type(stage).__name__}", field="stage")
-        if "holds" in state:
-            if not isinstance(state["holds"], list):
-                raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
-            try:
-                json.dumps(state["holds"], sort_keys=True)
-            except (TypeError, ValueError) as exc:
-                raise SwarmError(ErrorCode.E_INPUT, f"holds must be JSON-serializable: {exc}", field="holds") from exc
         # Read-fence-guards-write in ONE BEGIN IMMEDIATE transaction, so
         # concurrent writers cannot both pass the checks (no
         # last-writer-wins on separate connections).
@@ -691,10 +707,18 @@ class PhaseStateStore:
                             "raw put cannot plant awaiting; verdict "
                             "awaiting is owned by apply_verdict",
                             field="awaiting")
-                    # Holds ARE seedable on a fresh pre-verdict row
-                    # (scheduler hold seeding): apply_verdict clears
-                    # unsupplied holds, so they cannot be inherited
-                    # into a verdict row.
+                    # F48: holds are likewise not seedable by raw put —
+                    # a fresh pre-verdict row must carry no holds a
+                    # later verdict/transition could inherit. (Evidence
+                    # keys other than digest/ruling, blocked above, are
+                    # unit-state updates; apply_verdict rebuilds
+                    # evidence from its own parameters.)
+                    if state.get("holds"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot plant holds; holds are owned "
+                            "by transition_phase/apply_verdict",
+                            field="holds")
                 self._check_guards(verdict, state)
                 # F1: preserve any unflushed outbox payload — a raw put
                 # carries no new transition event of its own, so erasing
@@ -725,7 +749,6 @@ class PhaseStateStore:
         out: list[tuple[str | None, dict[str, Any]]] = []
         for it in items:
             if isinstance(it, dict) and set(it) == {"_pending_id", "payload"} \
-                    and isinstance(it.get("_pending_id"), str) \
                     and isinstance(it.get("payload"), dict):
                 out.append((it.get("_pending_id"), it["payload"]))
             else:
@@ -804,13 +827,7 @@ class PhaseStateStore:
 
                 last_ev: dict[str, Any] | None = None
                 for entry_id, payload in entries:
-                    try:
-                        ev = loop_contract.emit_transition(**payload)
-                    except SwarmError:
-                        # Row+outbox already committed by the caller; leave
-                        # payload pending for redelivery, never surface a
-                        # failed emit as a failed committed write.
-                        return last_ev
+                    ev = loop_contract.emit_transition(**payload)
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -1116,16 +1133,6 @@ class PhaseStateStore:
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"illegal transition {from_state} -> {to_stage}", field="to_stage")
-                # A verdict-parked row (REST verdict at its mapped stage)
-                # must not be laundered into a pre-verdict stage here;
-                # verdict changes go through apply_verdict.
-                _cur_v = _resolve_verdict(current.get("verdict", ""))
-                if (_cur_v is not None and _cur_v.value in _REST_VERDICTS
-                        and VERDICT_TO_PHASE_STATE.get(_cur_v) == from_state):
-                    raise SwarmError(ErrorCode.E_POLICY,
-                                     "cannot move a verdict-parked row via the "
-                                     "non-verdict path; use apply_verdict",
-                                     field="verdict")
                 if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                     raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
                 # F37: a ruling_ref is only meaningful on a hold exit;
