@@ -486,7 +486,7 @@ def load_registry(
     version = CONTRACT_VERSION if version is None else version
     _require_known_registry(name, version)
     explicit = transport is not None
-    selected: RegistryTransport = transport if explicit else _selected_transport()
+    selected: RegistryTransport = transport if transport is not None else _selected_transport()
     doc = selected.fetch(name, version)
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
         raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {(name, version)!r} is not a {CONTRACT_NAME} document")
@@ -1102,23 +1102,11 @@ def _norm_attempt(attempt: Any) -> Any:
 
 
 def _require_mint_authority() -> None:
-    """Minting requires owner authority: the process must carry
-    SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
-    owner processes only — never worker task processes), and when a
-    signing key is configured via SWARM_SIGNING_KEY the token must
-    match that trusted secret (constant-time compare); an arbitrary
-    self-set 16-char value does not satisfy the check. Minting also
-    refuses without a configured signing key (see the mint fns)."""
-    tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
-    if len(tok) < 16:
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
-    _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing and not hmac.compare_digest(tok, _signing):
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+    """Delegate to envelope's owner-authority check (single home for
+    the mint-token rule; kept here for existing callers)."""
+    from . import envelope
+
+    envelope._require_mint_authority()
 
 
 def _bounded_file_digest(path: Any) -> str | None:

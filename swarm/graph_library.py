@@ -28,7 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping, Protocol, TypeGuard
 
 from .errors import ErrorCode, SwarmError
 
@@ -721,7 +721,7 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     )
 
 
-def _is_plain_str(value: Any) -> bool:
+def _is_plain_str(value: Any) -> TypeGuard[str]:
     """True for plain str (and StrEnum members, whose equality is
     enum-defined); a hostile str subclass with rigged __eq__/__str__
     is not a plain source string."""
