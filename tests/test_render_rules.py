@@ -264,3 +264,39 @@ def test_entries_that_are_not_ours_or_not_understood_are_preserved_verbatim():
     hooks = {"Stop": list(odd)}
     build_agents._set_a01_complete_hook(hooks, "python3 /x/hooks/on_a01_complete.py", False)
     assert hooks["Stop"] == odd
+
+
+def test_install_keeps_foreign_prompt_hooks_and_registers_ours_once(tree, ws, home):
+    foreign = [
+        "python3 .claude/hooks/user_prompt_submit.py",
+        "python3 /srv/policy/secret_guard.py",
+    ]
+    settings = ws / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": c} for c in foreign]},
+        {"hooks": [{"type": "command", "command": "python3 /gone/checkout/hooks/user_prompt_submit.py"}]},
+    ]}}), encoding="utf-8")
+    settings.chmod(0o600)
+    for _ in range(2):
+        r = _install(tree, ws, home)
+        assert r.returncode == 0, r.stdout + r.stderr
+    commands = [h["command"] for e in _claude(ws)["hooks"]["UserPromptSubmit"] for h in e["hooks"]]
+    assert commands == [*foreign, f"python3 {tree / 'hooks' / 'user_prompt_submit.py'}"]
+    assert settings.stat().st_mode & 0o777 == 0o600
+    assert [p.name for p in settings.parent.glob(".settings.json.*")] == []
+
+
+def test_a_failed_settings_publish_leaves_the_old_file_whole(ws, monkeypatch):
+    settings = ws / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"keep": 1}\n', encoding="utf-8")
+
+    def fail(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(build_agents.os, "replace", fail)
+    with pytest.raises(OSError):
+        build_agents.merge_claude_settings(ws, settings, "python3 /x/hooks/user_prompt_submit.py")
+    assert settings.read_text(encoding="utf-8") == '{"keep": 1}\n'
+    assert list(settings.parent.iterdir()) == [settings]

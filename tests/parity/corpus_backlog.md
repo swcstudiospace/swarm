@@ -41,7 +41,7 @@ executed.
 | ux_tokens | tests/fixtures/redact_cases.json, tests/test_redact.py, tests/test_tools_a04_existing.py | covered |
 | maint_deps | tests/test_tools_a14.py | covered |
 | devops_ci_check | tests/test_tools_a11_existing.py | covered |
-| fe_a11y_check | tests/test_tools_a06_existing.py, tests/ts/fe_a11y_check.test.ts | covered |
+| fe_a11y_check | tests/test_tools_a06_existing.py | covered |
 | sec_gate | tests/fixtures/receipt/sample_state.json, tests/generated/test_tool_contracts.py, tests/omp_contract/freeze.md, tests/omp_contract/vectors.json, tests/test_cursor_agents.py, tests/test_dev_key_fail_closed.py, tests/test_ingest_parity.py, tests/test_tools_a10_existing.py, tests/test_verdicts.py | covered |
 | be_contract_conformance | tests/test_tools_a05_existing.py | covered |
 | orch_status | tests/omp_contract/freeze.md, tests/omp_contract/vectors.json, tests/perf/baseline.md, tests/perf/run.sh, tests/test_cursor_agents.py, tests/test_gate_lease_integrity.py, tests/test_ingest_parity.py, tests/test_insession_escalation.py, tests/test_omp_runtime.py, tests/test_verdicts.py | covered |
