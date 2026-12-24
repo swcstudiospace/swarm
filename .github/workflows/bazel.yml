@@ -25,14 +25,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Refuse a committed user.bazelrc
-        run: |
-          set -euo pipefail
-          if [ -n "$(git ls-files | awk 'tolower($0) == "user.bazelrc"')" ]; then
-            echo "::error file=user.bazelrc::user.bazelrc is personal and must not be committed; .bazelrc try-imports it."
-            exit 1
-          fi
-
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
         with:
@@ -41,12 +33,13 @@ jobs:
           # Only trusted pushes to main write caches; pull requests restore them and never save.
           cache-save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
-      - name: Resolve the module lockfile
+      # .bazelrc sets --lockfile_mode=error, so the build and test steps fail on a stale
+      # lockfile and never rewrite it. This step only checks that the lockfile is committed.
+      - name: Require the committed module lockfile
         run: |
           set -euo pipefail
-          bazel mod deps --lockfile_mode=update
-          if [ -n "$(git status --porcelain -- MODULE.bazel.lock)" ]; then
-            echo "::error file=MODULE.bazel.lock::MODULE.bazel.lock is missing or stale. Run 'bazel mod deps --lockfile_mode=update' locally and commit the result."
+          if ! git ls-files --error-unmatch MODULE.bazel.lock > /dev/null 2>&1; then
+            echo "::error file=MODULE.bazel.lock::MODULE.bazel.lock is not committed. Run 'bazel mod deps --lockfile_mode=update' locally and commit the result."
             exit 1
           fi
 

@@ -12,5 +12,5 @@ test --test_output=errors
 build:ci --curses=no --color=no
 test:ci --curses=no --color=no
 
-# Developer-local overrides (remote cache, extra flags). Never committed.
-try-import %workspace%/user.bazelrc
+# Personal flags (remote cache, extra flags) go in ~/.bazelrc, which Bazel reads for every workspace.
+# This file never reads a file from the repository root, so a committed file cannot change how the build runs.

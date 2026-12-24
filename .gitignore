@@ -12,6 +12,3 @@ swarm/_native*.so
 # Root runtime ledger and local lockfiles: live/keep-local state, never commit (docs/design/PR-SLICING.md)
 /events.jsonl
 /rust/Cargo.lock
-
-# Personal Bazel overrides, try-imported by .bazelrc (docs/bazel.md). Never commit.
-user.bazelrc
