@@ -149,6 +149,191 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Answers one HITL queue item through the append-only ledger client.
+
+  The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
+  (run from the swarm root): the python store is the single writer and the
+  approver-authorization authority, so this action only forwards the item id,
+  answer and approver and maps the helper's typed reply. Unconfigured store
+  path or swarm root fails closed with `E-DEP` (503) before any append.
+  """
+  @spec hitl_answer_queue_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def hitl_answer_queue_item(conn, %{"item_id" => item_id}) do
+    with {:ok, body} <- body(conn),
+         {:ok, answer} <- required_string(body, "answer"),
+         {:ok, approver} <- required_string(body, "approver") do
+      case {hitl_store_path(), swarm_root()} do
+        {store, root} when is_binary(store) and is_binary(root) ->
+          args = [
+            "-m",
+            "swarm.hitl_queue_answer",
+            "--store",
+            store,
+            "--item-id",
+            item_id,
+            "--answer",
+            answer,
+            "--approver",
+            approver
+          ]
+
+          args =
+            case hitl_ledger_path() do
+              nil -> args
+              path -> args ++ ["--json", path]
+            end
+
+          run_hitl_answer(conn, root, args)
+
+        _other ->
+          error(
+            conn,
+            "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)"
+          )
+      end
+    else
+      {:error, message} -> bad_request(conn, message)
+    end
+  end
+
+  @doc """
+  Lists one filtered, paginated page of Task Store tasks.
+
+  The read itself is delegated to `python3 -m swarm.task_read` (run from the
+  swarm root, mirroring the U16 HITL-answer seam): the python helper opens
+  the store read-only and owns filtering/pagination validation, so this
+  action only forwards the query params and maps the helper's typed reply.
+  Unconfigured store path or swarm root fails closed with `E-DEP` (503).
+  Query params are forwarded verbatim (strings); the helper refuses bad
+  values with typed `E-INPUT`.
+  """
+  @spec list_tasks(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def list_tasks(conn, params) do
+    case {task_store_path(), swarm_root()} do
+      {store, root} when is_binary(store) and is_binary(root) ->
+        args =
+          ["-m", "swarm.task_read", "--store", store] ++
+            query_args(params, ["correlation_id", "state", "limit", "offset"])
+
+        run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
+
+      _other ->
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
+    end
+  end
+
+  @doc """
+  Returns one task's transition history from the Task Store.
+
+  Same seam and fail-closed posture as `list_tasks/2`; an unknown task id is
+  the helper's typed `E-INPUT` refusal (400 via `error/2`).
+  """
+  @spec task_history(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def task_history(conn, %{"task_id" => task_id}) do
+    case {task_store_path(), swarm_root()} do
+      {store, root} when is_binary(store) and is_binary(root) ->
+        args = ["-m", "swarm.task_read", "--store", store, "--task-id", task_id]
+        run_task_read(conn, root, args, ["task_id", "history"])
+
+      _other ->
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
+    end
+  end
+
+  defp query_args(params, keys) do
+    Enum.flat_map(keys, fn key ->
+      case Map.fetch(params, key) do
+        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-"), value]
+        _other -> []
+      end
+    end)
+  end
+
+  defp run_task_read(conn, root, args, required_keys) do
+    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
+      {output, _exit_status} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) ->
+            error(conn, message)
+
+          {:ok, payload} when is_map(payload) ->
+            if Enum.all?(required_keys, &Map.has_key?(payload, &1)) do
+              json(conn, payload)
+            else
+              error(conn, "E-DEP: malformed Task Store read response")
+            end
+
+          _other ->
+            error(conn, "E-DEP: malformed Task Store read response")
+        end
+    end
+  rescue
+    exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
+  catch
+    kind, reason ->
+      error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
+  defp run_hitl_answer(conn, root, args) do
+    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
+      {output, _exit_status} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) ->
+            error(conn, message)
+
+          {:ok, %{"item_id" => _item_id, "seq" => seq} = decision} when is_integer(seq) ->
+            json(conn, decision)
+
+          _other ->
+            error(conn, "E-DEP: malformed HITL answer response")
+        end
+    end
+  rescue
+    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
+  catch
+    kind, reason ->
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
+  defp task_store_path do
+    configured =
+      Application.get_env(:swarm_control, :task_store_path) ||
+        System.get_env("SWARM_TASK_STORE_PATH")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
+  defp hitl_store_path do
+    configured =
+      Application.get_env(:swarm_control, :hitl_ledger_store_path) ||
+        System.get_env("SWARM_HITL_LEDGER_STORE")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
+  defp swarm_root do
+    configured =
+      Application.get_env(:swarm_control, :swarm_root) || System.get_env("SWARM_ROOT")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
   defp hitl_ledger_path do
     configured =
       Application.get_env(:swarm_control, :hitl_ledger_path) ||
@@ -180,6 +365,9 @@ defmodule SwarmControl.ProjectController do
 
   defp respond_status(conn, {:ok, status}), do: json(conn, status_json(status))
 
+  # F-70: a plug-consumed signature is NEVER released on controller
+  # failure (404/409/other). Single-use means single attempt; a retry
+  # requires a freshly signed entry.
   defp respond_status(conn, {:error, :not_found}) do
     conn |> put_status(:not_found) |> json(%{"error" => "unknown project"})
   end
@@ -253,8 +441,19 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Polls one message ticket's result — the deprecated polling endpoint
+  (U11, HITL-11). It is KEPT behind the deprecation window: every hit
+  increments `SwarmControl.PollingHits` (see `polling_hits/2` for the
+  removal-proof query) and the response carries `Deprecation: true`.
+  Streaming consumers should subscribe to the `loop:transitions`
+  channel instead; this endpoint is removed only at zero hits over
+  the window or on HITL confirmation.
+  """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
+    SwarmControl.PollingHits.hit()
+    conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
     msg_id = path_param(conn, "msg_id")
@@ -288,6 +487,18 @@ defmodule SwarmControl.ProjectController do
       {:error, message} ->
         error(conn, message)
     end
+  end
+
+  @doc """
+  HITL-11 removal proof for the deprecated polling endpoint: returns
+  the `SwarmControl.PollingHits` snapshot — the hit count for
+  `get_result`, its route, and the removal rule. Zero hits over the
+  deprecation window (or HITL confirmation) is the precondition for
+  removing `get_result`; this query itself stays.
+  """
+  @spec polling_hits(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def polling_hits(conn, _params) do
+    json(conn, SwarmControl.PollingHits.snapshot())
   end
 
   @spec circuit_status(Plug.Conn.t(), map()) :: Plug.Conn.t()
