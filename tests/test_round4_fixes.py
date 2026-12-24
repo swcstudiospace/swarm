@@ -64,14 +64,41 @@ def test_legacy_store_without_new_sidecars_is_backfilled(tmp_path):
     (tmp_path / "hitl.jsonl.init").unlink()
     store._external_anchor_path.unlink()
     store._generation_path.unlink()
-    # F-57: genuine legacy also carries the legacy genesis MAC, not current.
+    # F-70: genuine predecessor genesis carries the predecessor purpose MAC.
     from swarm.hitl_ledger_store import _GENESIS
     (tmp_path / "hitl.jsonl.genesis").write_text(
         _json.dumps({"seq": 0, "head": _GENESIS,
-                     "mac": store._legacy_head_mac(0, _GENESIS)}, sort_keys=True) + "\n",
+                     "mac": store._predecessor_genesis_mac()}, sort_keys=True) + "\n",
         encoding="utf-8")
     assert store.records() == recs  # legacy head accepted, sidecars backfilled
     assert store._check_init_locked() and store._external_valid(len(recs), recs[-1].hash)
+
+
+def test_genesis_missing_legacy_head_not_backfilled(tmp_path):
+    # F-69: deleting .genesis with a restored legacy head fails closed.
+    import json as _json
+    import secrets
+    from swarm.hitl_ledger import default_ledger
+    from swarm.hitl_ledger_store import HitlStoreCorruptError
+    from tests.test_hitl_ledger_store import _bound_migrator_proof, _store_id
+
+    key = secrets.token_hex(32)
+    path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(path, signing_key=key, authorized_approvers={"alice"}, migrator="alice")
+    store.migrate_ledger(default_ledger(), migrator="alice",
+                         migrator_proof=_bound_migrator_proof("alice", default_ledger(), store=_store_id(path)))
+    recs = store.records()
+    (tmp_path / "hitl.jsonl.head").write_text(
+        _json.dumps({"seq": len(recs), "head": recs[-1].hash,
+                     "mac": store._legacy_head_mac(len(recs), recs[-1].hash)}, sort_keys=True) + "\n",
+        encoding="utf-8")
+    (tmp_path / "hitl.jsonl.genesis").unlink()
+    (tmp_path / "hitl.jsonl.init").unlink()
+    store._external_anchor_path.unlink()
+    store._generation_path.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert not (tmp_path / "hitl.jsonl.genesis").is_file()  # not re-minted
 
 
 def test_modern_store_three_sidecar_deletion_not_legacy_backfilled(tmp_path):

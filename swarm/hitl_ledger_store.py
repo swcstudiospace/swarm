@@ -608,7 +608,8 @@ class HitlLedgerStore:
             return (0, 0)
 
     def _generation_mac(self, generation: str) -> str:
-        return _record_hash({"purpose": "hitl-generation", "store": self._store_identity(),
+        # Not store-path bound (F-72/F-25): relocation must not brick a store.
+        return _record_hash({"purpose": "hitl-generation",
                              "generation": generation}, self._key())
 
     def _generation_id(self) -> str:
@@ -623,28 +624,44 @@ class HitlLedgerStore:
             return ""
 
     def _genesis_mac(self) -> str:
-        # Domain-separated from the seq-0 head anchor MAC (same fields, different
-        # purpose) so the .genesis contents cannot be copied into .head to make a
-        # truncated-to-empty chain verify as a fresh store. Not store-path bound:
-        # relocation must not brick a valid store (F-25).
+        # Current (modern) genesis purpose form. Domain-separated from the
+        # seq-0 head anchor MAC so .genesis cannot be copied into .head to
+        # make a truncated-to-empty chain verify as fresh. Not store-path
+        # bound: relocation must not brick a valid store (F-25/F-72).
+        # Minted whenever current code writes .genesis, so its presence
+        # distinguishes a migrated modern store from a genuine predecessor
+        # store (which carries only the predecessor purpose form below).
+        return _record_hash({"purpose": "hitl-genesis",
+                             "seq": 0, "head": _GENESIS}, self._key())
+
+    def _predecessor_genesis_mac(self) -> str:
+        # Unchanged purpose form predecessor code minted for .genesis
+        # (F-70): a genuine predecessor store has this MAC plus a legacy
+        # {seq,head} head MAC and no .init/.external/.gen.
         return _record_hash({"purpose": "genesis",
                              "seq": 0, "head": _GENESIS}, self._key())
 
     def _head_mac(self, seq: int, head: str) -> str:
-        return _record_hash({"purpose": "hitl-head", "store": self._store_identity(),
+        # Not store-path bound (F-72/F-24/F-25): moving/renaming a valid
+        # store directory must not brick it. Purpose separation from the
+        # genesis/init MACs is retained.
+        return _record_hash({"purpose": "hitl-head",
                              "seq": seq, "head": head}, self._key())
 
     def _legacy_head_mac(self, seq: int, head: str) -> str:
         # Pre-purpose head MAC (F-46): accepted only on the legacy
         # backfill path (no .init/.external/.gen), then rewritten current.
-        return _record_hash({"seq": seq, "head": head}, self._key())
+        # Keyed with the legacy strip-only key (F-71): predecessor stores
+        # minted these MACs before key resolution lowercased the secret.
+        return _record_hash({"seq": seq, "head": head},
+                            self._legacy_strip_key() or self._key())
 
     def _init_mac(self, seq: int, head: str, gen: str | None = None) -> str:
-        # Bound to store identity and the incarnation generation (F-48):
-        # .init is the monotonic record of the current generation, so a
-        # restored .gen/.external pair from an earlier incarnation does
-        # not match the surviving .init and fails closed.
-        return _record_hash({"purpose": "hitl-init", "store": self._store_identity(),
+        # Bound to the incarnation generation (F-48): .init is the monotonic
+        # record of the current generation, so a restored .gen/.external
+        # pair from an earlier incarnation does not match the surviving
+        # .init and fails closed. Not store-path bound (F-72/F-25).
+        return _record_hash({"purpose": "hitl-init",
                              "seq": seq, "head": head,
                              "gen": self._generation_id() if gen is None else gen}, self._key())
 
@@ -766,6 +783,17 @@ class HitlLedgerStore:
         mac = obj.get("mac") if isinstance(obj, dict) else None
         return bool(_is_hex_digest(mac) and hmac.compare_digest(mac, self._genesis_mac()))
 
+    def _is_predecessor_genesis_locked(self) -> bool:
+        # Genuine predecessor .genesis carries the predecessor purpose MAC
+        # (F-70); current code rewrites it to the modern form on backfill,
+        # so a modern genesis can never be downgraded to legacy (F-57/F-69).
+        try:
+            obj = json.loads(self._genesis_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        mac = obj.get("mac") if isinstance(obj, dict) else None
+        return bool(_is_hex_digest(mac) and hmac.compare_digest(mac, self._predecessor_genesis_mac()))
+
     def _legacy_strip_key(self) -> bytes | None:
         raw = self._explicit_key
         if raw is None:
@@ -814,7 +842,7 @@ class HitlLedgerStore:
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
                 "(pass signing_key or set SWARM_HITL_LEDGER_KEY to a strong secret)")
-        return lowered  # legacy canonical key: stripped/lowered secret bytes (F-46)
+        return stripped  # strip-only (F-71): predecessor record/anchor MACs were minted with the stripped (not lowered) key, so mixed-case keys still verify
 
     def _authorized_approvers(self) -> frozenset[str]:
         if self._explicit_approvers is not None:
@@ -836,6 +864,7 @@ class HitlLedgerStore:
             or type(obj.get("seq")) is not int or obj.get("seq") != 0
             or obj.get("head") != _GENESIS
             or not _is_hex_digest(mac) or not (hmac.compare_digest(mac, expected_mac)
+                or hmac.compare_digest(mac, self._predecessor_genesis_mac())
                 or hmac.compare_digest(mac, self._legacy_head_mac(0, _GENESIS)))
         ):
             raise HitlStoreCorruptError(f"{genesis}: invalid genesis marker (tampered?)")
@@ -845,32 +874,14 @@ class HitlLedgerStore:
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records and not genesis_present:
-            # F-46 legacy backfill: a pre-.init/.external/.gen store whose
-            # head anchor MACs under the legacy formula is migrated here
-            # (read path), not bricked; a modern store (any new sidecar
-            # present) with a deleted genesis still fails closed below.
-            _legacy_ok = False
-            if (not self._init_path.is_file() and not self._external_anchor_path.is_file()
-                    and not self._generation_path.is_file() and self._anchor_path.is_file()):
-                try:
-                    _lobj = json.loads(self._anchor_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    _lobj = None
-                _lmac = _lobj.get("mac") if isinstance(_lobj, dict) else None
-                _legacy_ok = (isinstance(_lobj, dict) and set(_lobj) == {"seq", "head", "mac"}
-                              and _lobj.get("seq") == len(records)
-                              and _lobj.get("head") == records[-1].hash and _is_hex_digest(_lmac)
-                              and hmac.compare_digest(_lmac, self._legacy_head_mac(len(records), records[-1].hash)))
-            if not _legacy_ok:
-                raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
-                    "chain (deleted genesis sidecar; truncation/rollback?)")
-            self._write_generation_locked()
-            self._atomic_write_json_locked(self._genesis_path,
-                {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
-            self._write_init_locked()
-            self._write_head_locked(len(records), records[-1].hash)
-            self._write_external_anchor_locked(len(records), records[-1].hash)
-            return
+            # F-69: no genesis-missing legacy backfill. Absence of every
+            # sidecar plus a legacy head MAC is indistinguishable from a
+            # migrated modern store whose sidecars were deleted and whose
+            # chain was truncated to a captured legacy point, so it fails
+            # closed. Genuine predecessor stores carry a predecessor-form
+            # .genesis and backfill in the genesis-present branch below.
+            raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
+                "chain (deleted genesis sidecar; truncation/rollback?)")
         if records:
             if not anchor.is_file():
                 raise HitlStoreCorruptError(f"{self.path}: head anchor missing (truncation or rewrite?)")
@@ -883,7 +894,7 @@ class HitlLedgerStore:
                     and obj.get("seq") == len(records) and obj.get("head") == records[-1].hash
                     and _is_hex_digest(mac)
                     and hmac.compare_digest(mac, self._legacy_head_mac(len(records), records[-1].hash))
-                    and not self._genesis_is_current_locked()
+                    and self._is_predecessor_genesis_locked()
                     and not self._init_path.is_file() and not self._external_anchor_path.is_file()
                     and not self._generation_path.is_file()):
                 # F-57: only a genuine legacy genesis (no current-genesis MAC)
@@ -930,9 +941,23 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor is not a "
                     "valid MACed genesis anchor (rollback to genesis?)")
             self._repair_generation_locked()
-            if not self._check_init_locked() or not self._external_valid(0, _GENESIS):  # no legacy backfill (F-36)
-                raise HitlStoreCorruptError(f"{self.path}: empty chain but init/external sidecar "
-                    "missing or desynchronised (rollback to genesis?)")
+            # F-73: complete an interrupted bootstrap / predecessor empty
+            # store (head+genesis only) by writing ABSENT seq-0 sidecars.
+            # A present-but-invalid/desynchronised init/external still
+            # fails closed (F-36), so a truncated-to-empty modern store
+            # whose surviving sidecars describe records does not heal.
+            if self._init_path.is_file() and not self._check_init_locked():
+                raise HitlStoreCorruptError(f"{self.path}: empty chain but init sidecar "
+                    "invalid or desynchronised (rollback to genesis?)")
+            if self._external_anchor_path.is_file() and not self._external_valid(0, _GENESIS):
+                raise HitlStoreCorruptError(f"{self.path}: empty chain but external sidecar "
+                    "invalid or desynchronised (rollback to genesis?)")
+            if not genesis_present:
+                self._write_genesis_marker_locked()
+            if not self._init_path.is_file():
+                self._write_init_locked()
+            if not self._external_anchor_path.is_file():
+                self._write_external_anchor_locked(0, _GENESIS)
         elif genesis_present:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
                 "head anchor missing (rollback to genesis?)")
@@ -1013,7 +1038,8 @@ class HitlLedgerStore:
         # solely as a legacy marker, never minted by current code.
         return _record_hash(
             {"purpose": "hitl-pending", "seq": seq, "head": head,
-             "prev_hash": prev_hash, "start": start}, self._key())
+             "prev_hash": prev_hash, "start": start},
+            self._legacy_strip_key() or self._key())
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -1122,11 +1148,14 @@ class HitlLedgerStore:
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     anch = None
             _anch_mac = anch.get("mac") if isinstance(anch, dict) else None
+            # F-74: at least one anchor must already have advanced to the
+            # pending record. Accepting head+external both still at the
+            # predecessor would let a captured pending+record replayed
+            # onto a chain truncated to seq (with predecessor sidecars
+            # restored) silently re-anchor and erase later records.
             _anch_ok = isinstance(anch, dict) and _is_hex_digest(_anch_mac) and (
-                (anch.get("seq") == obj["seq"] - 1 and anch.get("head") == obj["prev_hash"]
-                 and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"] - 1, obj["prev_hash"])))
-                or (anch.get("seq") == obj["seq"] and anch.get("head") == obj["head"]
-                    and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"], obj["head"]))))
+                anch.get("seq") == obj["seq"] and anch.get("head") == obj["head"]
+                and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"], obj["head"])))
             if not _anch_ok:
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, existing head anchor is not "
@@ -1140,10 +1169,10 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, init anchor missing/invalid (rollback?)")
             if not (self._external_valid(obj["seq"], obj["head"])
-                    or self._external_valid(obj["seq"] - 1, obj["prev_hash"])):
+                    or _anch_ok):
                 raise HitlStoreCorruptError(
-                    f"{self.path}: pending landing refused, external anchor is neither the "
-                    "pending record nor its bound predecessor (rollback?)")
+                    f"{self.path}: pending landing refused, external anchor has not "
+                    "advanced to the pending record (rollback?)")
             self._write_anchor_locked(records[-1])
         elif len(records) > obj["seq"] and records[obj["seq"] - 1].hash == obj["head"] \
                 and records[obj["seq"] - 1].prev_hash == obj["prev_hash"]:

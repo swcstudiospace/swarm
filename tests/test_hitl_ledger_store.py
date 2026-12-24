@@ -1138,12 +1138,13 @@ def test_whitespace_padded_key_is_same_key_as_unpadded(tmp_path: Path):
     assert plain._key() == padded._key()
 
 
-def test_mixed_case_key_is_normalized_to_checked_lowered_key(tmp_path: Path):
+def test_mixed_case_key_is_strip_only_not_lowered(tmp_path: Path):
+    # F-71: predecessor record/anchor MACs used the strip-only key.
     path = tmp_path / "hitl.jsonl"
     mixed = "AbC9dEf0123456789AbC9dEf0123456789"
     store = HitlLedgerStore(path, signing_key=f"  {mixed}  ", authorized_approvers=_APPROVERS)
-    assert store._key() == mixed.lower().encode()
-    assert store._key() == HitlLedgerStore(
+    assert store._key() == mixed.encode()
+    assert store._key() != HitlLedgerStore(
         path, signing_key=mixed.lower(), authorized_approvers=_APPROVERS)._key()
 
 
@@ -1153,14 +1154,21 @@ def test_content_digest_is_full_sha256(tmp_path: Path):
     assert len(_ledger_content_digest(default_ledger())) == 64
 
 
-def test_head_and_init_macs_are_store_bound(tmp_path: Path):
+def test_head_and_init_macs_are_purpose_bound_not_store_bound(tmp_path: Path):
+    # F-72: purpose-separated but relocation-safe (no store-path binding).
+    import shutil
     a_dir, b_dir = tmp_path / "ha", tmp_path / "hb"
     a_dir.mkdir(), b_dir.mkdir()
     store_a, store_b = _store(a_dir), _store(b_dir)
     head = "0" * 64
-    assert store_a._head_mac(0, head) != store_b._head_mac(0, head)
-    assert store_a._init_mac(0, head) != store_b._init_mac(0, head)
+    assert store_a._head_mac(0, head) == store_b._head_mac(0, head)
+    assert store_a._init_mac(0, head) == store_b._init_mac(0, head)
     assert store_a._head_mac(0, head) != store_a._init_mac(0, head)
+    store_a.records()
+    moved = tmp_path / "moved"
+    shutil.move(str(a_dir), str(moved))
+    assert HitlLedgerStore(moved / "hitl.jsonl", signing_key=_KEY,
+                           authorized_approvers=_APPROVERS).records() == ()
 
 
 def test_seq0_stale_external_anchor_blocks_bootstrap(tmp_path: Path):

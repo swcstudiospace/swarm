@@ -751,30 +751,53 @@ class Telemetry:
         _is_resolution = bool(current_kind) and _kind_for.get(_ev_name) == current_kind
         if _is_resolution:
             loop_contract._require_mint_authority()  # F-61: owner trust boundary
+        _evidence = (loop_contract._mint_wait_kind_proof(
+                         run.run_id, ev.value, current_kind,
+                         episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+                     if _is_resolution else None)
+        _guards = ("lifecycle.wait-kind",) if _is_resolution else ()
+        # F-75: build+validate BOTH events (and mint the resolution proof)
+        # before emitting either, so a mint/build/validation failure
+        # cannot leave the refinement in the ledger with state untouched.
         if _refined_state is not None:
-            # F-62: emit the waiting->waiting_* refinement first so the audit
-            # chain is contiguous (waits was waiting, recorded as waiting_*).
-            _refined_ev = loop_contract.emit_transition(
+            loop_contract.validate_event(loop_contract.build_transition_event(
                 table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
                 frm=before.value, to=_refined_state.value, event=_entry_for[_ev_name],
                 correlation_id=self.correlation_id, guards=(),
                 wait_kind=current_kind, attempt=run.attempt,
-                episode=getattr(run, "wait_episode", 0), root=self.root)
-            if _refined_ev is None:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 "loop transition audit event was dropped; refusing to mutate run state without audit trail")
+                episode=getattr(run, "wait_episode", 0)))
+        loop_contract.validate_event(loop_contract.build_transition_event(
+            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+            frm=_audit_from, to=after.value, event=ev.value,
+            correlation_id=self.correlation_id, guards=_guards,
+            wait_kind=current_kind, evidence=_evidence, attempt=run.attempt,
+            episode=getattr(run, "wait_episode", 0)))
+        if _refined_state is not None:
+            # F-62: emit the waiting->waiting_* refinement first so the audit
+            # chain is contiguous. F-75: remember it on the run so a retry
+            # after a failed resolution emit never re-emits the refinement.
+            _ref_key = (before.value, _refined_state.value, _entry_for[_ev_name],
+                        getattr(run, "wait_episode", 0), run.attempt, current_kind)
+            if getattr(run, "_audit_refined", None) != _ref_key:
+                _refined_ev = loop_contract.emit_transition(
+                    table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+                    frm=before.value, to=_refined_state.value, event=_entry_for[_ev_name],
+                    correlation_id=self.correlation_id, guards=(),
+                    wait_kind=current_kind, attempt=run.attempt,
+                    episode=getattr(run, "wait_episode", 0), root=self.root)
+                if _refined_ev is None:
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     "loop transition audit event was dropped; refusing to mutate run state without audit trail")
+                run._audit_refined = _ref_key  # type: ignore[attr-defined]
         # Fail-closed before any mutation: emit/validate first, so a
         # SwarmError leaves run state untouched (ledger and state agree).
         _emitted = loop_contract.emit_transition(
             table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
             frm=_audit_from, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if _is_resolution else (),
+            guards=_guards,
             wait_kind=current_kind,
-            evidence=(loop_contract._mint_wait_kind_proof(
-                          run.run_id, ev.value, current_kind,
-                          episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
-                      if _is_resolution else None),
+            evidence=_evidence,
             attempt=run.attempt,
             episode=getattr(run, "wait_episode", 0),
             root=self.root,
