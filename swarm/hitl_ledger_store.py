@@ -221,6 +221,12 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
     forms below, so an observed token cannot be replayed for another item,
     answer, idempotency key, ledger, or purpose.
     """
+    if item_id is None and answer is None and idempotency_key is None \
+            and payload_digest is None and store_id is None:
+        raise ValueError(
+            "unbound approval tokens are not mintable; bind the token to an "
+            "item/answer/idempotency key (answer_approval_token) or a "
+            "ledger digest (migrate_approval_token)")
     if isinstance(signing_key, str):
         try:
             key = signing_key.encode("utf-8")

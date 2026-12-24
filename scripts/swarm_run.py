@@ -681,6 +681,12 @@ def preflight_signing() -> None:
             " any secret) and re-run; SWARM_ALLOW_INSECURE_DEV_KEY=1 permits an unsigned local dev key (never"
             " combine it with SWARM_REQUIRE_KEY=1).",
         )
+    # The runner is the mint owner process for wait-kind proofs:
+    # derive the mint token from the configured signing key when the
+    # operator did not set SWARM_ATTESTATION_MINT_TOKEN explicitly.
+    if not os.environ.get("SWARM_ATTESTATION_MINT_TOKEN"):
+        _tok = os.environ.get("SWARM_SIGNING_KEY") or ""
+        os.environ["SWARM_ATTESTATION_MINT_TOKEN"] = _tok if len(_tok) >= 16 else "swarm-runner-owner"
 
 
 def preflight_auth(claude_bin: str) -> None:
@@ -2841,6 +2847,9 @@ class RunBook:
             )
             self._state[run_id] = "waiting" if waiting else "queued"
         elif state == "waiting" and not waiting:
+            # F-24: legacy WAITING has no direct deps_satisfied edge;
+            # refine into WAITING_DEPENDENCY first, then resolve.
+            _safe(self.tel.transition, run_id, "await_dependency", wait_kind="dependency")
             _safe(self.tel.transition, run_id, RunEvent.DEPS_SATISFIED)
             self._state[run_id] = "queued"
         return run_id

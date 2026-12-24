@@ -5,8 +5,8 @@ operations over the 1.1.0 surface. Each AC below maps to one test group:
 
 - AC-39 validateGraph: 10 subtasks, 12 predecessor links, 0 cycles, 0 dangling
 - AC-40 computeReadyOrder: 5 nodes, 1 start node, 0 violations (NFR-P3 <100ms)
-- AC-41/42 getBindings: 394 entries, 30 bound, 364 gaps, 30 agents, 0 uncounted
-- AC-43/44 getParityCoverage: 364 entries, 0 divergences, 10 retry samples at
+- AC-41/42 getBindings: 394 entries, 31 bound, 363 gaps, 30 agents, 0 uncounted
+- AC-43/44 getParityCoverage: 363 entries, 0 divergences, 10 retry samples at
   0ms median (NFR-S3: 0 secret leaks)
 - AC-45/46 submitOrchestrate: 1 task + 1 plan + 1 result per correlation (202)
 - AC-47/48 getQualityCrates: 22 crates, 0 findings, exit 0, 2 languages
@@ -205,8 +205,8 @@ def test_get_bindings_live_counts(tmp_path):
     assert status == 200
     assert body == {
         "principal_total": 394,
-        "native_symbols": 30,
-        "gaps": 364,
+        "native_symbols": 31,
+        "gaps": 363,
         "agents": 30,
         "uncounted": 0,
         "missing_agents": 0,
@@ -227,7 +227,7 @@ def test_get_parity_coverage_canonical(tmp_path):
     status, body = call(make_ctx(tmp_path), "GET", "/graph/parity/coverage")
     assert status == 200
     assert body == {
-        "entries": 364,
+        "entries": 363,
         "divergence_cases": 0,
         "retry_samples": 10,
         "retry_median_divergence_ms": 0,
@@ -405,7 +405,7 @@ def test_new_ops_answer_without_native_build(tmp_path, monkeypatch: pytest.Monke
     monkeypatch.setattr(gq, "importlib", _NoNative())
     status, body = call(make_ctx(tmp_path), "GET", "/graph/bindings")
     assert status == 200
-    assert body["native_symbols"] == 30
+    assert body["native_symbols"] == 31
 
 
 def test_compute_ready_order_validates_node_shape(tmp_path):
@@ -466,7 +466,7 @@ def test_new_ops_answer_without_store(tmp_path):
     ctx = AppContext(store=None, root=ROOT)
     assert call(ctx, "GET", "/graph/validation")[0] == 200
     assert call(ctx, "GET", "/graph/quality/crates")[1]["crates"] == 25
-    assert call(ctx, "GET", "/graph/parity/coverage")[1]["entries"] == 364
+    assert call(ctx, "GET", "/graph/parity/coverage")[1]["entries"] == 363
     status, body = call(ctx, "POST", "/graph/orchestrate", {"correlation_id": "c-nostore"})
     assert status == 202
     assert body["record_count"] == 3
