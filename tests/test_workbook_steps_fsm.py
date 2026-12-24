@@ -3,6 +3,8 @@ started/active alias equivalence, waived-by-gate gate-ref guard, and
 validate_workbook_steps behavior for old states unchanged."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from swarm import loop_contract
@@ -14,6 +16,15 @@ from swarm.workbook import (
     transition,
     validate_workbook_steps,
 )
+
+@pytest.fixture(autouse=True)
+def _mint_authority(monkeypatch):
+    # Gate-ref attestations mint under owner authority: token must match
+    # the per-test ephemeral signing key (conftest ephemeral_signing_key).
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN",
+                       os.environ.get("SWARM_SIGNING_KEY", ""))
+    yield
+
 
 def _gate(frm):
     return loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state=frm, attempt=0)

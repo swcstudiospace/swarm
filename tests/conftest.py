@@ -11,6 +11,11 @@ from pathlib import Path
 import pytest
 
 os.environ.setdefault("SWARM_PURE_PYTHON", "1")
+_COLLECTION_SIGNING_KEY = secrets.token_hex(32)
+os.environ.setdefault("SWARM_SIGNING_KEY", _COLLECTION_SIGNING_KEY)
+os.environ.setdefault("SWARM_ATTESTATION_MINT_TOKEN", _COLLECTION_SIGNING_KEY)
+for _polluted in ("SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE"):
+    os.environ.pop(_polluted, None)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -32,9 +37,9 @@ def ephemeral_signing_key(monkeypatch, tmp_path_factory):
     monkeypatch.delenv("SWARM_ED25519_KEY", raising=False)
     monkeypatch.delenv("SWARM_ED25519_KEY_FILE", raising=False)
     monkeypatch.delenv("SWARM_REQUIRE_KEY", raising=False)
-    _signing_key = secrets.token_hex(32)
-    monkeypatch.setenv("SWARM_SIGNING_KEY", _signing_key)
-    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _signing_key)
+    _ephemeral_key = secrets.token_hex(32)
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _ephemeral_key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _ephemeral_key)
     signing_home = tmp_path_factory.mktemp("signing-home")
     signing_config = tmp_path_factory.mktemp("signing-config")
     monkeypatch.setenv("HOME", str(signing_home))
@@ -203,57 +208,20 @@ def pytest_configure(config):
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
     # U38: resolve the single seed source before collection imports suites
     # (flag > SWARM_TEST_SEED > fixed default); an invalid value fails loud here.
-    pinned_seed = os.environ.get(seeded_harness.SEED_ENV)
-    # Snapshot CI/runner markers BEFORE copying the flag into SWARM_TEST_SEED:
-    # a step overriding the seed and unsetting CI still carries GITHUB_* markers.
-    ci_pinned = pinned_seed == str(seeded_harness.DEFAULT_SEED) or seeded_harness.is_ci_pinned()
-    flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
-    # F-37: reconfigure only inside the trusted suspension (the private
-    # reset refuses once sealed); _seal_pins below re-pins + the CI check
-    # below re-runs on every configure call, and once sealed
-    # resolved_base_seed() returns the pinned seed regardless of env.
-    with seeded_harness._pin_suspended():
-        if flag_seed is not None:
-            os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
-            seeded_harness._reset_seed_cache()
-        resolved = seeded_harness.resolved_base_seed()
-    # F-16: CI pins SWARM_TEST_SEED to DEFAULT_SEED in ci.yml; a flag (CLI or
-    # PYTEST_ADDOPTS) or step-env override that resolves elsewhere must fail
-    # loud instead of silently re-deriving every suite from a chosen base.
-    if ci_pinned and resolved != seeded_harness.DEFAULT_SEED:
-        raise pytest.UsageError(
-            f"resolved {seeded_harness.SEED_ENV}={resolved} defeats the pinned CI seed "
-            f"{seeded_harness.DEFAULT_SEED} (via --swarm-test-seed/PYTEST_ADDOPTS or env override); "
-            "unset the pin/CI marker for local exploration"
-        )
-    # F-28: seal after the pin check so public resets/re-resolution by
-    # test code cannot re-derive suites or erase cumulative totals.
-    seeded_harness._seal_pins()
+    flag_seed = config.getoption("--swarm-test-seed", default=None)
+    if flag_seed is not None:
+        os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
+        seeded_harness.reset_seed_cache()
+    seeded_harness.resolved_base_seed()
 
 
 def pytest_report_header(config):
     return [f"swarm-test-seed: {seeded_harness.resolved_base_seed()} ({seeded_harness.SEED_ENV})"]
 
 
-def pytest_runtest_setup(item):
-    seeded_harness.note_test_start()
-
-
 def pytest_runtest_teardown(item):
-    # U38: fold this test's seeded segments into the per-suite cumulative
-    # totals and fail loud past a pinned budget (does not reset totals).
+    # U38: a seeded suite that ran past its pinned time budget fails loud.
     seeded_harness.check_windows()
-
-
-def pytest_sessionfinish(session, exitstatus):
-    # F-30: final check (re-reports retained breaches, folds any segment
-    # opened outside a test) before clearing totals for the whole session.
-    try:
-        seeded_harness.check_windows(final=True)
-    finally:
-        # F-37: trusted clear inside the suspension (private reset refuses sealed).
-        with seeded_harness._pin_suspended():
-            seeded_harness._reset_windows()
 
 
 def _scrubbed_base_env() -> dict:

@@ -869,7 +869,7 @@ class PhaseStateStore:
         return json.dumps({
             "table": "swarm.workflow", "entity_kind": "phase", "entity_id": phase_id,
             "frm": frm, "to": to, "correlation_id": correlation_id,
-            "guards": guards, "state_dir": str(self.path.parent),
+            "guards": guards, "phase_id": phase_id, "state_dir": str(self.path.parent),
         })
 
     @staticmethod

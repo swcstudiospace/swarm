@@ -803,7 +803,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
-    fd = -1
+    fd: int | None = -1
     try:
         # Re-pin the caller-named lexical parent and require the same
         # inode captured before resolving, then open the resolved target
@@ -965,7 +965,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
     tmp_name: str | None = None
-    dir_fd = -1
+    dir_fd: int | None = -1
     try:
         # Anchor the replace to an opened parent dirfd: renameat via dirfds
         # pins the directory inode, so swapping a path component for a
@@ -1008,6 +1008,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             os.fsync(handle.fileno())
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
+        assert tmp_name is not None
         current = os.stat(write_target.name, dir_fd=dir_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(current.st_mode)
@@ -1017,6 +1018,7 @@ def backfill_depends_on_file(path: Any) -> bool:
                 ErrorCode.E_INPUT,
                 f"cannot backfill workbook {target}: changed before replace",
             )
+        assert tmp_name is not None
         if _rename_exchange(dir_fd, tmp_name, write_target.name):
             # tmp_name now holds the previous destination: verify inode
             # identity and exact content before discarding it; on any
@@ -1068,11 +1070,13 @@ def backfill_depends_on_file(path: Any) -> bool:
                 or (_old_info.st_dev, _old_info.st_ino, _old_info.st_size, _old_info.st_mtime_ns) != identity
                 or _old_raw != raw
             ):
+                assert tmp_name is not None
                 if not _rename_exchange(dir_fd, tmp_name, write_target.name):
                     preserved_name = tmp_name
                     tmp_name = None
                     raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace; failed to restore original file, previous content preserved at {preserved_name}")
                 raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace")
+            assert tmp_name is not None
             os.unlink(tmp_name, dir_fd=dir_fd)
             tmp_name = None
         else:
@@ -1082,6 +1086,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             # any mismatch restore the backup (preserving whatever is
             # displaced aside) and fail, mirroring the exchange path.
             _new_bytes = new_text.encode("utf-8")
+            assert tmp_name is not None
             _tmp_info = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
             _tmp_identity = (_tmp_info.st_dev, _tmp_info.st_ino)
             _backup_name: str | None = None
@@ -1100,6 +1105,7 @@ def backfill_depends_on_file(path: Any) -> bool:
                 os.unlink(_backup_name, dir_fd=dir_fd)
                 raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace")
             try:
+                assert tmp_name is not None
                 os.replace(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except NotImplementedError as exc:
                 try:
@@ -1120,12 +1126,14 @@ def backfill_depends_on_file(path: Any) -> bool:
             except OSError:
                 _verified = False
             if not _verified:
-                _displaced = f"{write_target.name}.{secrets.token_hex(16)}.displaced"
+                _displaced: str | None = f"{write_target.name}.{secrets.token_hex(16)}.displaced"
                 try:
+                    assert _displaced is not None
                     os.rename(write_target.name, _displaced, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except OSError:
                     _displaced = None
                 try:
+                    assert _backup_name is not None
                     os.rename(_backup_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except OSError:
                     raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace; failed to restore original file, previous content preserved at {_backup_name}")

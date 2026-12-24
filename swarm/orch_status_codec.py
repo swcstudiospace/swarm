@@ -150,7 +150,7 @@ def _check_known_fields(fields: Mapping[str, Any]) -> None:
         _check_i64(value, 1)
 
 
-class _RawObject(list):
+class _RawObject(list[tuple[str, Any]]):
     """Parsed JSON object as raw (key, value) pairs, duplicates preserved."""
 
 

@@ -337,7 +337,7 @@ def reset_wait_kind_entry_counts(counts: Mapping[str, int] | None = None) -> Non
                     invalid = plain_value < 0
             except Exception:  # noqa: BLE001 - exotic subclass conversions refuse as E_CONTRACT
                 invalid, plain_value = True, 0
-            if invalid:
+            if invalid or canonical is None:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"invalid wait-kind entry count {_safe_repr(kind)}={_safe_repr(value)} in snapshot",
                                  wait_kind=_safe_str(kind))
