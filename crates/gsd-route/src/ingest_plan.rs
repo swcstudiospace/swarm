@@ -1413,6 +1413,8 @@ mod tests {
                 ("actor".to_string(), jstr(actor)),
                 ("reason".to_string(), jstr(reason)),
                 ("ts".to_string(), Json::Float(self.now)),
+                // The host's writer stamps the transition table version (`gsd-taskwriter`).
+                ("table_version".to_string(), jstr("1")),
             ];
             self.next_transition += 1;
             self.transitions.push(row);

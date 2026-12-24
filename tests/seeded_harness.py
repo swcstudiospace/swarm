@@ -266,15 +266,18 @@ def _require_trusted_caller(what: str) -> None:
     """Refuse unless the first caller outside this module is trusted (F-70).
 
     Skips every frame defined in this module (including _pin_suspended's
-    own), so the guard cannot be satisfied by the module itself; the
-    immediate external caller must be conftest or the harness self-tests.
+    own), so the guard cannot be satisfied by the module itself, and the
+    ``contextlib`` frames of a ``with`` statement; the immediate external
+    caller must be conftest or the harness self-tests.
     """
+    import contextlib
     import inspect
 
     allowed = {"conftest", "seeded_harness", "test_seeded_harness"}
+    skipped = {Path(__file__).resolve(), Path(contextlib.__file__).resolve()}
     frame = inspect.currentframe()
     try:
-        while frame is not None and Path(frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+        while frame is not None and Path(frame.f_code.co_filename).resolve() in skipped:
             frame = frame.f_back
         stem = Path(frame.f_code.co_filename).stem if frame is not None else None
     finally:

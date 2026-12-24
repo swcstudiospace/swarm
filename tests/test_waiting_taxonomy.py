@@ -67,10 +67,13 @@ def _snapshot(rows):
                                         (WAIT_PLANE, RunEvent.PLANE_RESOLVED)])
 def test_new_wait_kinds_resolve_only_through_their_own_event(kind, event):
     assert kind in WAIT_KINDS
-    assert TRANSITIONS[(RunState.WAITING, event)] is RunState.RUNNING
-    assert next_state("waiting", event.value, wait_kind=kind) is RunState.RUNNING
+    # Legacy `waiting` never resolves directly: refine into the kind state first.
+    assert (RunState.WAITING, event) not in TRANSITIONS
+    kind_state = next_state("waiting", f"await_{kind}", wait_kind=kind)
+    assert TRANSITIONS[(kind_state, event)] is RunState.RUNNING
+    assert next_state(kind_state, event.value, wait_kind=kind) is RunState.RUNNING
     with pytest.raises(SwarmError) as ei:
-        next_state("waiting", event.value, wait_kind="input")
+        next_state(kind_state, event.value, wait_kind="input")
     assert ei.value.code is ErrorCode.E_CONTRACT
     assert can_transition("running", event.value, wait_kind=kind) is False
 
@@ -80,7 +83,7 @@ def test_new_wait_kinds_resolve_only_through_their_own_event(kind, event):
 def test_producer_wait_detail_reaches_the_reason(prod):
     prod.run_queued("T1.a1", "a21-cluster-ops")
     prod.run_started("T1.a1", sid="s1", runtime="omp")
-    prod.transition("T1.a1", "await_input", wait_kind="foreign",
+    prod.transition("T1.a1", "await_foreign", wait_kind="foreign",
                     wait_detail={"project": "ultrathink", "foreign_state": "offered", "dispatch_id": "fd-T1-a1"})
     run = prod.snapshot()["runs"][0]
     assert run["waiting_reason"] == {"kind": "foreign", "detail": {

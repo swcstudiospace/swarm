@@ -23,7 +23,9 @@ def test_register_omp_emits_status_without_keyword_collision(tmp_path: Path) -> 
     assert summary["active"] == [sid]
 
 
-def test_stream_all_status_emits_consolidated_without_keyword_collision(tmp_path: Path) -> None:
+def test_stream_all_status_emits_consolidated_without_keyword_collision(tmp_path: Path, monkeypatch) -> None:
+    # The assertions below are about what was written; derived reads overlay the (empty) Task Store.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "legacy")
     mgr = lifecycle.SubagentLifecycleManager(2, root=tmp_path, dry_run=True)
     sid = mgr.new_subagent_id("g4b-task", root=tmp_path)
 

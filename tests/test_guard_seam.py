@@ -229,6 +229,7 @@ def test_every_catalogue_name_evaluates_without_raising():
 def test_table_ids_still_pinned_and_versions_match():
     assert loop_contract.TABLE_IDS == (
         "swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool",
+        "swarm.tracker-sync", "swarm.sync-queue",
     )
     assert loop_contract.TABLE_VERSIONS == {
         "swarm.taskstore": "1",
@@ -236,6 +237,8 @@ def test_table_ids_still_pinned_and_versions_match():
         "swarm.workflow": "1",
         "swarm.workbook": "2",
         "swarm.workpool": "1",
+        "swarm.tracker-sync": "1",
+        "swarm.sync-queue": "1",
     }
     tables = loop_contract.extract_tables()
     assert set(tables) == set(loop_contract.TABLE_IDS)
@@ -332,9 +335,9 @@ def test_simulate_walk_steps_require_event_on_event_tables():
     with pytest.raises(SwarmError):
         loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=["queued"])
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=[{"to": "queued"}])
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", steps=[{"to": "queued"}])
     blocked = loop_contract.simulate_walk(
-        "swarm.lifecycle", "waiting", steps=[{"to": "queued", "event": "deps_satisfied"}])
+        "swarm.lifecycle", "waiting_dependency", steps=[{"to": "queued", "event": "deps_satisfied"}])
     assert blocked["status"] == "blocked"
 
 
@@ -367,11 +370,13 @@ def test_custom_table_and_registry_only_guard_are_rejected():
 def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
     import copy
     row_tampered = copy.deepcopy(loop_contract.load_registry())
-    for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]:
-        if row["from"] == "waiting" and row["event"] == "deps_satisfied":
-            row["guard"] = "evil.trivial"  # digest/version strings untouched
+    tampered = [row for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]
+                if row["from"] == "waiting_dependency" and row["event"] == "deps_satisfied"]
+    assert tampered
+    for row in tampered:
+        row["guard"] = "evil.trivial"  # digest/version strings untouched
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", {}, registry=row_tampered)
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", {}, registry=row_tampered)
     with pytest.raises(SwarmError):
         loop_contract.validate_registry(row_tampered)
     extra_key = copy.deepcopy(loop_contract.load_registry())
@@ -389,7 +394,8 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
     tables = copy.deepcopy(loop_contract.extract_tables())
     guards = tables["swarm.workbook"]["edge_guards"]
     guards[:] = [g for g in guards if not (g["from"] == "active" and g["to"] == "check-passed")]
-    guards.append({"from": "active", "to": "check-failed", "guard": "workbook.evidence-required"})
+    # A failed check needs no evidence, so block it with a guard that cannot be evaluated.
+    guards.append({"from": "active", "to": "check-failed", "guard": "workbook.waived-requires-gate-ref"})
     monkeypatch.setattr(loop_contract, "extract_tables", lambda: tables)
     result = loop_contract.simulate_walk("swarm.workbook", "active", {})
     assert result["status"] == "terminal"

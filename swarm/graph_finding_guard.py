@@ -483,7 +483,7 @@ def _anchor_verified_finding(
             ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor unverified finding: {reason}",
             finding_id=fid, reason=reason)
     # The approver proof is bound to the ledger signing key (the store
-    # verifies approval_token(ledger_key, approver)), never to the
+    # verifies answer_approval_token(ledger_key, approver, ...)), never to the
     # dedicated graph-finding key — no cross-purpose reuse, so separated
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)

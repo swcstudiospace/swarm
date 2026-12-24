@@ -19,8 +19,9 @@ Answers additionally require a *known* item (an item record must already exist, 
 answer-only/empty store cannot pre-approve a future item) and an approver from the
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``)
 who proves identity with a credential: ``approver_proof`` must equal
-``approval_token(signing_key, approver)`` (an HMAC only a holder of the signing key — or
-of a token issued by one — can produce). Knowing an allowlisted name alone never
+``answer_approval_token(signing_key, approver, ...)`` bound to the item, answer, idempotency
+key and store (an HMAC only a holder of the signing key — or of a token issued by one — can
+produce). Knowing an allowlisted name alone never
 authorizes a write, and every record carries a content-bound ``attestation`` recomputed
 from that credential on read, so API-forged and file-forged records fail verification.
 
@@ -216,11 +217,12 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
 
     Derived by HMAC from the store signing key, so only a holder of that key (or of a
     token issued by one) can produce it; knowing the approver's name is not enough.
-    The unbound form (approver + purpose only) is legacy minting input for the
-    graph-finding guard's transform; verifiers in this store require the bound
-    forms below, so an observed token cannot be replayed for another item,
-    answer, idempotency key, ledger, or purpose.
+    Unbound minting (approver + purpose only) raises ``ValueError``: every token
+    binds at least one of item/answer/idempotency key, payload digest or store, so
+    an observed token cannot be replayed elsewhere. Use the bound forms below.
     """
+    if all(v is None for v in (item_id, answer, idempotency_key, payload_digest, store_id)):
+        raise ValueError("unbound approval_token is not mintable; use answer_approval_token or migrate_approval_token")
     if isinstance(signing_key, str):
         try:
             key = signing_key.encode("utf-8")
@@ -604,10 +606,35 @@ class HitlLedgerStore:
             obj = json.loads(self._gen_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return ""
-        if isinstance(obj, dict) and isinstance(obj.get("genesis_mac"), str):
-            genesis_mac: str = obj["genesis_mac"]
+        if not isinstance(obj, dict) or not isinstance(obj.get("genesis_mac"), str):
+            return ""
+        genesis_mac: str = obj["genesis_mac"]
+        if "nonce" not in obj:  # written before per-incarnation nonces
             return genesis_mac
-        return ""
+        nonce, mac = obj.get("nonce"), obj.get("mac")
+        if not (isinstance(nonce, str) and _is_hex_digest(mac)
+                and hmac.compare_digest(mac, self._gen_mac(genesis_mac, nonce))):
+            return ""
+        return nonce
+
+    def _gen_mac(self, genesis_mac: str, nonce: str) -> str:
+        return _record_hash({"purpose": "gen", "genesis": genesis_mac, "nonce": nonce}, self._key())
+
+    def _write_generation_locked(self) -> None:
+        """Give this store incarnation a random identity that pending markers bind to."""
+        genesis_mac, nonce = self._genesis_mac(), secrets.token_hex(32)
+        self._atomic_write_json_locked(
+            self._gen_path,
+            {"genesis_mac": genesis_mac, "nonce": nonce, "mac": self._gen_mac(genesis_mac, nonce)})
+
+    def _upgrade_generation_locked(self) -> None:
+        """Add a nonce to an older sidecar. Call only with no append in flight."""
+        try:
+            obj = json.loads(self._gen_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if isinstance(obj, dict) and "nonce" not in obj:
+            self._write_generation_locked()
 
     @property
     def _init_path(self) -> Path:
@@ -809,10 +836,7 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
         if not self._gen_path.is_file():
-            _gmac = self._genesis_mac()
-            self._atomic_write_json_locked(
-                self._gen_path, {"genesis_mac": _gmac,
-                                 "mac": _record_hash({"purpose": "gen", "genesis": _gmac}, self._key())})
+            self._write_generation_locked()
 
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
@@ -1069,6 +1093,9 @@ class HitlLedgerStore:
         start = fh.tell()
         appended = False
         try:
+            # No marker is in flight here (the caller's read recovered any), so
+            # an older sidecar can safely gain its nonce before we bind to it.
+            self._upgrade_generation_locked()
             # Intent marker first: a crash after this point is recoverable by
             # _recover_pending_locked instead of bricking the store on desync.
             self._atomic_write_json_locked(self._pending_path, {

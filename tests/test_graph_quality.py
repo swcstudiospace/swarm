@@ -1,7 +1,7 @@
 """Unit tests for the Graph Quality Gate backend (T2484-be, A05).
 
 Covers API-GsdQualityGate 1.2.0 (18 operations) against the Python oracle
-with native parity where the 30-symbol surface applies. Tests never assume
+with native parity where the 31-symbol surface applies. Tests never assume
 the native build is present: parity asserts skip when ``swarm._native``
 cannot be imported, and fallback behavior is asserted instead.
 """
@@ -131,7 +131,7 @@ def test_graph_inventory_live_counts(tmp_path):
     body = graph_inventory(ctx)
     assert body["principal_total"] == 394
     assert body["shared_total"] == 25
-    assert body["native_symbols"] in (0, 30)
+    assert body["native_symbols"] in (0, 31)
     assert body["gaps"] == body["principal_total"] - body["native_symbols"]
     assert body["gaps"] >= 0
     status, via_http = handle(ctx, "GET", "/graph/inventory", None)
@@ -139,18 +139,18 @@ def test_graph_inventory_live_counts(tmp_path):
     assert via_http == body
 
 
-def test_native_surface_is_30_symbols_when_built(tmp_path):
+def test_native_surface_is_31_symbols_when_built(tmp_path):
     ctx = make_ctx(tmp_path)
     module = native_module(ctx)
     names = native_public_names(module)
     if module is not None:
-        assert len(names) == 30
-        assert names == song_30()
+        assert len(names) == 31
+        assert names == native_surface()
     # Python-only fallback never fabricates a native count.
     assert native_public_names(None) == []
 
 
-def song_30() -> list[str]:
+def native_surface() -> list[str]:
     return sorted(
         [
             "AimdLimiter",
@@ -172,6 +172,7 @@ def song_30() -> list[str]:
             "graph_schedule",
             "graph_submit",
             "graph_validate",
+            "native_api_version",
             "orch_status_invoke",
             "redact_spans",
             "registry_lookup",
@@ -532,8 +533,8 @@ def test_stub_matches_runtime_module_ac34_ac35():
     if names:
         assert names == stubbed
     else:
-        # Pure-Python run without the build: stub alone still has 30 entries.
-        assert len(stubbed) == 30
+        # Pure-Python run without the build: stub alone still has 31 entries.
+        assert len(stubbed) == 31
     assert re.search(r"__all__", stub) is not None
 
 

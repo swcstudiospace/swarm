@@ -23,6 +23,9 @@ HOSTED = "ubuntu-24.04"
 SELF_HOSTED = ["self-hosted", "linux", "x64", "omega-ci"]
 GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 MAX_TIMEOUT_MINUTES = 120
+# ci.yml's `test` job runs the whole pytest suite in one process (about 105 minutes hosted, 185 projected on a slow
+# runner), so it alone has a longer bound. Splitting the suite would let this entry go.
+LONG_JOBS = {("ci.yml", "test"): 300}
 HOST_FACTS = "scripts/ci_host_facts.sh"
 # wheel.yml builds the manylinux wheel inside a Docker container and its install job starts from downloaded artifacts,
 # so it has neither the fork guard nor the checkout-then-host-facts shape. Its jobs still meet every other rule.
@@ -56,7 +59,7 @@ def check_workflow(path: Path, document: Document) -> list[str]:
         steps: list[dict[str, Any]] = job.get("steps") or []
 
         timeout = job.get("timeout-minutes")
-        timeout_max = 360 if name in TIMEOUT_360_OK else MAX_TIMEOUT_MINUTES
+        timeout_max = 360 if name in TIMEOUT_360_OK else LONG_JOBS.get((name, job_name), MAX_TIMEOUT_MINUTES)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout not in range(1, timeout_max + 1):
             violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {timeout_max}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):
@@ -163,7 +166,8 @@ MUTATIONS = [
         lambda d: d["jobs"]["rust"]["steps"][3].update({"continue-on-error": True}),
     ),
     Mutation("continue-on-error on a job", "ci.yml", "continue-on-error", lambda d: d["jobs"]["rust"].update({"continue-on-error": False})),
-    Mutation("timeout-minutes 121", "ci.yml", "timeout", lambda d: d["jobs"]["test"].update({"timeout-minutes": 121})),
+    Mutation("timeout-minutes 121", "ci.yml", "timeout", lambda d: d["jobs"]["rust"].update({"timeout-minutes": 121})),
+    Mutation("test job timeout-minutes 301", "ci.yml", "timeout", lambda d: d["jobs"]["test"].update({"timeout-minutes": 301})),
     Mutation("timeout-minutes removed", "ci.yml", "timeout", lambda d: d["jobs"]["supply-chain"].pop("timeout-minutes")),
     Mutation("timeout-minutes not an integer", "wheel.yml", "timeout", lambda d: d["jobs"]["wheel"].update({"timeout-minutes": "30"})),
     Mutation("host-facts step removed", "ci.yml", "host-steps", _drop_host_facts),

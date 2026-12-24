@@ -57,7 +57,7 @@ _WAIT_KIND_KEY: bytes | None = None
 
 
 # No importable wait-kind mint lives here: the run-state owner path
-# (_Run/_apply below) calls loop_contract._mint_wait_kind_proof with the
+# (_Run/_apply below) calls loop_contract._sign_wait_kind_proof with the
 # run's current waiting episode + attempt, so proofs are episode-bound
 # and fresh rather than deterministic bearer digests.
 
@@ -383,6 +383,9 @@ _COUNTER_OF = {RunState.RUNNING: "running", RunState.HANDING_OFF: "running", Run
                RunState.WAITING: "waiting", RunState.COMPLETED: "completed", RunState.FAILED: "failed",
                RunState.CANCELLED: "cancelled", RunState.TIMED_OUT: "timed_out"}
 _COUNTER_OF.update({state: "waiting" for state in WAIT_KIND_STATES.values()})
+#: every run state that is a wait (legacy `waiting` and the wait-kind states), as members and as values
+_WAITING_STATES = frozenset({RunState.WAITING, *WAIT_KIND_STATES.values()})
+_WAITING_VALUES = frozenset(state.value for state in _WAITING_STATES)
 _COUNTER = {state.value: counter for state, counter in _COUNTER_OF.items()}
 _RANK.update({state: 6 for state in WAIT_KIND_STATES.values()})
 _RANK_OF = {state.value: rank for state, rank in _RANK.items()}
@@ -393,7 +396,7 @@ def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
     for r in runs:
         run_state = r.get("state")
         run_state = run_state.value if isinstance(run_state, RunState) else run_state
-        if run_state == "waiting":
+        if run_state in _WAITING_VALUES:
             elapsed = r.get("state_elapsed_s")
             if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
                 longest = max(longest, float(elapsed))
@@ -430,7 +433,7 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     """
     state = row.get("state")
     state = state.value if isinstance(state, RunState) else state
-    if state != "waiting":
+    if state not in _WAITING_VALUES:
         return None
     explicit = row.get("waiting_reason")
     if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
@@ -611,7 +614,7 @@ class _Run:
         self.parent: str | None = None
         self.finished_emitted = False
         self.wait_detail: dict[str, Any] | None = None  # SW-9: the foreign state attached to a wait
-        self.wait_episode = 1 if state is RunState.WAITING else 0  # increments per waiting episode
+        self.wait_episode = 1 if state in _WAITING_STATES else 0  # increments per waiting episode
 
 
 class Telemetry:
@@ -689,7 +692,7 @@ class Telemetry:
     def run_queued(self, run_id: str, agent: str, *, attempt: int = 1, priority: str | None = None,
                    deps: Iterable[str] = (), queue_depth: int = 0, task_id: str | None = None,
                    waiting_on_deps: bool = False, parent: str | None = None) -> RunState:
-        """Register a new run at `queued` (or `waiting` on dependencies) and emit `swarm.run.queued`."""
+        """Register a new run at `queued` (or `waiting_dependency`) and emit `swarm.run.queued`."""
         if not isinstance(run_id, str) or not run_id:
             raise SwarmError(ErrorCode.E_INPUT, "run_id must be a non-empty string")
         if not isinstance(agent, str) or not agent:
@@ -702,7 +705,8 @@ class Telemetry:
             now = self.clock.monotonic()
             tid = task_id or (run_id.rsplit(".a", 1)[0] if ".a" in run_id else run_id)
             dep_list = [str(d) for d in deps]
-            run = _Run(run_id, tid, agent, attempt, RunState.WAITING if waiting_on_deps else RunState.QUEUED,
+            # Park in the kind state: legacy `waiting` has no resolution edge.
+            run = _Run(run_id, tid, agent, attempt, RunState.WAITING_DEPENDENCY if waiting_on_deps else RunState.QUEUED,
                        WAIT_DEPENDENCY if waiting_on_deps else None, now, priority, dep_list)
             run.parent = parent
             self._runs[run_id] = run
@@ -742,7 +746,7 @@ class Telemetry:
             correlation_id=self.correlation_id,
             guards=("lifecycle.wait-kind",) if current_kind else (),
             wait_kind=current_kind,
-            evidence=(loop_contract._mint_wait_kind_proof(
+            evidence=(loop_contract._sign_wait_kind_proof(
                           run.run_id, ev.value, current_kind,
                           episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
                       if current_kind else None),
@@ -755,10 +759,11 @@ class Telemetry:
                              "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after
         run.state_mono = now
-        if after is RunState.WAITING and before is not RunState.WAITING:
+        waiting = after in _WAITING_STATES
+        if waiting and before not in _WAITING_STATES:
             run.wait_episode = getattr(run, "wait_episode", 0) + 1
-        run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
-        run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
+        run.wait_kind = WAIT_KIND_OF_STATE.get(after) or ((wait_kind or WAIT_INPUT) if waiting else None)
+        run.wait_detail = dict(wait_detail) if waiting and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
             run.activity_mono = now  # entering `running` starts a fresh activity window
             run.stalled = False
@@ -932,7 +937,7 @@ class Telemetry:
             "tool_calls": run.tool_calls, "last_tool": run.last_tool, "parent": run.parent,
             "handover_in": run.handover_in, "handover_out": run.handover_out, "error": run.error,
         }
-        if run.state is RunState.WAITING:
+        if run.state in _WAITING_STATES:
             row["wait_kind"] = run.wait_kind
             row["wait_detail"] = dict(run.wait_detail) if run.wait_detail else {}
             row["deps"] = list(run.deps)
@@ -1395,9 +1400,11 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "last_tool": None if lp is None else clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": parent_id,
             "handover_in": handover_in.get(task_id), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
         }
-        if state is RunState.WAITING and deps:
-            row["wait_kind"] = WAIT_DEPENDENCY
-            row["deps"] = list(deps)
+        if state in _WAITING_STATES:
+            kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY)
+            row["wait_kind"] = kind
+            if kind == WAIT_DEPENDENCY and deps:
+                row["deps"] = list(deps)
         runs.append(row)
 
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))
@@ -1407,7 +1414,7 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         pool_rec["lane_states"] = {task_id: state_of.get(task_id) for task_id in pool_rec["lanes"]}
     return _document(counts, stalled_count, runs, empty=not tasks, correlation_id=corr, seq=0, updated_wall=now_wall, elapsed_s=elapsed,
                      max_parallel=max_parallel, effective_parallel=effective, degraded=degraded,
-                     longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] is RunState.WAITING),
+                     longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] in _WAITING_STATES),
                                            default=0.0),
                      pools=pools)
 

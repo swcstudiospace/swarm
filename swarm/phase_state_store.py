@@ -893,7 +893,7 @@ class PhaseStateStore:
             if not awaiting.get("kind") or not awaiting.get("detail"):
                 raise SwarmError(ErrorCode.E_CONTRACT, "human_needed requires awaiting{kind,detail}", field="awaiting")
 
-    def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, *,
+    def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, /, *,
                       correlation_id: str, evidence_digest: str | None = None,
                       ruling_ref: str | None = None, _from_transition: bool = False,
                       **fields: Any) -> dict[str, Any]:
@@ -917,6 +917,17 @@ class PhaseStateStore:
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
         self._check_fields(fields)
+        # F-62/F-74: a caller-supplied digest alone attests nothing; a passed
+        # verdict needs owner authority backed by a non-public signing key.
+        if value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value):
+            from . import envelope
+            from .loop_contract import _require_mint_authority
+
+            _require_mint_authority()
+            if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+                raise SwarmError(ErrorCode.E_POLICY,
+                                 "passed verdict requires a configured non-public signing key",
+                                 field="evidence")
         conn = self._conn()
         try:
             with _tx(conn):

@@ -490,7 +490,8 @@ def test_telemetry_resolves_from_kind_state_entered_via_telemetry(tmp_path):
     from swarm.telemetry import Telemetry
 
     tel = Telemetry(root=tmp_path, tee=False, live=False)
-    tel.run_queued("r1.a1", "agent", waiting_on_deps=True)
+    tel.run_queued("r1.a1", "agent")
+    tel.run_started("r1.a1")
     assert tel.transition("r1.a1", "await_bus", wait_kind="bus") is RunState.WAITING_BUS
     with pytest.raises(SwarmError):
         tel.transition("r1.a1", "bus_resolved", wait_kind="input")
@@ -499,7 +500,7 @@ def test_telemetry_resolves_from_kind_state_entered_via_telemetry(tmp_path):
 
 def test_telemetry_refuses_caller_kind_conflicting_with_recorded_kind(tmp_path):
     # F-32: a caller-asserted wait_kind disagreeing with the recorded kind
-    # (legacy WAITING) or the kind state's own kind must refuse — the
+    # or the kind state's own kind must refuse — the
     # recorded kind must not silently override the caller's assertion and
     # enter/resolve that kind anyway. Refusals leave state untouched, and
     # the uncounted refine+resolve path records no entry.
@@ -507,13 +508,10 @@ def test_telemetry_refuses_caller_kind_conflicting_with_recorded_kind(tmp_path):
 
     tel = Telemetry(root=tmp_path, tee=False, live=False)
     reset_wait_kind_entry_counts()
-    tel.run_queued("r1.a1", "agent", waiting_on_deps=True)  # WAITING, recorded dependency
+    assert tel.run_queued("r1.a1", "agent", waiting_on_deps=True) is RunState.WAITING_DEPENDENCY
     with pytest.raises(SwarmError) as ei:
         tel.transition("r1.a1", "deps_satisfied", wait_kind="bus")
     assert ei.value.code == ErrorCode.E_CONTRACT
-    # F-16 refine-first: direct resolution from legacy WAITING is illegal;
-    # refine via await_dependency (recorded kind), then resolve.
-    assert tel.transition("r1.a1", "await_dependency", wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     assert tel.transition("r1.a1", "deps_satisfied") is RunState.QUEUED
 
     tel.run_queued("r2.a1", "agent")

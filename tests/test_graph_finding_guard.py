@@ -17,7 +17,8 @@ from swarm.hitl_ledger_store import (
 )
 
 _LEDGER_KEY = b"ledger-ephemeral-key-0123456789"
-_PROOF = approval_token(_LEDGER_KEY, "alice")
+# A well-formed token of the same approver that is not bound to any finding.
+_PROOF = approval_token(_LEDGER_KEY, "alice", store_id="unrelated-store")
 
 # Ephemeral per-test keys: never production values, never the public dev key.
 _KEY = b"u10-ephemeral-key-0123456789ab"
@@ -405,7 +406,7 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
     assert excinfo.value.reason == "bad-approver-proof"
-    # F-50: the legacy unbound token is refused, never transformed/minted.
+    # F-50: a token not bound to this finding is refused, never transformed/minted.
     with pytest.raises(GraphFindingGuardError) as unbound_exc:
         anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
     assert unbound_exc.value.reason == "bad-approver-proof"
@@ -484,8 +485,6 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
     assert client.requests[0].approver_proof == _bound(signed, ledger_key=ledger_key, store_id=str(client.store.path.resolve()))
-    assert client.requests[0].approver_proof != approval_token(ledger_key, "alice")
-    assert client.requests[0].approver_proof != approval_token(_KEY, "alice")
     client2 = _FakeHitlClient()
     anchor_signed_finding(signed, client=client2, approver="alice", key=_KEY,
                           approver_proof=_bound(signed, ledger_key=ledger_key))
@@ -493,7 +492,7 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
     # Padded ledger keys are the same key in the store and in tokens.
     store = HitlLedgerStore(tmp_path / "ledger.jsonl", signing_key=b"  " + ledger_key + b"\n")
     assert store._key() == ledger_key
-    assert approval_token(b"  " + ledger_key + b"\n", "alice") == approval_token(ledger_key, "alice")
+    assert approval_token(b"  " + ledger_key + b"\n", "alice", store_id="s") == approval_token(ledger_key, "alice", store_id="s")
 
 
 class _KeylessForgingClient:

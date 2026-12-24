@@ -745,6 +745,12 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
                 f"{operation}: transport returned malformed GraphShape: "
                 f"{field_name} exceeds the maximum item count"
             )
+    # The declared collection types only: a custom iterable can answer each
+    # walk differently, so what gets validated need not be what gets used.
+    if not isinstance(shape.archetypes, (tuple, list)) or not isinstance(shape.wave_sizes, (tuple, list)):
+        raise PriorGraphRecordError(
+            f"{operation}: transport returned malformed GraphShape: archetypes and wave_sizes must be tuples"
+        )
     # Bounded materialisation before shape_to_record copies: len() above is
     # only a fast path -- a subclass can lie about __len__ while iterating
     # millions, so islice caps are authoritative here too.
@@ -1309,7 +1315,9 @@ class PriorGraphClient:
         shapes = self._checked_shapes(getattr(response, "shapes", None), "history", None)
         for shape in shapes:
             try:
-                mismatch = shape.source != requested_source
+                # `==`, not `!=`: a str subclass overriding only __eq__ must
+                # fail typed here rather than be skipped by str.__ne__.
+                mismatch = not (shape.source == requested_source)
             except Exception as exc:
                 raise PriorGraphRecordError(
                     f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"

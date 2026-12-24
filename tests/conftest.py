@@ -204,6 +204,8 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     global _WITNESS_FILE
     _test_engine()
+    if config is None:  # the rig tests call this hook directly for the engine check alone
+        return
     # The witness covers child runs only: this process's own in-process runs execute the Python scheduler by design (SWARM_PURE_PYTHON=1).
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
     # U38: resolve the single seed source before collection imports suites

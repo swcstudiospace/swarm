@@ -48,7 +48,7 @@ import threading
 import time
 import json
 import logging
-from collections import OrderedDict, deque
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Protocol, cast
 
@@ -467,16 +467,29 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-def load_registry() -> dict[str, Any]:
-    """Load the registry document on disk. Raises SwarmError(E_INPUT)
-    when it is missing or malformed — the registry is load-bearing for
-    fsm_map, so absence fails loudly here, never silently."""
-    try:
-        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
-    if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+def load_registry(name: str = CONTRACT_NAME, version: str = CONTRACT_VERSION,
+                  transport: RegistryTransport | None = None) -> dict[str, Any]:
+    """Load the registry document through the selected transport.
+
+    Without ``transport`` or ``SWARM_LOOP_REGISTRY_TRANSPORT`` this reads the
+    in-repo document. Raises SwarmError(E_INPUT) when the document is missing,
+    malformed or names another registry — it is load-bearing for fsm_map, so
+    absence fails loudly here. A document from a non-file transport is
+    untrusted until its digest and :func:`validate_registry` check out.
+    """
+    chosen = transport if transport is not None else _selected_transport()
+    doc = chosen.fetch(name, version)
+    if not isinstance(doc, dict) or doc.get("contract") != name or doc.get("contract_version") != version:
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"loop contract registry fetched via {type(chosen).__name__} "
+                         f"is not a {name!r} version {version!r} document")
+    if not isinstance(chosen, FileTransport):
+        expected = _digest({k: v for k, v in doc.items() if k != "digest"})
+        if doc.get("digest") != expected:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry digest drift: fetched digest {doc.get('digest')!r} != recomputed "
+                             f"{expected!r}; regenerate with scripts/_gen_loop_contract_registry.py")
+        validate_registry(doc)
     return doc
 
 
@@ -680,7 +693,7 @@ def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
                 root=root, state_dir=state_dir)
 
 
-_APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_APPLIED: set[tuple[str, str]] = set()
 
 _APPLIED_COUNT = 0
 
@@ -772,7 +785,7 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     The registry is scoped by ledger identity (the same keying
     ``_next_seq`` uses): ``seq`` is only unique within its ledger, so
     one ledger's record never suppresses another's. First apply
-    stores the record, appends it to the recent-events ring and
+    remembers the record's key, appends it to the recent-events ring and
     counts it (orphan when no ``graph_id`` parent); a duplicate only
     increments the duplicate counter.
     """
@@ -783,9 +796,8 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
         if key in _APPLIED:
             _DUPLICATE_COUNT += 1
             return False
-        _APPLIED[key] = ev
-        while len(_APPLIED) > 512:
-            _APPLIED.popitem(last=False)
+        # Keys are never evicted: a late replay must stay a duplicate.
+        _APPLIED.add(key)
         _RING.append(ev)
         _APPLIED_COUNT += 1
         if _got_correlated(ev):
@@ -1045,6 +1057,16 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
 
 
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
+                          episode: Any, attempt: Any = 0,
+                          issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
+    """:func:`_sign_wait_kind_proof` for callers that do not own the run state:
+    requires owner authority (SWARM_ATTESTATION_MINT_TOKEN)."""
+    _require_mint_authority()
+    return _sign_wait_kind_proof(entity_id, event, wait_kind, episode=episode, attempt=attempt,
+                                 issued_at=issued_at, nonce=nonce)
+
+
+def _sign_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
                           episode: Any, attempt: Any = 0,
                           issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
     """Owner-side wait-kind proof bound to entity/event/kind plus the
