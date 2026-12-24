@@ -21,7 +21,13 @@ from swarm.anchor_proof import (
 )
 from swarm.errors import ErrorCode, SwarmError
 from swarm.hitl_ledger import HitlItem, HitlLedger, HitlOption
-from swarm.hitl_ledger_store import HitlLedgerClient, HitlLedgerStore, approval_token
+from swarm.hitl_ledger_store import (
+    HitlLedgerClient,
+    HitlLedgerStore,
+    answer_approval_token,
+    ledger_content_digest,
+    migrate_approval_token,
+)
 from swarm import substrate_handoff as hand_mod
 
 HOUR = "2026-12-06T01:00Z"
@@ -45,11 +51,6 @@ def _events(n: int = 3) -> list[dict]:
 
 
 def _client(tmp_path: Path) -> tuple[HitlLedgerStore, HitlLedgerClient]:
-    store = HitlLedgerStore(
-        tmp_path / "hitl.jsonl", signing_key=_KEY,
-        authorized_approvers={FIXTURE_APPROVER, _OPERATOR}, migrator=_OPERATOR,
-        migrator_proof=approval_token(_KEY, _OPERATOR),
-    )
     ledger = HitlLedger(
         items=[HitlItem(
             id="HITL-05", phase="XSTACK", header="anchor publish approver",
@@ -60,9 +61,27 @@ def _client(tmp_path: Path) -> tuple[HitlLedgerStore, HitlLedgerClient]:
         )],
         phase_blockers={"XSTACK": ["HITL-05"]},
     )
+    store_path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(
+        store_path, signing_key=_KEY,
+        authorized_approvers={FIXTURE_APPROVER, _OPERATOR}, migrator=_OPERATOR,
+        migrator_proof=migrate_approval_token(
+            _KEY, _OPERATOR,
+            ledger_digest=f"{ledger_content_digest(ledger)}:{store_path.resolve()}"),
+    )
     store.migrate_ledger(ledger)
     return store, HitlLedgerClient(store)
 
+
+
+def _intent_proof(store: HitlLedgerStore, position: dict, who: str) -> str:
+    """Bound answer proof record_anchor_intent forwards to the store."""
+    return answer_approval_token(
+        _KEY, who, item_id="HITL-05",
+        answer=(f"anchor_position dry-run intent root={position['root']} "
+                f"hour={position['hour']} correlation_id={position['correlation_id']}"),
+        idempotency_key=f"anchor-intent:HITL-05:{who}:{position['root']}",
+        store_id=str(store.path.resolve()))
 
 def _answers(store: HitlLedgerStore) -> list:
     return [r for r in store.records() if r.kind == "answer"]
@@ -129,7 +148,7 @@ def test_dry_run_records_intent_exactly_once_duplicate_returns_winner(tmp_path: 
     store, client = _client(tmp_path)
     position = anchor_position(CORR, hour=HOUR, events=_events())
     first = record_anchor_intent(position, client=client, approver=FIXTURE_APPROVER, dry_run=True,
-                                 approver_proof=approval_token(_KEY, FIXTURE_APPROVER))
+                                 approver_proof=_intent_proof(store, position, FIXTURE_APPROVER))
     assert first["mode"] == "dry-run" and first["recorded"] is True
     assert first["approval"]["approver"] == FIXTURE_APPROVER
     assert first["approval"]["item_id"] == "HITL-05"
@@ -137,7 +156,7 @@ def test_dry_run_records_intent_exactly_once_duplicate_returns_winner(tmp_path: 
     assert len(_answers(store)) == 1
 
     again = record_anchor_intent(position, client=client, approver=FIXTURE_APPROVER, dry_run=True,
-                                 approver_proof=approval_token(_KEY, FIXTURE_APPROVER))
+                                 approver_proof=_intent_proof(store, position, FIXTURE_APPROVER))
     assert again["recorded"] is False
     assert again["approval"]["already_recorded"] is True
     assert again["approval"]["seq"] == first["approval"]["seq"]
@@ -160,7 +179,7 @@ def test_live_with_recorded_approval_is_deferred_typed_zero_appends(tmp_path: Pa
     store, client = _client(tmp_path)
     position = anchor_position(CORR, hour=HOUR, events=_events())
     record_anchor_intent(position, client=client, approver=FIXTURE_APPROVER, dry_run=True,
-                         approver_proof=approval_token(_KEY, FIXTURE_APPROVER))
+                         approver_proof=_intent_proof(store, position, FIXTURE_APPROVER))
     assert len(_answers(store)) == 1
     with pytest.raises(SwarmError) as excinfo:
         record_anchor_intent(position, client=client, approver=FIXTURE_APPROVER, dry_run=False)
@@ -173,7 +192,7 @@ def test_dry_run_unauthorized_approver_refused_by_store(tmp_path: Path):
     position = anchor_position(CORR, hour=HOUR, events=_events())
     with pytest.raises(SwarmError) as excinfo:
         record_anchor_intent(position, client=client, approver="mallory", dry_run=True,
-                             approver_proof=approval_token(_KEY, "mallory"))
+                             approver_proof=_intent_proof(store, position, "mallory"))
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert _answers(store) == []
 

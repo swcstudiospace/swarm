@@ -582,7 +582,8 @@ WRITE_VALUE_FLAGS = frozenset({"--root", "--repo", "--correlation-id", "--task-i
 # Signing material is a per-route grant (ROUTE_KEY_ENV): a transition to APPROVED and every ingest verify signatures, so
 # those alone receive the key policy's variables, and every other route receives none.
 SIGNING_KEY_ENV = frozenset(
-    {"SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_REQUIRE_KEY"}
+    {"SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_REQUIRE_KEY",
+     "SWARM_ATTESTATION_MINT_TOKEN"}
 )
 # What `KeyMaterial::from_env` reads (crates/gsd-envelope/src/keys.rs `Environment::read`) beyond HOME: the five signing variables,
 # SWARM_AGENT_SESSION (it changes how a key-file reference is read) and XDG_CONFIG_HOME (the conventional key-file path). Without

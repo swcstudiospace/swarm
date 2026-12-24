@@ -467,16 +467,35 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-def load_registry() -> dict[str, Any]:
-    """Load the registry document on disk. Raises SwarmError(E_INPUT)
-    when it is missing or malformed — the registry is load-bearing for
-    fsm_map, so absence fails loudly here, never silently."""
-    try:
-        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
+def load_registry(
+    name: str | None = None,
+    version: str | None = None,
+    transport: RegistryTransport | None = None,
+) -> dict[str, Any]:
+    """Load the registry document for ``(name, version)`` (defaulting to
+    the in-repo contract) through the selected transport: an explicit
+    ``transport`` wins, else ``REGISTRY_TRANSPORT_ENV`` selects
+    file/deferred, else the file transport. Raises SwarmError(E_INPUT)
+    for an unknown registry, a missing/malformed document, or an
+    unknown transport pin — the registry is load-bearing for fsm_map,
+    so absence fails loudly here, never silently. Documents fetched
+    through an explicit (non-default-file) transport are validated
+    against the live tables and their digest; the default file path
+    keeps the historical unvalidated read for hot callers."""
+    name = CONTRACT_NAME if name is None else name
+    version = CONTRACT_VERSION if version is None else version
+    _require_known_registry(name, version)
+    explicit = transport is not None
+    selected: RegistryTransport = transport if transport is not None else _selected_transport()
+    doc = selected.fetch(name, version)
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {(name, version)!r} is not a {CONTRACT_NAME} document")
+    if explicit or not isinstance(selected, FileTransport):
+        validate_registry(doc)
+        expected = _digest({k: v for k, v in doc.items() if k != "digest"})
+        if doc.get("digest") != expected:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop contract registry digest mismatch: expected {expected}, got {doc.get('digest')!r}")
     return doc
 
 
@@ -509,6 +528,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     if not isinstance(reg, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry must be a mapping, got {type(reg).__name__}")
+    if reg.get("contract") != CONTRACT_NAME or reg.get("contract_version") != CONTRACT_VERSION:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop-contract registry identity mismatch: "
+                         f"{reg.get('contract')!r}/{reg.get('contract_version')!r}; "
+                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
     tables = reg.get("tables")
     if not isinstance(tables, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -681,6 +705,11 @@ def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
 
 
 _APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+# F-36: dedupe keys are never evicted (only the payload cache above is
+# bounded), so a replay older than the cache bound still dedupes
+# instead of re-applying. Keys are (ledger identity, content digest)
+# pairs -- small, and forgetting one would silently double-apply.
+_APPLIED_KEYS: set[tuple[str, str]] = set()
 
 _APPLIED_COUNT = 0
 
@@ -780,9 +809,10 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     validate_event(ev)
     key = (ledger_key or _ledger_key(), transition_dedupe_key(ev))
     with _APPLY_LOCK:
-        if key in _APPLIED:
+        if key in _APPLIED_KEYS:
             _DUPLICATE_COUNT += 1
             return False
+        _APPLIED_KEYS.add(key)
         _APPLIED[key] = ev
         while len(_APPLIED) > 512:
             _APPLIED.popitem(last=False)
@@ -1051,6 +1081,7 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -1071,23 +1102,11 @@ def _norm_attempt(attempt: Any) -> Any:
 
 
 def _require_mint_authority() -> None:
-    """Minting requires owner authority: the process must carry
-    SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
-    owner processes only — never worker task processes), and when a
-    signing key is configured via SWARM_SIGNING_KEY the token must
-    match that trusted secret (constant-time compare); an arbitrary
-    self-set 16-char value does not satisfy the check. Minting also
-    refuses without a configured signing key (see the mint fns)."""
-    tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
-    if len(tok) < 16:
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
-    _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing and not hmac.compare_digest(tok, _signing):
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+    """Delegate to envelope's owner-authority check (single home for
+    the mint-token rule; kept here for existing callers)."""
+    from . import envelope
+
+    envelope._require_mint_authority()
 
 
 def _bounded_file_digest(path: Any) -> str | None:
