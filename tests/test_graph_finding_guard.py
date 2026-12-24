@@ -13,7 +13,7 @@ from swarm.graph_finding_guard import (
 )
 from swarm.hitl_ledger_store import (
     AnswerRequest, HitlDecision, answer_approval_token,
-    approval_token, ledger_content_digest, migrate_approval_token,
+    ledger_content_digest, migrate_approval_token,
 )
 
 _LEDGER_KEY = b"ledger-ephemeral-key-0123456789"
@@ -480,7 +480,7 @@ def test_non_string_approver_is_typed_error_not_attribute_error():
 
 
 def test_anchoring_with_separated_ledger_key(tmp_path):
-    from swarm.hitl_ledger_store import HitlLedgerStore, approval_token
+    from swarm.hitl_ledger_store import HitlLedgerStore
 
     ledger_key = b"ledger-ephemeral-key-0123456789"
     assert ledger_key != _KEY
