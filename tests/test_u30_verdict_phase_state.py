@@ -14,6 +14,15 @@ DEBT = [{"item": "x", "owner": "a", "accepted_by": "user", "accepted_at": "2026-
 AWAITING = {"kind": "user_ruling", "detail": "pick one"}
 
 
+@pytest.fixture(autouse=True)
+def _owner_authority(monkeypatch):
+    # F-62: passed verdicts require owner mint authority (or a signed
+    # evidence envelope); these tests exercise the owner path.
+    _key = "test-owner-signing-key-0123456789abcdef"
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _key)
+
+
 @pytest.fixture
 def store(tmp_path):
     return PhaseStateStore(tmp_path / "tasks.db")
@@ -85,6 +94,19 @@ def test_apply_verdict_illegal_from_live_row_is_e_contract(store):
     with pytest.raises(SwarmError) as ei:
         store.apply_verdict("9", PhaseVerdict.FAILED, correlation_id="c1")
     assert ei.value.code is ErrorCode.E_CONTRACT
+
+
+def test_apply_verdict_owner_fallback_refuses_public_dev_key(store, monkeypatch):
+    # F-74: setting token == signing key to the public dev key must not
+    # self-attest a passed verdict (real_key_configured required).
+    monkeypatch.setenv("SWARM_SIGNING_KEY", "dev-insecure-key")
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", "dev-insecure-key")
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                            evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_POLICY
 
 
 def test_apply_verdict_guards_preserved(store):
