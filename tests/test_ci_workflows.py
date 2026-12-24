@@ -7,7 +7,9 @@ deep copy of the real document must fail with that rule's violation.
 """
 
 import copy
+import os
 import re
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +37,7 @@ STEPS_EXEMPT = {"wheel.yml"}
 # runs-on, the fork guard, continue-on-error and script-ref still apply.
 TIMEOUT_360_OK = {"muse-review.yml"}
 HOST_STEPS_EXEMPT = {"muse-review.yml"}
-REQUIRED_CI_JOBS = ["test", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
+REQUIRED_CI_JOBS = ["test", "coverage", "checks", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
 BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
 SCRIPT_REF = re.compile(r"(?<![\w./-])scripts/[\w./-]*\w")
 
@@ -119,6 +121,21 @@ def test_the_wheel_install_job_runs_the_smoke_gate_after_the_import_gate(real: d
     run = steps[names.index(smoke)]["run"]
     assert "scripts/swarm_tool.py catalog" in run
     assert "scripts/swarm_run.py --dry-run" in run
+
+
+@pytest.mark.parametrize("state, code", [("OPEN", 0), ("MERGED", 1), ("CLOSED", 1)])
+def test_the_review_runs_only_for_an_open_pull_request(state: str, code: int, real: dict[str, Document], tmp_path: Path) -> None:
+    steps = real["muse-review.yml"]["jobs"]["muse-review"]["steps"]
+    names = [step.get("name") for step in steps]
+    guard = names.index("Require an open pull request")
+    assert guard == names.index("Run Muse review + fix loop") - 1
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!/bin/sh\necho {state}\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "PR_NUMBER": "7", "GITHUB_REPOSITORY": "o/r"}
+    done = subprocess.run(["bash", "-e", "-c", steps[guard]["run"]], env=env, capture_output=True, text=True, timeout=30)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert (f"is {state}" in done.stdout) == bool(code)
 
 
 @dataclass(frozen=True)
