@@ -678,15 +678,33 @@ class HitlLedgerStore:
 
     @property
     def _external_hwm_path(self) -> Path:
-        # Monotonic anchor outside the store directory (F-23): an attacker
-        # with only store-directory write access cannot roll it back by
-        # restoring a captured predecessor snapshot of the store files.
+        # Monotonic anchor in a separate trust domain from the store
+        # (F-61): the default is NOT under swarm_dir()/the store tree --
+        # both were snapshot-restorable by an attacker with swarm_dir
+        # write access, whose captured predecessor HWM lines stay
+        # MAC-valid. Default to the operator's XDG data home, and refuse
+        # (E-DEP, fail closed) any configured/default anchor that resolves
+        # inside the store directory or swarm_dir: no separate trust
+        # domain, no rollback protection, no commit.
         anchor_dir = os.environ.get("SWARM_HITL_LEDGER_ANCHOR_DIR")
         if anchor_dir:
             base = Path(anchor_dir)
         else:
+            xdg = os.environ.get("XDG_DATA_HOME")
+            base = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "swarm" / "hitl-ledger-anchors"
+        try:
             from .paths import swarm_dir
-            base = swarm_dir() / "hitl-ledger-anchors"
+            _swarm = swarm_dir().resolve()
+        except Exception:  # noqa: BLE001 - fall back to store-tree check only
+            _swarm = None
+        _base = base.resolve()
+        _store_dir = self.path.resolve().parent
+        if _base == _store_dir or _store_dir in _base.parents or _base in _store_dir.parents \
+                or (_swarm is not None and (_base == _swarm or _swarm in _base.parents or _base in _swarm.parents)):
+            raise HitlStoreError(ErrorCode.E_DEP,
+                f"{base}: external HITL anchor directory must be outside the store "
+                "directory and swarm_dir (separate trust domain); set "
+                "SWARM_HITL_LEDGER_ANCHOR_DIR to a location outside both")
         digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:32]
         return base / f"{digest}.hwm"
 

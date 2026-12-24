@@ -946,6 +946,16 @@ class PhaseStateStore:
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
                     if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                         raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
+                    # F-63: the owner writer itself must not manufacture
+                    # verdicts -- a 'passed' verdict or any hold exit
+                    # requires owner mint authority (the trusted-secret-
+                    # bound token gate), not merely a 64-hex digest string
+                    # or a non-empty ruling_ref from any store caller.
+                    # Workers (no such token in their environment) are
+                    # refused E-POLICY here before any row is written.
+                    if value == "passed" or from_state in ("blocked_hold", "conflict_hold"):
+                        from .loop_contract import _require_mint_authority
+                        _require_mint_authority()
                     nxt = dict(current)
                     nxt.update(fields)
                     nxt["phase_id"] = phase_id

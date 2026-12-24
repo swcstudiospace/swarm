@@ -901,6 +901,12 @@ def _load_wait_kind_key() -> bytes:
             if len(key) < 16:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  "SWARM_WAIT_KIND_KEY is too short (<16 bytes); refusing ephemeral wait-kind key fallback")
+            _pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
+            if not _pin or not hmac.compare_digest(hashlib.sha256(key).hexdigest(), _pin):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 "SWARM_WAIT_KIND_KEY requires a matching "
+                                 "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key) pin; "
+                                 "refusing to trust an unpinned env-supplied wait-kind key (F-62)")
             _WAIT_KIND_KEY = key
             return key
         try:
@@ -972,14 +978,24 @@ _WAIT_PROOF_MAX_AGE_S = 300.0
 _CONSUMED_WAIT_NONCES: set[str] = set()
 
 
+_WAIT_KIND_INTERNAL = object()
+
+
 def _wait_kind_digest_with_key(key: bytes, entity_id: Any, event: Any, wait_kind: Any, *,
                                issued_at: Any = None, nonce: Any = None,
-                               episode: Any = None, attempt: Any = None) -> str:
+                               episode: Any = None, attempt: Any = None,
+                               _internal: Any = None) -> str:
     """Internal HMAC over an explicitly supplied key. Verification
-    (:func:`_wait_attested`) uses this directly; it must never be the
-    mint entry point — that is :func:`_wait_kind_digest`, gated on
-    owner mint authority, so importing this module's digest helper
-    cannot forge a proof without satisfying _require_mint_authority."""
+    (:func:`_wait_attested`) and the authority-gated mint entry point
+    (:func:`_wait_kind_digest`, after _require_mint_authority) are the
+    only callers, via the module-private _WAIT_KIND_INTERNAL capability;
+    a same-uid worker importing this helper with key material read from
+    its env/key file but without that capability (and, for a usable
+    proof, without a signed envelope -- see _wait_attested) is refused
+    E-POLICY. This helper alone never mints an accepted proof."""
+    if _internal is not _WAIT_KIND_INTERNAL:
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "wait-kind digest helper requires internal mint/verify authority (F-62)")
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
         body["issued_at"] = issued_at
@@ -1006,7 +1022,8 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
     Verifier-side _wait_attested uses _wait_kind_digest_with_key."""
     _require_mint_authority()
     return _wait_kind_digest_with_key(_load_wait_kind_key(), entity_id, event, wait_kind,
-                                      issued_at=issued_at, nonce=nonce, episode=episode, attempt=attempt)
+                                      issued_at=issued_at, nonce=nonce, episode=episode, attempt=attempt,
+                                      _internal=_WAIT_KIND_INTERNAL)
 
 
 def _wait_nonce_store_path() -> Path:
@@ -1075,8 +1092,21 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     ep = episode
     att = 0 if attempt is None else attempt
     dig = _wait_kind_digest(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
+    # Signed envelope (F-62): the HMAC digest alone is computable by any
+    # same-uid holder of the shared wait-kind key, so an accepted proof
+    # must also carry this owner-signed envelope binding the same fields.
+    # Signing fails closed (E-POLICY) without a configured signing key.
+    from . import envelope
+
+    _env = envelope.build_envelope(source="swarm.wait-kind", target="swarm.lifecycle",
+                                   msg_type="wait-kind.attested",
+                                   payload={"entity_id": str(entity_id), "event": event,
+                                            "wait_kind": wait_kind, "digest": dig,
+                                            "issued_at": iat, "nonce": n,
+                                            "episode": ep, "attempt": att})
+    envelope.sign_envelope(_env, audit=False)
     return {"wait_kind": wait_kind, "digest": dig, "issued_at": iat,
-            "nonce": n, "episode": ep, "attempt": att}
+            "nonce": n, "episode": ep, "attempt": att, "envelope": _env}
 
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
@@ -1430,9 +1460,30 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     ev_ep = ev.get("episode")
     if ev_ep is None or ev_ep != episode:
         return False
+    # F-62: a digest computed from the shared wait-kind key (readable by
+    # same-uid workers) is not enough -- require the owner-signed envelope
+    # minted by _mint_wait_kind_proof, bound to entity/event/kind/episode/
+    # attempt/nonce/digest, verified against the signing key.
+    _env = proof.get("envelope")
+    if not isinstance(_env, dict) or _env.get("source") != "swarm.wait-kind" or _env.get("type") != "wait-kind.attested":
+        return False
+    _pl = _env.get("payload") if isinstance(_env.get("payload"), dict) else {}
+    if (_pl.get("entity_id") != str(entity.get("id")) or _pl.get("event") != ev.get("event")
+            or _pl.get("wait_kind") != required or _pl.get("nonce") != nonce
+            or _pl.get("episode") != episode or _pl.get("attempt") != att
+            or _pl.get("issued_at") != issued or _pl.get("digest") != proof.get("digest")):
+        return False
+    try:
+        from . import envelope
+
+        if not envelope.verify_envelope(_env):
+            return False
+    except Exception:  # noqa: BLE001 - a broken verifier attests nothing
+        return False
     try:
         expected = _wait_kind_digest_with_key(_load_wait_kind_key(), entity.get("id"), ev.get("event"), required,
-                                              issued_at=issued, nonce=nonce, episode=episode, attempt=att)
+                                              issued_at=issued, nonce=nonce, episode=episode, attempt=att,
+                                              _internal=_WAIT_KIND_INTERNAL)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
     digest = proof.get("digest")
