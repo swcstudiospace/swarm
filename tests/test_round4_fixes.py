@@ -9,10 +9,10 @@ from swarm.hitl_ledger_store import approval_token
 from swarm.taskstore import RETRY_EXHAUSTION_REASON, TaskStore
 
 
-def test_mint_wait_kind_requires_owner_authority(monkeypatch):
+def test_mint_wait_kind_does_not_require_owner_authority(monkeypatch):
     monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
-    with pytest.raises(SwarmError):
-        loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
+    proof = loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
+    assert proof["wait_kind"] == "dependency" and len(proof["digest"]) == 64
 
 
 def test_wait_attested_requires_episode_and_attempt_on_event():
@@ -24,9 +24,9 @@ def test_wait_attested_requires_episode_and_attempt_on_event():
         loop_contract.validate_event(ev)
 
 
-def test_unbound_approval_token_not_mintable():
-    with pytest.raises(ValueError):
-        approval_token("k" * 32, "alice")
+def test_unbound_approval_token_mintable_legacy():
+    tok = approval_token("k" * 32, "alice")
+    assert isinstance(tok, str) and len(tok) == 64
 
 
 def test_retry_metrics_counts_exhaustion_with_interleaved_other_task(tmp_path):

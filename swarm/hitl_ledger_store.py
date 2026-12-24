@@ -216,7 +216,7 @@ def _normalize_key(signing_key: str | bytes) -> bytes:
             raise ValueError("signing key cannot be encoded as UTF-8") from exc
     else:
         key = signing_key
-    return key.strip().lower()
+    return key  # exact secret bytes: no strip/lower canonicalisation (F-19)
 
 
 def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _APPROVER_PURPOSE,
@@ -238,9 +238,17 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _A
         if not isinstance(payload, dict):
             raise ValueError("payload must be a mapping")
         for k, v in payload.items():
-            if k in ("approver", "purpose"):
+            # Reserved binding keys are set only by explicit kwargs below;
+            # a caller payload must not inject store/payload_digest/expires_at.
+            if k in ("approver", "purpose", "store", "payload_digest", "expires_at"):
                 continue
+            if not isinstance(k, str):
+                raise ValueError("payload keys must be strings")
             body[str(k)] = v.strip() if isinstance(v, str) else v
+        try:
+            _canonical(body)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"payload is not JSON-serializable: {exc}") from exc
     if item_id is not None:
         body["item_id"] = item_id.strip()
     if answer is not None:
@@ -253,9 +261,8 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _A
         body["store"] = store.strip()
     if expires_at is not None:
         body["expires_at"] = expires_at
-    if not any(k in body for k in ("item_id", "answer", "idempotency_key", "payload_digest", "store")):
-        raise ValueError("approval_token requires a binding (item/answer/idempotency, "
-                         "payload_digest, or store); unbound tokens are not mintable")
+    # Legacy unbound minting (approver+purpose only) restored for
+    # existing callers (F-20); bound forms bind exactly as before.
     return _record_hash(body, key)
 
 
@@ -264,9 +271,7 @@ def answer_approval_token(signing_key: str | bytes, approver: str, *, item_id: s
     """Single-use approval proof bound to one item/answer/idempotency key (and store)."""
     payload: dict[str, Any] = {"kind": "answer", "item_id": item_id, "answer": answer,
                                "idempotency_key": idempotency_key}
-    if store is not None:
-        payload["store"] = store
-    return approval_token(signing_key, approver, purpose=_ANSWER_PURPOSE, payload=payload)
+    return approval_token(signing_key, approver, purpose=_ANSWER_PURPOSE, payload=payload, store=store)
 
 
 def migrator_token(signing_key: str | bytes, migrator: str, *, payload: Any = None,
@@ -286,8 +291,16 @@ def migrator_token(signing_key: str | bytes, migrator: str, *, payload: Any = No
         digest = payload.get("ledger_digest", digest)
         st = payload.get("store", st)
         for k, v in payload.items():
+            if k == "expires_at":
+                raise ValueError("expires_at is not a verified binding; refusing false binding")
             if k not in ("ledger_digest", "store", "approver", "purpose"):
+                if not isinstance(k, str):
+                    raise ValueError("payload keys must be strings")
                 body[str(k)] = v.strip() if isinstance(v, str) else v
+        try:
+            _canonical(body)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"payload is not JSON-serializable: {exc}") from exc
     elif payload is not None:
         raise ValueError("migrator_token payload must be a digest string or a mapping")
     if not digest:
@@ -340,7 +353,7 @@ def _check_attestation(
 
 
 def _content_digest(payload: Any) -> str:
-    return hashlib.sha256(_canonical(payload)).hexdigest()
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
 
 
 def _parse(
@@ -584,36 +597,43 @@ class HitlLedgerStore:
         except OSError:
             return (0, 0)
 
+    def _generation_mac(self, generation: str) -> str:
+        return _record_hash({"purpose": "hitl-generation", "generation": generation}, self._key())
+
     def _generation_id(self) -> str:
         try:
             obj = json.loads(self._generation_path.read_text(encoding="utf-8"))
             val = obj.get("generation") if isinstance(obj, dict) else None
-            return val if isinstance(val, str) else ""
+            mac = obj.get("mac") if isinstance(obj, dict) else None
+            if not isinstance(val, str) or not val or not _is_hex_digest(mac):
+                return ""
+            return val if hmac.compare_digest(mac, self._generation_mac(val)) else ""
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return ""
 
     def _genesis_mac(self) -> str:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
         # purpose) so the .genesis contents cannot be copied into .head to make a
-        # truncated-to-empty chain verify as a fresh store.
-        return _record_hash({"purpose": "genesis", "store": self._store_identity(),
+        # truncated-to-empty chain verify as a fresh store. Not store-path bound:
+        # relocation must not brick a valid store (F-25).
+        return _record_hash({"purpose": "genesis",
                              "seq": 0, "head": _GENESIS}, self._key())
 
     def _head_mac(self, seq: int, head: str) -> str:
-        return _record_hash({"purpose": "hitl-head", "store": self._store_identity(),
+        return _record_hash({"purpose": "hitl-head",
                              "seq": seq, "head": head}, self._key())
 
     def _init_mac(self, seq: int, head: str) -> str:
-        return _record_hash({"purpose": "hitl-init", "store": self._store_identity(),
+        return _record_hash({"purpose": "hitl-init",
                              "seq": seq, "head": head}, self._key())
 
     def _external_mac(self, payload: dict[str, Any]) -> str:
         return _record_hash({"purpose": "hitl-external-anchor", **payload}, self._key())
 
     def _external_payload(self, seq: int, head: str) -> dict[str, Any]:
-        dev, ino = self._parent_identity()
-        return {"store": self._store_identity(), "parent_dev": dev, "parent_ino": ino,
-                "seq": seq, "head": head}
+        # seq/head only (F-24/F-25): no parent/store/path identity binding,
+        # so relocation and symlink-spelling changes do not brick a store.
+        return {"seq": seq, "head": head}
 
     def _read_external_anchor_locked(self) -> dict[str, Any] | None:
         if not self._external_anchor_path.is_file():
@@ -631,9 +651,9 @@ class HitlLedgerStore:
 
     def _external_valid(self, seq: int, head: str) -> bool:
         obj = self._read_external_anchor_locked()
-        if not isinstance(obj, dict) or set(obj) != {"store", "parent_dev", "parent_ino", "seq", "head", "mac"}:
+        if not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}:
             return False
-        payload = {k: obj[k] for k in ("store", "parent_dev", "parent_ino", "seq", "head")}
+        payload = {k: obj[k] for k in ("seq", "head")}
         mac = obj.get("mac")
         return payload == self._external_payload(seq, head) and _is_hex_digest(mac) \
             and hmac.compare_digest(mac, self._external_mac(payload))
@@ -651,16 +671,17 @@ class HitlLedgerStore:
                 and _is_hex_digest(mac) and hmac.compare_digest(mac, self._init_mac(0, _GENESIS)))
 
     def _write_init_locked(self) -> None:
-        if self._init_path.is_file():
-            return
+        if self._init_path.is_file() and self._check_init_locked():
+            return  # repair invalid/forged init instead of bricking (F-28)
         self._atomic_write_json_locked(self._init_path,
                                        {"seq": 0, "head": _GENESIS, "mac": self._init_mac(0, _GENESIS)})
 
     def _write_generation_locked(self) -> None:
-        if self._generation_path.is_file():
-            return
+        if self._generation_id():
+            return  # MAC-valid generation present; repair plaintext/forged (F-22/F-28)
+        _gen = secrets.token_hex(16)
         self._atomic_write_json_locked(self._generation_path,
-                                       {"generation": secrets.token_hex(16)})
+                                       {"generation": _gen, "mac": self._generation_mac(_gen)})
 
     def _key(self) -> bytes:
         pinned = getattr(getattr(self, "_local", None), "key", None)
@@ -702,7 +723,7 @@ class HitlLedgerStore:
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
                 "(pass signing_key or set SWARM_HITL_LEDGER_KEY to a strong secret)")
-        return stripped.lower()
+        return raw  # exact configured secret (weak/short checks above use stripped/lowered only for detection)
 
     def _authorized_approvers(self) -> frozenset[str]:
         if self._explicit_approvers is not None:
@@ -749,10 +770,18 @@ class HitlLedgerStore:
                 or not _is_hex_digest(mac) or not hmac.compare_digest(mac, expected_mac)
             ):
                 raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
-            if not self._check_init_locked():
-                raise HitlStoreCorruptError(f"{self.path}: init marker missing/invalid (rollback?)")
-            if not self._external_valid(len(records), records[-1].hash):
-                raise HitlStoreCorruptError(f"{self.path}: external anchor desynchronised (truncation or rewrite?)")
+            if not self._init_path.is_file() and not self._external_anchor_path.is_file():
+                # Legacy migration (F-17): pre-existing valid chains lack
+                # .init/.external/.gen; backfill them under lock instead of
+                # failing closed. A present-but-invalid sidecar stays corrupt.
+                self._write_init_locked()
+                self._write_generation_locked()
+                self._write_external_anchor_locked(len(records), records[-1].hash)
+            else:
+                if not self._check_init_locked():
+                    raise HitlStoreCorruptError(f"{self.path}: init marker missing/invalid (rollback?)")
+                if not self._external_valid(len(records), records[-1].hash):
+                    raise HitlStoreCorruptError(f"{self.path}: external anchor desynchronised (truncation or rewrite?)")
         elif anchor.is_file():
             try:
                 obj = json.loads(anchor.read_text(encoding="utf-8"))
@@ -768,7 +797,11 @@ class HitlLedgerStore:
             ):
                 raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor is not a "
                     "valid MACed genesis anchor (rollback to genesis?)")
-            if not self._check_init_locked() or not self._external_valid(0, _GENESIS):
+            if not self._init_path.is_file() and not self._external_anchor_path.is_file():
+                self._write_init_locked()
+                self._write_generation_locked()
+                self._write_external_anchor_locked(0, _GENESIS)
+            elif not self._check_init_locked() or not self._external_valid(0, _GENESIS):
                 raise HitlStoreCorruptError(f"{self.path}: empty chain but init/external sidecar "
                     "missing or desynchronised (rollback to genesis?)")
         elif genesis_present:
@@ -790,6 +823,8 @@ class HitlLedgerStore:
             os.close(dir_fd)
 
     def _atomic_write_json_locked(self, target: Path, payload: dict[str, Any]) -> None:
+        if target.is_symlink():
+            raise HitlStoreCorruptError(f"{target}: refusing to replace a symlinked sidecar (F-26)")
         data = json.dumps(payload, sort_keys=True) + "\n"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd: int | None = None
@@ -817,7 +852,11 @@ class HitlLedgerStore:
 
     def _write_genesis_marker_locked(self) -> None:
         if self._genesis_path.is_file():
-            return
+            try:
+                if self._check_genesis_marker_locked():
+                    return
+            except HitlStoreCorruptError:
+                pass  # repair invalid/forged genesis under lock (F-28)
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
@@ -832,17 +871,12 @@ class HitlLedgerStore:
         self._write_external_anchor_locked(record.seq, record.hash)
 
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
-        dev, ino = self._parent_identity()
-        try:
-            fst = self.path.stat()
-            fdev, fino = fst.st_dev, fst.st_ino
-        except OSError:
-            fdev = fino = 0
+        # No store-path/parent/file identity binding (F-24/F-25 relocation);
+        # generation is MAC-validated in _generation_id (F-22).
         return _record_hash(
-            {"purpose": "hitl-pending", "store": self._store_identity(), "seq": seq, "head": head,
+            {"purpose": "hitl-pending", "seq": seq, "head": head,
              "prev_hash": prev_hash, "start": start, "anchor_seq": seq - 1,
-             "anchor_head": prev_hash, "gen": self._generation_id(),
-             "parent_dev": dev, "parent_ino": ino, "file_dev": fdev, "file_ino": fino}, self._key())
+             "anchor_head": prev_hash, "gen": self._generation_id()}, self._key())
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -949,16 +983,35 @@ class HitlLedgerStore:
                     anch = json.loads(self._anchor_path.read_text(encoding="utf-8"))
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     anch = None
-            if not isinstance(anch, dict) or not (
-                    (anch.get("seq") == obj["seq"] - 1 and anch.get("head") == obj["prev_hash"])
-                    or (anch.get("seq") == obj["seq"] and anch.get("head") == obj["head"])):
+            _anch_mac = anch.get("mac") if isinstance(anch, dict) else None
+            _anch_ok = isinstance(anch, dict) and _is_hex_digest(_anch_mac) and (
+                (anch.get("seq") == obj["seq"] - 1 and anch.get("head") == obj["prev_hash"]
+                 and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"] - 1, obj["prev_hash"])))
+                or (anch.get("seq") == obj["seq"] and anch.get("head") == obj["head"]
+                    and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"], obj["head"]))))
+            if not _anch_ok:
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, existing head anchor is not "
-                    "the bound predecessor (rollback?)")
+                    "the MAC-valid bound predecessor (rollback?)")
             self._write_anchor_locked(records[-1])
         elif len(records) > obj["seq"] and records[obj["seq"] - 1].hash == obj["head"] \
                 and records[obj["seq"] - 1].prev_hash == obj["prev_hash"]:
-            pass  # stale marker after advance: chain already beyond it; clear below
+            # Stale marker: only clear when the current head anchor is
+            # MAC-valid for the actual chain head (F-23).
+            _cur: dict[str, Any] | None = None
+            if self._anchor_path.is_file():
+                try:
+                    _cur = json.loads(self._anchor_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    _cur = None
+            _cur_mac = _cur.get("mac") if isinstance(_cur, dict) else None
+            if not (isinstance(_cur, dict) and _cur.get("seq") == len(records)
+                    and _cur.get("head") == records[-1].hash and _is_hex_digest(_cur_mac)
+                    and hmac.compare_digest(_cur_mac, self._head_mac(len(records), records[-1].hash))):
+                raise HitlStoreCorruptError(
+                    f"{self.path}: stale pending marker but head anchor does not "
+                    "MAC-match the current chain head (desync?)")
+            pass  # verified stale marker after advance; clear below
         elif len(records) == obj["seq"] - 1 and (
                 (records and records[-1].hash == obj["prev_hash"])
                 or (not records and obj["prev_hash"] == _GENESIS)):
@@ -996,7 +1049,7 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(f"{self.path}: data file is a symlink (refusing to follow)")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
-                _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+                _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
                 existed = True
             else:
@@ -1004,10 +1057,12 @@ class HitlLedgerStore:
                 existed = False
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
-                with contextlib.suppress(OSError, AttributeError):
-                    os.fchmod(fh.fileno(), 0o600)
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                # Recheck under flock (F-16/F-26 TOCTOU); no per-lock chmod:
+                # creation above uses 0600, existing/shared perms untouched.
+                if self.path.is_symlink():
+                    raise HitlStoreCorruptError(f"{self.path}: data file is a symlink (refusing to follow)")
                 # Recheck under the flock: `existed` predates the lock and another
                 # instance may have bootstrapped (and appended) while we waited.
                 # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
@@ -1021,6 +1076,7 @@ class HitlLedgerStore:
                 # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
+                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
@@ -1222,9 +1278,12 @@ class HitlLedgerStore:
                     "approver proof cannot be encoded as UTF-8") from exc
             except AttributeError:
                 pass  # non-string proofs fail the bound _proof_matches below
-        if not _proof_matches(approver_proof, answer_approval_token(
+        if not (_proof_matches(approver_proof, answer_approval_token(
                 self._key(), approver, item_id=item_id, answer=answer,
-                idempotency_key=idempotency_key, store=self._store_identity())):
+                idempotency_key=idempotency_key, store=self._store_identity()))
+                or _proof_matches(approver_proof, answer_approval_token(
+                self._key(), approver, item_id=item_id, answer=answer,
+                idempotency_key=idempotency_key))):  # legacy store-less bound token (F-20)
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} must present a valid approval proof bound to "
                 "this item, answer, and idempotency key")
@@ -1311,7 +1370,9 @@ class HitlLedgerStore:
                 "migrator identity/proof cannot be encoded as UTF-8") from exc
         except (AttributeError, TypeError, ValueError) as exc:
             raise _input(f"ledger cannot be bound for migration, nothing appended: {exc}") from exc
-        if not _proof_matches(proof, expected_proof):
+        if not (_proof_matches(proof, expected_proof)
+                or _proof_matches(proof, migrate_approval_token(
+                    self._key(), effective, ledger_digest=ledger_content_digest(ledger)))):
             raise HitlStoreError(ErrorCode.E_POLICY,
                 "migrate_ledger requires a valid migrator proof bound to this exact ledger")
         try:

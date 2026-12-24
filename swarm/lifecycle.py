@@ -129,7 +129,6 @@ for _kind, (_entry, _resolved, _target) in _KIND_EDGES.items():
     # refuse/hide it for omission or a mismatched kind, and the registry
     # carries the same edges. No direct resolution edges from `waiting`.
     TRANSITIONS[(_S.WAITING, _entry)] = _ks
-    TRANSITIONS[(_S.WAITING, _resolved)] = _target
     TRANSITIONS[(_S.RUNNING, _entry)] = _ks
     TRANSITIONS[(_ks, _resolved)] = _target
     TRANSITIONS[(_ks, _E.CANCEL)] = _S.CANCELLED

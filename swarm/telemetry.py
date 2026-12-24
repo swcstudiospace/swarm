@@ -719,7 +719,29 @@ class Telemetry:
                              wait_kind=str(wait_kind))
         before = run.state
         current_kind = run.wait_kind if before is RunState.WAITING else None
-        after = next_state(before, event, wait_kind=current_kind)
+        # Legacy `waiting` never resolves directly (F-15): a resolution
+        # event for the run's recorded kind first refines via its
+        # await_* entry into the kind state (count_entry=False: the
+        # run was already waiting), then resolves from there. A caller
+        # wait_kind mismatching the recorded kind falls through to
+        # next_state, which refuses.
+        _audit_from = before.value
+        _entry_for = {"deps_satisfied": "await_dependency", "input_received": "await_input",
+                      "realm_resolved": "await_realm", "foreign_resolved": "await_foreign",
+                      "bus_resolved": "await_bus", "plane_resolved": "await_plane"}
+        _kind_for = {"deps_satisfied": "dependency", "input_received": "input",
+                     "realm_resolved": "realm", "foreign_resolved": "foreign",
+                     "bus_resolved": "bus", "plane_resolved": "plane"}
+        _ev_name = event.value if hasattr(event, "value") else str(event)
+        if (before is RunState.WAITING and current_kind
+                and _kind_for.get(_ev_name) == current_kind
+                and (wait_kind is None or wait_kind == current_kind)):
+            _kind_state = next_state(before, _entry_for[_ev_name],
+                                     wait_kind=current_kind, count_entry=False)
+            after = next_state(_kind_state, event, wait_kind=current_kind)
+            _audit_from = _kind_state.value
+        else:
+            after = next_state(before, event, wait_kind=current_kind)
         ev = RunEvent(event)
         now = self.clock.monotonic()
         from . import loop_contract
@@ -728,7 +750,7 @@ class Telemetry:
         # SwarmError leaves run state untouched (ledger and state agree).
         _emitted = loop_contract.emit_transition(
             table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
+            frm=_audit_from, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
             guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
             wait_kind=current_kind,

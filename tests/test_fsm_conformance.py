@@ -309,16 +309,17 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     # F-36: `waiting` resolution pairs are legal with the matching kind
     # (direct lifecycle contract); the wrong kind and kind-less calls are
     # illegal. Recorded-kind enforcement for runs lives in telemetry (F-34).
-    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
-    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
+    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is False
+    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) not in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
-    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
-    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is True
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is False
+    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is False
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED) is False
     with pytest.raises(SwarmError) as excinfo:
         next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    assert next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
+    with pytest.raises(SwarmError):
+        next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus")
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_BUS, wait_kind="bus"), RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert can_transition(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency") is True
 

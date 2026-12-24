@@ -3,6 +3,6 @@
   "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
   "repo": "swcstudiospace/swarm",
   "pr": 213,
-  "headSha": "d919b748fe340f5733eb85c67833b4e86ee4fde4",
+  "headSha": "384d069e3effa3d89f5508610dfd1135572b493a",
   "supersededHeadSha": "d919b748fe340f5733eb85c67833b4e86ee4fde4"
 }

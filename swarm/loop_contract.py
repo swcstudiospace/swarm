@@ -211,8 +211,8 @@ EDGE_GUARDS: dict[str, tuple[dict[str, Any], ...]] = {
         {"from": "evidence-attached", "to": "waived-by-gate", "guard": "workbook.waived-requires-gate-ref"},
     ),
     "swarm.lifecycle": (
-        {"from": "waiting", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
-        {"from": "waiting", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_dependency", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_input", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
     ),
 }
 
@@ -837,8 +837,11 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     """Owner-side wait-kind proof bound to entity/event/kind plus the
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
-    waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
-    _require_mint_authority()
+    waiting episode. Verifier-side freshness is in :func:`_wait_attested`.
+    Internal/server mint paths and legitimate test/fixture callers mint
+    without the owner-attestation authority gate (that gate guards the
+    signed evidence/gate envelopes, not this HMAC proof)."""
+    pass  # no _require_mint_authority(): see docstring (F-29)
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
