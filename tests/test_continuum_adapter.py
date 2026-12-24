@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from swarm import continuum_adapter as adapter
+from swarm import continuum_reconcile as reconcile
 from swarm.gates import make_verdict
 from swarm.phase_state_store import PhaseStateStore
 from swarm.scheduler_ports import (
@@ -123,7 +124,8 @@ def test_human_needed_gates_with_awaiting_question():
 def test_human_needed_exit_is_gate_approve():
     step = adapter.next_phase_event("gated", row("human_needed"),
                                     row("verification"))
-    assert step["event"]["type"] == "GATE_APPROVE"
+    # The note states what happened locally; it does not assert that a human approved anything.
+    assert step["event"] == {"type": "GATE_APPROVE", "note": "local transition human_needed -> verification"}
 
 
 def test_passed_lands_only_from_active():
@@ -347,6 +349,83 @@ def test_only_verified_verdicts_are_landing_evidence(monkeypatch, tmp_path):
                            ("t1", "review", env["payload"]["verdict"], json.dumps(env)))
     rows = adapter._task_verdict_rows(store, store.get("t1"))
     assert [json.loads(r["envelope_json"])["sig"] for r in rows] == [signed["sig"]]
+
+
+def test_verdicts_are_judged_as_of_the_transition(monkeypatch, tmp_path):
+    monkeypatch.setenv("SWARM_SIGNING_KEY", "unit-test-signing-key-0123456789abcdef")
+    store = TaskStore(tmp_path / "tasks.db")
+    store.create(task_id="t1", correlation_id="c1", capability="code.backend")
+    for verdict in ("pass", "fail"):
+        env = make_verdict(gate="review", task_id="t1", agent_id="A09", correlation_id="c1",
+                           verdict=verdict, expires_s=60)
+        store.conn.execute("INSERT INTO verdicts (task_id, gate, verdict, envelope_json) VALUES (?,?,?,?)",
+                           ("t1", "review", verdict, json.dumps(env)))
+    issued = env["payload"]["issued_at"]
+
+    def evidence(transition_at):
+        row = {**store.get("t1"), "updated_at": transition_at}
+        return [r["verdict"] for r in adapter._task_verdict_rows(store, row)]
+
+    assert evidence(issued + 1) == ["pass"]  # current then, however late the replay
+    assert evidence(issued + 3600) == []  # already lapsed at the transition: neither pass nor fail counts
+
+
+def _stubs(monkeypatch, tmp_path, bendsql):
+    for name, body in {"bendsql": bendsql, "python": "echo seq=1"}.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    _mirroring(monkeypatch, tmp_path)
+    monkeypatch.setenv("CONTINUUM_BENDSQL", str(tmp_path / "bendsql"))
+    monkeypatch.setenv("CONTINUUM_PYTHON", str(tmp_path / "python"))
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None
+    or subprocess.run(["node", "-e", "require.resolve('xstate')"], cwd=REPO,
+                      capture_output=True).returncode != 0,
+    reason="needs node with the optional xstate dependency installed")
+def test_a_retried_step_appends_nothing_and_keeps_the_ledger_timestamp(monkeypatch, tmp_path):
+    log = tmp_path / "queries.log"
+    _stubs(monkeypatch, tmp_path, f"printf '%s\\n' \"$*\" >> '{log}'\n"
+           "case \"$*\" in *'ORDER BY seq DESC'*) printf '1\\tACTIVATE\\t2026-01-01T00:00:00Z\\n' ;; esac")
+    result = adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE"})
+    assert result["record"]["at"] == "2026-01-01T00:00:00Z"
+    queries = log.read_text()
+    assert "DELETE FROM continuum_transitions" not in queries
+    assert "INSERT INTO continuum_transitions" not in queries
+    assert "REPLACE INTO continuum_snapshots" in queries
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None
+    or subprocess.run(["node", "-e", "require.resolve('xstate')"], cwd=REPO,
+                      capture_output=True).returncode != 0,
+    reason="needs node with the optional xstate dependency installed")
+def test_a_ledger_db_that_is_not_a_bare_name_never_reaches_a_query(monkeypatch, tmp_path):
+    log = tmp_path / "queries.log"
+    _stubs(monkeypatch, tmp_path, f"echo called >> '{log}'")
+    monkeypatch.setenv("CONTINUUM_LEDGER_DB", "x; DROP DATABASE y")
+    assert "invalid CONTINUUM_LEDGER_DB" in adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE"})["error"]
+    assert not log.exists()
+
+
+def test_reconcile_reports_nodes_that_have_no_snapshot(monkeypatch, tmp_path):
+    def rows(query):
+        if "UNION" in query:
+            return [["g/ledger-only"]]
+        if query.startswith("SELECT seq"):
+            return [["1", "active"]] if "ledger-only" in query else []
+        return []
+
+    async def flow(graphs):
+        return {"g/flow-only": 1}
+
+    monkeypatch.setattr(reconcile, "sql_rows", rows)
+    monkeypatch.setattr(reconcile, "flow_counts", flow)
+    out = tmp_path / "report.json"
+    assert reconcile.main(["reconcile", str(out), "g"]) == 1
+    nodes = json.loads(out.read_text())["graphs"]["g"]["nodes"]
+    assert {node: entry["match"] for node, entry in nodes.items()} == {"g/flow-only": False, "g/ledger-only": False}
 
 
 @pytest.mark.skipif(

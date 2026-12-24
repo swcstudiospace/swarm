@@ -45,6 +45,8 @@ NATS_CONF = os.environ.get(
 
 
 def sql_rows(query: str) -> list[list[str]]:
+    if not re.fullmatch(r"\w+", DB):  # interpolated as an identifier
+        raise ValueError("invalid CONTINUUM_LEDGER_DB")
     pw = Path(PASS_FILE).read_text(encoding="utf-8").strip()
     # The password goes in the environment, not on the argv, and not through a URL; an inherited DSN would override.
     env = {k: v for k, v in os.environ.items() if k != "BENDSQL_DSN"}
@@ -126,12 +128,14 @@ def main(argv: list[str]) -> int:
     flow = asyncio.run(flow_counts(graphs))
     report: dict[str, Any] = {"graphs": {}, "totals": {}, "all_match": True}
     for graph in graphs:
+        # A node missing from one view is exactly what must be reported, so all three are inventoried.
         rows = sql_rows(
-            f"SELECT node_id FROM continuum_snapshots "
-            f"WHERE graph_id = {_lit(graph)} ORDER BY node_id")
+            f"SELECT node_id FROM continuum_snapshots WHERE graph_id = {_lit(graph)} "
+            f"UNION SELECT node_id FROM continuum_transitions WHERE graph_id = {_lit(graph)}")
+        node_ids = {row[0] for row in rows} | {n for n in flow if n.startswith(f"{graph}/")}
         nodes = {}
         g_hist = g_led = g_flow = 0
-        for (node_id,) in rows:
+        for node_id in sorted(node_ids):
             hist, snap_state = snapshot_history(node_id)
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)

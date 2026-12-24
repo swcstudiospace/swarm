@@ -51,6 +51,8 @@ const PASS_FILE = process.env.CONTINUUM_PASS_FILE || `${HOME}/.continuum/databen
 const PW = readFileSync(PASS_FILE, 'utf8').trim();
 const CONNECTION = ['--host', '127.0.0.1', '--port', '18000', '--user', 'omega_prime', '--database', 'default', '--tls', 'false'];
 const DB = process.env.CONTINUUM_LEDGER_DB || 'kanbanos_bridge';
+// Interpolated as an identifier into every query, so nothing but a bare name is accepted.
+if (!/^\w+$/.test(DB)) throw new Error('invalid CONTINUUM_LEDGER_DB');
 const PY = process.env.CONTINUUM_PYTHON || 'python3';
 const PUBLISH = process.env.CONTINUUM_PUBLISH_PY || `${HERE}/continuum_publish.py`;
 
@@ -92,13 +94,14 @@ function validateNodeId(nodeId) {
 // ---- mirror machinery (SPEC §6, as the reference driver) ----
 function mirrorTransition(actor, nodeId, ev) {
   const before = actor.getSnapshot().context.history.length;
-  // A snapshot behind the ledger (its save failed, or it was lost) must not rewrite later history: only the retry
-  // of that very step may write its row again.
-  const [newest] = sqlRows(`SELECT seq, event FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq DESC LIMIT 1`);
-  if (newest && Number(newest[0]) > before && !(Number(newest[0]) === before + 1 && newest[1] === ev.type)) {
+  // The ledger is append-only. A snapshot behind it (its save failed, or it was lost) may only be caught up by the
+  // retry of that very step, which keeps the row already written and its timestamp.
+  const [newest] = sqlRows(`SELECT seq, event, at FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq DESC LIMIT 1`);
+  const retry = Boolean(newest) && Number(newest[0]) === before + 1 && newest[1] === ev.type;
+  if (newest && Number(newest[0]) > before && !retry) {
     throw new Error(`ledger of ${nodeId} is ahead of its snapshot (seq ${newest[0]}, snapshot ${before})`);
   }
-  actor.send(ev);
+  actor.send(retry ? { ...ev, at: newest[2] } : ev);
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;
   // A resume carries the ruling receipt in its note; the machine does not copy it, so it is added here.
@@ -106,9 +109,7 @@ function mirrorTransition(actor, nodeId, ev) {
   const rec = last.note === undefined && ev.note ? { ...last, note: ev.note } : last;
   const origin = rec.origin ?? '';
   const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '') : '';
-  // DELETE then INSERT: a step retried after a later failure rewrites its (node, seq) row instead of doubling it.
-  sql(`DELETE FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${h.length}`);
-  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${h.length}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(rec.note ?? '')})`);
+  if (!retry) sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${h.length}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(rec.note ?? '')})`);
   publish(`continuum.machine.${nodeId}`, { node_id: nodeId, seq: h.length, ...rec }, `${nodeId}:${h.length}`);
   return rec;
 }

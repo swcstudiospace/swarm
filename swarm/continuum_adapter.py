@@ -224,7 +224,7 @@ def next_phase_event(kernel_state: str, from_row: dict[str, Any], to_row: dict[s
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
             return {"event": {"type": "GATE_APPROVE",
-                              "note": "gate resolved before landing"}}
+                              "note": f"local transition {from_stage} -> {to_stage}"}}
         if K == "held":
             return {"event": {"type": "RESUME"}}
         return {"land": True}
@@ -282,7 +282,7 @@ def next_phase_event(kernel_state: str, from_row: dict[str, Any], to_row: dict[s
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
             return {"event": {"type": "GATE_APPROVE",
-                              "note": "human decision recorded"}}
+                              "note": f"local transition {from_stage} -> {to_stage}"}}
         if K == "held":
             return {"event": {"type": "RESUME"}}
         return {"done": True,
@@ -313,7 +313,7 @@ def next_task_event(kernel_state: str, before: dict[str, Any], after: dict[str, 
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
             return {"event": {"type": "GATE_APPROVE",
-                              "note": "escalation resolved before landing"}}
+                              "note": f"local transition {from_state} -> {to_state}"}}
         if K == "held":
             return {"event": {"type": "RESUME"}}
         return {"land": True}
@@ -353,7 +353,7 @@ def next_task_event(kernel_state: str, before: dict[str, Any], after: dict[str, 
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
             return {"event": {"type": "GATE_APPROVE",
-                              "note": "escalation resolved"}}
+                              "note": f"local transition {from_state} -> {to_state}"}}
         if K == "held":
             return {"event": {"type": "RESUME"}}
         return {"done": True,
@@ -830,9 +830,9 @@ def _task_verdict_rows(store: Any, after: dict[str, Any]) -> list[dict[str, Any]
     try:
         rows = [dict(r) for r in store.conn.execute(
             "SELECT * FROM verdicts WHERE task_id=? ORDER BY id", (after.get("task_id") or "",)).fetchall()]
-        now = time.time()
-        # "expired" verified when it was given; a replay can run after it lapsed.
-        return [r for r in rows if store._check_row(after, str(r.get("gate")), r, now) in ("ok", "expired")]
+        # Judged as of the transition, not of now: a replay can run after a verdict that was current then has lapsed.
+        at = after.get("updated_at") or time.time()
+        return [r for r in rows if store._check_row(after, str(r.get("gate")), r, at) == "ok"]
     except Exception:
         return []
 
