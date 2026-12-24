@@ -600,7 +600,8 @@ class HitlLedgerStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return ""
         if isinstance(obj, dict) and isinstance(obj.get("genesis_mac"), str):
-            return obj["genesis_mac"]
+            genesis_mac: str = obj["genesis_mac"]
+            return genesis_mac
         return ""
 
     @property
