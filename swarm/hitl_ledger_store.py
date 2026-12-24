@@ -879,7 +879,9 @@ class HitlLedgerStore:
             # migrated modern store whose sidecars were deleted and whose
             # chain was truncated to a captured legacy point, so it fails
             # closed. Genuine predecessor stores carry a predecessor-form
-            # .genesis and backfill in the genesis-present branch below.
+            # .genesis, but restoring that captured file plus a legacy .head
+            # is equally indistinguishable (F-81), so the genesis-present
+            # legacy branch below fails closed too.
             raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
                 "chain (deleted genesis sidecar; truncation/rollback?)")
         if records:
@@ -890,25 +892,16 @@ class HitlLedgerStore:
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
             mac = obj.get("mac") if isinstance(obj, dict) else None
-            if (isinstance(obj, dict) and set(obj) == {"seq", "head", "mac"}
-                    and obj.get("seq") == len(records) and obj.get("head") == records[-1].hash
-                    and _is_hex_digest(mac)
-                    and hmac.compare_digest(mac, self._legacy_head_mac(len(records), records[-1].hash))
-                    and self._is_predecessor_genesis_locked()
-                    and not self._init_path.is_file() and not self._external_anchor_path.is_file()
-                    and not self._generation_path.is_file()):
-                # F-57: only a genuine legacy genesis (no current-genesis MAC)
-                # may backfill; a modern store (current .genesis) with the
-                # three sidecars deleted fails closed below, not downgraded.
-                # F-46: genesis-valid legacy store: backfill new sidecars
-                # and rewrite the head anchor under the current MAC.
-                self._write_generation_locked()
-                self._atomic_write_json_locked(self._genesis_path,
-                    {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
-                self._write_init_locked()
-                self._write_head_locked(len(records), records[-1].hash)
-                self._write_external_anchor_locked(len(records), records[-1].hash)
-                return
+            # F-81: no genesis-present legacy backfill. The predecessor
+            # genesis MAC is deterministic and store-independent and the
+            # legacy head MAC binds only {seq, head}, so an attacker who
+            # captured both at seq N can delete the modern sidecars,
+            # truncate in place to N, restore those two files, and the old
+            # backfill would mint fresh sidecars accepting the truncated
+            # chain — indistinguishable from a never-migrated legacy store
+            # (the F-69 genesis-missing case, defeated by restoring
+            # .genesis). A legacy head therefore fails the modern MAC
+            # check below and is refused.
             expected_mac = self._head_mac(len(records), records[-1].hash)
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
@@ -1160,16 +1153,19 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, existing head anchor is not "
                     "the MAC-valid bound predecessor (rollback?)")
-            # F-35/F-56: .init/.external must already describe the bound
+            # F-35/F-56/F-80: .init/.external must already describe the bound
             # predecessor or this pending record; repair .gen from the
             # self-valid .init pin first (rotated .gen must not brick recovery),
             # and accept the lagging-external crash window (predecessor).
+            # The external anchor must corroborate at one of those two seqs:
+            # missing/invalid external refuses landing instead of being
+            # rewritten to the pending head by _write_anchor_locked below.
             self._repair_generation_locked()
             if not self._check_init_locked():
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, init anchor missing/invalid (rollback?)")
             if not (self._external_valid(obj["seq"], obj["head"])
-                    or _anch_ok):
+                    or self._external_valid(obj["seq"] - 1, obj["prev_hash"])):
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, external anchor has not "
                     "advanced to the pending record (rollback?)")

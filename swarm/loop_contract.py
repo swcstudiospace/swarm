@@ -842,9 +842,9 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`.
-    Pure mint (F-61): no owner-authority check here; the trust boundary
-    (telemetry owner path) calls :func:`_require_mint_authority` before minting."""
-    pass
+    Minting itself requires owner authority (F-79): any caller in a
+    non-owner process is refused here, not only at the telemetry boundary."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode

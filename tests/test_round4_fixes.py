@@ -1,6 +1,8 @@
 """Round-4 regression tests (F-46..F-52)."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from swarm import loop_contract
@@ -9,13 +11,14 @@ from swarm.hitl_ledger_store import HitlLedgerStore, approval_token, migrator_to
 from swarm.taskstore import RETRY_EXHAUSTION_REASON, TaskStore
 
 
-def test_mint_wait_kind_is_pure_and_owner_boundary_checks_authority(monkeypatch):
-    # F-61: pure mint works without the token; authority is the boundary's job.
+def test_mint_wait_kind_requires_owner_authority_in_mint_fn(monkeypatch):
+    # F-79: minting itself requires owner authority, not only the telemetry boundary.
     monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    with pytest.raises(SwarmError):
+        loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", os.environ["SWARM_SIGNING_KEY"])
     proof = loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
     assert proof["wait_kind"] == "dependency" and proof["episode"] == 1
-    with pytest.raises(SwarmError):
-        loop_contract._require_mint_authority()
 
 
 def test_wait_attested_requires_episode_and_attempt_on_event():
@@ -43,7 +46,7 @@ def test_expires_at_and_migrator_payload_contracts():
         migrator_token("k" * 32, "alice", ledger_digest=object())  # type: ignore[arg-type]
 
 
-def test_legacy_store_without_new_sidecars_is_backfilled(tmp_path):
+def test_legacy_store_without_new_sidecars_is_refused(tmp_path):
     import json as _json
     import secrets
 
@@ -70,8 +73,12 @@ def test_legacy_store_without_new_sidecars_is_backfilled(tmp_path):
         _json.dumps({"seq": 0, "head": _GENESIS,
                      "mac": store._predecessor_genesis_mac()}, sort_keys=True) + "\n",
         encoding="utf-8")
-    assert store.records() == recs  # legacy head accepted, sidecars backfilled
-    assert store._check_init_locked() and store._external_valid(len(recs), recs[-1].hash)
+    # F-81: restored predecessor .genesis + legacy .head is indistinguishable
+    # from a never-migrated legacy store, so it fails closed (no backfill).
+    from swarm.hitl_ledger_store import HitlStoreCorruptError
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert not (tmp_path / "hitl.jsonl.init").is_file()  # not backfilled
 
 
 def test_genesis_missing_legacy_head_not_backfilled(tmp_path):

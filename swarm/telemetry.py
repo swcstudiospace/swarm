@@ -778,7 +778,33 @@ class Telemetry:
             # after a failed resolution emit never re-emits the refinement.
             _ref_key = (before.value, _refined_state.value, _entry_for[_ev_name],
                         getattr(run, "wait_episode", 0), run.attempt, current_kind)
-            if getattr(run, "_audit_refined", None) != _ref_key:
+            # F-82: dedup against the persisted ledger, not only the
+            # in-memory run attribute (lost on reload/restart after a
+            # failed resolution emit). Resume from an already-emitted
+            # refinement found in the ring or the on-disk runlog.
+            _already_refined = getattr(run, "_audit_refined", None) == _ref_key
+            if not _already_refined:
+                _prior: list[Any] = list(loop_contract.recent_events())
+                try:
+                    from . import runlog as _runlog
+                    _prior.extend(rec.get("payload") for rec in
+                                  _runlog.read_events(event_type="loop.transition", root=self.root)
+                                  if isinstance(rec.get("payload"), dict))
+                except Exception:  # noqa: BLE001 - ledger scan is best-effort dedup
+                    pass
+                for _p in _prior:
+                    if not isinstance(_p, dict):
+                        continue
+                    _ent = _p.get("entity") if isinstance(_p.get("entity"), dict) else {}
+                    if (_ent.get("id") == run.run_id and _p.get("from") == before.value
+                            and _p.get("to") == _refined_state.value
+                            and _p.get("event") == _entry_for[_ev_name]
+                            and _p.get("wait_kind") == current_kind
+                            and _p.get("episode") == getattr(run, "wait_episode", 0)
+                            and _p.get("attempt") == run.attempt):
+                        _already_refined = True
+                        break
+            if not _already_refined:
                 _refined_ev = loop_contract.emit_transition(
                     table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
                     frm=before.value, to=_refined_state.value, event=_entry_for[_ev_name],
@@ -788,7 +814,7 @@ class Telemetry:
                 if _refined_ev is None:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      "loop transition audit event was dropped; refusing to mutate run state without audit trail")
-                run._audit_refined = _ref_key  # type: ignore[attr-defined]
+            run._audit_refined = _ref_key  # type: ignore[attr-defined]
         # Fail-closed before any mutation: emit/validate first, so a
         # SwarmError leaves run state untouched (ledger and state agree).
         _emitted = loop_contract.emit_transition(
