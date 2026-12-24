@@ -67,7 +67,7 @@ fn orch_status_valid_requests_decode_and_reencode() {
         assert_eq!(request.agent, as_str(get(expect, "agent")), "{id}");
         assert_eq!(request.events, as_int(get(expect, "events")), "{id}");
         // Encode -> parse -> decode round-trip keeps the pinned fields.
-        let rendered = encode_request(&request);
+        let rendered = encode_request(&request).unwrap_or_else(|e| panic!("{id}: {e:?}"));
         let reparsed = parse_json(&rendered).unwrap_or_else(|e| panic!("{id}: {e:?}"));
         let again =
             decode_request(&reparsed).unwrap_or_else(|e| panic!("{id}: re-decode {}", e.message()));

@@ -71,12 +71,12 @@ defmodule SwarmControl.BootTest do
     # F-17: a falsy string-keyed value falls back to the atom-keyed one, as the
     # historical `Map.get(payload, "api") || Map.get(payload, :api)` lookup did;
     # two truthy forms of the same field stay ambiguous and fail closed (above).
-    assert Boot.decode_version(%{"api" => nil, api: "swarm.nif.v1", "crate" => "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
-    assert Boot.decode_version(%{"api" => false, api: "swarm.nif.v1", "crate" => "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.decode_version(%{"api" => nil, "crate" => "1", api: "swarm.nif.v1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.decode_version(%{"api" => false, "crate" => "1", api: "swarm.nif.v1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
     assert Boot.decode_version(%{"api" => "swarm.nif.v1", "crate" => nil, crate: "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
     assert Boot.decode_version(%{"api" => "swarm.nif.v1", "crate" => false, crate: "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
-    assert Boot.decode_version(%{"api" => nil, api: "swarm.nif.v1", "crate" => nil, crate: "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
-    assert Boot.decode_version(%{"api" => nil, api: nil, "crate" => "1"}) == {:error, :version_mismatch}
+    assert Boot.decode_version(%{"api" => nil, "crate" => nil, api: "swarm.nif.v1", crate: "1"}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.decode_version(%{"api" => nil, "crate" => "1", api: nil}) == {:error, :version_mismatch}
   end
 
   test "token requirement fails closed when enabled and token is empty" do

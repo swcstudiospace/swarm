@@ -1053,6 +1053,7 @@ pub fn encode_reply_wire(reply: &Reply) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_json;
 
     type TestResult = Result<(), String>;
 
@@ -1607,8 +1608,8 @@ mod tests {
             message(encode_request(&typed).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
         );
-        let mut dup_lanes = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_dup_lanes = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut dup_lanes = decode_request(&__held_dup_lanes).map_err(message)?;
         dup_lanes.event_walls = vec![
             ("T-A".to_string(), vec![1.0]),
             ("T-A".to_string(), vec![2.0]),
@@ -1622,8 +1623,8 @@ mod tests {
             "E-INPUT: invalid JSON"
         );
         let rows = vec![verdict_json("T-A")];
-        let mut dup_verdicts = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_dup_verdicts = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut dup_verdicts = decode_request(&__held_dup_verdicts).map_err(message)?;
         dup_verdicts.verdicts = vec![
             VerdictEntry {
                 task_id: "T-A",
@@ -1652,8 +1653,8 @@ mod tests {
             task: None,
             transitions: &[],
         };
-        let mut listed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_listed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut listed = decode_request(&__held_listed).map_err(message)?;
         listed.history = Some(history);
         assert_eq!(
             message(encode_request(&listed).err().ok_or("expected an error")?),
@@ -1666,9 +1667,8 @@ mod tests {
         ]));
         let tasks: &'static [Json] =
             Box::leak(vec![task_json("T-A", "PLANNED", "[]")].into_boxed_slice());
-        let mut histored =
-            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
-                .map_err(message)?;
+        let __held_histored = request("history", Vec::new(), Vec::new(), good_history);
+        let mut histored = decode_request(&__held_histored).map_err(message)?;
         histored.tasks = tasks;
         assert_eq!(
             message(encode_request(&histored).err().ok_or("expected an error")?),
@@ -1686,8 +1686,8 @@ mod tests {
     #[test]
     fn encode_rejects_non_object_rows_and_reports_depth_as_invalid_json() -> TestResult {
         let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = bad_rows;
         assert_eq!(
             message(encode_request(&typed).err().ok_or("expected an error")?),
@@ -1707,9 +1707,8 @@ mod tests {
             ("task", Json::Null),
             ("transitions", Json::Arr(Vec::new())),
         ]));
-        let mut histored =
-            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
-                .map_err(message)?;
+        let __held_histored = request("history", Vec::new(), Vec::new(), good_history);
+        let mut histored = decode_request(&__held_histored).map_err(message)?;
         if let Some(history) = &mut histored.history {
             history.transitions = bad_rows;
         }
@@ -1728,8 +1727,8 @@ mod tests {
             "E-INPUT: invalid JSON"
         );
         let deep_rows: &'static [Json] = Box::leak(vec![row].into_boxed_slice());
-        let mut deep_typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_deep_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut deep_typed = decode_request(&__held_deep_typed).map_err(message)?;
         deep_typed.tasks = deep_rows;
         assert_eq!(
             message(
@@ -1784,7 +1783,8 @@ mod tests {
                 Json::Arr(vec![Json::Int(i64::MAX)]),
             )]),
         ));
-        let typed = decode_request(&Json::Obj(fields)).map_err(message)?;
+        let __held_typed = Json::Obj(fields);
+        let typed = decode_request(&__held_typed).map_err(message)?;
         let wire = encode_request(&typed).map_err(message)?;
         assert!(wire.contains("9007199254740993"), "{wire}");
         assert!(wire.contains("9223372036854775807"), "{wire}");
@@ -1793,8 +1793,8 @@ mod tests {
 
     #[test]
     fn encode_rejects_inconsistent_wall_triples() -> TestResult {
-        let base = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_base = request("list", Vec::new(), Vec::new(), Json::Null);
+        let base = decode_request(&__held_base).map_err(message)?;
         for (wall, was_int, int_value) in [
             (5.0, false, Some(999)),
             (5.0, false, Some(5)),
@@ -1958,8 +1958,8 @@ mod tests {
             "E-INPUT: invalid JSON"
         );
         let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = bad_rows;
         typed.history = Some(HistoryRequest {
             task_id: "T-A",
@@ -1986,8 +1986,8 @@ mod tests {
     fn wall_triple_fault_beats_row_nonfinite_on_encode() -> TestResult {
         let nan_rows: &'static [Json] =
             Box::leak(vec![Json::Obj(cols(&[("n", Json::Float(f64::NAN))]))].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = nan_rows;
         typed.now_wall = 5.5;
         typed.now_wall_is_int = true;
@@ -2028,8 +2028,8 @@ mod tests {
             ("task", Json::Null),
             ("transitions", Json::Arr(Vec::new())),
         ]));
-        let mut typed = decode_request(&request("history", Vec::new(), Vec::new(), history))
-            .map_err(message)?;
+        let __held_typed = request("history", Vec::new(), Vec::new(), history);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         // Task object depth 2, its "n" value depth 3: 125 arrays put the
         // scalar at 128 (accepted), 126 at 129 (invalid JSON).
         for (layers, ok) in [(125usize, true), (126usize, false)] {
