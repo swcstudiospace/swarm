@@ -130,13 +130,14 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     """
     state = row.get("state")
     state = state.value if isinstance(state, RunState) else state
-    if state != "waiting":
+    kind_of_state = _KIND_OF_STATE_VALUE.get(state) if isinstance(state, str) else None
+    if state != "waiting" and kind_of_state is None:
         return None
     explicit = row.get("waiting_reason")
     if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
         detail = explicit.get("detail")
         return {"kind": explicit["kind"], "detail": dict(detail) if isinstance(detail, dict) else {}}
-    kind = _WAIT_KIND_TO_REASON.get(row.get("wait_kind"))  # type: ignore[arg-type]
+    kind = _WAIT_KIND_TO_REASON.get(row.get("wait_kind") or kind_of_state)  # type: ignore[arg-type]
     if kind == "deps":
         blocking = row.get("deps") or row.get("blocking") or []
         return {"kind": "deps", "detail": {"blocking": list(blocking)}}
@@ -170,6 +171,8 @@ def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, se
             counts["running"] += 1
         elif st in (RunState.QUEUED, RunState.STARTING):
             counts["queued"] += 1
+        elif st in WAIT_KIND_STATES.values():
+            counts["waiting"] += 1
         else:
             counts[st.value] += 1
         stalled += 1 if r["stalled"] and st is RunState.RUNNING else 0
@@ -203,7 +206,7 @@ def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, se
     for r in rows:
         run_state = r.get("state")
         run_state = run_state.value if isinstance(run_state, RunState) else run_state
-        if run_state == "waiting":
+        if run_state == "waiting" or run_state in _KIND_OF_STATE_VALUE:
             elapsed = r.get("state_elapsed_s")
             if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
                 longest_waiting_s = max(longest_waiting_s, float(elapsed))

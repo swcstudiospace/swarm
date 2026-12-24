@@ -229,7 +229,7 @@ def test_the_walker_does_not_follow_dev_edges_by_default_but_can() -> None:
 # B. Canaries: forms, scanning, the real binary
 # ---------------------------------------------------------------------------------------------------------------------------------
 
-SECRET_VARS = ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE")
+SECRET_VARS = ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ATTESTATION_MINT_TOKEN")
 FLAG_VARS = ("SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_REQUIRE_KEY")
 KEY_VARS = (*SECRET_VARS, *FLAG_VARS)
 
@@ -320,6 +320,7 @@ def make_canaries(base: Path) -> Canaries:
         "SWARM_SIGNING_KEY": secrets.token_hex(32),
         "SWARM_ED25519_KEY": secrets.token_hex(32),
         "SWARM_ED25519_KEY_FILE": str(base / f"keys-{marker}" / "ed25519.pem"),
+        "SWARM_ATTESTATION_MINT_TOKEN": secrets.token_hex(32),
     }
     assert values["SWARM_SIGNING_KEY"] != values["SWARM_ED25519_KEY"]
     needles: dict[str, Mapping[str, bytes]] = {name: forms(value) for name, value in values.items()}

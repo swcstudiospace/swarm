@@ -221,6 +221,12 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
     forms below, so an observed token cannot be replayed for another item,
     answer, idempotency key, ledger, or purpose.
     """
+    if item_id is None and answer is None and idempotency_key is None \
+            and payload_digest is None and store_id is None:
+        raise ValueError(
+            "unbound approval tokens are not mintable; bind the token to an "
+            "item/answer/idempotency key (answer_approval_token) or a "
+            "ledger digest (migrate_approval_token)")
     if isinstance(signing_key, str):
         try:
             key = signing_key.encode("utf-8")
@@ -604,9 +610,12 @@ class HitlLedgerStore:
             obj = json.loads(self._gen_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return ""
-        if isinstance(obj, dict) and isinstance(obj.get("genesis_mac"), str):
-            genesis_mac: str = obj["genesis_mac"]
-            return genesis_mac
+        if isinstance(obj, dict):
+            incarnation = obj.get("incarnation")
+            if isinstance(incarnation, str) and incarnation:
+                return incarnation
+            if isinstance(obj.get("genesis_mac"), str):
+                return str(obj["genesis_mac"])
         return ""
 
     @property
@@ -811,7 +820,7 @@ class HitlLedgerStore:
         if not self._gen_path.is_file():
             _gmac = self._genesis_mac()
             self._atomic_write_json_locked(
-                self._gen_path, {"genesis_mac": _gmac,
+                self._gen_path, {"genesis_mac": _gmac, "incarnation": secrets.token_hex(16),
                                  "mac": _record_hash({"purpose": "gen", "genesis": _gmac}, self._key())})
 
     def _write_head_locked(self, seq: int, head: str) -> None:

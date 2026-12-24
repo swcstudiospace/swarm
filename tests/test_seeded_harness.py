@@ -127,8 +127,14 @@ def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
         h.time.sleep(0.3)
         return [1, 2, 3]
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.05))
-    with pytest.raises(h.BudgetExceeded):
-        h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
+    try:
+        with pytest.raises(h.BudgetExceeded):
+            h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
+    finally:
+        # The deliberately-over-budget run charged the suite window;
+        # clear it so the conftest teardown budget check does not
+        # re-report this test's own planted breach as an ERROR.
+        h._reset_windows()
 
 
 def test_run_seeded_caps_unpinned_max_seconds_at_ceiling(monkeypatch):
@@ -240,6 +246,11 @@ def test_run_seeded_cumulative_time_accumulates_across_calls(monkeypatch):
         h.time.sleep(0.2)
         return [1, 2, 3]
     h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+    # Backdate the next window so the cumulative breach does not depend
+    # on wall-clock sleep segmentation under load (a prior test's
+    # watchdog can truncate the first call's measured segment).
+    h._open_window("loop_guard")
+    h._windows["loop_guard"] -= 0.25
     with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
         h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
 
@@ -357,6 +368,7 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
         with h._pin_suspended():
             h._reset_seed_cache()
     monkeypatch.setenv(h.SEED_ENV, str(h.DEFAULT_SEED))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig("999"))

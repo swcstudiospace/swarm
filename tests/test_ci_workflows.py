@@ -36,6 +36,8 @@ STEPS_EXEMPT = {"wheel.yml"}
 # Only the timeout cap and the step0/step1 host-steps shape are exempted;
 # runs-on, the fork guard, continue-on-error and script-ref still apply.
 TIMEOUT_360_OK = {"muse-review.yml"}
+# ci.yml test job measured ~185min pytest on omega pool (59% at 109min under old 120 bound, 7712df61); capped at 300.
+TIMEOUT_300_OK = {("ci.yml", "test")}
 HOST_STEPS_EXEMPT = {"muse-review.yml"}
 REQUIRED_CI_JOBS = ["test", "coverage", "checks", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
 BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
@@ -58,7 +60,12 @@ def check_workflow(path: Path, document: Document) -> list[str]:
         steps: list[dict[str, Any]] = job.get("steps") or []
 
         timeout = job.get("timeout-minutes")
-        timeout_max = 360 if name in TIMEOUT_360_OK else MAX_TIMEOUT_MINUTES
+        if name in TIMEOUT_360_OK:
+            timeout_max = 360
+        elif (name, job_name) in TIMEOUT_300_OK:
+            timeout_max = 300
+        else:
+            timeout_max = MAX_TIMEOUT_MINUTES
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout not in range(1, timeout_max + 1):
             violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {timeout_max}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):
@@ -180,7 +187,7 @@ MUTATIONS = [
         lambda d: d["jobs"]["rust"]["steps"][3].update({"continue-on-error": True}),
     ),
     Mutation("continue-on-error on a job", "ci.yml", "continue-on-error", lambda d: d["jobs"]["rust"].update({"continue-on-error": False})),
-    Mutation("timeout-minutes 121", "ci.yml", "timeout", lambda d: d["jobs"]["test"].update({"timeout-minutes": 121})),
+    Mutation("timeout-minutes 301", "ci.yml", "timeout", lambda d: d["jobs"]["test"].update({"timeout-minutes": 301})),
     Mutation("timeout-minutes removed", "ci.yml", "timeout", lambda d: d["jobs"]["supply-chain"].pop("timeout-minutes")),
     Mutation("timeout-minutes not an integer", "wheel.yml", "timeout", lambda d: d["jobs"]["wheel"].update({"timeout-minutes": "30"})),
     Mutation("host-facts step removed", "ci.yml", "host-steps", _drop_host_facts),

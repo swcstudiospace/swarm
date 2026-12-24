@@ -20,7 +20,7 @@ from swarm.control_mutation_guard import (
     verify_control_mutation,
 )
 from swarm.errors import ErrorCode
-from swarm.hitl_ledger_store import answer_approval_token, approval_token, ledger_content_digest, migrate_approval_token
+from swarm.hitl_ledger_store import answer_approval_token, ledger_content_digest, migrate_approval_token
 
 # Ephemeral random per-run keys: never shipped, never production values.
 _KEY = secrets.token_hex(32).encode()
@@ -155,6 +155,14 @@ class _FakeHitlClient:
         return request
 
 
+
+def _legacy_token(key, who: str) -> str:
+    """Pre-binding legacy token via the raw record hash (the public
+    approval_token() no longer mints unbound tokens)."""
+    from swarm.hitl_ledger_store import _record_hash
+    raw = key.encode("utf-8") if isinstance(key, str) else key
+    return _record_hash({"approver": who, "purpose": "hitl-approval-token"}, raw.strip().lower())
+
 def test_verified_mutation_anchors_through_hitl_client_seam(monkeypatch):
     monkeypatch.setenv("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS", f"operator-1:{hashlib.sha256(_APPROVER_KEY).hexdigest()[:16]}")
     client = _FakeHitlClient()
@@ -169,7 +177,7 @@ def test_verified_mutation_anchors_through_hitl_client_seam(monkeypatch):
     assert request.approver_proof == answer_approval_token(
         _LEDGER_KEY, "operator-1", item_id=request.item_id,
         answer=request.answer, idempotency_key=request.idempotency_key)
-    assert request.approver_proof != approval_token(_KEY, "operator-1")
+    assert request.approver_proof != _legacy_token(_KEY, "operator-1")
     assert len(request.approver_proof) == 64
     assert request.answer == f"sigfp:{hashlib.sha256(signed['sig'].encode()).hexdigest()}"
     assert signed["sig"] not in request.answer
