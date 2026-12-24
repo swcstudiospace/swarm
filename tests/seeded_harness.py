@@ -274,7 +274,10 @@ def _require_trusted_caller(what: str) -> None:
     allowed = {"conftest", "seeded_harness", "test_seeded_harness"}
     frame = inspect.currentframe()
     try:
-        while frame is not None and Path(frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+        while frame is not None and (
+            Path(frame.f_code.co_filename).resolve() == Path(__file__).resolve()
+            or frame.f_globals.get("__name__") == "contextlib"
+        ):
             frame = frame.f_back
         stem = Path(frame.f_code.co_filename).stem if frame is not None else None
     finally:
@@ -575,8 +578,12 @@ def _inject_async_exc(ident: int, exc: BaseException) -> None:
     try:
         import ctypes
 
+        # PyThreadState_SetAsyncExc takes the exception CLASS: passing
+        # an instance is delivered as SystemError on CPython 3.12
+        # ("exception ... is not a BaseException subclass").
+        _arg = type(exc) if isinstance(exc, BaseException) else exc
         res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(ident), ctypes.py_object(exc)
+            ctypes.c_ulong(ident), ctypes.py_object(_arg)
         )
         if res > 1:  # more than one thread state matched: undo
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), None)
