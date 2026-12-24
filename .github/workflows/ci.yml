@@ -382,6 +382,12 @@ jobs:
     timeout-minutes: 30
     env:
       GSD_NIF_CALLER_PROJECTS: "*"
+      # The Phoenix control plane shells out to pure-Python oracles
+      # (swarm.task_read / swarm.hitl_queue_answer / seed scripts); the
+      # elixir job builds no swarm._native extension, so the source
+      # package import must take the SWARM_PURE_PYTHON=1 oracle path
+      # (same flag the test job uses) instead of failing to import.
+      SWARM_PURE_PYTHON: "1"
     steps:
       - uses: actions/checkout@v4
       - name: host facts
