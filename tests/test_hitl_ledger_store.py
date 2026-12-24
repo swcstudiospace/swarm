@@ -815,8 +815,9 @@ def test_lagging_external_anchor_with_valid_pending_is_repaired(tmp_path: Path):
         "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
         "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
     ext.write_bytes(lagging)
-    records = store.records()
-    assert store._read_external_anchor_locked()["seq"] == len(records)
+    with pytest.raises(HitlStoreCorruptError):  # F-47: predecessor-only external must not re-anchor
+        store.records()
+    assert store._read_external_anchor_locked()["seq"] == json.loads(lagging)["seq"]  # not advanced
 
 
 def test_deleted_external_anchor_fails_closed(tmp_path: Path):

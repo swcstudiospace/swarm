@@ -1,8 +1,8 @@
 {
   "superseded": true,
-  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-38).",
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-52).",
   "repo": "swcstudiospace/swarm",
   "pr": 213,
-  "headSha": "55ee69502d639b499e5e167cd6cf2a0e07817bbc",
-  "supersededHeadSha": "fc31d7c64e754cef90ffdbcca487332b3927951a"
+  "headSha": "cf2f5836ffdc66c0ed885690d416cf94841c8521",
+  "supersededHeadSha": "55ee69502d639b499e5e167cd6cf2a0e07817bbc"
 }

@@ -838,10 +838,10 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`.
-    Internal/server mint paths and legitimate test/fixture callers mint
-    without the owner-attestation authority gate (that gate guards the
-    signed evidence/gate envelopes, not this HMAC proof)."""
-    pass  # no _require_mint_authority(): see docstring (F-29)
+    Minting requires owner authority
+    (:func:`_require_mint_authority`): without
+    SWARM_ATTESTATION_MINT_TOKEN this refuses with E-POLICY."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
