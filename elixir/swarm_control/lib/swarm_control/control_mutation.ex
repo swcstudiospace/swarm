@@ -334,7 +334,7 @@ defmodule SwarmControl.ControlMutationSeen do
         {:ok, %{}}
 
       {:ok, %File.Stat{type: :regular, size: size, mode: mode, uid: uid}} ->
-        if size > @max_seen_bytes or (mode &&& 0o077) != 0 or
+        if size > @max_seen_bytes or Bitwise.band(mode, 0o077) != 0 or
              (not is_nil(uid) and not is_nil(uid_of()) and uid != uid_of()) do
           :error
         else

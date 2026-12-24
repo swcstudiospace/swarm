@@ -477,7 +477,9 @@ def _nofollow_flag() -> int:
 def _rename_exchange(dir_fd: int, a: str, b: str) -> bool:
     """Atomically exchange two names in dir_fd via renameat2(RENAME_EXCHANGE); False if unavailable."""
     try:
-        import ctypes, platform, sys
+        import ctypes
+        import platform
+        import sys
         # renameat2 is Linux-only: syscall numbers/arch names are
         # meaningless on macOS/other platforms, so refuse (the caller
         # falls back to an atomic os.replace there).
@@ -1558,7 +1560,6 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
     if not isinstance(result_steps, list):
         raise SwarmError(ErrorCode.E_INPUT, "workbook_steps must be a list")
     before_states = {key: entry.get("state") for key, entry in merged.items()}
-    before_attempts = {key: entry.get("attempt") for key, entry in merged.items()}
     result_keys: set[str] = set()
     # Merge in result order first so sequential checks see one ordered view.
     for entry in result_steps:

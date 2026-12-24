@@ -7,7 +7,7 @@ row's own ``column_name`` value, never on ``table.column_name``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 

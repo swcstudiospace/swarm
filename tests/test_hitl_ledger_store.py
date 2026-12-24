@@ -18,7 +18,6 @@ from swarm.hitl_ledger_store import (
     HitlLedgerStore,
     HitlStoreCorruptError,
     AnswerRequest,
-    approval_token,
     answer_approval_token,
     migrator_token,
     parity_report,
@@ -1190,7 +1189,7 @@ def test_full_file_transplant_from_sibling_store_rejected(tmp_path: Path):
     store_a = _store(a_dir)
     store_a.migrate_ledger(default_ledger())
     store_a.record_answer("HITL-01", "yes", "alice", "k-transplant", approver_proof=_proof("alice"))
-    recs_a = store_a.records()
+    store_a.records()
     for suffix in ("", ".head", ".genesis", ".gen", ".extanchor"):
         src = a_dir / f"hitl.jsonl{suffix}" if suffix != ".extanchor" else a_dir / ".hitl.jsonl.extanchor"
         dst = b_dir / f"hitl.jsonl{suffix}" if suffix != ".extanchor" else b_dir / ".hitl.jsonl.extanchor"

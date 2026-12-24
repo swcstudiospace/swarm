@@ -202,7 +202,7 @@ def test_computed_anchor_position_tamper_breaks_the_root_binding():
     # U28: a forged event changes the computed root, so inclusion over the
     # original proof cannot cite the tampered anchor as the same root.
     events = _chain_events(3)
-    proof = ledger_proof.verify(events)
+    ledger_proof.verify(events)
     good = anchor_position(CORR, hour=HOUR, events=events)
     forged_events = _chain_events(3)
     forged_events[1] = {**forged_events[1], "hash": "forged"}

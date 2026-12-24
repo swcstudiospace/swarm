@@ -202,12 +202,11 @@ impl VersionPayload {
     /// `crate`). Malformed JSON is an `E-INPUT` error, matching
     /// [`crate::parse_bounded_json`]'s `invalid json` wording.
     pub fn decode(input: &str) -> Result<Self, NifError> {
-        let value = crate::parse_bounded_json(input).map_err(|e| {
-            match e.strip_prefix("E-INPUT: ") {
+        let value =
+            crate::parse_bounded_json(input).map_err(|e| match e.strip_prefix("E-INPUT: ") {
                 Some(msg) => NifError::Input(msg.to_string()),
                 None => NifError::Input(e),
-            }
-        })?;
+            })?;
         Self::from_value(&value)
     }
 
@@ -366,7 +365,10 @@ mod tests {
             (r#"{"api":"evil","api":1.,"crate":"1"}"#, "invalid json"),
             (r#"{"api":"evil","api":1e,"crate":"1"}"#, "invalid json"),
             (r#"{"api":"evil","api":[01],"crate":"1"}"#, "invalid json"),
-            (r#"{"api":"evil","api":[truex],"crate":"1"}"#, "invalid json"),
+            (
+                r#"{"api":"evil","api":[truex],"crate":"1"}"#,
+                "invalid json",
+            ),
             (
                 "{\"api\":\"swarm.nif.v1\",\"crate\":\"1\",\"api\":\"a\u{1}b\"}",
                 "invalid json",
@@ -416,9 +418,15 @@ mod tests {
         let wire = serde_json::json!({"api": long_api, "crate": "1"}).to_string();
         let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
         let msg = err.to_string();
-        assert!(msg.starts_with("E-INPUT: unexpected api version: "), "{msg}");
+        assert!(
+            msg.starts_with("E-INPUT: unexpected api version: "),
+            "{msg}"
+        );
         assert!(!msg.contains('\n'), "newline must be escaped: {msg:?}");
-        assert!(!msg.contains(&"x".repeat(65)), "echo must be truncated: {msg}");
+        assert!(
+            !msg.contains(&"x".repeat(65)),
+            "echo must be truncated: {msg}"
+        );
         assert!(msg.contains("...(truncated)"), "{msg}");
 
         let long_key = format!("{}\nEVIL", "k".repeat(200));
@@ -426,8 +434,8 @@ mod tests {
         obj.insert("api".to_string(), Value::String("swarm.nif.v1".to_string()));
         obj.insert("crate".to_string(), Value::String("1".to_string()));
         obj.insert(long_key, Value::Bool(true));
-        let err = VersionPayload::from_value(&Value::Object(obj))
-            .expect_err("unknown key must reject");
+        let err =
+            VersionPayload::from_value(&Value::Object(obj)).expect_err("unknown key must reject");
         let msg = err.to_string();
         assert!(!msg.contains('\n'), "{msg:?}");
         assert!(!msg.contains(&"k".repeat(65)), "{msg}");
@@ -443,11 +451,19 @@ mod tests {
             let wire = serde_json::json!({"api": evil, "crate": "1"}).to_string();
             let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
             let msg = err.to_string();
-            assert!(!msg.contains(sep), "line separator must be escaped: {msg:?}");
+            assert!(
+                !msg.contains(sep),
+                "line separator must be escaped: {msg:?}"
+            );
             assert!(msg.contains("\\u{"), "escaped separator expected: {msg:?}");
             assert!(msg.len() <= 100, "echo must stay bounded: {msg:?}");
         }
-        for evil in ["\n".repeat(64), "\u{1}".repeat(64), "\u{2028}".repeat(64), "\u{2029}".repeat(64)] {
+        for evil in [
+            "\n".repeat(64),
+            "\u{1}".repeat(64),
+            "\u{2028}".repeat(64),
+            "\u{2029}".repeat(64),
+        ] {
             let wire = serde_json::json!({"api": evil, "crate": "1"}).to_string();
             let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
             let echo = err
@@ -467,7 +483,11 @@ mod tests {
         let key_json = serde_json::to_string(&"\u{1}".repeat(64)).expect("key json");
         let wire = format!("{{{key_json}:1,{key_json}:2}}");
         let err = VersionPayload::decode(&wire).expect_err("duplicate must reject");
-        let echo = err.to_string().strip_prefix("E-INPUT: duplicate key in JSON object: ").expect("prefix").to_string();
+        let echo = err
+            .to_string()
+            .strip_prefix("E-INPUT: duplicate key in JSON object: ")
+            .expect("prefix")
+            .to_string();
         assert!(echo.len() <= 64, "echo must be byte-capped: {echo:?}");
         assert!(echo.ends_with("...(truncated)"), "{echo:?}");
     }
