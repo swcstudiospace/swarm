@@ -43,7 +43,11 @@ defmodule SwarmControl.ProjectLifecycleTest do
       :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
       |> Base.encode16(case: :lower)
 
-    Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
   end
 
   defp signed_post(conn, path, action, project),

@@ -162,6 +162,7 @@ class HitlRecord:
     phase_blockers: dict[str, list[str]] | None = None
     answer: str | None = None
     approver: str | None = None
+    attestation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,7 @@ class HitlDecision:
     prev_hash: str
     hash: str
     already_recorded: bool = False
+    attestation: str = ""
 
 
 @dataclass(frozen=True)
@@ -428,7 +430,7 @@ def _validate_record(
             "kind": "item", "idempotency_key": obj["idempotency_key"],
             "item_id": obj["item_id"], "item": item, "migrator": migrator,
         })
-        return HitlRecord(**base, item_id=obj["item_id"], item=item, approver=migrator)
+        return HitlRecord(**base, item_id=obj["item_id"], item=item, approver=migrator, attestation=obj["attestation"])
     if kind == "gates":
         gates = obj["phase_blockers"]
         if not isinstance(gates, dict) or not all(
@@ -450,7 +452,7 @@ def _validate_record(
             "kind": "gates", "idempotency_key": obj["idempotency_key"],
             "phase_blockers": normalized, "migrator": migrator,
         })
-        return HitlRecord(**base, phase_blockers=normalized, approver=migrator)
+        return HitlRecord(**base, phase_blockers=normalized, approver=migrator, attestation=obj["attestation"])
     for name in ("item_id", "answer", "approver"):
         value = obj[name]
         if not isinstance(value, str) or not value.strip() or value != value.strip():
@@ -465,6 +467,7 @@ def _validate_record(
     })
     return HitlRecord(
         **base, item_id=obj["item_id"], answer=obj["answer"], approver=obj["approver"],
+        attestation=obj["attestation"],
     )
 
 
@@ -474,12 +477,14 @@ def _decision_from_record(record: HitlRecord, *, already: bool) -> HitlDecision:
         return HitlDecision(
             record.item_id, record.answer, record.approver, record.idempotency_key,
             record.seq, record.prev_hash, record.hash, already,
+            attestation=record.attestation or "",
         )
     # Migrated ANSWERED snapshot: the item record itself is the recorded winner.
     assert record.item is not None and record.item_id is not None
     return HitlDecision(
         record.item_id, str(record.item.get("answer") or ""), record.approver or "migration",
         record.idempotency_key, record.seq, record.prev_hash, record.hash, already,
+        attestation=record.attestation or "",
     )
 
 
@@ -761,12 +766,14 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
                 "head anchor missing (rollback to genesis?)")
         else:
-            # Empty chain with no sidecars at all (a pre-existing empty
-            # file): bootstrap in place. Survivors (.gen/.extanchor) were
-            # already refused above, so a truncated ledger whose sidecars
-            # were wiped wholesale is indistinguishable from a fresh touch
-            # and accepted as fresh.
-            self._bootstrap_locked()
+            # Empty chain with no sidecars at all. A genuinely new file
+            # was already bootstrapped by _locked (sidecars present, so
+            # it never reaches here); reaching here means the empty file
+            # pre-existed this open — possibly a ledger truncated to
+            # empty with its sidecars deleted (F-53). Refuse instead of
+            # silently re-bootstrapping it as fresh.
+            raise HitlStoreCorruptError(f"{self.path}: pre-existing empty ledger file with no "
+                                        "sidecars (possible truncation; refusing fresh bootstrap)")
 
     def _fsync_dir_locked(self, dir_path: Path | None = None) -> None:
         dir_fd = os.open(str(dir_path if dir_path is not None else self.path.parent), os.O_RDONLY)

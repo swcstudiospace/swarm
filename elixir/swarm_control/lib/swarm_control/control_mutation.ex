@@ -408,7 +408,7 @@ defmodule SwarmControl.ControlMutationSeen do
     case :file.open(tmp, [:write, :exclusive]) do
       {:ok, fd} ->
         result =
-          with :ok <- :file.chmod(tmp, 0o600),
+          with :ok <- File.chmod(tmp, 0o600),
                :ok <- :file.write(fd, data),
                :ok <- :file.sync(fd),
                do: :ok
@@ -426,6 +426,11 @@ defmodule SwarmControl.ControlMutationSeen do
   end
 
   # fsync the containing directory so the rename itself is durable.
+  # OTP's file driver refuses to open directories ({:error, :eisdir}), so
+  # when no directory fd is available fall back to the external `sync`
+  # command: GNU sync syncs the filesystem containing the path operand,
+  # and a bare `sync` (BSD) flushes all filesystems. Any failure still
+  # fails closed (:error), exactly like an fd sync failure.
   defp sync_dir(dir) do
     case :file.open(dir, [:read, :raw]) do
       {:ok, fd} ->
@@ -441,9 +446,28 @@ defmodule SwarmControl.ControlMutationSeen do
             result
 
           _other2 ->
-            :error
+            sync_dir_external(dir)
         end
     end
+  end
+
+  defp sync_dir_external(dir) do
+    case cmd_sync([dir]) do
+      :ok ->
+        :ok
+
+      :error ->
+        cmd_sync([])
+    end
+  end
+
+  defp cmd_sync(args) do
+    {_, 0} = System.cmd("sync", args)
+    :ok
+  rescue
+    _ -> :error
+  catch
+    _, _ -> :error
   end
 
   # Configured (shared) path if set, else the per-host XDG default.

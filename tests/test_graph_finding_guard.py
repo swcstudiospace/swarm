@@ -28,12 +28,13 @@ def _finding(fid: str = "GQ-1") -> dict:
     return {"id": fid, "severity": "info", "summary": "graph is clean"}
 
 
-def _bound(signed: dict, approver: str = "alice", ledger_key=_LEDGER_KEY) -> str:
+def _bound(signed: dict, approver: str = "alice", ledger_key=_LEDGER_KEY, store_id=None) -> str:
     """Bound approver proof for one specific signed finding (F-50: unbound refused)."""
     fid, sig = signed["id"], signed["sig"]
     return answer_approval_token(
         ledger_key, approver, item_id=f"graph-finding:{fid}",
-        answer=f"sig:{sig}", idempotency_key=f"graph-finding:{fid}:{sig}")
+        answer=f"sig:{sig}", idempotency_key=f"graph-finding:{fid}:{sig}",
+        store_id=store_id)
 
 
 def _bound_map(findings, approver: str = "alice", ledger_key=_LEDGER_KEY) -> dict:
@@ -156,7 +157,7 @@ class _FakeHitlClient:
         self.store.migrate_ledger(ledger, migrator="alice",
                                   migrator_proof=migrate_approval_token(
                                       _LEDGER_KEY, "alice",
-                                      ledger_digest=ledger_content_digest(ledger)))
+                                      ledger_digest=f"{ledger_content_digest(ledger)}:{self.store.path.resolve()}"))
 
     def pre_migrate_item(self, item_id: str) -> None:
         self.pre_migrate_items((item_id,))
@@ -410,7 +411,7 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     assert unbound_exc.value.reason == "bad-approver-proof"
     assert client.requests == []
     anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_bound(signed), key=_KEY)
-    assert client.requests[0].approver_proof == _bound(signed)
+    assert client.requests[0].approver_proof == _bound(signed, store_id=str(client.store.path.resolve()))
     assert client.requests[0].approver_proof != _PROOF
     # A bogus proof is refused typed by the guard before the seam is called.
     with pytest.raises(GraphFindingGuardError) as excinfo:
@@ -482,7 +483,7 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
                                  expected_finding_ids=("GQ-1",),
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
-    assert client.requests[0].approver_proof == _bound(signed, ledger_key=ledger_key)
+    assert client.requests[0].approver_proof == _bound(signed, ledger_key=ledger_key, store_id=str(client.store.path.resolve()))
     assert client.requests[0].approver_proof != approval_token(ledger_key, "alice")
     assert client.requests[0].approver_proof != approval_token(_KEY, "alice")
     client2 = _FakeHitlClient()
@@ -563,9 +564,10 @@ def test_bound_proof_cannot_be_replayed_for_another_item_or_purpose():
     client.store.migrate_ledger(ledger, migrator="alice",
                                 migrator_proof=migrate_approval_token(
                                     _LEDGER_KEY, "alice",
-                                    ledger_digest=ledger_content_digest(ledger)))
+                                    ledger_digest=f"{ledger_content_digest(ledger)}:{client.store.path.resolve()}"))
     observed = answer_approval_token(_LEDGER_KEY, "alice", item_id="item-1",
-                                     answer="yes", idempotency_key="k1")
+                                     answer="yes", idempotency_key="k1",
+                                     store_id=str(client.store.path.resolve()))
     with pytest.raises(SwarmError) as excinfo:
         client.store.record_answer("item-2", "yes", "alice", "k2",
                                    approver_proof=observed)

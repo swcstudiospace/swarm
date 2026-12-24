@@ -529,7 +529,19 @@ def _anchor_verified_finding(
             f"graph finding {fid!r}: approver proof must be bound to this approver/finding "
             "(unbound legacy tokens are refused, not transformed)",
             finding_id=fid, reason="bad-approver-proof")
+    # The store additionally binds the proof to its own resolved path.
+    # The caller proof is already bound to this exact finding/sig, and
+    # this guard holds the ledger key, so forwarding the same binding
+    # re-minted with store_id is a strengthening, not a transformation
+    # of an unbound token. Clients without an exposed store keep the
+    # caller proof unchanged.
     forwarded_proof = proof
+    _store_path = getattr(getattr(client, "store", None), "path", None)
+    if _store_path is not None:
+        forwarded_proof = answer_approval_token(
+            ledger_key, approver.strip(),
+            item_id=f"graph-finding:{fid}", answer=f"sig:{sig}",
+            idempotency_key=idem_key, store_id=str(_store_path.resolve()))
     outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",

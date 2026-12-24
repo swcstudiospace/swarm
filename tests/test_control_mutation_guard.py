@@ -20,7 +20,7 @@ from swarm.control_mutation_guard import (
     verify_control_mutation,
 )
 from swarm.errors import ErrorCode
-from swarm.hitl_ledger_store import approval_token
+from swarm.hitl_ledger_store import answer_approval_token, approval_token, ledger_content_digest, migrate_approval_token
 
 # Ephemeral random per-run keys: never shipped, never production values.
 _KEY = secrets.token_hex(32).encode()
@@ -163,9 +163,12 @@ def test_verified_mutation_anchors_through_hitl_client_seam(monkeypatch):
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
     assert request.approver == "operator-1"
-    # Proof is exactly what the real store verifies:
-    # approval_token(ledger_key, approver) (F-80/F-81).
-    assert request.approver_proof == approval_token(_LEDGER_KEY, "operator-1")
+    # Proof is exactly what the real store verifies: the bound
+    # answer_approval_token over item/answer/idempotency key (the fake
+    # client exposes no store, so no store_id binding) (F-80/F-81).
+    assert request.approver_proof == answer_approval_token(
+        _LEDGER_KEY, "operator-1", item_id=request.item_id,
+        answer=request.answer, idempotency_key=request.idempotency_key)
     assert request.approver_proof != approval_token(_KEY, "operator-1")
     assert len(request.approver_proof) == 64
     assert request.answer == f"sigfp:{hashlib.sha256(signed['sig'].encode()).hexdigest()}"
@@ -179,13 +182,17 @@ def test_anchor_succeeds_against_real_hitl_store(tmp_path, monkeypatch):
     from swarm.hitl_ledger import HitlItem, HitlLedger
     from swarm.hitl_ledger_store import HitlLedgerClient, HitlLedgerStore
 
-    store = HitlLedgerStore(
-        tmp_path / "hitl.jsonl", signing_key=_LEDGER_KEY,
-        authorized_approvers={"operator-1"}, migrator="operator-1",
-        migrator_proof=approval_token(_LEDGER_KEY, "operator-1"))
-    store.migrate_ledger(HitlLedger(items=[HitlItem(
+    _ledger = HitlLedger(items=[HitlItem(
         id="control-mutation:stop:p1", phase="p", header="h", question="q",
-        why="w", options=[], default="", blocking=False)]))
+        why="w", options=[], default="", blocking=False)])
+    _store_path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(
+        _store_path, signing_key=_LEDGER_KEY,
+        authorized_approvers={"operator-1"}, migrator="operator-1",
+        migrator_proof=migrate_approval_token(
+            _LEDGER_KEY, "operator-1",
+            ledger_digest=f"{ledger_content_digest(_ledger)}:{_store_path.resolve()}"))
+    store.migrate_ledger(_ledger)
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
     decision = anchor_signed_control_mutation(
         signed, client=HitlLedgerClient(store), key=_KEY, ledger_key=_LEDGER_KEY,

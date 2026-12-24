@@ -40,28 +40,61 @@ defmodule SwarmControl.Channels.LoopTransitionChannel do
         Phoenix.PubSub.subscribe(@pubsub, @pubsub_topic)
         {replayed, gap} = LoopTransitions.load_replay(last_seq)
 
-        if gap, do: push(socket, "loop.transition.gap", gap)
-        Enum.each(replayed, &push_transition(socket, &1))
-
         last_sent =
           case List.last(replayed) do
             %{seq: seq} -> seq
             nil -> last_seq
           end
 
-        {:ok, %{"last_seq" => last_sent}, assign(socket, :last_sent_seq, last_sent)}
+        # Phoenix forbids push/3 before the join completes
+        # (assert_joined!): defer the replay snapshot (and any gap
+        # notice) to handle_info. Live broadcasts arriving in the
+        # window are queued in :pending_live and flushed after the
+        # replay, preserving seq order.
+        send(self(), {:after_join_replay, gap, replayed})
+
+        socket =
+          socket
+          |> assign(:last_sent_seq, last_sent)
+          |> assign(:pending_live, [])
+
+        {:ok, %{"last_seq" => last_sent}, socket}
 
       :error ->
         {:error, %{"reason" => "invalid last_seq"}}
     end
   end
 
+  @impl true
+  def handle_info({:after_join_replay, gap, replayed}, socket) do
+    if gap, do: push(socket, "loop.transition.gap", gap)
+    Enum.each(replayed, &push_transition(socket, &1))
+
+    socket =
+      Enum.reduce(socket.assigns.pending_live || [], socket, fn %{seq: seq} = transition, acc ->
+        if seq > acc.assigns.last_sent_seq do
+          push_transition(acc, transition)
+          assign(acc, :last_sent_seq, seq)
+        else
+          acc
+        end
+      end)
+
+    {:noreply, assign(socket, :pending_live, nil)}
+  end
+
   def handle_info({:loop_transition, %{seq: seq} = transition}, socket) do
-    if seq > socket.assigns.last_sent_seq do
-      push_transition(socket, transition)
-      {:noreply, assign(socket, :last_sent_seq, seq)}
-    else
-      {:noreply, socket}
+    cond do
+      not is_nil(socket.assigns[:pending_live]) ->
+        pending = socket.assigns.pending_live ++ [transition]
+        {:noreply, assign(socket, :pending_live, pending)}
+
+      seq > socket.assigns.last_sent_seq ->
+        push_transition(socket, transition)
+        {:noreply, assign(socket, :last_sent_seq, seq)}
+
+      true ->
+        {:noreply, socket}
     end
   end
 
