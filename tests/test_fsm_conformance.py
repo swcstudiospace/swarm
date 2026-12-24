@@ -157,7 +157,7 @@ def test_run_and_stage_edges_reference_known_values():
     # U1: the six wait-kind states join the gap at MAPPING granularity (no
     # canonical task row projects to them, and fsm_map exposes no task
     # equivalents for them — empty, like handing_off/timed_out).
-    assert fsm_map.RUN_STATES - used_runs == {"handing_off", "timed_out"}
+    assert fsm_map.RUN_STATES - used_runs == {"handing_off", "timed_out", "waiting_bus", "waiting_dependency", "waiting_foreign", "waiting_input", "waiting_plane", "waiting_realm"}
     used_stages = {row["stage"] for row in fsm_map.MAPPING.values()}
     assert fsm_map.WORKFLOW_STAGES - used_stages == {"discussed"}
     used_lifecycles = {row["lifecycle"] for row in fsm_map.MAPPING.values()}
@@ -220,12 +220,13 @@ def test_seeded_walks_are_deterministic():
 
 @pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
 def test_restart_fixture_re_derives_identical_readiness(task_state):
-    # F-61: legacy two-key contract for every row, waiting included;
-    # pre-existing two-key snapshots must stay readable.
+    # F-67/F-68: every snapshot mints snapshot_digest; waiting rows also
+    # pin their derived wait_kind. Restore re-derives identical readiness.
     saved = fsm_map.persist_state(task_state)
-    assert saved == {"table_version": "1", "task_state": task_state}
+    assert saved["table_version"] == "1" and saved["task_state"] == task_state
+    assert isinstance(saved.get("snapshot_digest"), str) and len(saved["snapshot_digest"]) == 64
     restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
-    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
+    assert restored == fsm_map.readiness(task_state)
     assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
 
 
@@ -302,30 +303,32 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     # E3: the wait_kind dimension lives outside the fsm table — the pair is listed
     # yet illegal for the wrong kind, so lifecycle keeps its own check and its
     # SwarmError/E_CONTRACT contract around the shared membership guard.
-    # F-36: `waiting` resolution pairs are legal with the matching kind
-    # (direct lifecycle contract); the wrong kind and kind-less calls are
-    # illegal. Recorded-kind enforcement for runs lives in telemetry (F-34).
-    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
-    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
+    # F-16/F-24 refine-first: legacy waiting has NO direct resolution
+    # edges for any kind; refine via await_* into the kind state first.
+    # Recorded-kind enforcement for runs lives in telemetry (F-34).
+    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) not in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
-    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
-    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is True
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is False
+    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is False
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED) is False
     with pytest.raises(SwarmError) as excinfo:
-        next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input")
+        next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    assert next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
+    with pytest.raises(SwarmError):
+        next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus")
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_BUS, wait_kind="bus"), RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert can_transition(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency") is True
 
 
 def test_restart_snapshot_preserves_wait_kind():
-    # F-61: production contract is the legacy two-key snapshot; a waiting
-    # row (BLOCKED) persists and restores without any wait_kind.
+    # F-49/F-67: a waiting row (BLOCKED) persists its derived kind plus
+    # snapshot_digest; a kind-less legacy two-key snapshot refuses (F-3).
     saved = fsm_map.persist_state("BLOCKED")
-    assert saved == {"table_version": "1", "task_state": "BLOCKED"}
-    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting"
-    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting"
+    assert saved["table_version"] == "1" and saved["task_state"] == "BLOCKED"
+    assert saved.get("wait_kind") == "dependency" and len(saved.get("snapshot_digest", "")) == 64
+    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_dependency"
+    # Legacy kind-less two-key BLOCKED restores to its derived kind row.
+    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting_dependency"
 
 
 # F-79: wait_kind refinement / exotic-kind tests removed (F-60 features

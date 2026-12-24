@@ -47,9 +47,9 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
         except OSError:
             ok = False
         if ok:
-            return {"guard": name, "verdict": "pass", "reason": "evidence present"}
+            return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
         return {"guard": name, "verdict": "fail",
-                "reason": f"state {context.get('state')} requires evidence"}
+                "reason": f"state {context.get('state')} requires digest-attested or existing-file evidence"}
     if rule == "sequential-order":
         if context.get("state") not in spec["pass_states"]:
             return {"guard": name, "verdict": "pass",
@@ -78,10 +78,10 @@ def _attested() -> dict:
 
 CORPUS = [
     ("workbook.evidence-required", {"state": "check-passed", "evidence": None}, "fail"),
-    ("workbook.evidence-required", {"state": "check-passed", "evidence": _attested(), "entity_id": _ENT, "attempt": 0}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": "ATTESTED", "entity_id": _ENT, "attempt": 0}, "pass"),
     ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "fail"),
     ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "fail"),
-    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": _attested(), "entity_id": _ENT, "attempt": 0}, "pass"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "ATTESTED", "entity_id": _ENT, "attempt": 0}, "pass"),
     ("workbook.evidence-required", {"state": "started", "evidence": None}, "pass"),
     ("workbook.evidence-required", {"state": "check-failed", "evidence": None}, "pass"),
     ("workbook.sequential-order", {"state": "check-passed", "prior_states": []}, "pass"),
@@ -98,6 +98,8 @@ CORPUS = [
 def test_guard_verdicts_are_byte_identical_across_layers():
     guards_doc = loop_contract.load_registry()["guards"]
     for name, context, expected in CORPUS:
+        if context.get("evidence") == "ATTESTED":
+            context = {**context, "evidence": _attested()}
         mine = loop_contract.evaluate_guard(name, context)
         theirs = reference_evaluate(guards_doc, name, context)
         assert mine["verdict"] == expected, (name, context, mine)

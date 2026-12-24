@@ -42,7 +42,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, MutableMapping
+from collections.abc import Callable, Collection, Iterator, MutableMapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -1024,7 +1024,7 @@ class DurableReplayStore:
                 raise
         return float(row[0]) if row is not None else default
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1052,7 +1052,7 @@ class DurableReplayStore:
                 raise
         return count
 
-    def items(self):
+    def items(self) -> list[tuple[str, float]]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1397,6 +1397,8 @@ class ForeignReceiver:
             # only, otherwise a bad-signature flood would starve legitimate
             # anonymous envelopes for that pair indefinitely.
             raise ForeignAuthError(_refusal)
+        if secret is None:
+            raise ForeignAuthError(_refusal)
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
@@ -1431,14 +1433,16 @@ class ForeignReceiver:
         idempotency_key = (_idempotency_key_for(source, operation, payload)
                            if self._accepts_idempotency else "")
 
+        capability: Any = self._capability
+
         def _run() -> None:
             try:
                 if self._accepts_idempotency:
-                    outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel, idempotency_key)
+                    outcome["result"] = capability(operation, copy.deepcopy(payload), cancel, idempotency_key)
                 elif self._accepts_cancel:
-                    outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel)
+                    outcome["result"] = capability(operation, copy.deepcopy(payload), cancel)
                 else:
-                    outcome["result"] = self._capability(operation, copy.deepcopy(payload))
+                    outcome["result"] = capability(operation, copy.deepcopy(payload))
             except BaseException as exc:  # noqa: BLE001 - re-raised/mapped on the caller thread below
                 outcome["error"] = exc
             finally:
@@ -1651,18 +1655,18 @@ class ForeignReceiver:
             # record its logical key exactly like a discarded timeout:
             # a fresh-deadline retry must not re-execute a partial effect
             # (permanent refusal for <4-arg capabilities, key dedup otherwise).
-            exc = outcome["error"]
+            error = outcome["error"]
             with self._worker_lock:
                 _tk = _idempotency_key_for(source, operation, payload)
                 self._timed_out_workers[_tk] = worker
                 self._timed_out_keys[_tk] = float(deadline) + self._max_deadline_s
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise exc
-            if isinstance(exc, SwarmError):
-                raise exc
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise error
+            if isinstance(error, SwarmError):
+                raise error
             raise SwarmError(
                 ErrorCode.E_INTERNAL,
-                f"foreign dispatch capability fault for operation {operation!r}: {exc}") from exc
+                f"foreign dispatch capability fault for operation {operation!r}: {error}") from error
         if "result" not in outcome:
             raise SwarmError(ErrorCode.E_INTERNAL,
                              f"foreign dispatch capability for operation {operation!r} ended without a result")

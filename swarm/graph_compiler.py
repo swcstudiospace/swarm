@@ -257,14 +257,14 @@ def _digest(
         phases_by_id[pid] = phase
     nodes: list[dict[str, Any]] = []
     for task in view:
-        phase = phases_by_id.get(str(task["id"]))
-        if phase is None:
+        phase_row = phases_by_id.get(str(task["id"]))
+        if phase_row is None:
             raise _bad_shape(f"view node {task['id']!r} has no phase")
         nodes.append({
             "id": str(task["id"]),
             "depends_on": sorted(str(d) for d in task["depends_on"]),
-            "kind": phase["kind"],
-            "phase_kind": phase["phase_kind"],
+            "kind": phase_row["kind"],
+            "phase_kind": phase_row["phase_kind"],
         })
     body = {
         "graph_id": graph_id,

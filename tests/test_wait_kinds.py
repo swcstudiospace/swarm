@@ -281,8 +281,8 @@ def test_deadline_exotic_values_and_single_kind_isolation():
     # always refuses/skips, the genuine plain key always wins for its kind.
     assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0, "plane": 42}) == 42.0
     assert wait_deadline_s("plane", {"plane": 42, _HostileKey("plane"): 999.0}) == 42.0
-    assert wait_deadline_s("bus", {_HostileKey("plane"): 999.0, "bus": 7}) == 7.0
-    assert wait_deadline_s("bus", {"bus": 7, _HostileKey("plane"): 999.0}) == 7.0
+    assert wait_deadline_s("bus", _Items([(_HostileKey("plane"), 999.0), ("bus", 7)])) == 7.0
+    assert wait_deadline_s("bus", _Items([("bus", 7), (_HostileKey("plane"), 999.0)])) == 7.0
 
     class _EqCountingStr(str):
         __hash__ = str.__hash__
@@ -511,8 +511,10 @@ def test_telemetry_refuses_caller_kind_conflicting_with_recorded_kind(tmp_path):
     with pytest.raises(SwarmError) as ei:
         tel.transition("r1.a1", "deps_satisfied", wait_kind="bus")
     assert ei.value.code == ErrorCode.E_CONTRACT
+    # F-16 refine-first: direct resolution from legacy WAITING is illegal;
+    # refine via await_dependency (recorded kind), then resolve.
+    assert tel.transition("r1.a1", "await_dependency", wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     assert tel.transition("r1.a1", "deps_satisfied") is RunState.QUEUED
-    assert all(v == 0 for v in wait_kind_entry_counts().values())
 
     tel.run_queued("r2.a1", "agent")
     tel.run_started("r2.a1")
@@ -534,7 +536,7 @@ def test_telemetry_refuses_caller_kind_resolution_without_recorded_kind(tmp_path
     tel = Telemetry(root=tmp_path, tee=False, live=False)
     tel.run_queued("r1.a1", "agent")
     tel.run_started("r1.a1")
-    tel.transition("r1.a1", "await_input")  # WAITING, recorded input by default
+    tel.transition("r1.a1", "await_input", wait_kind="input")  # WAITING, recorded input by default
     tel._runs["r1.a1"].wait_kind = None  # kind absent, as a kind-less entry leaves it
     with pytest.raises(SwarmError) as ei:
         tel.transition("r1.a1", "bus_resolved", wait_kind="bus")
