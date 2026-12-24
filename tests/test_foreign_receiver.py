@@ -57,8 +57,9 @@ def _envelope(**overrides) -> dict:
 
 
 def _assert_code(excinfo, code: ErrorCode) -> None:
-    assert isinstance(excinfo.value, SwarmError)
-    assert excinfo.value.code == code
+    err = excinfo.value if hasattr(excinfo, "value") else excinfo
+    assert isinstance(err, SwarmError)
+    assert err.code == code
 
 
 def test_fixture_dispatch_succeeds_via_injected_capability():
@@ -756,7 +757,8 @@ def test_unknown_source_skips_payload_freeze(monkeypatch):
     real = fd._freeze_json_like
 
     def counting(*args, **kwargs):
-        freezes["n"] += 1
+        if len(args) < 3 or args[2] == 0:
+            freezes["n"] += 1
         return real(*args, **kwargs)
 
     monkeypatch.setattr(fd, "_freeze_json_like", counting)
@@ -774,7 +776,8 @@ def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
     real = fd._freeze_json_like
 
     def counting(*args, **kwargs):
-        freezes["n"] += 1
+        if len(args) < 3 or args[2] == 0:
+            freezes["n"] += 1
         return real(*args, **kwargs)
 
     monkeypatch.setattr(fd, "_freeze_json_like", counting)
@@ -782,6 +785,7 @@ def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
     recv = _receiver(cap)
     env = _envelope()
     env["signature"] = "0" * 64
+    freezes["n"] = 0  # ignore fixture signing; count receive-path freezes only
     for _ in range(40):
         with pytest.raises(fd.ForeignAuthError):
             recv.receive(dict(env))
@@ -894,13 +898,15 @@ def test_expired_valid_envelope_burst_burns_preauth_tokens(monkeypatch):
     real = fd._freeze_json_like
 
     def counting(*args, **kwargs):
-        freezes["n"] += 1
+        if len(args) < 3 or args[2] == 0:
+            freezes["n"] += 1
         return real(*args, **kwargs)
 
     monkeypatch.setattr(fd, "_freeze_json_like", counting)
     cap = FixtureCapability()
     recv = _receiver(cap)
     env = _envelope(deadline=NOW - 0.5)  # validly signed but expired
+    freezes["n"] = 0  # ignore fixture signing; count receive-path freezes only
     for _ in range(40):
         with pytest.raises(SwarmError):
             recv.receive(dict(env))

@@ -869,7 +869,7 @@ class PhaseStateStore:
         return json.dumps({
             "table": "swarm.workflow", "entity_kind": "phase", "entity_id": phase_id,
             "frm": frm, "to": to, "correlation_id": correlation_id,
-            "guards": guards, "state_dir": str(self.path.parent),
+            "guards": guards, "phase_id": phase_id, "state_dir": str(self.path.parent),
         })
 
     @staticmethod
@@ -893,7 +893,7 @@ class PhaseStateStore:
             if not awaiting.get("kind") or not awaiting.get("detail"):
                 raise SwarmError(ErrorCode.E_CONTRACT, "human_needed requires awaiting{kind,detail}", field="awaiting")
 
-    def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, *,
+    def apply_verdict(self, phase_id: str, verdict_value: PhaseVerdict | str, *,
                       correlation_id: str, evidence_digest: str | None = None,
                       ruling_ref: str | None = None, _from_transition: bool = False,
                       **fields: Any) -> dict[str, Any]:
@@ -907,10 +907,10 @@ class PhaseStateStore:
         write (F4): a missing row's predecessor is the undiscussed
         default, so a fresh phase can only land via a legal edge from
         there (``_from_transition`` is accepted for compat)."""
-        target = phase_state_for_verdict(verdict)
-        resolved = _resolve_verdict(verdict)
+        target = phase_state_for_verdict(verdict_value)
+        resolved = _resolve_verdict(verdict_value)
         if resolved is None:
-            raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}",
+            raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict_value!r}",
                              field="verdict")
         value = resolved.value
         _check_phase_id(phase_id)
@@ -987,6 +987,16 @@ class PhaseStateStore:
                     nxt["evidence"] = _ev
                     nxt["updated_at"] = _now()
                     self._check_guards(value, nxt)
+                    if value == "passed":
+                        # F-74: a passed verdict is an owner act; the
+                        # mint-token owner fallback must not self-attest
+                        # with the public dev key (real key required).
+                        from . import envelope, loop_contract
+                        loop_contract._require_mint_authority()
+                        if not envelope.real_key_configured():
+                            raise SwarmError(ErrorCode.E_POLICY,
+                                             "passed verdict requires a real configured signing key",
+                                             field="verdict")
                     guards = []
                     if from_state in ("blocked_hold", "conflict_hold"):
                         guards.append("phase.hold-exit-requires-ruling")

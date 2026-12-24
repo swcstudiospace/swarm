@@ -598,8 +598,12 @@ class WorkpoolRuntime:
             return
         try:
             self.pool = self.store.transition_workpool(self.pool.pool_id, event, actor=self.actor, reason=reason)
-        except SwarmError:
+        except SwarmError as exc:
             self.pool = self.store.get_workpool(self.pool.pool_id) or self.pool
+            # U8 fence: a refused transition must not vanish silently —
+            # audit it on the pool trail (no state change, no envelope;
+            # the store already refused before writing either).
+            self._note(f"transition refused: {event.value}: {exc}")
 
     def _fsm_begin(self) -> None:
         if self.store is None or self.pool is None or self._fsm_begun:

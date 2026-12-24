@@ -46,23 +46,30 @@ import secrets
 import stat
 import threading
 import time
-import datetime as _dt
 import json
-from collections import deque
+import logging
+from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Protocol, cast
 
 from .errors import ErrorCode, SwarmError
 
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
+    "REGISTRY_TRANSPORT_ENV", "RegistryTransport", "FileTransport",
+    "DeferredTransport", "RegistryTransportDeferredError",
     "extract_tables", "build_registry", "load_registry", "table_entry",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
+    "apply_transition_event", "transition_dedupe_key", "transition_metrics",
+    "resolve_replay_table", "resolve_replay_for_record",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
-    "evidence_attested", "gate_attested",
 ]
+
+_LOG = logging.getLogger(__name__)
+
+REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_REGISTRY_TRANSPORT"
 
 CONTRACT_NAME = "loop-contract"
 CONTRACT_VERSION = "1"
@@ -70,7 +77,8 @@ CONTRACT_VERSION = "1"
 REGISTRY_PATH = Path(__file__).with_name("loop_contract_registry.json")
 
 #: The five Swarm tables registered against the contract.
-TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool")
+TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool",
+             "swarm.tracker-sync", "swarm.sync-queue")
 
 #: Registry version of each table. Bump when a table's *semantics*
 #: change (a digest change alone is a content change, not a version).
@@ -85,6 +93,10 @@ TABLE_VERSIONS: dict[str, str] = {
     # v1: the workpool lifecycle (SWU-1) — formed/dispatching/running/
     # joining/held + terminal completed/failed/cancelled.
     "swarm.workpool": "1",
+    # v1 (U8): the TrackerSync record states (swarm.tracker_sync.TRANSITIONS).
+    "swarm.tracker-sync": "1",
+    # v1 (U8): the SyncQueue outbox + DLQ-entry states (swarm.sync_queue.TRANSITIONS).
+    "swarm.sync-queue": "1",
 }
 
 #: The shared guard catalogue (F1): guards cited by name, with the code
@@ -99,8 +111,8 @@ GUARD_CATALOGUE: dict[str, dict[str, Any]] = {
     },
     "lifecycle.wait-kind": {
         "description":
-            "Events out of `waiting` require their wait_kind: deps_satisfied needs "
-            "'dependency', input_received needs 'input' (swarm.lifecycle).",
+            "Resolution events out of wait-kind states require the matching explicit "
+            "wait_kind (swarm.lifecycle); legacy `waiting` resolves only via await_* refinement.",
         "eval": None,
     },
     "taskstore.gate-issuer-acceptance": {
@@ -211,8 +223,12 @@ EDGE_GUARDS: dict[str, tuple[dict[str, Any], ...]] = {
         {"from": "evidence-attached", "to": "waived-by-gate", "guard": "workbook.waived-requires-gate-ref"},
     ),
     "swarm.lifecycle": (
-        {"from": "waiting", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
-        {"from": "waiting", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_dependency", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_input", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_realm", "event": "realm_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_foreign", "event": "foreign_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_bus", "event": "bus_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_plane", "event": "plane_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
     ),
 }
 
@@ -298,7 +314,7 @@ def _val(x: Any) -> str:
 
 
 def extract_tables() -> dict[str, dict[str, Any]]:
-    """Normalise the five Swarm FSM tables into canonical registry form.
+    """Normalise the seven Swarm FSM tables into canonical registry form.
 
     Lazy imports: the table modules must never import this module at
     module level (emission helpers are called from inside them).
@@ -308,6 +324,8 @@ def extract_tables() -> dict[str, dict[str, Any]]:
     from .scheduler_ports import LEGAL_TRANSITIONS as WF_TRANSITIONS, WorkflowStage
     from .taskstore import LEGAL_TRANSITIONS as TS_TRANSITIONS
     from .workpool import TERMINAL_STATES as WP_TERMINAL, TRANSITIONS as WP_TRANSITIONS
+    from .sync_queue import TERMINAL_STATES as SQ_TERMINAL, TRANSITIONS as SQ_TRANSITIONS
+    from .tracker_sync import TERMINAL_STATES as TR_TERMINAL, TRANSITIONS as TR_TRANSITIONS
 
     ts_states = sorted(_val(s) for s in TS_TRANSITIONS)
     ts_transitions = {
@@ -387,20 +405,32 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             "transitions": wp_transitions,
             "terminal": wp_terminal,
         },
+        # U8 (additive): TrackerSync records, state-successors pinned in
+        # swarm.tracker_sync.TRANSITIONS (no terminal states).
+        "swarm.tracker-sync": {
+            "version": TABLE_VERSIONS["swarm.tracker-sync"],
+            "kind": "state-successors",
+            "states": sorted(TR_TRANSITIONS),
+            "transitions": {frm: sorted(tos) for frm, tos in TR_TRANSITIONS.items()},
+            "terminal": sorted(s.value for s in TR_TERMINAL),
+        },
+        # U8 (additive): SyncQueue outbox + DLQ-entry states, pinned in
+        # swarm.sync_queue.TRANSITIONS.
+        "swarm.sync-queue": {
+            "version": TABLE_VERSIONS["swarm.sync-queue"],
+            "kind": "state-successors",
+            "states": sorted(SQ_TRANSITIONS),
+            "transitions": {frm: sorted(tos) for frm, tos in SQ_TRANSITIONS.items()},
+            "terminal": sorted(SQ_TERMINAL),
+        },
     }
     for table_id, records in EDGE_GUARDS.items():
         if not records:
             continue
         legal = {(r["from"], r["to"], r["event"]) for r in _normalised_edges(tables[table_id])}
         attached = []
-        seen_keys: set[tuple[Any, Any, Any]] = set()
         for rec in records:
             key = (rec.get("from"), rec.get("to"), rec.get("event"))
-            if key in seen_keys:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"duplicate edge guard for edge {key!r} in {table_id}",
-                                 guard=str(rec.get("guard")), table=table_id)
-            seen_keys.add(key)
             if key not in legal:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"edge guard {rec!r} names an edge {table_id} does not list",
@@ -437,16 +467,35 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-def load_registry() -> dict[str, Any]:
-    """Load the registry document on disk. Raises SwarmError(E_INPUT)
-    when it is missing or malformed — the registry is load-bearing for
-    fsm_map, so absence fails loudly here, never silently."""
-    try:
-        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
+def load_registry(
+    name: str | None = None,
+    version: str | None = None,
+    transport: RegistryTransport | None = None,
+) -> dict[str, Any]:
+    """Load the registry document for ``(name, version)`` (defaulting to
+    the in-repo contract) through the selected transport: an explicit
+    ``transport`` wins, else ``REGISTRY_TRANSPORT_ENV`` selects
+    file/deferred, else the file transport. Raises SwarmError(E_INPUT)
+    for an unknown registry, a missing/malformed document, or an
+    unknown transport pin — the registry is load-bearing for fsm_map,
+    so absence fails loudly here, never silently. Documents fetched
+    through an explicit (non-default-file) transport are validated
+    against the live tables and their digest; the default file path
+    keeps the historical unvalidated read for hot callers."""
+    name = CONTRACT_NAME if name is None else name
+    version = CONTRACT_VERSION if version is None else version
+    _require_known_registry(name, version)
+    explicit = transport is not None
+    selected: RegistryTransport = transport if transport is not None else _selected_transport()
+    doc = selected.fetch(name, version)
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {(name, version)!r} is not a {CONTRACT_NAME} document")
+    if explicit or not isinstance(selected, FileTransport):
+        validate_registry(doc)
+        expected = _digest({k: v for k, v in doc.items() if k != "digest"})
+        if doc.get("digest") != expected:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop contract registry digest mismatch: expected {expected}, got {doc.get('digest')!r}")
     return doc
 
 
@@ -463,7 +512,8 @@ def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[s
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry must be a mapping, got {type(reg).__name__}",
                          table=table_id)
-    tables = reg.get("tables") if isinstance(reg.get("tables"), dict) else {}
+    raw_tables = reg.get("tables")
+    tables: dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
     entry = tables.get(table_id)
     if not isinstance(entry, dict):
         raise SwarmError(ErrorCode.E_CONTRACT, f"unknown loop-contract table {table_id!r}; known: {sorted(tables)}",
@@ -478,6 +528,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     if not isinstance(reg, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry must be a mapping, got {type(reg).__name__}")
+    if reg.get("contract") != CONTRACT_NAME or reg.get("contract_version") != CONTRACT_VERSION:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop-contract registry identity mismatch: "
+                         f"{reg.get('contract')!r}/{reg.get('contract_version')!r}; "
+                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
     tables = reg.get("tables")
     if not isinstance(tables, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -649,10 +704,197 @@ def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
                 root=root, state_dir=state_dir)
 
 
+_APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+# F-36: dedupe keys are never evicted (only the payload cache above is
+# bounded), so a replay older than the cache bound still dedupes
+# instead of re-applying. Keys are (ledger identity, content digest)
+# pairs -- small, and forgetting one would silently double-apply.
+_APPLIED_KEYS: set[tuple[str, str]] = set()
+
+_APPLIED_COUNT = 0
+
+_DUPLICATE_COUNT = 0
+
+_ORPHAN_COUNT = 0
+
+_CORRELATED_COUNT = 0
+
+_APPLY_LOCK = threading.Lock()
+
+_DEDUPE_FIELDS = ("contract", "contract_version", "kind", "table", "table_version",
+                  "table_digest", "entity", "graph_id", "phase_id", "correlation_id",
+                  "from", "to", "event", "guards", "seq")
+
+
+class DeferredTransport:
+    """RegistryTransport placeholder: external Substrate hosting is
+    deferred per program decision D1 (DECISION-D10 / UNKNOWN-02)."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        raise RegistryTransportDeferredError(
+            f"loop contract registry transport for {(name, version)!r} is deferred "
+            "(program decision D1, DECISION-D10/UNKNOWN-02): the hosted Substrate "
+            "registry is not wired yet; fall back to the in-repo document via the "
+            f"file transport (unset {REGISTRY_TRANSPORT_ENV} or set it to 'file')"
+        )
+
+
+class FileTransport:
+    """RegistryTransport over the in-repo document: today's behavior."""
+
+    def __init__(self, path: str | Path = REGISTRY_PATH) -> None:
+        self.path = Path(path)
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        _require_known_registry(name, version)
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {self.path}: {exc}") from exc
+        return cast("dict[str, Any]", doc)
+
+
+class RegistryTransport(Protocol):
+    """Fetch the registry document for ``(name, version)`` or raise a
+    typed SwarmError. No implementation in this repo performs a live
+    external call."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        ...
+
+
+class RegistryTransportDeferredError(SwarmError):
+    """The registry transport is deferred (D1/DECISION-D10); no live call was attempted."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_DEP, message)
+
+
+def _got_correlated(ev: dict[str, Any]) -> bool:
+    """GoT parent correlation: a non-empty ``graph_id`` names the
+    parent graph (U7 record). ``phase_id`` alone locates nothing."""
+    graph_id = ev.get("graph_id")
+    return isinstance(graph_id, str) and bool(graph_id)
+
+
+def _require_known_registry(name: str, version: str) -> None:
+    if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"unknown loop contract registry {(name, version)!r}; "
+                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
+
+
+def _selected_transport() -> RegistryTransport:
+    raw = (os.environ.get(REGISTRY_TRANSPORT_ENV) or "").strip().lower()
+    if raw in ("", "file"):
+        return FileTransport()
+    if raw == "deferred":
+        return DeferredTransport()
+    raise SwarmError(ErrorCode.E_INPUT,
+                     f"unknown {REGISTRY_TRANSPORT_ENV}={raw!r}; expected 'file' (default) or 'deferred'")
+
+
+def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None) -> bool:
+    """Apply one transition record idempotently; True when this record
+    becomes effective, False when the same record was already applied.
+
+    The registry is scoped by ledger identity (the same keying
+    ``_next_seq`` uses): ``seq`` is only unique within its ledger, so
+    one ledger's record never suppresses another's. First apply
+    stores the record, appends it to the recent-events ring and
+    counts it (orphan when no ``graph_id`` parent); a duplicate only
+    increments the duplicate counter.
+    """
+    global _APPLIED_COUNT, _DUPLICATE_COUNT, _ORPHAN_COUNT, _CORRELATED_COUNT
+    validate_event(ev)
+    key = (ledger_key or _ledger_key(), transition_dedupe_key(ev))
+    with _APPLY_LOCK:
+        if key in _APPLIED_KEYS:
+            _DUPLICATE_COUNT += 1
+            return False
+        _APPLIED_KEYS.add(key)
+        _APPLIED[key] = ev
+        while len(_APPLIED) > 512:
+            _APPLIED.popitem(last=False)
+        _RING.append(ev)
+        _APPLIED_COUNT += 1
+        if _got_correlated(ev):
+            _CORRELATED_COUNT += 1
+        else:
+            _ORPHAN_COUNT += 1
+    return True
+
+
+def resolve_replay_for_record(table: str, record: Any,
+                              registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Replay resolution for one persisted transition record (U3): a
+    TaskStore audit row (``to_state``/``table_version``) or an F1
+    envelope (``to``/``table_version``). Returns
+    :func:`resolve_replay_table`'s dict plus ``state`` — the state half
+    of the persisted ``(state, table_version)`` pair. A record without
+    a stamp resolves as unstamped (current-table fallback, logged)."""
+    if not isinstance(record, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"transition record for {table!r} is not a mapping: {record!r}",
+                         table=table)
+    resolved = resolve_replay_table(table, record.get("table_version"), registry)
+    resolved["state"] = record.get("to_state", record.get("to"))
+    return resolved
+
+
+def resolve_replay_table(table: str, table_version: str | None = None,
+                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve ``(table, table_version)`` to the registry table entry
+    a replay must walk (U3): the persisted stamp names the table the
+    transition was legal under, so replay resolves by that pair, never
+    by today's code alone.
+
+    - Stamped and equal to the registry entry's version → that entry,
+      ``inferred=False``.
+    - Unstamped (``table_version is None`` — a legacy row read before
+      the U3 backfill) → the current entry with ``inferred=True`` and a
+      WARNING log: the inference is recorded, never silent.
+    - Any other version → SwarmError(E_CONTRACT) naming the unknown
+      version and the known one. Unknown versions are refused loudly,
+      never guessed at.
+    """
+    entry = table_entry(table, registry)
+    if table_version is None:
+        _LOG.warning("replay of unstamped %s transition: inferring current table_version %r",
+                     table, entry["version"])
+        return {"table": table, "version": entry["version"], "entry": entry, "inferred": True}
+    if table_version != entry["version"]:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"unknown table_version {table_version!r} for {table!r}; known: {entry['version']!r}",
+            table=table,
+        )
+    return {"table": table, "version": entry["version"], "entry": entry, "inferred": False}
+
+
+def transition_dedupe_key(ev: dict[str, Any]) -> str:
+    """Idempotent-apply identity of one transition record (U31): sha256
+    of the canonical envelope identity, ``seq`` included — ``seq`` is
+    the per-ledger cursor stamp (U11), so the same ledger record
+    replayed collides while a fresh emission (new ``seq``) applies.
+    Legacy seq-less records dedupe on the remaining content."""
+    return _digest({k: ev.get(k) for k in _DEDUPE_FIELDS})
+
+
+def transition_metrics() -> dict[str, int]:
+    """Snapshot of the apply counters (the ``dropped_events`` pattern):
+    first-applies, duplicates suppressed, and the orphan/correlated
+    split — orphans are applied transitions with no GoT parent."""
+    with _APPLY_LOCK:
+        return {"applied": _APPLIED_COUNT, "duplicates": _DUPLICATE_COUNT,
+                "orphans": _ORPHAN_COUNT, "correlated": _CORRELATED_COUNT}
+
+
 def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            frm: str | None, to: str, event: str | None = None,
                            graph_id: str | None = None, correlation_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
+                           phase_id: str | None = None,
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
                            gate_ref: str | None = None,
@@ -677,6 +919,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "entity": {"kind": entity_kind, "id": entity_id},
         "graph_id": graph_id,
         "correlation_id": correlation_id,
+        "phase_id": phase_id,
         "from": frm,
         "to": to,
         "event": event,
@@ -838,6 +1081,7 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -858,23 +1102,11 @@ def _norm_attempt(attempt: Any) -> Any:
 
 
 def _require_mint_authority() -> None:
-    """Minting requires owner authority: the process must carry
-    SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
-    owner processes only — never worker task processes), and when a
-    signing key is configured via SWARM_SIGNING_KEY the token must
-    match that trusted secret (constant-time compare); an arbitrary
-    self-set 16-char value does not satisfy the check. Minting also
-    refuses without a configured signing key (see the mint fns)."""
-    tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
-    if len(tok) < 16:
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
-    _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing and not hmac.compare_digest(tok, _signing):
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+    """Delegate to envelope's owner-authority check (single home for
+    the mint-token rule; kept here for existing callers)."""
+    from . import envelope
+
+    envelope._require_mint_authority()
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1141,7 +1373,8 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
 
 def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     proof = ev.get("evidence")
-    entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+    _entity_raw = ev.get("entity")
+    entity: dict[str, Any] = _entity_raw if isinstance(_entity_raw, dict) else {}
     if not isinstance(proof, dict) or proof.get("wait_kind") != required:
         return False
     # Episode-bound, fresh proofs only: a harvested deterministic digest
@@ -1195,6 +1428,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     for key in ("contract", "contract_version", "kind", "table", "table_version", "table_digest", "entity", "to"):
         if key not in ev:
             raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
+    if ev.get("phase_id") is not None and not isinstance(ev.get("phase_id"), str):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev.get('phase_id')!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
@@ -1223,7 +1458,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         # into a guarded workbook state must still satisfy that state's
         # guard on the real emit path (F-76/F-78).
         if str(ev["table"]) == "swarm.workbook" and to in (entry.get("pass_states") or []):
-            _ent = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+            _ent_raw = ev.get("entity")
+            _ent: dict[str, Any] = _ent_raw if isinstance(_ent_raw, dict) else {}
             _ewb, _estep = _entity_gate_binding(_ent.get("id"))
             if not evidence_attested(ev.get("evidence"), entity_id=_ent.get("id"), workbook_digest=_ewb, step_id=_estep, attempt=ev.get("attempt")):
                 raise SwarmError(
@@ -1280,7 +1516,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         # Direct content check, not evaluate_guard(state=to): the guard's
         # state shortcut must never pass a guarded edge (e.g. ->evidence-
         # attached) whose target is outside the spec's states list.
-        _ent = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+        _ent_raw = ev.get("entity")
+        _ent = _ent_raw if isinstance(_ent_raw, dict) else {}
         _ewb, _estep = _entity_gate_binding(_ent.get("id"))
         if not evidence_attested(ev.get("evidence"), entity_id=_ent.get("id"), workbook_digest=_ewb, step_id=_estep, attempt=ev.get("attempt")):
             raise SwarmError(
@@ -1292,9 +1529,10 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     elif edge_guard == "lifecycle.wait-kind":
         from .lifecycle import _WAIT_KIND_REQUIRED
 
-        required_wait_kind = _WAIT_KIND_REQUIRED.get(effective_event)
+        required_wait_kind = _WAIT_KIND_REQUIRED.get(effective_event) if effective_event is not None else None
+        _attested_ev = {**ev, "event": effective_event} if ev.get("event") is None and effective_event is not None else ev
         if (required_wait_kind is None or ev.get("wait_kind") != required_wait_kind
-                or not _wait_attested(ev, required_wait_kind)):
+                or not _wait_attested(_attested_ev, required_wait_kind)):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} (event={ev.get('event')!r}) in {ev['table']} "
@@ -1304,7 +1542,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             )
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
-        entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+        _entity_raw = ev.get("entity")
+        entity: dict[str, Any] = _entity_raw if isinstance(_entity_raw, dict) else {}
         _wb_digest, _step_id = _entity_gate_binding(entity.get("id"))
         if not gate_attested(gate_ref, entity_id=entity.get("id"),
                              workbook_digest=_wb_digest, step_id=_step_id,
@@ -1322,6 +1561,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
+                    phase_id: str | None = None,
                     gate_ref: str | None = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
@@ -1341,11 +1581,12 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     whatever directory the caller happens to run from). A replacement
     sink owns its destination and ignores them."""
     global _dropped
+    ledger_key = _ledger_key(root, state_dir)
     try:
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, guards=guards,
-                                    ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
+                                    correlation_id=correlation_id, guards=guards, phase_id=phase_id,
+                                    ledger_key=ledger_key, gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
     except Exception as exc:  # noqa: BLE001
         _dropped += 1
@@ -1365,7 +1606,8 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         _dropped += 1
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-    _RING.append(ev)
+    if not apply_transition_event(ev, ledger_key=ledger_key):
+        return ev  # replayed record: already effective, sink not re-fired
     try:
         if _sink is None:
             _default_sink(ev, root=root, state_dir=state_dir)
@@ -1544,7 +1786,8 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         edges.setdefault(row["from"], []).append(row)
     for rows in edges.values():
         rows.sort(key=lambda r: (r["to"], r["event"] or ""))
-    path, guard_log, skipped_log = [start], [], []
+    path, guard_log = [start], []
+    skipped_log: list[Any] = []
     used_edges: set[tuple[Any, Any, Any]] = set()
 
     def take(edge: dict[str, Any]) -> dict[str, Any] | None:

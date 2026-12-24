@@ -41,7 +41,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .errors import ErrorCode, SwarmError
-from .foreign_dispatch import _validate_receive_envelope
+from .foreign_dispatch import _deadline_epoch, _validate_receive_envelope
 
 __all__ = [
     "BINDING_RECEIPT_KEY_ENV",
@@ -187,7 +187,21 @@ def sign_binding_receipt(
     """
     named_task = _require_non_empty(task_id, "task_id")
     named_producer = _require_non_empty(producer, "producer")
-    source, operation, _payload, deadline = _validate_receive_envelope(envelope)
+    _env = envelope
+    if isinstance(envelope, Mapping) and "signature" not in envelope:
+        # Binding receipts sign the envelope's identity fields themselves;
+        # an unsigned envelope is structurally validated with a placeholder
+        # signature (the receiver still requires a real one to dispatch).
+        _env = {**envelope, "signature": "0" * 64}
+    source, operation, _payload, deadline, _envelope_signature = _validate_receive_envelope(_env)
+    try:
+        deadline = _deadline_epoch(deadline)
+    except Exception as exc:  # noqa: BLE001 - deadline parse refusal collapses to E-INPUT
+        raise BindingReceiptError(
+            ErrorCode.E_INPUT,
+            "binding receipt deadline must be finite epoch seconds in [0, "
+            f"{_MAX_EPOCH_SECONDS:g}]",
+            task_id=named_task, reason="bad-input") from exc
     if not _is_epoch_seconds(deadline):
         raise BindingReceiptError(
             ErrorCode.E_INPUT,

@@ -553,7 +553,9 @@ def anchor_signed_control_mutation(
     re-anchoring the same entry is a deduped no-op). ``approver`` defaults
     to the entry's bound approver. The item must already exist in the
     store (the seam's inherited constraint). The approver proof recorded
-    is ``approval_token(ledger_key, approver)`` — the exact credential
+    is the bound ``answer_approval_token`` over this item/answer/
+    idempotency key (and the client store's resolved path when the
+    client exposes one) — the exact credential
     ``HitlLedgerStore.record_answer`` verifies — minted with the HITL
     ledger key (``ledger_key``, alias ``signing_key``), never extracted
     from the client; without it this fails closed
@@ -562,7 +564,7 @@ def anchor_signed_control_mutation(
     before any proof is minted, so this helper cannot be used by a
     control/ledger-key holder alone to anchor as another approver.
     """
-    from .hitl_ledger_store import AnswerRequest, approval_token
+    from .hitl_ledger_store import AnswerRequest, answer_approval_token
 
     verified = require_signed_control_mutation(signed_mutation, key=key, consumed_sigs=consumed_sigs)
     bound_approver = _canonical_str(verified, "approver")
@@ -634,18 +636,27 @@ def anchor_signed_control_mutation(
             ErrorCode.E_POLICY,
             "approver key does not match the registered fingerprint for the bound approver",
             action=action, target=target, reason="approver-key-mismatch")
-    # The real store verifies approver_proof as
-    # approval_token(ledger_key, approver); mint exactly that (the
-    # approver-key fingerprint check above gates this helper, and the
-    # ledger key is therefore used for the proof, not merely checked).
-    proof = approval_token(ledger_bytes, who)
     # F-72: full-length (non-credential) fingerprint of the sig, never the
     # reusable sig itself and never a truncated prefix.
     sig_fp = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+    item_id = f"control-mutation:{action}:{target}"
+    answer = f"sigfp:{sig_fp}"
+    idempotency_key = f"control-mutation:{action}:{target}:{sig_fp}"
+    # The real store verifies approver_proof as the bound
+    # answer_approval_token over item/answer/idempotency key (and the
+    # store's resolved path when the client exposes its store); mint
+    # exactly that (the approver-key fingerprint check above gates
+    # this helper, and the ledger key is therefore used for the proof,
+    # not merely checked).
+    _store_path = getattr(getattr(client, "store", None), "path", None)
+    proof = answer_approval_token(
+        ledger_bytes, who, item_id=item_id, answer=answer,
+        idempotency_key=idempotency_key,
+        store_id=str(_store_path.resolve()) if _store_path is not None else None)
     return client.record_answer(AnswerRequest(
-        item_id=f"control-mutation:{action}:{target}",
-        answer=f"sigfp:{sig_fp}",
+        item_id=item_id,
+        answer=answer,
         approver=who,
         approver_proof=proof,
-        idempotency_key=f"control-mutation:{action}:{target}:{sig_fp}",
+        idempotency_key=idempotency_key,
     ))

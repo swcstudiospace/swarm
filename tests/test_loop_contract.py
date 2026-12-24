@@ -8,7 +8,6 @@ hosted evaluation), it plugs into this same walk.
 """
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -32,7 +31,10 @@ def _wait_ev(entity_id, event, kind):
 
 
 @pytest.fixture(autouse=True)
-def _capture_sink():
+def _capture_sink(monkeypatch):
+    _key = __import__("os").environ.get("SWARM_SIGNING_KEY") or "test-loop-contract-key-0123456789ab"
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _key)
     captured: list[dict] = []
     loop_contract.set_sink(captured.append)
     yield captured
@@ -70,7 +72,7 @@ def test_fsm_map_reads_the_registry():
     assert fsm_map.MAPPING == {k: dict(v) for k, v in doc["mapping"]["rows"].items()}
     assert fsm_map.impossible == frozenset(tuple(c) for c in doc["mapping"]["impossible"])
     # The W4 behaviour is unchanged by the move.
-    assert fsm_map.readiness("CREATED") == {"run": "waiting", "stage": "undiscussed", "lifecycle": "ready"}
+    assert fsm_map.readiness("CREATED") == {"run": "waiting_dependency", "stage": "undiscussed", "lifecycle": "ready"}
     assert fsm_map.is_possible(("DONE", "completed", "done-hold", "completed"))
     assert not fsm_map.is_possible(("DONE", "running", "executing", "executing"))
 
@@ -127,10 +129,18 @@ def test_envelope_walk_every_transition_of_every_table():
                     table=table_id, entity_kind="probe", entity_id="walk",
                     frm=row["from"], to=row["to"], event=row["event"],
                     wait_kind={"deps_satisfied": "dependency",
-                               "input_received": "input"}.get(row["event"]),
+                               "input_received": "input",
+                               "realm_resolved": "realm",
+                               "foreign_resolved": "foreign",
+                               "bus_resolved": "bus",
+                               "plane_resolved": "plane"}.get(row["event"]),
                     evidence=_wait_ev("walk", row["event"],
                                       {"deps_satisfied": "dependency",
-                                       "input_received": "input"}.get(row["event"])))
+                                       "input_received": "input",
+                                       "realm_resolved": "realm",
+                                       "foreign_resolved": "foreign",
+                                       "bus_resolved": "bus",
+                                       "plane_resolved": "plane"}.get(row["event"])))
                 loop_contract.validate_event(ev, doc)
                 walked += 1
     assert walked > 100  # the four tables together carry well over 100 edges

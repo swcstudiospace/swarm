@@ -34,8 +34,7 @@ fn version_payload_vectors_match_typed_decoder() {
         let wire = case["input"].to_string();
         let expect = &case["expect"];
         if expect["result"] == "ok" {
-            let payload = VersionPayload::decode(&wire)
-                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            let payload = VersionPayload::decode(&wire).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(payload.api, expect["api"].as_str().unwrap(), "{id}");
             assert_eq!(
                 payload.crate_version,
@@ -52,12 +51,19 @@ fn version_payload_vectors_match_typed_decoder() {
                 "{id}: encode bytes"
             );
         } else {
-            let err = VersionPayload::decode(&wire)
-                .expect_err(&format!("{id}: decode must reject"));
+            let err =
+                VersionPayload::decode(&wire).expect_err(&format!("{id}: decode must reject"));
             let code = expect["code"].as_str().expect("expect code");
             assert_eq!(err.code(), Some(code), "{id}");
-            assert!(err.message().contains(expect["message_contains"].as_str().unwrap()), "{id}: {err}");
-            assert!(err.to_string().starts_with(&format!("{code}: ")), "{id}: {err}");
+            assert!(
+                err.message()
+                    .contains(expect["message_contains"].as_str().unwrap()),
+                "{id}: {err}"
+            );
+            assert!(
+                err.to_string().starts_with(&format!("{code}: ")),
+                "{id}: {err}"
+            );
         }
     }
 }
@@ -83,10 +89,21 @@ fn orch_status_shapes_carry_u22_required_fields() {
     let vectors = vectors();
     let section = &vectors["orch_status_invoke"];
     let request_required = [
-        "mode", "agent", "script", "correlation", "db_path", "swarm_dir", "events",
-        "tasks", "verdicts", "history",
+        "mode",
+        "agent",
+        "script",
+        "correlation",
+        "db_path",
+        "swarm_dir",
+        "events",
+        "tasks",
+        "verdicts",
+        "history",
     ];
-    for case in section["requests_valid"].as_array().expect("requests_valid") {
+    for case in section["requests_valid"]
+        .as_array()
+        .expect("requests_valid")
+    {
         let id = case["id"].as_str().expect("case id");
         let input = case["input"].as_object().expect("request object");
         for key in request_required {
@@ -118,7 +135,10 @@ fn orch_status_shapes_carry_u22_required_fields() {
         }
         let code = input["code"].as_str().expect("code");
         assert!(
-            input["message"].as_str().unwrap().starts_with(&format!("{code}: ")),
+            input["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{code}: ")),
             "{id}: message must carry its code prefix"
         );
     }

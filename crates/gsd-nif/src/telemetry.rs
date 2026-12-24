@@ -219,7 +219,7 @@ impl HistogramCell {
     fn backoff(attempts: &mut u64) {
         const SPIN_BUDGET: u64 = 64;
         *attempts = attempts.wrapping_add(1);
-        if *attempts % SPIN_BUDGET == 0 {
+        if (*attempts).is_multiple_of(SPIN_BUDGET) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
@@ -287,18 +287,66 @@ impl HistogramCell {
 /// another thread to build the table, and a hypothetical init panic can
 /// never poison every later recording (F-4).
 static HISTOGRAMS: [[HistogramCell; 3]; 12] = [
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
-    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
+    [
+        HistogramCell::new(),
+        HistogramCell::new(),
+        HistogramCell::new(),
+    ],
 ];
 
 fn histograms() -> &'static [[HistogramCell; 3]; 12] {
@@ -349,7 +397,11 @@ pub struct RecordOnDrop {
 
 impl RecordOnDrop {
     pub fn new(operation: Operation, scheduler: SchedulerClass) -> Self {
-        Self { operation, scheduler, started: Instant::now() }
+        Self {
+            operation,
+            scheduler,
+            started: Instant::now(),
+        }
     }
 }
 
@@ -445,7 +497,9 @@ mod tests {
             .expect("snapshot must succeed within deadline on uncontended cells")
             .into_iter()
             .find(|s| s.operation == operation && s.scheduler == scheduler)
-            .unwrap_or_else(|| panic!("bounded series {operation}/{scheduler} must exist in snapshot"))
+            .unwrap_or_else(|| {
+                panic!("bounded series {operation}/{scheduler} must exist in snapshot")
+            })
     }
 
     #[test]
@@ -463,11 +517,19 @@ mod tests {
         // appears exactly once.
         let snapshot = histogram_snapshot().expect("snapshot within deadline");
         assert_eq!(snapshot.len(), 36, "12 operations x 3 scheduler classes");
-        let pairs: Vec<(&str, &str)> = snapshot.iter().map(|s| (s.operation, s.scheduler)).collect();
+        let pairs: Vec<(&str, &str)> = snapshot
+            .iter()
+            .map(|s| (s.operation, s.scheduler))
+            .collect();
         for operation in Operation::ALL {
             for scheduler in SchedulerClass::ALL {
                 assert_eq!(
-                    pairs.iter().filter(|&&(op, class)| op == operation.as_str() && class == scheduler.as_str()).count(),
+                    pairs
+                        .iter()
+                        .filter(
+                            |&&(op, class)| op == operation.as_str() && class == scheduler.as_str()
+                        )
+                        .count(),
                     1,
                     "series {operation:?}/{scheduler:?} must appear exactly once"
                 );
@@ -512,8 +574,17 @@ mod tests {
         // Exact bucket-boundary check (F-9): 7µs lands in `le 10µs` (index 2)
         // and 2ms in `le 5ms` (index 7) — a record always incrementing any
         // other bucket fails here even though the total delta stays 2.
-        let deltas: Vec<u64> = after.buckets.iter().zip(&before.buckets).map(|(a, b)| a - b).collect();
-        assert_eq!(deltas, vec![0, 0, 1, 0, 0, 0, 0, 1, 0, 0], "7µs->le10µs, 2ms->le5ms");
+        let deltas: Vec<u64> = after
+            .buckets
+            .iter()
+            .zip(&before.buckets)
+            .map(|(a, b)| a - b)
+            .collect();
+        assert_eq!(
+            deltas,
+            vec![0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
+            "7µs->le10µs, 2ms->le5ms"
+        );
     }
 
     #[test]
@@ -560,7 +631,9 @@ mod tests {
         // Contended path: while the cell is held, RecordOnDrop's record drops
         // the sample (bounded, no panic) instead of blocking.
         let cell = &histograms()[Operation::Submit.index()][SchedulerClass::DirtyIo as usize];
-        let guard = cell.try_lock_writer().expect("submit/dirty_io cell must be free");
+        let guard = cell
+            .try_lock_writer()
+            .expect("submit/dirty_io cell must be free");
         let before = {
             // count is stable while held (no writer can commit); read it via the cell.
             cell.count.load(Ordering::Relaxed)
@@ -601,9 +674,15 @@ mod tests {
             // poll/dirty_cpu series, and every series must be never-torn.
             // A snapshot dropping series cannot pass by omission.
             let snapshot = histogram_snapshot().expect("snapshot within deadline under contention");
-            assert_eq!(snapshot.len(), 36, "snapshot must be complete under contention");
+            assert_eq!(
+                snapshot.len(),
+                36,
+                "snapshot must be complete under contention"
+            );
             assert!(
-                snapshot.iter().any(|s| s.operation == "poll" && s.scheduler == "dirty_cpu"),
+                snapshot
+                    .iter()
+                    .any(|s| s.operation == "poll" && s.scheduler == "dirty_cpu"),
                 "contended poll/dirty_cpu series must be present"
             );
             for entry in &snapshot {
@@ -659,7 +738,10 @@ mod tests {
         let err = histogram_snapshot_within(Duration::from_millis(10));
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(guard2);
-        assert!(err.is_err(), "held cell must error at deadline, got {err:?}");
+        assert!(
+            err.is_err(),
+            "held cell must error at deadline, got {err:?}"
+        );
         record(
             Operation::Poll,
             SchedulerClass::DirtyIo,
@@ -674,8 +756,7 @@ mod tests {
         // forever), read_consistent must promptly return None (the series
         // is dropped) instead of spinning indefinitely or emitting a torn
         // best-effort sample; after release it reads consistently again.
-        let cell =
-            &histograms()[Operation::DeleteThread.index()][SchedulerClass::DirtyIo as usize];
+        let cell = &histograms()[Operation::DeleteThread.index()][SchedulerClass::DirtyIo as usize];
         let before = cell
             .read_consistent()
             .expect("uncontended cell must read consistently");
@@ -690,11 +771,17 @@ mod tests {
             started.elapsed()
         );
         drop(guard);
-        assert_eq!(during, None, "held cell must return None (snapshot retries), not emit torn");
+        assert_eq!(
+            during, None,
+            "held cell must return None (snapshot retries), not emit torn"
+        );
         let after = cell
             .read_consistent()
             .expect("released cell must read consistently");
-        assert_eq!(after, before, "no writer committed while the guard was held");
+        assert_eq!(
+            after, before,
+            "no writer committed while the guard was held"
+        );
         assert_eq!(after.3.iter().sum::<u64>(), after.0);
     }
 
@@ -710,19 +797,24 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(sample("circuit_status", "dirty_io").count, before + 1);
         let before = sample("circuit_reset", "normal").count;
-        record_best_effort(Operation::CircuitReset, SchedulerClass::Normal, Duration::from_micros(3));
+        record_best_effort(
+            Operation::CircuitReset,
+            SchedulerClass::Normal,
+            Duration::from_micros(3),
+        );
         assert_eq!(sample("circuit_reset", "normal").count, before + 1);
     }
 
     #[test]
     fn sum_saturates_instead_of_wrapping() {
-        let cell =
-            &histograms()[Operation::CancelThread.index()][SchedulerClass::Normal as usize];
+        let cell = &histograms()[Operation::CancelThread.index()][SchedulerClass::Normal as usize];
         let before = cell.read_consistent().expect("uncontended cell must read");
         // Store under the seqlock write guard (F-11) so no reader can observe
         // a torn intermediate state.
         {
-            let _guard = cell.try_lock_writer().expect("cancel_thread/normal must be free");
+            let _guard = cell
+                .try_lock_writer()
+                .expect("cancel_thread/normal must be free");
             cell.sum_ns.store(u64::MAX, Ordering::Relaxed);
         }
         record(
@@ -733,9 +825,21 @@ mod tests {
         let after = cell.read_consistent().expect("released cell must read");
         assert_eq!(after.1, u64::MAX, "sum saturates instead of wrapping");
         assert_eq!(after.0, before.0 + 1, "count increments exactly once");
-        assert_eq!(after.2, before.2.max(1_000_000_000), "max tracks the 1s sample");
-        assert_eq!(after.3.iter().sum::<u64>(), after.0, "buckets stay consistent with count");
+        assert_eq!(
+            after.2,
+            before.2.max(1_000_000_000),
+            "max tracks the 1s sample"
+        );
+        assert_eq!(
+            after.3.iter().sum::<u64>(),
+            after.0,
+            "buckets stay consistent with count"
+        );
         let bucket_deltas: Vec<u64> = after.3.iter().zip(&before.3).map(|(a, b)| a - b).collect();
-        assert_eq!(bucket_deltas, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "1s lands in the +Inf bucket");
+        assert_eq!(
+            bucket_deltas,
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            "1s lands in the +Inf bucket"
+        );
     }
 }

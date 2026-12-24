@@ -215,6 +215,12 @@
               "from": {
                 "enum": [
                   "waiting",
+                  "waiting_dependency",
+                  "waiting_input",
+                  "waiting_realm",
+                  "waiting_foreign",
+                  "waiting_bus",
+                  "waiting_plane",
                   "queued",
                   "starting",
                   "running",
@@ -228,6 +234,12 @@
               "to": {
                 "enum": [
                   "waiting",
+                  "waiting_dependency",
+                  "waiting_input",
+                  "waiting_realm",
+                  "waiting_foreign",
+                  "waiting_bus",
+                  "waiting_plane",
                   "queued",
                   "starting",
                   "running",
@@ -244,6 +256,11 @@
                   "slot_acquired",
                   "process_started",
                   "await_input",
+                  "await_dependency",
+                  "await_realm",
+                  "await_foreign",
+                  "await_bus",
+                  "await_plane",
                   "input_received",
                   "realm_resolved",
                   "foreign_resolved",
@@ -379,6 +396,12 @@
               "state": {
                 "enum": [
                   "waiting",
+                  "waiting_dependency",
+                  "waiting_input",
+                  "waiting_realm",
+                  "waiting_foreign",
+                  "waiting_bus",
+                  "waiting_plane",
                   "queued",
                   "starting",
                   "running",
@@ -502,6 +525,12 @@
               "state": {
                 "enum": [
                   "waiting",
+                  "waiting_dependency",
+                  "waiting_input",
+                  "waiting_realm",
+                  "waiting_foreign",
+                  "waiting_bus",
+                  "waiting_plane",
                   "queued",
                   "starting",
                   "running",

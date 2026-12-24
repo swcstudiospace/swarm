@@ -31,6 +31,8 @@ __all__ = [
     "SyncRecord",
     "SyncReport",
     "SyncState",
+    "TERMINAL_STATES",
+    "TRANSITIONS",
     "TrackerSync",
     "TrackerTransport",
     "content_fingerprint",
@@ -49,6 +51,24 @@ class SyncState(str, Enum):
     CONFLICT = "conflict"
     FAILED = "failed"
     SKIPPED_UNAVAILABLE = "skipped_unavailable"
+
+
+#: The pinned Loop Contract table for this state machine
+#: (``swarm.tracker-sync`` v1, state-successors): every non-self edge.
+#: ``sync()`` recomputes each record per pass from its previously
+#: persisted state, and every outcome below is reachable from every
+#: prior state — read-fail → pending/failed, remote-equal → synced,
+#: remote-differs → conflict, dry-run → pending (unpersisted),
+#: write-ok → synced, write-fail → pending/failed, live-blocked →
+#: skipped_unavailable. Self-loops are absent: an unchanged state is
+#: not a transition (the workbook precedent) and emits nothing.
+TRANSITIONS: dict[str, tuple[str, ...]] = {
+    state.value: tuple(other.value for other in SyncState if other is not state)
+    for state in SyncState
+}
+
+#: No state is terminal: every record is re-driven by the next pass.
+TERMINAL_STATES: frozenset[SyncState] = frozenset()
 
 
 class TrackerTransport(Protocol):
@@ -281,6 +301,66 @@ class TrackerSync:
                     raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync mapping {self._mapping_path}: bad entry {key!r}")
                 self._mapping[key] = dict(value)
 
+    def _commit_records(self, records: dict[str, SyncRecord], *, persist: bool) -> None:
+        """The single writer for sync records (U8): validate every
+        edge against the pinned ``TRANSITIONS`` table fail-closed,
+        adopt the candidate records, persist, then emit one F1
+        envelope per entry (frm=None) or state change. An illegal
+        candidate (unknown state, unlisted edge) raises E-CONTRACT
+        before anything is adopted or written — there is no direct
+        ``self._records =`` / ``_save()`` path around this fence.
+        ``persist=False`` (dry-run) validates and adopts in memory
+        only: nothing is written and nothing is emitted, preserving
+        the pre-existing dry-run semantics."""
+        for ext, record in records.items():
+            if not isinstance(record.state, SyncState):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"tracker-sync record {ext!r} names unknown state {record.state!r}",
+                    field="state",
+                )
+        previous_records = self._records
+        for ext, record in records.items():
+            previous = previous_records.get(ext)
+            if previous is None or previous.state is record.state:
+                continue
+            if record.state.value not in TRANSITIONS[previous.state.value]:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"illegal tracker-sync transition {previous.state.value} -> "
+                    f"{record.state.value} for {ext!r}",
+                    field="state",
+                )
+        self._records = records
+        if not persist:
+            return
+        try:
+            self._save()
+        except Exception:
+            # Roll back adoption: in-memory state must not diverge
+            # from persisted state on a save failure, or the next
+            # sync() would compute transitions from never-persisted
+            # states (wrong frm values).
+            self._records = previous_records
+            raise
+        from . import loop_contract  # lazy: emission helpers stay out of import time
+
+        for ext in sorted(records):
+            record = records[ext]
+            previous = previous_records.get(ext)
+            if previous is not None and previous.state is record.state:
+                continue
+            try:
+                loop_contract.emit_transition(
+                    table="swarm.tracker-sync", entity_kind="tracker-sync", entity_id=ext,
+                    frm=previous.state.value if previous is not None else None,
+                    to=record.state.value,
+                    guards=("fsm.fail-closed",) if previous is not None else (),
+                    state_dir=self._state_path.parent,
+                )
+            except Exception:  # noqa: BLE001 - post-commit audit is fail-open (drop already counted); continue remaining records
+                continue
+
     def _save(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
         self._mapping_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,9 +505,7 @@ class TrackerSync:
         )
         if not fixture_allowed:
             blocked_records = self._blocked_records(intents, stamp)
-            self._records = blocked_records
-            if not dry_run:
-                self._save()
+            self._commit_records(blocked_records, persist=not dry_run)
             return self._report(blocked_records, [], blocked=True)
 
         records: dict[str, SyncRecord] = {}
@@ -529,7 +607,5 @@ class TrackerSync:
             if mapping is not None:
                 self._mapping[ext] = mapping
 
-        self._records = records
-        if not dry_run:
-            self._save()
+        self._commit_records(records, persist=not dry_run)
         return self._report(records, conflicts, blocked=False)

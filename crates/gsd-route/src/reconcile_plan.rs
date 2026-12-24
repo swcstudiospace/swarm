@@ -1251,6 +1251,7 @@ mod tests {
                 ("actor".to_string(), jstr(actor)),
                 ("reason".to_string(), jstr(reason)),
                 ("ts".to_string(), Json::Float(self.now)),
+                ("table_version".to_string(), jstr("1")),
             ];
             self.next_id += 1;
             self.transitions.push(row);

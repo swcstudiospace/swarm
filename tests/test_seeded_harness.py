@@ -127,8 +127,14 @@ def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
         h.time.sleep(0.3)
         return [1, 2, 3]
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.05))
-    with pytest.raises(h.BudgetExceeded):
-        h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
+    try:
+        with pytest.raises(h.BudgetExceeded):
+            h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
+    finally:
+        # The deliberately-over-budget run charged the suite window;
+        # clear it so the conftest teardown budget check does not
+        # re-report this test's own planted breach as an ERROR.
+        h._reset_windows()
 
 
 def test_run_seeded_caps_unpinned_max_seconds_at_ceiling(monkeypatch):
@@ -240,6 +246,11 @@ def test_run_seeded_cumulative_time_accumulates_across_calls(monkeypatch):
         h.time.sleep(0.2)
         return [1, 2, 3]
     h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+    # Backdate the next window so the cumulative breach does not depend
+    # on wall-clock sleep segmentation under load (a prior test's
+    # watchdog can truncate the first call's measured segment).
+    h._open_window("loop_guard")
+    h._windows["loop_guard"] -= 0.25
     with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
         h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
 
@@ -259,7 +270,7 @@ def test_sealed_pins_refuse_mid_session_reset_and_reresolution(monkeypatch):
     monkeypatch.delenv(h.SEED_ENV, raising=False)
     h._reset_seed_cache()
     h._seal_pins()
-    pinned = h.resolved_base_seed()
+    h.resolved_base_seed()
     try:
         with pytest.raises(h.SeededHarnessError, match="sealed"):
             h.reset_seed_cache()
@@ -357,6 +368,7 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
         with h._pin_suspended():
             h._reset_seed_cache()
     monkeypatch.setenv(h.SEED_ENV, str(h.DEFAULT_SEED))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig("999"))
@@ -500,7 +512,8 @@ def test_watchdog_interrupts_hanging_threaded_block_promptly():
             outcome.append("budget")
     started = h.time.monotonic()
     t = h.threading.Thread(target=worker)
-    t.start(); t.join(timeout=3)
+    t.start()
+    t.join(timeout=3)
     assert outcome == ["budget"] and h.time.monotonic() - started < 2
 
 
@@ -508,7 +521,8 @@ def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeyp
     # F-47: first breach raises; later calls do not re-raise it.
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.3))
     def slow(rng):
-        h.time.sleep(0.2); return [1, 2, 3]
+        h.time.sleep(0.2)
+        return [1, 2, 3]
     h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
     with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
         h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
@@ -520,7 +534,8 @@ def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeyp
 def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
     # F-48: direct cache mutation while sealed raises instead of silent pin.
     monkeypatch.delenv(h.SEED_ENV, raising=False)
-    h._reset_seed_cache(); h._seal_pins()
+    h._reset_seed_cache()
+    h._seal_pins()
     try:
         pinned = h.resolved_base_seed()
         h._cached_base_seed = pinned + 1
@@ -534,8 +549,10 @@ def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
 def test_overlapping_suites_not_double_charged_since_test_start():
     # F-72: each overlapping suite keeps its own segment since its open;
     # folding one must not erase (or steal) the other's elapsed.
-    h.note_test_start(); h._test_start_at -= 20
-    h.seeded_rng("loop_guard"); h.seeded_rng("retry_limiter")
+    h.note_test_start()
+    h._test_start_at -= 20
+    h.seeded_rng("loop_guard")
+    h.seeded_rng("retry_limiter")
     h.check_windows()
     assert 20 <= h._elapsed["loop_guard"] < 21
     assert 20 <= h._elapsed["retry_limiter"] < 21

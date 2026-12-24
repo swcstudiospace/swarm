@@ -7,7 +7,7 @@ defmodule SwarmControl.LoopTransitionChannelTest do
   use ExUnit.Case, async: false
 
   import Phoenix.ChannelTest
-  import Phoenix.ConnTest
+  import Phoenix.ConnTest, except: [connect: 3]
 
   alias SwarmControl.LoopTransitions
   alias SwarmControl.PollingHits

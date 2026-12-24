@@ -14,9 +14,13 @@ jobs:
     # standard runners are free. The fork-PR condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    # The full suite takes about 65-70 minutes (64 min on GitHub-hosted, 69 min on the old pool). Bound it well
-    # above that, so a stuck test fails the job instead of holding a runner for GitHub's 6-hour default.
-    timeout-minutes: 120
+    # Measured on the omega pool 2026-12-24: pytest alone projects ~185 minutes
+    # (59% at 109 minutes when the old 120-minute job budget cancelled it), plus
+    # ~12 minutes of native-build/ruff/prep steps. The v3 test growth roughly
+    # tripled the 65-70 minute suite the 120-minute bound was set against.
+    # Bound at 300 (still under the 6-hour self-hosted default) so a genuinely
+    # stuck test fails the job instead of holding a runner indefinitely.
+    timeout-minutes: 300
     # Tooling and the omp suite import swarm; wheel.yml builds and gates the native extension.
     env:
       SWARM_PURE_PYTHON: "1"
@@ -382,6 +386,12 @@ jobs:
     timeout-minutes: 30
     env:
       GSD_NIF_CALLER_PROJECTS: "*"
+      # The Phoenix control plane shells out to pure-Python oracles
+      # (swarm.task_read / swarm.hitl_queue_answer / seed scripts); the
+      # elixir job builds no swarm._native extension, so the source
+      # package import must take the SWARM_PURE_PYTHON=1 oracle path
+      # (same flag the test job uses) instead of failing to import.
+      SWARM_PURE_PYTHON: "1"
     steps:
       - uses: actions/checkout@v4
       - name: host facts

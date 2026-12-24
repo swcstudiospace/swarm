@@ -11,11 +11,10 @@ use std::collections::HashMap;
 use gsd_codes::ErrorCode;
 
 use crate::{
-    check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get, parse_json,
+    check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get,
     parse_json_no_duplicates, parse_json_request, presence_for, push_indent, push_latest, py_float,
-    satisfied_ids,
-    status_list, status_row, to_python_json, write_str, write_value, Fields, Json, LatestRow,
-    Reply, SeamError, StatusRow, Task, MAX_JSON_DEPTH,
+    satisfied_ids, status_list, status_row, to_python_json, write_str, write_value, Fields, Json,
+    LatestRow, Reply, SeamError, StatusRow, Task, MAX_JSON_DEPTH,
 };
 
 /// Verdict rows of the request, keyed by task id.
@@ -57,7 +56,11 @@ fn str_of<'a>(fields: &'a [(String, Json)], key: &str) -> Result<&'a str, SeamEr
     str_of_named(fields, key, key)
 }
 
-fn str_of_named<'a>(fields: &'a [(String, Json)], key: &str, name: &str) -> Result<&'a str, SeamError> {
+fn str_of_named<'a>(
+    fields: &'a [(String, Json)],
+    key: &str,
+    name: &str,
+) -> Result<&'a str, SeamError> {
     match obj_get(fields, key) {
         Some(Json::Str(text)) => Ok(text.as_str()),
         _ => Err(bad_field(name)),
@@ -110,10 +113,6 @@ fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
         }
     }
     false
-}
-
-fn has_duplicate_keys(value: &Json) -> bool {
-    has_duplicate_keys_at(value, 0)
 }
 
 const KNOWN_REQUEST_FIELDS: [&str; 12] = [
@@ -175,9 +174,7 @@ fn reject_deep_or_nonfinite_at(value: &Json, depth: usize) -> Result<(), SeamErr
         match item {
             Json::Float(number) if !number.is_finite() => return Err(invalid()),
             Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
-            Json::Obj(fields) => {
-                stack.extend(fields.iter().map(|(_, item)| (item, depth + 1)))
-            }
+            Json::Obj(fields) => stack.extend(fields.iter().map(|(_, item)| (item, depth + 1))),
             _ => {}
         }
     }
@@ -189,10 +186,6 @@ fn reject_duplicate_keys_at(value: &Json, depth: usize) -> Result<(), SeamError>
         return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
     }
     Ok(())
-}
-
-fn reject_duplicate_keys(value: &Json) -> Result<(), SeamError> {
-    reject_duplicate_keys_at(value, 0)
 }
 
 /// A wall-clock number as `(value, was_int, original_int)`: the int spelling must
@@ -227,17 +220,14 @@ fn event_walls_of(fields: &[(String, Json)]) -> Result<Vec<(String, Vec<f64>)>, 
     Ok(event_walls_value(fields)?.0)
 }
 
+type EventWalls = (
+    Vec<(String, Vec<f64>)>,
+    Vec<(String, Vec<bool>)>,
+    Vec<(String, Vec<Option<i64>>)>,
+);
+
 /// Like [`event_walls_of`] plus, per wall, whether the host sent it as a JSON int.
-fn event_walls_value(
-    fields: &[(String, Json)],
-) -> Result<
-    (
-        Vec<(String, Vec<f64>)>,
-        Vec<(String, Vec<bool>)>,
-        Vec<(String, Vec<Option<i64>>)>,
-    ),
-    SeamError,
-> {
+fn event_walls_value(fields: &[(String, Json)]) -> Result<EventWalls, SeamError> {
     let entries = match obj_get(fields, "event_walls") {
         None | Some(Json::Null) => return Ok((Vec::new(), Vec::new(), Vec::new())),
         Some(Json::Obj(entries)) => entries,
@@ -570,7 +560,10 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
         for row in rows {
             object_of(row, "verdicts rows")?;
         }
-        if verdicts.iter().any(|seen: &VerdictEntry<'_>| seen.task_id == task_id) {
+        if verdicts
+            .iter()
+            .any(|seen: &VerdictEntry<'_>| seen.task_id == task_id)
+        {
             return Err(SeamError::new(
                 ErrorCode::Input,
                 "request field verdicts has a duplicate task entry",
@@ -671,21 +664,11 @@ fn ensure_finite_at(root: &Json, depth: usize) -> Result<(), SeamError> {
         match value {
             Json::Float(number) if !number.is_finite() => return Err(nonfinite_error()),
             Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
-            Json::Obj(fields) => {
-                stack.extend(fields.iter().map(|(_, item)| (item, depth + 1)))
-            }
+            Json::Obj(fields) => stack.extend(fields.iter().map(|(_, item)| (item, depth + 1))),
             _ => {}
         }
     }
     Ok(())
-}
-
-fn ensure_finite(value: &Json) -> Result<(), SeamError> {
-    ensure_finite_at(value, 0)
-}
-
-fn wall_text(wall: f64, was_int: bool) -> Result<String, SeamError> {
-    wall_text_int(wall, was_int, None)
 }
 
 fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<String, SeamError> {
@@ -806,12 +789,8 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     }
     match request.mode {
         OrchStatusMode::List if request.history.is_some() => return Err(bad_field("history")),
-        OrchStatusMode::History if !request.tasks.is_empty() => {
-            return Err(bad_field("tasks"))
-        }
-        OrchStatusMode::History if request.history.is_none() => {
-            return Err(bad_field("history"))
-        }
+        OrchStatusMode::History if !request.tasks.is_empty() => return Err(bad_field("tasks")),
+        OrchStatusMode::History if request.history.is_none() => return Err(bad_field("history")),
         _ => {}
     }
     match request.mode {
@@ -871,7 +850,10 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             .zip(&request.event_walls_is_int)
             .zip(&request.event_walls_int)
             .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
-                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
+                lane != flag_lane
+                    || lane != int_lane
+                    || flags.len() != walls.len()
+                    || ints.len() != walls.len()
             })
     {
         return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
@@ -1071,6 +1053,7 @@ pub fn encode_reply_wire(reply: &Reply) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_json;
 
     type TestResult = Result<(), String>;
 
@@ -1476,7 +1459,11 @@ mod tests {
             Json::Null,
         );
         assert_eq!(
-            message(decode_request(&duplicate).err().ok_or("expected an error")?),
+            message(
+                decode_request(&duplicate)
+                    .err()
+                    .ok_or("expected an error")?
+            ),
             "E-INPUT: request field verdicts has a duplicate task entry"
         );
         Ok(())
@@ -1522,7 +1509,10 @@ mod tests {
         let req = Json::Obj(fields);
         let typed = decode_request(&req).map_err(message)?;
         assert!(typed.now_wall_is_int);
-        assert_eq!(encode_request(&typed).map_err(message)?, to_python_json(&req));
+        assert_eq!(
+            encode_request(&typed).map_err(message)?,
+            to_python_json(&req)
+        );
         let bad_history = Json::Obj(cols(&[
             ("task", Json::Null),
             ("transitions", Json::Arr(Vec::new())),
@@ -1618,19 +1608,23 @@ mod tests {
             message(encode_request(&typed).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
         );
-        let mut dup_lanes = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_dup_lanes = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut dup_lanes = decode_request(&__held_dup_lanes).map_err(message)?;
         dup_lanes.event_walls = vec![
             ("T-A".to_string(), vec![1.0]),
             ("T-A".to_string(), vec![2.0]),
         ];
         assert_eq!(
-            message(encode_request(&dup_lanes).err().ok_or("expected an error")?),
+            message(
+                encode_request(&dup_lanes)
+                    .err()
+                    .ok_or("expected an error")?
+            ),
             "E-INPUT: invalid JSON"
         );
         let rows = vec![verdict_json("T-A")];
-        let mut dup_verdicts =
-            decode_request(&request("list", Vec::new(), Vec::new(), Json::Null)).map_err(message)?;
+        let __held_dup_verdicts = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut dup_verdicts = decode_request(&__held_dup_verdicts).map_err(message)?;
         dup_verdicts.verdicts = vec![
             VerdictEntry {
                 task_id: "T-A",
@@ -1642,7 +1636,11 @@ mod tests {
             },
         ];
         assert_eq!(
-            message(encode_request(&dup_verdicts).err().ok_or("expected an error")?),
+            message(
+                encode_request(&dup_verdicts)
+                    .err()
+                    .ok_or("expected an error")?
+            ),
             "E-INPUT: request field verdicts has a duplicate task entry"
         );
         Ok(())
@@ -1655,8 +1653,8 @@ mod tests {
             task: None,
             transitions: &[],
         };
-        let mut listed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_listed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut listed = decode_request(&__held_listed).map_err(message)?;
         listed.history = Some(history);
         assert_eq!(
             message(encode_request(&listed).err().ok_or("expected an error")?),
@@ -1669,9 +1667,8 @@ mod tests {
         ]));
         let tasks: &'static [Json] =
             Box::leak(vec![task_json("T-A", "PLANNED", "[]")].into_boxed_slice());
-        let mut histored =
-            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
-                .map_err(message)?;
+        let __held_histored = request("history", Vec::new(), Vec::new(), good_history);
+        let mut histored = decode_request(&__held_histored).map_err(message)?;
         histored.tasks = tasks;
         assert_eq!(
             message(encode_request(&histored).err().ok_or("expected an error")?),
@@ -1689,8 +1686,8 @@ mod tests {
     #[test]
     fn encode_rejects_non_object_rows_and_reports_depth_as_invalid_json() -> TestResult {
         let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = bad_rows;
         assert_eq!(
             message(encode_request(&typed).err().ok_or("expected an error")?),
@@ -1710,9 +1707,8 @@ mod tests {
             ("task", Json::Null),
             ("transitions", Json::Arr(Vec::new())),
         ]));
-        let mut histored =
-            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
-                .map_err(message)?;
+        let __held_histored = request("history", Vec::new(), Vec::new(), good_history);
+        let mut histored = decode_request(&__held_histored).map_err(message)?;
         if let Some(history) = &mut histored.history {
             history.transitions = bad_rows;
         }
@@ -1731,11 +1727,15 @@ mod tests {
             "E-INPUT: invalid JSON"
         );
         let deep_rows: &'static [Json] = Box::leak(vec![row].into_boxed_slice());
-        let mut deep_typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_deep_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut deep_typed = decode_request(&__held_deep_typed).map_err(message)?;
         deep_typed.tasks = deep_rows;
         assert_eq!(
-            message(encode_request(&deep_typed).err().ok_or("expected an error")?),
+            message(
+                encode_request(&deep_typed)
+                    .err()
+                    .ok_or("expected an error")?
+            ),
             "E-INPUT: invalid JSON"
         );
         Ok(())
@@ -1783,7 +1783,8 @@ mod tests {
                 Json::Arr(vec![Json::Int(i64::MAX)]),
             )]),
         ));
-        let typed = decode_request(&Json::Obj(fields)).map_err(message)?;
+        let __held_typed = Json::Obj(fields);
+        let typed = decode_request(&__held_typed).map_err(message)?;
         let wire = encode_request(&typed).map_err(message)?;
         assert!(wire.contains("9007199254740993"), "{wire}");
         assert!(wire.contains("9223372036854775807"), "{wire}");
@@ -1792,8 +1793,8 @@ mod tests {
 
     #[test]
     fn encode_rejects_inconsistent_wall_triples() -> TestResult {
-        let base = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_base = request("list", Vec::new(), Vec::new(), Json::Null);
+        let base = decode_request(&__held_base).map_err(message)?;
         for (wall, was_int, int_value) in [
             (5.0, false, Some(999)),
             (5.0, false, Some(5)),
@@ -1852,7 +1853,9 @@ mod tests {
         let wire = encode_request(&good).map_err(message)?;
         assert!(wire.contains("\"now_wall\": 5,"), "{wire}");
         good.now_wall_int = None;
-        assert!(encode_request(&good).map_err(message)?.contains("\"now_wall\": 5,"));
+        assert!(encode_request(&good)
+            .map_err(message)?
+            .contains("\"now_wall\": 5,"));
         Ok(())
     }
 
@@ -1904,7 +1907,9 @@ mod tests {
             format!("{}, {extra}}}", &trimmed[..trimmed.len() - 1])
         };
         let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
-        let text = inject(&format!("\"extra\": 1e999, \"extra\": {deep}, \"extra\": 99999999999999999999999"));
+        let text = inject(&format!(
+            "\"extra\": 1e999, \"extra\": {deep}, \"extra\": 99999999999999999999999"
+        ));
         orch_status_invoke(text.as_bytes()).map_err(message)?;
         // Excess depth in an unknown field still rejects (bounded parse,
         // no stack overflow), however deep it is nested.
@@ -1912,7 +1917,11 @@ mod tests {
             let too_deep = format!("{}1{}", "[".repeat(nesting), "]".repeat(nesting));
             let text = inject(&format!("\"extra\": {too_deep}"));
             assert_eq!(
-                message(orch_status_invoke(text.as_bytes()).err().ok_or("expected an error")?),
+                message(
+                    orch_status_invoke(text.as_bytes())
+                        .err()
+                        .ok_or("expected an error")?
+                ),
                 "E-INPUT: invalid JSON",
                 "{nesting} nested arrays in an unknown field"
             );
@@ -1928,7 +1937,11 @@ mod tests {
             // deep-tasks injection replaces via duplicate detection.
             let text = inject(&extra);
             assert_eq!(
-                message(orch_status_invoke(text.as_bytes()).err().ok_or("expected an error")?),
+                message(
+                    orch_status_invoke(text.as_bytes())
+                        .err()
+                        .ok_or("expected an error")?
+                ),
                 "E-INPUT: invalid JSON",
                 "{extra}"
             );
@@ -1945,8 +1958,8 @@ mod tests {
             "E-INPUT: invalid JSON"
         );
         let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = bad_rows;
         typed.history = Some(HistoryRequest {
             task_id: "T-A",
@@ -1973,8 +1986,8 @@ mod tests {
     fn wall_triple_fault_beats_row_nonfinite_on_encode() -> TestResult {
         let nan_rows: &'static [Json] =
             Box::leak(vec![Json::Obj(cols(&[("n", Json::Float(f64::NAN))]))].into_boxed_slice());
-        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
-            .map_err(message)?;
+        let __held_typed = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         typed.tasks = nan_rows;
         typed.now_wall = 5.5;
         typed.now_wall_is_int = true;
@@ -2015,8 +2028,8 @@ mod tests {
             ("task", Json::Null),
             ("transitions", Json::Arr(Vec::new())),
         ]));
-        let mut typed = decode_request(&request("history", Vec::new(), Vec::new(), history))
-            .map_err(message)?;
+        let __held_typed = request("history", Vec::new(), Vec::new(), history);
+        let mut typed = decode_request(&__held_typed).map_err(message)?;
         // Task object depth 2, its "n" value depth 3: 125 arrays put the
         // scalar at 128 (accepted), 126 at 129 (invalid JSON).
         for (layers, ok) in [(125usize, true), (126usize, false)] {

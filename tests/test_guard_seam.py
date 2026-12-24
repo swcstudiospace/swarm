@@ -173,14 +173,14 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
         loop_contract.validate_event(forged)
     no_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied")
+        frm="waiting_dependency", to="queued", event="deps_satisfied")
     with pytest.raises(SwarmError) as excinfo:
         loop_contract.validate_event(no_kind)
     assert excinfo.value.details.get("guard") == "lifecycle.wait-kind"
     # F-36/F-37/F-38/F-39 regressions (see test below for the focused pins)
     wrong_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind="input")
+        frm="waiting_dependency", to="queued", event="deps_satisfied", wait_kind="input")
     with pytest.raises(SwarmError):
         loop_contract.validate_event(wrong_kind)
     eventless = loop_contract.build_transition_event(
@@ -191,7 +191,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
     wk = "dependency"
     loop_contract.validate_event(loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind=wk, attempt=0,
+        frm="waiting_dependency", to="queued", event="deps_satisfied", wait_kind=wk, attempt=0,
         evidence=loop_contract._mint_wait_kind_proof("r1", "deps_satisfied", wk, episode=1, attempt=0)))
 
 
@@ -229,6 +229,7 @@ def test_every_catalogue_name_evaluates_without_raising():
 def test_table_ids_still_pinned_and_versions_match():
     assert loop_contract.TABLE_IDS == (
         "swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool",
+        "swarm.tracker-sync", "swarm.sync-queue",
     )
     assert loop_contract.TABLE_VERSIONS == {
         "swarm.taskstore": "1",
@@ -236,6 +237,8 @@ def test_table_ids_still_pinned_and_versions_match():
         "swarm.workflow": "1",
         "swarm.workbook": "2",
         "swarm.workpool": "1",
+        "swarm.tracker-sync": "1",
+        "swarm.sync-queue": "1",
     }
     tables = loop_contract.extract_tables()
     assert set(tables) == set(loop_contract.TABLE_IDS)
@@ -330,11 +333,11 @@ def test_validate_and_simulate_reject_dropped_edge_guards():
 
 def test_simulate_walk_steps_require_event_on_event_tables():
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=["queued"])
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", steps=["queued"])
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=[{"to": "queued"}])
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", steps=[{"to": "queued"}])
     blocked = loop_contract.simulate_walk(
-        "swarm.lifecycle", "waiting", steps=[{"to": "queued", "event": "deps_satisfied"}])
+        "swarm.lifecycle", "waiting_dependency", steps=[{"to": "queued", "event": "deps_satisfied"}])
     assert blocked["status"] == "blocked"
 
 
@@ -368,10 +371,10 @@ def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
     import copy
     row_tampered = copy.deepcopy(loop_contract.load_registry())
     for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]:
-        if row["from"] == "waiting" and row["event"] == "deps_satisfied":
+        if row["from"] == "waiting_dependency" and row["event"] == "deps_satisfied":
             row["guard"] = "evil.trivial"  # digest/version strings untouched
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", {}, registry=row_tampered)
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", {}, registry=row_tampered)
     with pytest.raises(SwarmError):
         loop_contract.validate_registry(row_tampered)
     extra_key = copy.deepcopy(loop_contract.load_registry())
@@ -389,8 +392,15 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
     tables = copy.deepcopy(loop_contract.extract_tables())
     guards = tables["swarm.workbook"]["edge_guards"]
     guards[:] = [g for g in guards if not (g["from"] == "active" and g["to"] == "check-passed")]
-    guards.append({"from": "active", "to": "check-failed", "guard": "workbook.evidence-required"})
+    guards.append({"from": "active", "to": "check-failed", "guard": "test.evidence-required-check-failed"})
     monkeypatch.setattr(loop_contract, "extract_tables", lambda: tables)
+    monkeypatch.setattr(loop_contract, "GUARD_CATALOGUE", {
+        **loop_contract.GUARD_CATALOGUE,
+        "test.evidence-required-check-failed": {
+            "description": "test-only blocking guard for the check-failed edge",
+            "eval": {"rule": "evidence-required", "states": ["check-failed"]},
+        },
+    })
     result = loop_contract.simulate_walk("swarm.workbook", "active", {})
     assert result["status"] == "terminal"
     assert result["path"] == ["active", "check-passed"]
@@ -479,7 +489,7 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
     assert loop_contract.gate_attested(forged_gate, entity_id="s1", from_state="active") is False
     bad_wait = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency",
+        frm="waiting_dependency", to="queued", event="deps_satisfied", wait_kind="dependency",
         evidence={"wait_kind": "dependency", "digest": "é" * 64})
     with pytest.raises(SwarmError):
         loop_contract.validate_event(bad_wait)
@@ -492,7 +502,7 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
         with pytest.raises(SwarmError):
             loop_contract.emit_transition(
                 table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-                frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency",
+                frm="waiting_dependency", to="queued", event="deps_satisfied", wait_kind="dependency",
                 evidence={"wait_kind": "dependency", "digest": "é" * 64})
     finally:
         loop_contract.set_sink(None)
@@ -522,7 +532,9 @@ def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
 
 
 def test_f63_f70_round7_regressions(tmp_path, monkeypatch):
-    import copy, os, stat as _stat
+    import copy
+    import os
+    import stat as _stat
     # F-70: mint callables are not public exports; unknown gates refuse.
     assert "mint_evidence_attestation" not in loop_contract.__all__
     assert "mint_gate_attestation" not in loop_contract.__all__
@@ -576,7 +588,7 @@ def test_f76_f78_f79_f80_f81_round8_regressions(monkeypatch):
     # F-80: a lone-surrogate digest attests nothing as SwarmError, never bare UnicodeEncodeError.
     bad = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency",
+        frm="waiting_dependency", to="queued", event="deps_satisfied", wait_kind="dependency",
         evidence={"wait_kind": "dependency", "digest": "\ud800" * 64})
     assert loop_contract._wait_attested(bad, "dependency") is False
     with pytest.raises(SwarmError):
@@ -593,7 +605,8 @@ def test_f76_f78_f79_f80_f81_round8_regressions(monkeypatch):
 
 
 def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
-    import copy, os
+    import copy
+    import os
     from swarm import workbook as _wb
     # F-1: supplied verifier_digest fail-opens when path is un-digestible.
     with pytest.raises(SwarmError):
@@ -613,11 +626,11 @@ def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
     # F-3: proof from earlier episode cannot replay into a later episode.
     proof = loop_contract._mint_wait_kind_proof("r1", "deps_satisfied", "dependency", episode=1, attempt=0)
     loop_contract.validate_event(loop_contract.build_transition_event(
-        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting_dependency", to="queued",
         event="deps_satisfied", wait_kind="dependency", attempt=0, episode=1, evidence=proof))
     with pytest.raises(SwarmError):
         loop_contract.validate_event(loop_contract.build_transition_event(
-            table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+            table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting_dependency", to="queued",
             event="deps_satisfied", wait_kind="dependency", attempt=0, episode=2, evidence=proof))
     # F-4: racer loser converges on pre-existing 0600 key without a pin.
     kf = tmp_path / "wait-kind.key"
@@ -654,7 +667,7 @@ def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
     monkeypatch.undo()
     # F-23: event=None still describes a legal (from,to) pair (guard enforced via sole matching event).
     loop_contract.validate_event(loop_contract.build_transition_event(
-        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting_dependency", to="queued",
         wait_kind="dependency", attempt=0, episode=1, evidence=proof))
     # F-22: arbitrary self-set mint token does not match the trusted signing key.
     monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", "x" * 16)

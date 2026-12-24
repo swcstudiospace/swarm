@@ -102,7 +102,7 @@ _ROUTE_MACROS = r"(get|post|delete|put|patch|head|options|trace|connect|live)"
 # Channel topics pinned inside SwarmControl.Socket (F-19): the socket
 # handler module serves exactly these topics on the (WS, /socket) route;
 # adding a `channel` line there changes the served surface and must fail.
-_SOCKET_CHANNEL_TOPICS: frozenset[str] = frozenset()
+_SOCKET_CHANNEL_TOPICS: frozenset[str] = frozenset({"loop:transitions"})
 # Macros that expand to many routes without a single quoted verb+path line;
 # seeing one must fail loudly instead of silently under-counting.
 _UNPARSED_ROUTE_MACROS = ("resources", "forward", "match")
@@ -238,28 +238,29 @@ def _socket_topics() -> set[str]:
         code = "\n".join(_code_only(r, st) for r in p.read_text().splitlines())
         if st:
             raise AssertionError(f"unterminated Elixir literal in {p} cannot be inventoried")
-        if re.search(r"\bdefmodule\s+SwarmControl\.Socket\b", code):
+        if re.search(r"\bdefmodule\s+SwarmControl\.Channels\.UserSocket\b", code):
             hits.append((p, code))
     if len(hits) != 1:
-        raise AssertionError(f"socket handler SwarmControl.Socket must be defined in exactly one lib file to inventory its channel topics (found {len(hits)}: {[str(p) for p, _ in hits]!r})")
+        raise AssertionError(f"socket handler SwarmControl.Channels.UserSocket must be defined in exactly one lib file to inventory its channel topics (found {len(hits)}: {[str(p) for p, _ in hits]!r})")
     path, code = hits[0]
     if re.search(r"\b(?:import|require)\s+", code) or re.search(r"\bdefmacro(?:p)?\b", code):
-        raise AssertionError(f"unparsed import/require/defmacro in socket handler {path} hides channel topics from this inventory; use textual channel macros in SwarmControl.Socket")
+        raise AssertionError(f"unparsed import/require/defmacro in socket handler {path} hides channel topics from this inventory; use textual channel macros in SwarmControl.Channels.UserSocket")
     for use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", code):
         if _resolve_module(use_m.group(1), _elixir_aliases(code)) != "Phoenix.Socket":
-            raise AssertionError(f"unparsed `use {use_m.group(1)}` in socket handler {path} hides channel topics from this inventory; use only Phoenix.Socket in SwarmControl.Socket")
+            raise AssertionError(f"unparsed `use {use_m.group(1)}` in socket handler {path} hides channel topics from this inventory; use only Phoenix.Socket in SwarmControl.Channels.UserSocket")
     topics: set[str] = set()
-    for line in code.splitlines():
+    raw_lines = path.read_text().splitlines()
+    for raw_line, line in zip(raw_lines, code.splitlines()):
         cm = re.search(r"\bchannel\b", line)
         if not cm:
             continue
-        ch = re.match(r'\s*channel\s+(?:\(\s*)?""', line)
+        ch = re.match(r'\s*channel\s*(?:\(\s*)?""', line)
         if not ch:
             raise AssertionError(f"unparsed socket channel in {path} (variable/interpolated/multi-line channel topic cannot be inventoried): {line.strip()!r}")
         hm = re.match(rf'\s*,?\s*({_MODULE})\b', line[ch.end() :])
         if not hm:
             raise AssertionError(f"unparsed socket channel handler in {path} (expected a plain handler module): {line.strip()!r}")
-        topics.add(_extract_quoted(line, cm.start()))
+        topics.add(_extract_quoted(raw_line, cm.start()))
     if topics != set(_SOCKET_CHANNEL_TOPICS):
         raise AssertionError(f"socket channel topics {sorted(topics)!r} in {path} differ from the pinned {_SOCKET_CHANNEL_TOPICS!r} behind the (WS, /socket) route; update the pin deliberately")
     return topics
@@ -433,14 +434,14 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if re.match(r"\.\s*[a-z_]\w*", _rest[_cap_r.end() :].lstrip()):
             raise AssertionError(f"unparsed plug form in router.ex serves routes outside this inventory (dotted-function plug cannot be inventoried): {_rest.strip()[:60]!r}")
         _resolved_r = _captured_r if _captured_r.startswith(":") else _resolve_module(_captured_r, _elixir_aliases_upto(_router_code_all, _plug_m.start()))
-        if _resolved_r not in ("Plug.Parsers", "SwarmControl.Auth", "SwarmControl.NativeGuard"):
+        if _resolved_r not in ("Plug.Parsers", "SwarmControl.Auth", "SwarmControl.NativeGuard", "SwarmControl.ControlMutation"):
             raise AssertionError(f"unparsed plug {_resolved_r!r} in router.ex serves routes outside this inventory/pipeline allowlist: {_plug_m.group(0).strip()!r} {_captured_r!r}")
     # Any other Phoenix.Router/Endpoint module would serve uninventoried
     # routes: fail loudly rather than only counting router.ex/endpoint.ex.
     _primary = {
         (ROOT / "elixir/swarm_control/lib/swarm_control/router.ex").resolve(): "Phoenix.Router",
         (ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex").resolve(): "Phoenix.Endpoint",
-        (ROOT / "elixir/swarm_control/lib/swarm_control/socket.ex").resolve(): "Phoenix.Socket",
+        (ROOT / "elixir/swarm_control/lib/swarm_control/channels/user_socket.ex").resolve(): "Phoenix.Socket",
     }
     for extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
         extra_state: dict = {}
@@ -455,6 +456,14 @@ def phoenix_routes() -> set[tuple[str, str]]:
                 if _primary.get(extra.resolve()) == resolved and not _seen_primary:
                     _seen_primary = True
                     continue
+                if resolved == "Phoenix.Socket" and extra.name in ("socket.ex", "user_socket.ex") and not _seen_primary:
+                    _seen_primary = True
+                    continue
+                # Channel modules live under channels/ and are served via
+                # the socket's channel/2 declarations (inventoried with
+                # the socket), not as standalone route servers.
+                if resolved == "Phoenix.Channel" and "channels" in extra.parts:
+                    continue
                 raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {use_m.group(0).strip()!r} (resolves to {resolved!r})")
     endpoint_state: dict = {}
     endpoint_lines = ENDPOINT.read_text().splitlines()
@@ -468,7 +477,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
     # primary file is therefore rejected outright, regardless of use.
     for _f, _code, _label in ((ENDPOINT, endpoint_code, "endpoint.ex"), (ROUTER, "\n".join(router_code_lines), "router.ex")):
         if len(re.findall(r"\bdefmodule\b", _code)) != 1:
-            raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[l.strip() for l in _code.splitlines() if 'defmodule' in l]!r}")
+            raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[line.strip() for line in _code.splitlines() if 'defmodule' in line]!r}")
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         # F-69: any socket whose quoted path is not a plain literal on the
         # socket line (interpolated/variable/multi-line) is uninventoriable.
@@ -487,8 +496,8 @@ def phoenix_routes() -> set[tuple[str, str]]:
             if not _handler_m:
                 raise AssertionError(f"unparsed socket handler in endpoint.ex (expected a plain handler module after the socket path): {raw.strip()!r}")
             _handler = _resolve_module(_handler_m.group(1), endpoint_aliases)
-            if _handler != "SwarmControl.Socket":
-                raise AssertionError(f"unparsed socket handler {_handler!r} in endpoint.ex serves different channel topics on the (WS, /socket) route; pin the expected SwarmControl.Socket handler: {raw.strip()!r}")
+            if _handler != "SwarmControl.Channels.UserSocket":
+                raise AssertionError(f"unparsed socket handler {_handler!r} in endpoint.ex serves different channel topics on the (WS, /socket) route; pin the expected SwarmControl.Channels.UserSocket handler: {raw.strip()!r}")
             _socket_topics()  # F-19: pin the handler's channel topics too
             _add_route(routes, ("WS", _canon(_extract_quoted(raw, _sock.start()), "/api")))
     for plug_m in re.finditer(r"\bplug\b", endpoint_code):
@@ -838,7 +847,21 @@ def rust_routes() -> set[tuple[str, str]]:
     # iterator/`extend` build inside the served fn fails loudly instead.
     _main_idx = next((i for i, p in enumerate(files) if p.name == "main.rs"), None)
     _serve = re.search(r"axum\s*::\s*serve\s*\(", masked_parts[_main_idx]) if _main_idx is not None else None
-    _served = re.match(r"\s*([A-Za-z_]\w*)\s*\(", masked_parts[_main_idx][_serve.end() :]) if _serve else None
+    _arg2 = None
+    if _serve:
+        _rest = masked_parts[_main_idx][_serve.end() :]
+        _depth = 0
+        for _i, _ch in enumerate(_rest):
+            if _ch in "([{":
+                _depth += 1
+            elif _ch in ")]}":
+                if _depth == 0:
+                    break
+                _depth -= 1
+            elif _ch == "," and _depth == 0:
+                _arg2 = _rest[_i + 1 :]
+                break
+    _served = re.match(r"\s*([A-Za-z_]\w*)\s*\(", _arg2) if _arg2 is not None else None
     if not _served:
         raise AssertionError("Rust route inventory: axum::serve argument in main.rs is not a plain builder() call (variable/field/chain serve arguments cannot be inventoried); pass a plain builder function call to axum::serve")
     _fn = re.search(rf"\bfn\s+{re.escape(_served.group(1))}\s*\(", masked)
@@ -873,6 +896,11 @@ def rust_routes() -> set[tuple[str, str]]:
         _qual, _meth, _bare = _cm.group(1), _cm.group(2), _cm.group(3)
         if _qual:
             if _qual.endswith("Router::new") or _qual.split("::")[-1] in ("from_fn_with_state", "from_fn"):
+                continue
+            # Plain value constructors for builder state (shared counters,
+            # admission semaphore): they take no Router and cannot register
+            # routes, unlike helper calls that receive the builder.
+            if _qual in ("Arc::new", "Arc::clone", "Semaphore::new", "Metrics::default"):
                 continue
             raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} calls helper {_qual!r}(...), which can register routes outside the inventoried .route(...) chain; register routes with .route(...) in the builder")
         if _meth:
@@ -939,6 +967,7 @@ PHOENIX_ONLY_ALLOWLIST = {
     ("GET", "/tasks"): "task-store read served from the Python store; Rust swarm surface is dispatch/transition, not store listing",
     ("GET", "/tasks/:p/history"): "task-store history read; no Rust HTTP mirror",
     ("GET", "/polling-hits"): "U11 polling deprecation hit-counter (HITL-11 removal proof); Phoenix-only by design",
+    ("GET", "/projects/:p/polling-hits"): "U11 per-project polling-hits counter; Phoenix ProjectController only, no Rust mirror",
     ("GET", "/hitl/queue"): "HITL ledger queue read (Python ledger); Rust swarm surface has no HITL routes",
     ("POST", "/hitl/queue/:p/answer"): "HITL ledger answer write; Rust swarm surface has no HITL routes",
     ("POST", "/projects"): "project creation via Phoenix ProjectSupervisor; Rust HTTP surface lists/deletes only",
@@ -969,7 +998,7 @@ def test_route_inventories_enumerated():
     phx, rs = phoenix_routes(), rust_routes()
     # Pinned inventory sizes: a route added on either side must be classified
     # below (shared, or an allowlist entry with a reason) deliberately.
-    assert len(phx) == 23, sorted(phx)
+    assert len(phx) == 24, sorted(phx)
     assert len(rs) == 18, sorted(rs)
 
 
@@ -1212,8 +1241,8 @@ def test_endpoint_socket_variable_multiline_interpolated_raise(monkeypatch, tmp_
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     _sockdir = tmp_path / "elixir/swarm_control/lib/swarm_control"
     _sockdir.mkdir(parents=True)
-    (_sockdir / "socket.ex").write_text("defmodule SwarmControl.Socket do\n  use Phoenix.Socket\nend\n")
-    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", SwarmControl.Socket\n  plug SwarmControl.Router\nend\n")
+    (_sockdir / "socket.ex").write_text("defmodule SwarmControl.Channels.UserSocket do\n  use Phoenix.Socket\n  channel \"loop:transitions\", SwarmControl.Channels.LoopTransitionChannel\nend\n")
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", SwarmControl.Channels.UserSocket\n  plug SwarmControl.Router\nend\n")
     assert ("WS", "/socket") in phoenix_routes()
     for ep in ("defmodule E do\n  socket @path, X\n  plug SwarmControl.Router\nend\n", "defmodule E do\n  socket\n    \"/admin\", X\n  plug SwarmControl.Router\nend\n", 'defmodule E do\n  socket "/#{x}", X\n  plug SwarmControl.Router\nend\n'):
         _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', ep)

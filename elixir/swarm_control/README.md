@@ -59,7 +59,7 @@ values use the Rust defaults.
 ```bash
 cd elixir/swarm_control
 PATH=/opt/elixir-1.17.3/bin:$PATH mix deps.get
-PATH=/opt/elixir-1.17.3/bin:$PATH GSD_NIF_CALLER_PROJECTS="*" mix test
+PATH=/opt/elixir-1.17.3/bin:$PATH GSD_NIF_CALLER_PROJECTS="*" SWARM_PURE_PYTHON=1 mix test
 ```
 
 `mix test` compiles the Rustler NIF (debug build of `crates/gsd-nif`) and runs

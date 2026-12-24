@@ -138,7 +138,7 @@ async fn insert_task(path: &Path, row: &Fields) {
 async fn insert_audit(path: &Path, task_id: &str, audit: &Json) {
     let mut conn = connect(path).await;
     sqlx::query(
-        "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts, table_version) VALUES (?,?,?,?,?,?,?)",
     )
     .bind(task_id)
     .bind(text(member(audit, "from_state")))
@@ -146,6 +146,7 @@ async fn insert_audit(path: &Path, task_id: &str, audit: &Json) {
     .bind(text(member(audit, "actor")))
     .bind(text(member(audit, "reason")))
     .bind(number(member(audit, "ts")))
+    .bind("1")
     .execute(&mut conn)
     .await
     .expect("insert audit");

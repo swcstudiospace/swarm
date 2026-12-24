@@ -150,7 +150,7 @@ def _check_known_fields(fields: Mapping[str, Any]) -> None:
         _check_i64(value, 1)
 
 
-class _RawObject(list):
+class _RawObject(list[tuple[str, Any]]):
     """Parsed JSON object as raw (key, value) pairs, duplicates preserved."""
 
 
@@ -1015,7 +1015,8 @@ def encode_request(request: OrchStatusRequest) -> bytes:
                 return 24
             else:
                 return 8
-            if key_in_memo := (key := id(item)) in _memo:
+            key = id(item)
+            if key in _memo:
                 return _memo[key]
             if key in _active:
                 raise OverflowError("expanded size")

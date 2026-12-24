@@ -263,7 +263,8 @@ def test_whitespace_padded_key_is_the_stripped_key():
 
 
 def test_negative_and_far_future_epochs_refused():
-    import hashlib, hmac
+    import hashlib
+    import hmac
     for kwargs in ({"issued_at": -1.0}, {"envelope": _envelope(deadline=-1.0)}):
         with pytest.raises(br.BindingReceiptError) as excinfo:
             _receipt(**kwargs)

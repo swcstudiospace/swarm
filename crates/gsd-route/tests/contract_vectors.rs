@@ -61,17 +61,16 @@ fn orch_status_valid_requests_decode_and_reencode() {
     for case in section(&vectors, "requests_valid") {
         let id = as_str(get(case, "id"));
         let input = get(case, "input");
-        let request = decode_request(input)
-            .unwrap_or_else(|e| panic!("{id}: {}", e.message()));
+        let request = decode_request(input).unwrap_or_else(|e| panic!("{id}: {}", e.message()));
         let expect = get(case, "expect");
         assert_eq!(request.mode.as_str(), as_str(get(expect, "mode")), "{id}");
         assert_eq!(request.agent, as_str(get(expect, "agent")), "{id}");
         assert_eq!(request.events, as_int(get(expect, "events")), "{id}");
         // Encode -> parse -> decode round-trip keeps the pinned fields.
-        let rendered = encode_request(&request);
+        let rendered = encode_request(&request).unwrap_or_else(|e| panic!("{id}: {e:?}"));
         let reparsed = parse_json(&rendered).unwrap_or_else(|e| panic!("{id}: {e:?}"));
-        let again = decode_request(&reparsed)
-            .unwrap_or_else(|e| panic!("{id}: re-decode {}", e.message()));
+        let again =
+            decode_request(&reparsed).unwrap_or_else(|e| panic!("{id}: re-decode {}", e.message()));
         assert_eq!(again.mode, request.mode, "{id}");
         assert_eq!(again.agent, request.agent, "{id}");
         assert_eq!(again.events, request.events, "{id}");
@@ -80,7 +79,11 @@ fn orch_status_valid_requests_decode_and_reencode() {
         if request.mode == OrchStatusMode::History {
             let history = request.history.expect("history mode carries history");
             let input_history = get(input, "history");
-            assert_eq!(history.task_id, as_str(get(input_history, "task_id")), "{id}");
+            assert_eq!(
+                history.task_id,
+                as_str(get(input_history, "task_id")),
+                "{id}"
+            );
             assert_eq!(
                 history.transitions.len(),
                 as_arr(get(input_history, "transitions")).len(),
@@ -111,7 +114,11 @@ fn reply_wire_vectors_match_codec() {
         let reply = decode_reply_wire(to_python_json(input).as_bytes())
             .unwrap_or_else(|e| panic!("{id}: {}", e.message()));
         let expect = get(case, "expect");
-        assert_eq!(reply.exit_code as i64, as_int(get(expect, "exit_code")), "{id}");
+        assert_eq!(
+            reply.exit_code as i64,
+            as_int(get(expect, "exit_code")),
+            "{id}"
+        );
         assert_eq!(reply.stdout, as_str(get(expect, "stdout")), "{id}");
         let again = decode_reply_wire(&encode_reply_wire(&reply))
             .unwrap_or_else(|e| panic!("{id}: {}", e.message()));
