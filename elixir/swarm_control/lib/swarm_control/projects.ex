@@ -22,6 +22,13 @@ defmodule SwarmControl.Projects do
 
   @retry_after_regex ~r/retry after\s+(\d+)\s*ms/i
 
+  # F-22: closed allowlists mirroring telemetry.rs Operation/SchedulerClass.
+  # Any other (empty/oversized/free-form) label from a malformed or future
+  # native payload is rejected here, never emitted as :telemetry metadata,
+  # so downstream cardinality stays bounded by construction.
+  @operations ~w(start version list_projects project_summary open_thread submit poll cancel_thread delete_thread circuit_status circuit_reset remove_project)
+  @schedulers ~w(normal dirty_cpu dirty_io)
+
   @doc """
   Starts the native control plane.
 
@@ -135,6 +142,58 @@ defmodule SwarmControl.Projects do
     with_native(fn -> Native.remove_project(project) end)
   end
 
+  @doc """
+  Returns the native latency histograms (decoded JSON list) and emits each
+  series to `:telemetry` as `[:swarm_control, :nif, :telemetry_snapshot]`.
+  `count` may under-report timed calls under write-lock contention; the
+  per-series `dropped` measurement (F-21) distinguishes that from low volume.
+  """
+  @spec telemetry_snapshot() :: {:ok, list()} | {:error, error()}
+  def telemetry_snapshot do
+    with_native(fn ->
+      # F-12: no Elixir-side wildcard gate — the NIF-side check is the single
+      # authoritative policy. Duplicating it here from a second environment
+      # source could diverge from the Rust check; propagate its E-POLICY.
+      case Native.telemetry_snapshot() |> decode_json() do
+        {:ok, samples} when is_list(samples) ->
+          # F-13: validate every sample before emitting anything; a malformed
+          # native reply is an E-CONTRACT error, never a fabricated 0.
+          case validate_samples(samples) do
+            :ok ->
+              Enum.each(samples, fn sample ->
+                :telemetry.execute(
+                  [:swarm_control, :nif, :telemetry_snapshot],
+                  # :telemetry measurements must be numeric; the bucket list
+                  # travels as metadata instead of a measurement.
+                  %{
+                    count: sample["count"],
+                    dropped: sample["dropped"],
+                    sum_ns: sample["sum_ns"],
+                    max_ns: sample["max_ns"]
+                  },
+                  %{
+                    operation: sample["operation"],
+                    scheduler: sample["scheduler"],
+                    buckets: sample["buckets"]
+                  }
+                )
+              end)
+
+              {:ok, samples}
+
+            {:error, _message} = error ->
+              error
+          end
+
+        {:ok, _other} ->
+          {:error, "E-CONTRACT: malformed telemetry snapshot in native reply"}
+
+        {:error, message} ->
+          {:error, message}
+      end
+    end)
+  end
+
   @doc "Maps a wire-coded native error message to an HTTP status code."
   @spec status_for(String.t()) :: pos_integer()
   def status_for(message) when is_binary(message) do
@@ -169,6 +228,27 @@ defmodule SwarmControl.Projects do
   end
 
   def retry_after_ms(_message), do: 0
+
+  # F-13: every sample must carry the native JSON keys with numeric counters
+  # and a numeric bucket list; anything else is a contract violation. Buckets
+  # must match the native contract exactly: the 10 counts of
+  # HISTOGRAM_BUCKETS_NS (telemetry.rs), each a non-negative integer.
+  defp validate_samples(samples) do
+    valid? =
+      Enum.all?(samples, fn sample ->
+        is_map(sample) and sample["operation"] in @operations and sample["scheduler"] in @schedulers and
+          is_integer(sample["count"]) and sample["count"] >= 0 and
+          is_integer(sample["dropped"]) and sample["dropped"] >= 0 and
+          is_integer(sample["sum_ns"]) and sample["sum_ns"] >= 0 and
+          is_integer(sample["max_ns"]) and sample["max_ns"] >= 0 and
+          is_list(sample["buckets"]) and length(sample["buckets"]) == 10 and
+          Enum.all?(sample["buckets"], &(is_integer(&1) and &1 >= 0))
+      end)
+
+    if valid?,
+      do: :ok,
+      else: {:error, "E-CONTRACT: malformed telemetry sample in native reply"}
+  end
 
   defp with_native(fun) do
     case NativeLifecycle.status() do

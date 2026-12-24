@@ -19,12 +19,21 @@ jobs:
     # otherwise on GitHub-hosted ubuntu-24.04. The fork-PR condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    # The full suite takes about 65-70 minutes (64 min on GitHub-hosted, 69 min on the old pool). Bound it well
-    # above that, so a stuck test fails the job instead of holding a runner for GitHub's 6-hour default.
-    timeout-minutes: 120
+    # Measured on the omega pool 2026-12-24: pytest alone projects ~185 minutes
+    # (59% at 109 minutes when the old 120-minute job budget cancelled it), plus
+    # ~12 minutes of native-build/ruff/prep steps. The v3 test growth roughly
+    # tripled the 65-70 minute suite the 120-minute bound was set against.
+    # Bound at 300 (still under the 6-hour self-hosted default) so a genuinely
+    # stuck test fails the job instead of holding a runner indefinitely.
+    timeout-minutes: 300
     # Tooling and the omp suite import swarm; wheel.yml builds and gates the native extension.
     env:
       SWARM_PURE_PYTHON: "1"
+      # U38 fixed-seed budget CI: seeded suites draw from this one pinned seed
+      # (override locally with SWARM_TEST_SEED / --swarm-test-seed). Interim proxy
+      # (CONFLICT-04): branch protection returns 404, so required-check membership
+      # is NOT armed; this named test job + pin is the proxy, never claimed armed.
+      SWARM_TEST_SEED: "20261222"
     steps:
       - uses: actions/checkout@v4
       - name: host facts
@@ -40,7 +49,7 @@ jobs:
       - name: install test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install pytest ruff pyyaml cryptography
+          "$RUNNER_TEMP/venv/bin/python" -m pip install pytest ruff pyyaml cryptography coverage pytest-cov
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: pinned Rust toolchain
         run: scripts/ci_rust_toolchain.sh
@@ -72,11 +81,24 @@ jobs:
       - name: ruff
         run: ruff check .
       - name: pytest
-        run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest
-      # Visibility only while every floor is null (not-yet-baselined): the script exits 1
-      # only on a baselined below-floor breach, which is when this step starts failing the job.
+        run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest --cov=swarm --cov-report=json:coverage.json
+      # U35 coverage floors — interim proxy per CONFLICT-04 (named CI job step, never claimed
+      # "armed required-check": main branch protection returns 404). The pytest step above
+      # generates coverage.json (parent-process coverage of the swarm package; subprocess-spawned
+      # swarm code is not counted, so the measurement understates). This step fails the job when
+      # a baselined surface measures below its floor in coverage-floors.json; while a floor is
+      # null the surface is report-only (measured, never fails). Floors are armed only from a
+      # measured baseline rounded down; lowering/clearing requires a recorded decision
+      # (ratchet: coverage-floors.json, scripts/coverage_floors.py --check-ratchet).
       - name: coverage floors
         run: python3 scripts/coverage_floors.py --json
+      - name: upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-json
+          path: coverage.json
+          if-no-files-found: ignore
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
@@ -380,6 +402,12 @@ jobs:
     timeout-minutes: 30
     env:
       GSD_NIF_CALLER_PROJECTS: "*"
+      # The Phoenix control plane shells out to pure-Python oracles
+      # (swarm.task_read / swarm.hitl_queue_answer / seed scripts); the
+      # elixir job builds no swarm._native extension, so the source
+      # package import must take the SWARM_PURE_PYTHON=1 oracle path
+      # (same flag the test job uses) instead of failing to import.
+      SWARM_PURE_PYTHON: "1"
     steps:
       - uses: actions/checkout@v4
       - name: host facts

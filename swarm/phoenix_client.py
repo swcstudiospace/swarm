@@ -19,12 +19,16 @@ import json
 import math
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
+from .control_mutation_guard import ControlMutationGuardError, require_signed_control_mutation
 from .errors import ErrorCode, SwarmError
 
 __all__ = ["PhoenixClient", "DEFAULT_URL"]
@@ -86,6 +90,8 @@ class PhoenixClient:
         self._base = base_url.rstrip("/")
         self._token = token or ""
         self._timeout = timeout
+        self._consumed_mutation_sigs: dict[str, float] = {}
+        self._consumed_mutation_lock = threading.Lock()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
@@ -248,11 +254,146 @@ class PhoenixClient:
             self._raise_for(status, body, f"circuit {project}")
         return self._dict_body(body, f"phoenix circuit {project}")
 
-    def reset_circuit(self, project: str) -> bool:
-        """Reset a project's circuit breaker (`POST /api/projects/:project/circuit/reset`)."""
-        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset")
+    def _require_mutation(
+        self, action: str, project: str, mutation: Any, key: str | bytes | None,
+        *, allow_unsigned: bool = False,
+    ) -> dict[str, Any] | None:
+        """Verify (check-only) the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed.
+
+        Freshness is enforced here (the guard's default 300s window). The
+        signature is NOT consumed here: consumption happens in
+        ``_consume_mutation`` only after the server accepts (HTTP 200).
+        A transient ``_request`` failure therefore leaves the entry
+        retryable through this client instead of burning it client-side
+        while the server never saw it. A signature already consumed by a
+        prior successful call through this client is refused as
+        ``replayed`` before any HTTP. The client set is per-instance /
+        in-memory only; the server's file-backed store is authoritative
+        (a fresh client or direct POST is still single-use server-side).
+        Unsigned mutations are always refused, for every action
+        including ``circuit-reset``: ``allow_unsigned`` and env
+        ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED`` are retained only so
+        old call sites fail closed (``missing-signature`` before any
+        HTTP) instead of silently resetting a circuit on the bearer
+        token alone -- there is no unsigned path at any layer, upgraded
+        or not.
+        """
+        # F-69: no unsigned path at any layer. allow_unsigned/env are
+        # ignored; require_signed_control_mutation refuses None as
+        # missing-signature before any HTTP.
+        _ = allow_unsigned
+        validated_project = _validate_project(project)
+        verified = require_signed_control_mutation(
+            mutation, key=key, expected_action=action, expected_target=validated_project)
+        sig = verified.get("sig")
+        if isinstance(sig, str):
+            # Atomic check-and-reserve under lock: a concurrent call
+            # with the same sig through this client is refused as
+            # replayed before any HTTP, closing the check-then-add gap.
+            # F-70: never released (transport error or non-200 alike);
+            # a retry needs a freshly signed entry.
+            with self._consumed_mutation_lock:
+                self._prune_consumed_mutation_sigs()
+                if sig in self._consumed_mutation_sigs:
+                    raise ControlMutationGuardError(
+                        ErrorCode.E_POLICY,
+                        f"control mutation refused: {action!r}->{validated_project!r}: replayed",
+                        action=action, target=validated_project, reason="replayed")
+                self._consumed_mutation_sigs[sig] = self._mutation_expiry(verified)
+        return verified
+
+    @staticmethod
+    def _mutation_expiry(signed: dict[str, Any]) -> float:
+        # Expiry is issued_at + freshness(300s) + skew(60s) — the same
+        # instant the server prunes — not consumption time + 360s, which
+        # would drop the client-side recall up to 60s early for a
+        # future-dated (within-skew) entry.
+        raw = signed.get("issued_at") if isinstance(signed, dict) else None
+        if isinstance(raw, str):
+            try:
+                issued = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if issued.tzinfo is not None:
+                    return issued.astimezone(timezone.utc).timestamp() + 360.0
+            except ValueError:
+                pass
+        return time.time() + 360.0
+
+    def _prune_consumed_mutation_sigs(self) -> None:
+        """Drop consumed sigs past their freshness expiry (bounded growth).
+
+        Entries are stored as ``sig -> expiry`` (unix seconds, issued_at
+        window plus clock skew); a legacy plain set is treated as empty.
+        """
+        # Caller must hold _consumed_mutation_lock. A legacy plain set
+        # (assigned externally) carries no issued_at, so no correct
+        # expiry can be derived for its entries: they are treated as
+        # empty rather than granted a fresh 360s on every migration.
+        # The server store remains authoritative for those entries.
+        current = self._consumed_mutation_sigs
+        if isinstance(current, (set, frozenset)):
+            current = {}
+            self._consumed_mutation_sigs = current
+        if isinstance(current, dict):
+            cutoff = time.time()
+            self._consumed_mutation_sigs = {
+                s: e for s, e in current.items() if isinstance(e, (int, float)) and e >= cutoff
+            }
+
+    def _consume_mutation(self, signed: dict[str, Any] | None) -> None:
+        """Mark a signature consumed only after the server accepted it (HTTP 200)."""
+        if isinstance(signed, dict):
+            sig = signed.get("sig")
+            if isinstance(sig, str):
+                with self._consumed_mutation_lock:
+                    self._prune_consumed_mutation_sigs()
+                    current = self._consumed_mutation_sigs
+                    if not isinstance(current, dict):
+                        current = {}
+                        self._consumed_mutation_sigs = current
+                    current[sig] = self._mutation_expiry(signed)
+
+    def pause_project(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
+    ) -> dict[str, Any]:
+        """Pause a project (`POST /api/projects/:project/pause`); signed entry required."""
+        signed = self._require_mutation("pause", project, mutation, key, allow_unsigned=allow_unsigned)
+        status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
+        if status != 200:
+            self._raise_for(status, body, f"pause project {project}")
+        self._consume_mutation(signed)
+        return self._dict_body(body, f"phoenix pause_project {project}")
+
+    def stop_project(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
+    ) -> dict[str, Any]:
+        """Stop a project (`POST /api/projects/:project/stop`); signed entry required."""
+        signed = self._require_mutation("stop", project, mutation, key, allow_unsigned=allow_unsigned)
+        status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
+        if status != 200:
+            self._raise_for(status, body, f"stop project {project}")
+        self._consume_mutation(signed)
+        return self._dict_body(body, f"phoenix stop_project {project}")
+
+    def reset_circuit(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
+    ) -> bool:
+        """Reset a project's circuit breaker (`POST .../circuit/reset`); signed entry required.
+
+        Legacy ``reset_circuit(project)`` callers migrate by passing
+        ``mutation=make_signed_control_mutation("circuit-reset", project, ...)``
+        (with ``SWARM_CONTROL_MUTATION_KEY`` set). Unsigned resets are
+        always refused before any HTTP at every layer: ``allow_unsigned``
+        (and env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED``) no longer
+        permit a bodyless reset on the bearer token alone.
+        """
+        signed = self._require_mutation("circuit-reset", project, mutation, key, allow_unsigned=allow_unsigned)
+        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
         if status != 200:
             self._raise_for(status, body, f"reset circuit {project}")
+        self._consume_mutation(signed)
         payload = self._dict_body(body, f"phoenix reset_circuit {project}")
         reset = payload.get("reset")
         if not isinstance(reset, bool):

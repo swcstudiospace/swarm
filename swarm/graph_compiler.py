@@ -30,7 +30,10 @@ The compilation record pins what was compiled: origin, graph id (when
 the document carries one), node ids in input order, the waves, and a
 sha256 digest of the normalised graph — the digest a plan record
 cites when it says which graph it scheduled (SW-3's corpus work
-builds on it).
+builds on it). Since U7 it also carries ``phases``: a verdict-bearing
+phase graph compiled from the nodes (see
+:data:`NODE_KIND_TO_PHASE_KIND`; an unmapped Ultrathink ``kind``
+refuses with ``graph-unknown-node-kind``, never a silent drop).
 
 Stated dependencies (PLAN.md only): a step section may declare explicit
 deps on one marker line per reference set. A marker line is a body line
@@ -66,24 +69,60 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
 from .gsd_bind import _HEADING_RE, _NUMBERED_HEADING_RE, _step_id_from_heading, parse_steps
+from .scheduler_ports import PhaseVerdict, WorkflowStage
 
 __all__ = [
     "COMPILER_VERSION",
+    "NODE_KIND_TO_PHASE_KIND",
     "compile_graph",
     "compile_plan_md",
     "parse_stated_dependencies",
     "parse_step_criteria",
 ]
 
-COMPILER_VERSION = "1"
+# "2": the record schema gained ``phases`` and ``digest_v2`` (which
+# binds graph_id, origin, waves and phases). The cited ``digest`` field
+# deliberately KEEPS the v1 formula (id + depends_on only), so digests
+# in existing plan records / SW-3 corpus citations still recompute
+# under verifiers that assume the prior formula and never dispatch on
+# compiler_version. New verifiers that need tamper-evidence over
+# graph_id/origin/waves/phases use ``digest_v2``.
+COMPILER_VERSION = "2"
 
 _DEP_KEYS = ("depends_on", "deps", "after", "dependencies")
+
+#: Ultrathink node-kind -> phase-kind (U7). The seven kinds are the stack's
+#: authoritative set (`scripts/orch_from_graph.py` kind map; pinned fixtures
+#: under ``tests/fixtures/graph/``). Values are ``WorkflowStage`` values —
+#: the same enum ``swarm.fsm_map`` loads — so a compiled phase's kind is a
+#: workflow stage, never a parallel vocabulary. The mapping lives here
+#: because this compiler is the document-compile path that names Ultrathink
+#: uplift documents as an input; ``fsm_map`` owns the cross-FSM table and
+#: ``orch_from_graph`` maps kinds to agents, different jobs.
+NODE_KIND_TO_PHASE_KIND: dict[str, str] = {
+    "understand": WorkflowStage.DISCUSSING.value,
+    "compare": WorkflowStage.DISCUSSING.value,
+    "decompose": WorkflowStage.PLANNING.value,
+    "generate": WorkflowStage.EXECUTING.value,
+    "refine": WorkflowStage.EXECUTING.value,
+    "critique": WorkflowStage.VERIFICATION.value,
+    "synthesize": WorkflowStage.PLANNED.value,
+}
+
+#: Phase-kind of a kindless node (existing native/Realm inputs): the
+#: not-yet-discussed stage, with ``kind=None`` preserved on the phase.
+_KINDLESS_PHASE_KIND = WorkflowStage.UNDISCUSSED.value
+
+#: Verdicts a compiled phase may receive — ``PhaseVerdict`` values in enum
+#: order (the same values the loop-contract ``phase.*`` guards name).
+_ALLOWED_VERDICTS: tuple[str, ...] = tuple(v.value for v in PhaseVerdict)
 
 
 def _bad_shape(why: str) -> SwarmError:
@@ -91,7 +130,7 @@ def _bad_shape(why: str) -> SwarmError:
 
 
 def _node_id(node: Any) -> str:
-    if not isinstance(node, dict):
+    if not isinstance(node, Mapping):
         raise _bad_shape(f"node is not a mapping: {node!r}")
     raw = node.get("id") or node.get("node_id") or node.get("step_id")
     if raw is None or not str(raw).strip():
@@ -99,7 +138,7 @@ def _node_id(node: Any) -> str:
     return str(raw)
 
 
-def _node_deps(node: dict[str, Any]) -> list[str]:
+def _node_deps(node: Mapping[str, Any]) -> list[str]:
     for key in _DEP_KEYS:
         deps = node.get(key)
         if deps is None:
@@ -112,14 +151,36 @@ def _node_deps(node: dict[str, Any]) -> list[str]:
     return []
 
 
-def _normalise_document_nodes(nodes: Any) -> list[dict[str, Any]]:
-    """Normalise a *document's* node list to native task dicts."""
-    if not isinstance(nodes, (list, tuple)):
-        raise _bad_shape(f"graph nodes must be a list, got {type(nodes).__name__}")
+def _materialise_tasks(nodes: Any, *, allow_lazy: bool = False) -> list[dict[str, Any]]:
+    """One shape gate for both paths: a list/tuple of mappings.
+
+    The document path requires a list/tuple (as before); the native path
+    (``allow_lazy``) also accepts a one-shot iterator/generator,
+    materialising it once, preserving the pre-existing pass-through
+    contract with ``validate_graph`` for lazy callers. Everything else
+    — str/bytes/bytearray/memoryview, a Mapping (which would otherwise
+    iterate its keys), sets/frozensets and arbitrary iterables, and
+    other Sequences such as ``range`` — refuses type-named with
+    ``graph-bad-shape`` before ``validate_graph`` (and before
+    ``_node_kinds``/``_phase_graph`` can silently skip an item), so the
+    native and document paths share one contract.
+    """
+    if isinstance(nodes, Mapping) or isinstance(nodes, (str, bytes, bytearray, memoryview)):
+        raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
+    if not isinstance(nodes, (list, tuple)) and not (allow_lazy and isinstance(nodes, Iterator)):
+        raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
     out: list[dict[str, Any]] = []
     for node in nodes:
-        if not isinstance(node, dict):
+        if not isinstance(node, Mapping):
             raise _bad_shape(f"node is not a mapping: {node!r}")
+        out.append(dict(node))
+    return out
+
+
+def _normalise_document_nodes(nodes: Any) -> list[dict[str, Any]]:
+    """Normalise a *document's* node list to native task dicts."""
+    out: list[dict[str, Any]] = []
+    for node in _materialise_tasks(nodes):
         normalised = dict(node)
         normalised["id"] = _node_id(node)
         normalised["depends_on"] = _node_deps(node)
@@ -139,11 +200,176 @@ def _native_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _digest(view: list[dict[str, Any]]) -> str:
-    body = [{"id": t["id"], "depends_on": sorted(t["depends_on"])} for t in view]
+def _canon_digest(body: Any) -> str:
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _digest_v1(view: list[dict[str, Any]]) -> str:
+    """The cited ``digest``: the v1 formula (id + depends_on only).
+
+    Kept byte-identical to the pre-phases compiler so plan records /
+    corpus citations recorded under v1 still recompute for verifiers
+    that never look at ``compiler_version``: the legacy digest hashed
+    the top-level list ``[{"id": ..., "depends_on": ...}, ...]`` (not
+    a ``{"nodes": [...]}`` mapping), in view order, with deps
+    ``sorted()`` exactly as the old ``_digest`` did
+    (``sorted(t["depends_on"])``) — ``_native_view`` has already
+    ``str()``-coerced ids/deps, so they are hashed as-is here.
+    """
+    return _canon_digest([
+        {"id": task["id"], "depends_on": sorted(task["depends_on"])}
+        for task in view
+    ])
+
+
+def _digest(
+    view: list[dict[str, Any]],
+    phases: list[dict[str, Any]],
+    waves: list[list[str]],
+    *,
+    graph_id: str | None = None,
+    origin: str = "swarm",
+) -> str:
+    """The v2 full binding (``digest_v2``): graph_id/origin, the
+    canonical view, wave grouping/order, and every emitted phase field.
+
+    Phase lookup is keyed by ``str(id)`` on BOTH sides (view ids come
+    from ``_native_view``, which already coerces with ``str()``; phase
+    ids from ``_phase_graph`` over schedule_waves output, likewise
+    ``str()``-coerced by graph_intake's ``_tid``), so coerced int ids
+    cannot miss. A view id with no emitted phase, or a duplicate phase
+    id, REFUSES with ``graph-bad-shape`` instead of falling back to
+    kindless values or binding only the first copy: ``_digest`` is
+    called directly in tests and by any future verifier, and a silent
+    fallback would let tampering that removes a step's phase still
+    yield a computable digest misrepresenting the node as kindless.
+    On the compile path this is unreachable — ``validate_graph``
+    refuses duplicate coerced ids and ``_phase_graph`` emits one phase
+    per scheduled id.
+    """
+    phases_by_id: dict[str, dict[str, Any]] = {}
+    for phase in phases:
+        pid = str(phase["id"])
+        if pid in phases_by_id:
+            raise _bad_shape(f"duplicate phase id: {pid}")
+        phases_by_id[pid] = phase
+    nodes: list[dict[str, Any]] = []
+    for task in view:
+        phase_row = phases_by_id.get(str(task["id"]))
+        if phase_row is None:
+            raise _bad_shape(f"view node {task['id']!r} has no phase")
+        nodes.append({
+            "id": str(task["id"]),
+            "depends_on": sorted(str(d) for d in task["depends_on"]),
+            "kind": phase_row["kind"],
+            "phase_kind": phase_row["phase_kind"],
+        })
+    body = {
+        "graph_id": graph_id,
+        "origin": origin,
+        "nodes": nodes,
+        "waves": waves,
+        "phases": [
+            {
+                "id": phase["id"],
+                "kind": phase["kind"],
+                "phase_kind": phase["phase_kind"],
+                "depends_on": sorted(phase["depends_on"]),
+                "verdict": phase["verdict"],
+                "allowed_verdicts": list(phase["allowed_verdicts"]),
+            }
+            for phase in phases
+        ],
+    }
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
+    """Node id -> Ultrathink kind (or None when kindless), refusing loudly.
+
+    A present, non-None ``kind`` that is not in
+    :data:`NODE_KIND_TO_PHASE_KIND` (including non-string/blank values)
+    refuses with ``graph-unknown-node-kind`` — never a silent drop.
+    Non-mapping tasks refuse with ``graph-bad-shape`` (never skipped).
+    Kinds are keyed ONLY by the scheduled wave id
+    ``str(task.get("id"))`` (graph_intake's ``_tid``, the oracle
+    view/wave keying preserved for parity) — the one key
+    ``_phase_graph`` looks up, since it emits phases from those ids.
+    The resolved ``id``/``node_id``/``step_id`` is kept only for the
+    unknown-kind error message, never as a second dict key: aliasing
+    both keys let two ``node_id``-only tasks (both scheduled as
+    ``"None"``) collide on the wave key and overwrite each other's
+    kind order-dependently. A duplicate wave id here therefore
+    refuses with ``graph-bad-shape`` instead of silently keeping the
+    last kind (on the compile path ``validate_graph`` already refuses
+    it as ``graph-duplicate-id``).
+    """
+    kinds: dict[str, str | None] = {}
+    for task in tasks:
+        if not isinstance(task, Mapping):
+            raise _bad_shape(f"node is not a mapping: {task!r}")
+        raw_id = task.get("id") or task.get("node_id") or task.get("step_id")
+        node_id = str(raw_id) if raw_id else str(task.get("id"))
+        wave_id = str(task.get("id"))
+        raw = task.get("kind")
+        if raw is None:
+            kind: str | None = None
+        elif isinstance(raw, str) and raw in NODE_KIND_TO_PHASE_KIND:
+            kind = raw
+        else:
+            mapped = ", ".join(sorted(NODE_KIND_TO_PHASE_KIND))
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"graph-unknown-node-kind: node {node_id} kind {raw!r} is not a "
+                f"mapped Ultrathink node-kind (mapped: {mapped}; name a mapped "
+                f"kind or drop 'kind' — no phase was guessed)",
+            )
+        if wave_id in kinds:
+            raise _bad_shape(f"duplicate scheduled id: {wave_id} (node {node_id})")
+        kinds[wave_id] = kind
+    return kinds
+
+
+def _phase_graph(
+    view: list[dict[str, Any]],
+    waves: list[list[str]],
+    kinds: dict[str, str | None],
+) -> list[dict[str, Any]]:
+    """Verdict-bearing phases in flattened wave order (deterministic).
+
+    Deps come from the canonical ``view`` — the same ``depends_on``
+    representation ``validate_graph``/``schedule_waves`` scheduled and
+    the digest covers — never re-derived per task, so a phase's
+    ``depends_on`` cannot diverge from wave order. Each phase carries
+    its node kind, the mapped phase-kind (a ``WorkflowStage`` value;
+    ``undiscussed`` when kindless), sorted unique deps, and a verdict
+    slot starting at ``unverified`` with every ``PhaseVerdict`` allowed.
+    """
+    deps_by_id = {
+        str(task["id"]): sorted({str(d) for d in task["depends_on"]}) for task in view
+    }
+    phases: list[dict[str, Any]] = []
+    for wave in waves:
+        for node_id in wave:
+            # ``kinds`` is keyed by ``str(task.get("id"))`` and wave ids
+            # by graph_intake's identical ``str()`` coercion, so this
+            # lookup cannot miss on int/duplicate-coerced ids (duplicates
+            # already refused by validate_graph). Default kindless
+            # rather than refuse if the two ever diverge.
+            kind = kinds.get(str(node_id))
+            phases.append({
+                "id": node_id,
+                "kind": kind,
+                "phase_kind": NODE_KIND_TO_PHASE_KIND[kind] if kind else _KINDLESS_PHASE_KIND,
+                "depends_on": deps_by_id.get(node_id, []),
+                "verdict": PhaseVerdict.UNVERIFIED.value,
+                "allowed_verdicts": list(_ALLOWED_VERDICTS),
+            })
+    return phases
 
 
 _STATED_DEP_RE = re.compile(
@@ -288,11 +514,18 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
     ``source`` is a task list, a ``{"tasks": [...]}`` document, or a
     ``{"nodes": [...]}`` document. Refusals are the typed
     ``SwarmError(E_INPUT)`` of ``swarm.graph_intake`` (plus
-    ``graph-bad-shape`` for malformed documents) — never a partial
-    schedule.
+    ``graph-bad-shape`` for malformed documents and
+    ``graph-unknown-node-kind`` for an unmapped Ultrathink ``kind``) —
+    never a partial schedule.
+
+    The record also carries ``phases`` (U7): one verdict-bearing phase
+    per node in flattened wave order — node kind, mapped phase-kind
+    (:data:`NODE_KIND_TO_PHASE_KIND`), sorted deps, and a verdict slot
+    starting ``unverified`` over every ``PhaseVerdict``. Kindless nodes
+    compile exactly as before with ``phase_kind="undiscussed"``.
     """
     graph_id: Any = None
-    if isinstance(source, dict):
+    if isinstance(source, Mapping):
         graph_id = source.get("graph_id") or source.get("id")
         if "tasks" in source:
             nodes = source["tasks"]
@@ -302,18 +535,23 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
             raise _bad_shape("document carries neither 'tasks' nor 'nodes'")
         tasks = _normalise_document_nodes(nodes)
     else:
-        tasks = source
+        tasks = _materialise_tasks(source, allow_lazy=True)
     validate_graph(tasks)
+    kinds = _node_kinds(tasks)
     waves = schedule_waves(tasks)
     view = _native_view(tasks)
+    phases = _phase_graph(view, waves, kinds)
+    graph_id_str = str(graph_id) if graph_id is not None else None
     return {
         "compiler": "swarm.graph_compiler",
         "compiler_version": COMPILER_VERSION,
         "origin": origin,
-        "graph_id": str(graph_id) if graph_id is not None else None,
+        "graph_id": graph_id_str,
         "nodes": [t["id"] for t in view],
         "waves": waves,
-        "digest": _digest(view),
+        "digest": _digest_v1(view),
+        "digest_v2": _digest(view, phases, waves, graph_id=graph_id_str, origin=origin),
+        "phases": phases,
     }
 
 

@@ -11,10 +11,16 @@ from pathlib import Path
 import pytest
 
 os.environ.setdefault("SWARM_PURE_PYTHON", "1")
+_COLLECTION_SIGNING_KEY = secrets.token_hex(32)
+os.environ.setdefault("SWARM_SIGNING_KEY", _COLLECTION_SIGNING_KEY)
+os.environ.setdefault("SWARM_ATTESTATION_MINT_TOKEN", _COLLECTION_SIGNING_KEY)
+for _polluted in ("SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE"):
+    os.environ.pop(_polluted, None)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from install_helpers import _ENV_KEYS, _yaml  # noqa: E402  (after ROOT is on sys.path, as the installer expects)
+import seeded_harness  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -31,7 +37,9 @@ def ephemeral_signing_key(monkeypatch, tmp_path_factory):
     monkeypatch.delenv("SWARM_ED25519_KEY", raising=False)
     monkeypatch.delenv("SWARM_ED25519_KEY_FILE", raising=False)
     monkeypatch.delenv("SWARM_REQUIRE_KEY", raising=False)
-    monkeypatch.setenv("SWARM_SIGNING_KEY", secrets.token_hex(32))
+    _ephemeral_key = secrets.token_hex(32)
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _ephemeral_key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _ephemeral_key)
     signing_home = tmp_path_factory.mktemp("signing-home")
     signing_config = tmp_path_factory.mktemp("signing-config")
     monkeypatch.setenv("HOME", str(signing_home))
@@ -185,11 +193,43 @@ def _test_engine() -> str:
 _WITNESS_FILE: str | None = None  # the native gate's witness file, taken out of this process's environment in pytest_configure
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--swarm-test-seed",
+        default=None,
+        help="Base seed for seeded suites (overrides SWARM_TEST_SEED; 'random' draws and prints one).",
+    )
+
+
 def pytest_configure(config):
     global _WITNESS_FILE
     _test_engine()
     # The witness covers child runs only: this process's own in-process runs execute the Python scheduler by design (SWARM_PURE_PYTHON=1).
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
+    # U38: resolve the single seed source before collection imports suites
+    # (flag > SWARM_TEST_SEED > fixed default); an invalid value fails loud here.
+    flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
+    # F-16: under CI the seed is pinned to DEFAULT_SEED; a flag or
+    # step-env override defeats the pin and is a usage error, never a
+    # silent re-seed. Checked before the flag is copied into the env.
+    _candidate = flag_seed if flag_seed is not None else os.environ.get(seeded_harness.SEED_ENV)
+    if seeded_harness.is_ci_pinned() and _candidate is not None \
+            and str(_candidate) != str(seeded_harness.DEFAULT_SEED):
+        raise pytest.UsageError(
+            f"seed {_candidate!r} defeats the pinned CI seed ({seeded_harness.DEFAULT_SEED})")
+    if flag_seed is not None:
+        os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
+        seeded_harness.reset_seed_cache()
+    seeded_harness.resolved_base_seed()
+
+
+def pytest_report_header(config):
+    return [f"swarm-test-seed: {seeded_harness.resolved_base_seed()} ({seeded_harness.SEED_ENV})"]
+
+
+def pytest_runtest_teardown(item):
+    # U38: a seeded suite that ran past its pinned time budget fails loud.
+    seeded_harness.check_windows()
 
 
 def _scrubbed_base_env() -> dict:

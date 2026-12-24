@@ -9,7 +9,13 @@ defmodule SwarmControl.Endpoint do
 
   use Phoenix.Endpoint, otp_app: :swarm_control
 
-  plug Plug.RequestId
+  # WebSocket entry for Phoenix Channels (U11): loop.transition streaming
+  # on topic "loop:transitions". Connect auth is the shared API token
+  # (see SwarmControl.Channels.UserSocket).
+  socket "/socket", SwarmControl.Channels.UserSocket,
+    websocket: [connect_info: [:user_agent]]
 
-  plug SwarmControl.Router
+  plug(Plug.RequestId)
+
+  plug(SwarmControl.Router)
 end

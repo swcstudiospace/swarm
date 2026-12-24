@@ -1,5 +1,8 @@
 """Type stubs for the PyO3 extension ``swarm._native`` (crates/gsd-python/src/lib.rs).
 
+GENERATED FILE — do not edit. Regenerate with ``python3 scripts/_gen_native_stub.py``
+(the authored template blocks live in that script; ``--check`` fails on drift).
+
 The stub declares exactly the names the extension exports: the error-code, retry, ``orch_status`` and redaction functions, and the
 scheduler primitives and runtime of Phase 14.4 (``sched_*``, ``ClaimTable``, ``AimdLimiter``, ``run_scheduler``; logic in
 crates/gsd-sched-core, wrappers in crates/gsd-python/src/{sched,sched_run}.rs) plus the additive graph family
@@ -7,6 +10,10 @@ crates/gsd-sched-core, wrappers in crates/gsd-python/src/{sched,sched_run}.rs) p
 ``tests/typecheck`` and stubtest against the installed wheel keep it in step. Every scheduler call that is given
 an invalid value raises ``ValueError`` whose message starts with the wire code (``E-INPUT: <operation> failed: ...``);
 a Rust panic is ``E-INTERNAL`` and never a ``PanicException``.
+
+Module version handshake: ``native_api_version()`` returns ``"native/1"``;
+``swarm._native_loader.load_native`` refuses any other value loudly
+(``NativeVersionMismatchError`` naming expected and actual).
 """
 
 from types import TracebackType
@@ -24,45 +31,56 @@ __all__ = [
     "sched_claims_overlap",
     "sched_backoff_s",
     "sched_drain_plan",
-    "ClaimTable",
-    "AimdLimiter",
     "run_scheduler",
     "NativeCleanupFence",
+    "ClaimTable",
+    "AimdLimiter",
     "Governor",
     "ChatPool",
     "ChatTicket",
-    "CircuitBreakerRegistry",
+    "GraphReport",
     "graph_api_version",
     "graph_validate",
     "graph_schedule",
     "graph_submit",
     "registry_lookup",
     "error_from_py",
-    "GraphReport",
     "be_api_version",
     "be_route_norm",
     "be_openapi_path_params",
     "be_route_collision",
+    "native_api_version",
+    "CircuitBreakerRegistry",
 ]
 
 def wire_codes() -> list[str]: ...
+
 def code_from_wire(code: str) -> str: ...
+
 def retry_policy() -> dict[str, object]: ...
+
 def orch_status_invoke(request: bytes) -> bytes: ...
+
 def decode_reply_wire(reply: bytes) -> dict[str, object]: ...
+
 def redact_spans(text: str) -> list[tuple[int, int]]: ...
+
 def sched_order_ready(rows: list[tuple[str | None, int | None, float | None]]) -> list[int]:
     """Indices of ``rows`` (priority, dag_depth, created_at) in dispatch order: a stable permutation. A missing or unknown priority is ``P2``."""
     ...
+
 def sched_normalize_claim(pattern: str) -> str:
     """The canonical form of a claim pattern; ``ValueError`` for an empty, absolute, ``~`` or ``..`` pattern."""
     ...
+
 def sched_claims_overlap(a: str, b: str) -> bool:
     """Whether two claim patterns can match a common path, whatever their modes; ``ValueError`` for an invalid pattern."""
     ...
+
 def sched_backoff_s(attempt: int, base_s: float, cap_s: float, jitter: float, unit: float) -> float:
     """Delay before retry ``attempt``; ``unit`` is the caller's jitter sample in [-1, 1]. ``ValueError`` for a jitter outside [0, 1] or a base or cap <= 0."""
     ...
+
 def sched_drain_plan(
     cancel_grace_s: float, shutdown_budget_s: float, kill_grace_max_s: float, stop_grace_s: float, kill_settle_s: float
 ) -> tuple[float, float]:
@@ -319,6 +337,9 @@ def be_route_collision(routes: list[dict[str, str]]) -> dict[str, object]:
     """The ``{routes_checked, collision_count, collisions}`` report for route entries; ``NativeInputError`` for a bad shape."""
     ...
 
+def native_api_version() -> str:
+    """The ``swarm._native`` module version (``"native/1"``), checked by ``swarm._native_loader.load_native``."""
+    ...
 
 @final
 class CircuitBreakerRegistry:

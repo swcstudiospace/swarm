@@ -72,22 +72,23 @@ def test_unknown_run_and_duplicate_run_are_rejected(env):
 
 def test_wait_kind_gates_exit_from_waiting(env):
     t, _ = _running(env)
-    assert t.transition("T1-be.a1", "await_input", reason="need answer").value == "waiting"
+    assert t.transition("T1-be.a1", "await_input", reason="need answer", wait_kind="input").value == "waiting_input"
     with pytest.raises(env.errors.SwarmError):  # an input wait is not a dependency wait
         t.transition("T1-be.a1", "deps_satisfied")
     assert t.transition("T1-be.a1", "input_received").value == "running"
     t.run_queued("T2-fe.a1", "a06-frontend", waiting_on_deps=True)
+    assert t.transition("T2-fe.a1", "await_dependency", wait_kind="dependency").value == "waiting_dependency"
     assert t.transition("T2-fe.a1", "deps_satisfied").value == "queued"
 
 
 def test_state_events_carry_from_to_event_and_wait_kind(env):
     t, _ = _running(env)
-    t.transition("T1-be.a1", "await_input", reason="why")
+    t.transition("T1-be.a1", "await_input", reason="why", wait_kind="input")
     state = [r["payload"] for r in env.events("swarm.run.state")]
     assert [(p["from"], p["to"], p["event"]) for p in state] == [
         ("queued", "starting", "slot_acquired"), ("starting", "running", "process_started"),
-        ("running", "waiting", "await_input")]
-    assert state[-1]["wait_kind"] == "input" and state[-1]["reason"] == "why"
+        ("running", "waiting_input", "await_input")]
+    assert state[-1]["wait_kind"] is None and state[-1]["reason"] == "why"
 
 
 def test_all_ten_event_types_are_emitted_through_runlog(env):
@@ -134,7 +135,7 @@ def test_elapsed_is_monotonic_and_ignores_wall_clock_jumps(env):
 def test_state_elapsed_resets_on_each_transition(env):
     t, fake = _running(env)
     fake.advance(20)
-    t.transition("T1-be.a1", "await_input")
+    t.transition("T1-be.a1", "await_input", wait_kind="input")
     fake.advance(7)
     row = t.snapshot()["runs"][0]
     assert row["elapsed_s"] == pytest.approx(27.0) and row["state_elapsed_s"] == pytest.approx(7.0)
@@ -168,7 +169,7 @@ def test_only_running_runs_stall(env):
     fake.advance(100)
     assert t.stalled_runs() == []
     t.run_started("T1.a1")
-    t.transition("T1.a1", "await_input")
+    t.transition("T1.a1", "await_input", wait_kind="input")
     fake.advance(100)
     assert t.stalled_runs() == []
 
@@ -528,7 +529,7 @@ def test_derive_snapshot_maps_task_states_to_run_states(env):
     _assert_valid(env, snap)
     by = {r["task_id"]: r for r in snap["runs"]}
     assert {k: v["state"] for k, v in by.items()} == {
-        "T-run": "running", "T-claim": "starting", "T-queue": "queued", "T-wait": "waiting", "T-blocked": "waiting",
+        "T-run": "running", "T-claim": "starting", "T-queue": "queued", "T-wait": "waiting_dependency", "T-blocked": "waiting_dependency",
         "T-done": "failed", "T-cancel": "cancelled", "T-review": "completed"}
     assert by["T-run"]["run_id"] == "T-run.a1" and by["T-run"]["agent"] == "a05-backend"
     assert by["T-run"]["elapsed_s"] >= 5 and by["T-done"]["error"] == "to FAILED"

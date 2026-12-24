@@ -19,7 +19,10 @@ defmodule SwarmControl.Router do
       json_decoder: Jason
 
     plug SwarmControl.Auth
+    # NativeGuard first: a degraded-native 503 must refuse before the
+    # control-mutation plug consumes the single-use signature.
     plug SwarmControl.NativeGuard
+    plug SwarmControl.ControlMutation
   end
 
   scope "/", SwarmControl do
@@ -32,7 +35,11 @@ defmodule SwarmControl.Router do
     pipe_through :api
 
     get "/version", ProjectController, :version
+    get "/tasks", ProjectController, :list_tasks
+    get "/tasks/:task_id/history", ProjectController, :task_history
+    get "/polling-hits", ProjectController, :polling_hits
     get "/hitl/queue", ProjectController, :hitl_queue
+    post "/hitl/queue/:item_id/answer", ProjectController, :hitl_answer_queue_item
     get "/projects", ProjectController, :list_projects
     post "/projects", ProjectController, :create_project
     get "/projects/:project/workpool", ProjectController, :project_workpool
@@ -52,6 +59,9 @@ defmodule SwarmControl.Router do
     get "/projects/:project/threads/:thread/messages/:msg_id/result",
         ProjectController,
         :get_result
+
+    # F-35: inside the authenticated :api pipeline (Auth + NativeGuard), never public.
+    get "/projects/:project/polling-hits", ProjectController, :polling_hits
 
     get "/projects/:project/circuit", ProjectController, :circuit_status
     post "/projects/:project/circuit/reset", ProjectController, :circuit_reset

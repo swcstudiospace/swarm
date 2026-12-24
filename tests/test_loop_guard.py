@@ -1,11 +1,11 @@
 """swarm.loop_guard: the in-loop re-prompt state machine, driven by a scripted session (no model, no sleeping)."""
 from __future__ import annotations
 
-import random
 from typing import Any
 
 import pytest
 
+from seeded_harness import seeded_rng
 from swarm.loop_guard import LoopConfig, Terminal, Turn, corrective_prompt, drive
 
 
@@ -127,7 +127,7 @@ def test_corrective_prompt_clips_a_long_reply_and_a_long_tool_list():
 
 def test_the_loop_always_terminates_within_its_turn_budget():
     """Property: for any scripted session, any mode and any budget, the machine ends in a typed terminal within 1 + max_reprompts turns."""
-    rng = random.Random(20261216)
+    rng = seeded_rng("loop_guard", cases=300)
     for _ in range(300):
         budget = rng.randint(0, 4)
         calls = [rng.choice([0, 0, 1, 2]) for _ in range(8)]

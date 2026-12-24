@@ -89,10 +89,12 @@ def test_realm_kind_names_the_x8_dialect_kind():
 
 
 def test_realm_resolved_returns_a_realm_wait_to_running():
-    assert TRANSITIONS[(RunState.WAITING, RunEvent.REALM_RESOLVED)] is RunState.RUNNING
+    # F-24: no direct resolution from legacy waiting; refine first.
+    assert (RunState.WAITING, RunEvent.REALM_RESOLVED) not in TRANSITIONS
+    assert TRANSITIONS[(RunState.WAITING_REALM, RunEvent.REALM_RESOLVED)] is RunState.RUNNING
     assert _WAIT_KIND_REQUIRED[RunEvent.REALM_RESOLVED] == WAIT_REALM
-    assert next_state("waiting", "realm_resolved", wait_kind="realm") is RunState.RUNNING
-    assert next_state("waiting", "realm_resolved", wait_kind=WAIT_REALM) is RunState.RUNNING
+    assert next_state(next_state("waiting", "await_realm", wait_kind="realm"),
+                      "realm_resolved", wait_kind=WAIT_REALM) is RunState.RUNNING
 
 
 def test_mapping_entry_routes_realm_to_the_realm_reason():
@@ -121,16 +123,15 @@ def test_realm_resolution_never_widens_other_states():
 
 
 def test_allowed_events_filters_by_realm_kind():
+    # F-24/F-26: from legacy waiting only the matching await_* entry is
+    # advertised (resolutions require refinement into the kind state).
     realm_events = {e.value for e in allowed_events("waiting", wait_kind="realm")}
     input_events = {e.value for e in allowed_events("waiting", wait_kind=WAIT_INPUT)}
-    assert "realm_resolved" in realm_events and "deps_satisfied" not in realm_events
-    assert "input_received" not in realm_events
-    assert "realm_resolved" not in input_events
-    assert {e.value for e in allowed_events("waiting")} == realm_events | input_events | {
-        e.value for e in allowed_events("waiting", wait_kind="dependency")} | {
-        e.value for e in allowed_events("waiting", wait_kind="foreign")} | {
-        e.value for e in allowed_events("waiting", wait_kind="bus")} | {
-        e.value for e in allowed_events("waiting", wait_kind="plane")}
+    assert realm_events == {"await_realm", "cancel", "deadline_exceeded", "finish_error"}
+    assert input_events == {"await_input", "cancel", "deadline_exceeded", "finish_error"}
+    # F-72: with no kind, await_* entries are hidden (can_transition refuses
+    # them); each kind lists only its own entry.
+    assert {e.value for e in allowed_events("waiting")} == {"cancel", "deadline_exceeded", "finish_error"}
 
 
 # ---- lane wiring: conflicted supervisor -> WAITING(realm) -> REALM_RESOLVED -> RUNNING ------------------------------
@@ -144,10 +145,10 @@ def test_conflicted_lane_waits_on_realm_and_resolves_to_running(prod):
     prod.run_queued("T9realm.a1", "a21-cluster-ops")
     prod.run_started("T9realm.a1", sid="s1", runtime="omp")
     # The supervisor reports conflicted: the lane waits on realm, candidacy attached to the report.
-    assert prod.transition("T9realm.a1", "await_input", wait_kind="realm",
-                           reason="waiting-on-realm: conflicted on sbx-9") is RunState.WAITING
+    assert prod.transition("T9realm.a1", "await_realm", wait_kind="realm",
+                           reason="waiting-on-realm: conflicted on sbx-9") is RunState.WAITING_REALM
     waiting = prod.snapshot()["runs"][0]
-    assert waiting["state"] == "waiting" and waiting["wait_kind"] == "realm"
+    assert waiting["state"] == "waiting_realm" and waiting["wait_kind"] == "realm"
 
     # The lane reconciles and resolves: back to RUNNING, the wait kind cleared.
     assert prod.transition("T9realm.a1", "realm_resolved", reason="realm reconciled on sbx-9") is RunState.RUNNING
@@ -160,8 +161,8 @@ def test_reconciling_lane_waits_on_realm(prod):
     assert realm.waiting_on_realm_candidate(poll)["detail"]["realm_state"] == "reconciling"
     prod.run_queued("T9rec.a1", "a21-cluster-ops")
     prod.run_started("T9rec.a1", sid="s1", runtime="omp")
-    assert prod.transition("T9rec.a1", "await_input", wait_kind="realm",
-                           reason="waiting-on-realm: reconciling on sbx-9") is RunState.WAITING
+    assert prod.transition("T9rec.a1", "await_realm", wait_kind="realm",
+                           reason="waiting-on-realm: reconciling on sbx-9") is RunState.WAITING_REALM
     assert prod.snapshot()["runs"][0]["wait_kind"] == "realm"
 
 
@@ -186,7 +187,7 @@ def test_live_view_carries_the_candidacy_and_accepts_the_new_kind():
 def test_producer_snapshot_with_realm_wait_validates_against_the_live_schema(prod):
     prod.run_queued("T9realm.a1", "a21-cluster-ops")
     prod.run_started("T9realm.a1", sid="s1", runtime="omp")
-    prod.transition("T9realm.a1", "await_input", wait_kind="realm", reason="waiting-on-realm: conflicted")
+    prod.transition("T9realm.a1", "await_realm", wait_kind="realm", reason="waiting-on-realm: conflicted")
     doc = prod.snapshot()
     assert doc["runs"][0]["wait_kind"] == "realm"
     assert validate(doc, load_schema("swarm.live.v1")) == []
@@ -214,18 +215,17 @@ def test_registry_pins_the_realm_kind_and_event():
                       / "swarm" / "loop_contract_registry.json").read_text(encoding="utf-8"))
     entry = doc["tables"]["swarm.lifecycle"]
     assert "realm_resolved" in entry["events"]
-    assert {"event": "realm_resolved", "from": "waiting", "to": "running"} in entry["transitions"]
+    assert {"event": "realm_resolved", "from": "waiting_realm", "to": "running"} in entry["transitions"]
+    assert {"event": "realm_resolved", "from": "waiting", "to": "running"} not in entry["transitions"]  # F-24
     # The stored table is exactly what the live code generates (guards text is
     # owned by the loop-contract module and is unchanged by this unit).
     assert entry == extract_tables()["swarm.lifecycle"]
 
 
 def test_pre_existing_lifecycle_table_is_unchanged():
-    intact = {("waiting", "deps_satisfied", "dependency"): "queued",
-              ("waiting", "cancel", None): "cancelled",
+    intact = {("waiting", "cancel", None): "cancelled",
               ("waiting", "deadline_exceeded", None): "timed_out",
               ("waiting", "finish_error", None): "failed",
-              ("waiting", "input_received", "input"): "running",
               ("queued", "slot_acquired", None): "starting",
               ("queued", "cancel", None): "cancelled",
               ("queued", "deadline_exceeded", None): "timed_out",
@@ -233,7 +233,7 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("starting", "finish_error", None): "failed",
               ("starting", "cancel", None): "cancelled",
               ("starting", "deadline_exceeded", None): "timed_out",
-              ("running", "await_input", None): "waiting",
+              ("running", "await_input", "input"): "waiting_input",
               ("running", "begin_handoff", None): "handing_off",
               ("running", "finish_ok", None): "completed",
               ("running", "finish_error", None): "failed",
@@ -245,10 +245,17 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("handing_off", "deadline_exceeded", None): "timed_out"}
     for (state, event, kind), target in intact.items():
         assert next_state(state, event, wait_kind=kind).value == target
-    assert len(TRANSITIONS) == len(intact) + 4  # pre-existing rows + realm/foreign/bus/plane resolution (X8, SW-9)
-    assert [s.value for s in RunState] == ["waiting", "queued", "starting", "running", "handing_off", "completed",
-                                           "failed", "cancelled", "timed_out"]
+    # F-16: deps/input resolutions go via await_* refinement from legacy waiting.
+    assert next_state(next_state("waiting", "await_dependency", wait_kind="dependency"),
+                      "deps_satisfied", wait_kind="dependency").value == "queued"
+    assert next_state(next_state("waiting", "await_input", wait_kind="input"),
+                      "input_received", wait_kind="input").value == "running"
+    assert len(TRANSITIONS) == 55  # pre-existing rows + U1 wait-kind edges (entries from waiting/running, kind resolutions, kind exits; no direct waiting resolutions, F-24)
+    assert [s.value for s in RunState] == ["waiting", "waiting_dependency", "waiting_input", "waiting_realm",
+                                           "waiting_foreign", "waiting_bus", "waiting_plane", "queued", "starting",
+                                           "running", "handing_off", "completed", "failed", "cancelled", "timed_out"]
     assert sorted(e.value for e in RunEvent) == sorted(
         ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received", "realm_resolved",
              "foreign_resolved", "bus_resolved", "plane_resolved",
+         "await_dependency", "await_realm", "await_foreign", "await_bus", "await_plane",
          "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel", "deadline_exceeded"])

@@ -463,6 +463,7 @@
       "remove_project",
       "start",
       "submit",
+      "telemetry_snapshot",
       "version"
     ],
     "omp_tools": [
@@ -495,6 +496,7 @@
       "graph_schedule",
       "graph_submit",
       "graph_validate",
+      "native_api_version",
       "orch_status_invoke",
       "redact_spans",
       "registry_lookup",

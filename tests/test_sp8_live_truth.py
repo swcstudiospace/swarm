@@ -150,7 +150,7 @@ def test_transitions_refresh_keeps_latest_state_in_live_json(tmp_path, monkeypat
     doc = telemetry.read_live(tmp_path)
     assert doc is not None and validate(doc, load_schema("swarm.live.v1")) == []
     # Unscoped refresh is scoped to the latest correlation (c2).
-    assert {r["task_id"]: r["state"] for r in doc["runs"]} == {"T-b": "waiting", "T-blocked": "waiting"}
+    assert {r["task_id"]: r["state"] for r in doc["runs"]} == {"T-b": "waiting_dependency", "T-blocked": "waiting_dependency"}
     seq = doc["seq"]
     store.transition("T-q", "CLAIMED")
     doc2 = telemetry.read_live(tmp_path)
