@@ -213,6 +213,10 @@ EDGE_GUARDS: dict[str, tuple[dict[str, Any], ...]] = {
     "swarm.lifecycle": (
         {"from": "waiting_dependency", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
         {"from": "waiting_input", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_realm", "event": "realm_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_foreign", "event": "foreign_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_bus", "event": "bus_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_plane", "event": "plane_resolved", "to": "running", "guard": "lifecycle.wait-kind"},
     ),
 }
 
@@ -838,10 +842,9 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`.
-    Minting requires owner authority
-    (:func:`_require_mint_authority`): without
-    SWARM_ATTESTATION_MINT_TOKEN this refuses with E-POLICY."""
-    _require_mint_authority()
+    Pure mint (F-61): no owner-authority check here; the trust boundary
+    (telemetry owner path) calls :func:`_require_mint_authority` before minting."""
+    pass
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode

@@ -9,10 +9,13 @@ from swarm.hitl_ledger_store import HitlLedgerStore, approval_token, migrator_to
 from swarm.taskstore import RETRY_EXHAUSTION_REASON, TaskStore
 
 
-def test_mint_wait_kind_requires_owner_authority(monkeypatch):
+def test_mint_wait_kind_is_pure_and_owner_boundary_checks_authority(monkeypatch):
+    # F-61: pure mint works without the token; authority is the boundary's job.
     monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    proof = loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
+    assert proof["wait_kind"] == "dependency" and proof["episode"] == 1
     with pytest.raises(SwarmError):
-        loop_contract._mint_wait_kind_proof("run-1", "deps_satisfied", "dependency", episode=1, attempt=0)
+        loop_contract._require_mint_authority()
 
 
 def test_wait_attested_requires_episode_and_attempt_on_event():
@@ -61,8 +64,50 @@ def test_legacy_store_without_new_sidecars_is_backfilled(tmp_path):
     (tmp_path / "hitl.jsonl.init").unlink()
     store._external_anchor_path.unlink()
     store._generation_path.unlink()
+    # F-57: genuine legacy also carries the legacy genesis MAC, not current.
+    from swarm.hitl_ledger_store import _GENESIS
+    (tmp_path / "hitl.jsonl.genesis").write_text(
+        _json.dumps({"seq": 0, "head": _GENESIS,
+                     "mac": store._legacy_head_mac(0, _GENESIS)}, sort_keys=True) + "\n",
+        encoding="utf-8")
     assert store.records() == recs  # legacy head accepted, sidecars backfilled
     assert store._check_init_locked() and store._external_valid(len(recs), recs[-1].hash)
+
+
+def test_modern_store_three_sidecar_deletion_not_legacy_backfilled(tmp_path):
+    # F-57/F-65: deleting .init/.external/.gen on a modern store (current
+    # genesis + current head MAC) must fail closed, not downgrade to legacy.
+    import secrets as _secrets
+    from swarm.hitl_ledger import default_ledger
+    from swarm.hitl_ledger_store import HitlStoreCorruptError
+    from tests.test_hitl_ledger_store import _bound_migrator_proof, _store_id
+
+    key = _secrets.token_hex(32)
+    path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(path, signing_key=key, authorized_approvers={"alice"}, migrator="alice")
+    store.migrate_ledger(default_ledger(), migrator="alice",
+                         migrator_proof=_bound_migrator_proof("alice", default_ledger(), store=_store_id(path)))
+    (tmp_path / "hitl.jsonl.init").unlink()
+    store._external_anchor_path.unlink()
+    store._generation_path.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_storeless_migrator_proof_refused_for_proof_not_allowlist(tmp_path):
+    # F-65: authorized store + authorized migrator, so only the store-less
+    # proof binding can be the cause of refusal.
+    import secrets as _secrets
+    from swarm.hitl_ledger import default_ledger
+    from swarm.hitl_ledger_store import ledger_content_digest
+
+    key = _secrets.token_hex(32)
+    path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(path, signing_key=key, authorized_approvers={"alice"}, migrator="alice")
+    storeless = migrator_token(key, "alice", ledger_digest=ledger_content_digest(default_ledger()))
+    with pytest.raises(SwarmError) as ei:
+        store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=storeless)
+    assert "migrator proof" in str(ei.value)
 
 
 def test_retry_metrics_counts_exhaustion_with_interleaved_other_task(tmp_path):

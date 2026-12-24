@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
-                        WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
+                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
                         from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
@@ -718,7 +718,7 @@ class Telemetry:
             raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {wait_kind!r}; expected one of {list(WAIT_KINDS)}",
                              wait_kind=str(wait_kind))
         before = run.state
-        current_kind = run.wait_kind if before is RunState.WAITING else None
+        current_kind = run.wait_kind if before is RunState.WAITING else WAIT_KIND_OF_STATE.get(before)
         # Legacy `waiting` never resolves directly (F-15): a resolution
         # event for the run's recorded kind first refines via its
         # await_* entry into the kind state (count_entry=False: the
@@ -733,6 +733,7 @@ class Telemetry:
                      "realm_resolved": "realm", "foreign_resolved": "foreign",
                      "bus_resolved": "bus", "plane_resolved": "plane"}
         _ev_name = event.value if hasattr(event, "value") else str(event)
+        _refined_state = None
         if (before is RunState.WAITING and current_kind
                 and _kind_for.get(_ev_name) == current_kind
                 and (wait_kind is None or wait_kind == current_kind)):
@@ -740,24 +741,40 @@ class Telemetry:
                                      wait_kind=current_kind, count_entry=False)
             after = next_state(_kind_state, event, wait_kind=current_kind)
             _audit_from = _kind_state.value
+            _refined_state = _kind_state
         else:
             after = next_state(before, event, wait_kind=current_kind)
         ev = RunEvent(event)
         now = self.clock.monotonic()
         from . import loop_contract
 
+        _is_resolution = bool(current_kind) and _kind_for.get(_ev_name) == current_kind
+        if _is_resolution:
+            loop_contract._require_mint_authority()  # F-61: owner trust boundary
+        if _refined_state is not None:
+            # F-62: emit the waiting->waiting_* refinement first so the audit
+            # chain is contiguous (waits was waiting, recorded as waiting_*).
+            _refined_ev = loop_contract.emit_transition(
+                table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+                frm=before.value, to=_refined_state.value, event=_entry_for[_ev_name],
+                correlation_id=self.correlation_id, guards=(),
+                wait_kind=current_kind, attempt=run.attempt,
+                episode=getattr(run, "wait_episode", 0), root=self.root)
+            if _refined_ev is None:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         # Fail-closed before any mutation: emit/validate first, so a
         # SwarmError leaves run state untouched (ledger and state agree).
         _emitted = loop_contract.emit_transition(
             table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
             frm=_audit_from, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+            guards=("lifecycle.wait-kind",) if _is_resolution else (),
             wait_kind=current_kind,
             evidence=(loop_contract._mint_wait_kind_proof(
                           run.run_id, ev.value, current_kind,
                           episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
-                      if before is RunState.WAITING and current_kind else None),
+                      if _is_resolution else None),
             attempt=run.attempt,
             episode=getattr(run, "wait_episode", 0),
             root=self.root,

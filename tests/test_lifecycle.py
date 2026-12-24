@@ -148,25 +148,31 @@ def test_unknown_wait_kind_is_rejected():
 
 class TestWaitKind:
     def test_deps_satisfied_requires_dependency(self):
-        # Direct resolution from legacy `waiting` needs the matching kind.
-        for kind in (None, "input"):
+        # No direct resolution from legacy `waiting` for any kind (F-16 via F-64):
+        # refine via await_dependency (matching kind only), then resolve there.
+        for kind in (None, "input", "dependency"):
             with pytest.raises(SwarmError):
                 next_state("waiting", "deps_satisfied", wait_kind=kind)
-        with pytest.raises(SwarmError):
-            next_state("waiting", "deps_satisfied", wait_kind="dependency")
+        for wrong in (None, "input"):
+            with pytest.raises(SwarmError):
+                next_state("waiting", "await_dependency", wait_kind=wrong)
         state = next_state("waiting", "await_dependency", wait_kind="dependency")
+        assert state is RunState.WAITING_DEPENDENCY
         assert next_state(state, "deps_satisfied", wait_kind="dependency") is RunState.QUEUED
         with pytest.raises(SwarmError):
             next_state(state, "deps_satisfied", wait_kind="input")
 
     def test_input_received_requires_input(self):
-        # Direct resolution from legacy `waiting` needs the matching kind.
-        for bad in (None, "dependency"):
+        # No direct resolution from legacy `waiting` for any kind (F-64):
+        # refine via await_input (matching kind only), then resolve there.
+        for bad in (None, "dependency", "input"):
             with pytest.raises(SwarmError):
                 next_state("waiting", "input_received", wait_kind=bad)
-        with pytest.raises(SwarmError):
-            next_state("waiting", "input_received", wait_kind="input")
+        for wrong in (None, "dependency"):
+            with pytest.raises(SwarmError):
+                next_state("waiting", "await_input", wait_kind=wrong)
         state = next_state("waiting", "await_input", wait_kind="input")
+        assert state is RunState.WAITING_INPUT
         assert next_state(state, "input_received", wait_kind="input") is RunState.RUNNING
         with pytest.raises(SwarmError):
             next_state(state, "input_received", wait_kind="dependency")
