@@ -23,9 +23,6 @@ HOSTED = "ubuntu-24.04"
 SELF_HOSTED = ["self-hosted", "linux", "x64", "omega-ci"]
 GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 MAX_TIMEOUT_MINUTES = 120
-# ci.yml's `test` job runs the whole pytest suite in one process (about 105 minutes hosted, 185 projected on a slow
-# runner), so it alone has a longer bound. Splitting the suite would let this entry go.
-LONG_JOBS = {("ci.yml", "test"): 300}
 HOST_FACTS = "scripts/ci_host_facts.sh"
 # wheel.yml builds the manylinux wheel inside a Docker container and its install job starts from downloaded artifacts,
 # so it has neither the fork guard nor the checkout-then-host-facts shape. Its jobs still meet every other rule.
@@ -37,6 +34,8 @@ STEPS_EXEMPT = {"wheel.yml"}
 # Only the timeout cap and the step0/step1 host-steps shape are exempted;
 # runs-on, the fork guard, continue-on-error and script-ref still apply.
 TIMEOUT_360_OK = {"muse-review.yml"}
+# ci.yml test job measured ~185min pytest on omega pool (59% at 109min under old 120 bound, 7712df61); capped at 300.
+TIMEOUT_300_OK = {("ci.yml", "test")}
 HOST_STEPS_EXEMPT = {"muse-review.yml"}
 REQUIRED_CI_JOBS = ["test", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
 BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
@@ -59,7 +58,12 @@ def check_workflow(path: Path, document: Document) -> list[str]:
         steps: list[dict[str, Any]] = job.get("steps") or []
 
         timeout = job.get("timeout-minutes")
-        timeout_max = 360 if name in TIMEOUT_360_OK else LONG_JOBS.get((name, job_name), MAX_TIMEOUT_MINUTES)
+        if name in TIMEOUT_360_OK:
+            timeout_max = 360
+        elif (name, job_name) in TIMEOUT_300_OK:
+            timeout_max = 300
+        else:
+            timeout_max = MAX_TIMEOUT_MINUTES
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout not in range(1, timeout_max + 1):
             violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {timeout_max}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):

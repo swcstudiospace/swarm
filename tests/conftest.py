@@ -210,7 +210,15 @@ def pytest_configure(config):
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
     # U38: resolve the single seed source before collection imports suites
     # (flag > SWARM_TEST_SEED > fixed default); an invalid value fails loud here.
-    flag_seed = config.getoption("--swarm-test-seed", default=None)
+    flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
+    # F-16: under CI the seed is pinned to DEFAULT_SEED; a flag or
+    # step-env override defeats the pin and is a usage error, never a
+    # silent re-seed. Checked before the flag is copied into the env.
+    _candidate = flag_seed if flag_seed is not None else os.environ.get(seeded_harness.SEED_ENV)
+    if seeded_harness.is_ci_pinned() and _candidate is not None \
+            and str(_candidate) != str(seeded_harness.DEFAULT_SEED):
+        raise pytest.UsageError(
+            f"seed {_candidate!r} defeats the pinned CI seed ({seeded_harness.DEFAULT_SEED})")
     if flag_seed is not None:
         os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
         seeded_harness.reset_seed_cache()

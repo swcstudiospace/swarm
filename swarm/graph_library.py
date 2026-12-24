@@ -19,6 +19,7 @@ similarity shapes against the existing :class:`GraphShape`; only a
 from __future__ import annotations
 
 import copy
+import enum
 import itertools
 import json
 import math
@@ -27,7 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping, Protocol, TypeGuard
 
 from .errors import ErrorCode, SwarmError
 
@@ -720,6 +721,19 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     )
 
 
+def _is_plain_str(value: Any) -> TypeGuard[str]:
+    """True for plain str (and StrEnum members, whose equality is
+    enum-defined); a hostile str subclass with rigged __eq__/__str__
+    is not a plain source string."""
+    return type(value) is str or isinstance(value, enum.Enum)
+
+
+def _plain_str_value(value: Any) -> Any:
+    """The plain str an enum source carries (Enum.__str__ is not the
+    value for (str, Enum) mixins)."""
+    return value.value if isinstance(value, enum.Enum) else value
+
+
 def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
     """Re-validate an untrusted GraphShape through the strict record contract."""
     if not isinstance(shape, GraphShape):
@@ -745,12 +759,6 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
                 f"{operation}: transport returned malformed GraphShape: "
                 f"{field_name} exceeds the maximum item count"
             )
-    # The declared collection types only: a custom iterable can answer each
-    # walk differently, so what gets validated need not be what gets used.
-    if not isinstance(shape.archetypes, (tuple, list)) or not isinstance(shape.wave_sizes, (tuple, list)):
-        raise PriorGraphRecordError(
-            f"{operation}: transport returned malformed GraphShape: archetypes and wave_sizes must be tuples"
-        )
     # Bounded materialisation before shape_to_record copies: len() above is
     # only a fast path -- a subclass can lie about __len__ while iterating
     # millions, so islice caps are authoritative here too.
@@ -761,6 +769,27 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
             outcome_bounded = tuple(itertools.islice(shape.outcome.items(), _MAX_TRANSPORT_ITEMS + 1))
         else:
             outcome_bounded = tuple(itertools.islice(shape.outcome, _MAX_TRANSPORT_ITEMS + 1))
+        # Re-iterate the originals: a one-shot/stateful iterable that
+        # raises or changes on the second pass is malformed (downstream
+        # consumers iterate the collections again), and a lying __len__
+        # is caught by the bounded comparison. Hostile __eq__ raising
+        # here is likewise malformed, caught below as typed.
+        if tuple(itertools.islice(shape.archetypes, _MAX_TRANSPORT_ITEMS + 1)) != archetypes_bounded \
+                or tuple(itertools.islice(shape.wave_sizes, _MAX_TRANSPORT_ITEMS + 1)) != wave_bounded:
+            raise PriorGraphRecordError(
+                f"{operation}: transport returned malformed GraphShape: "
+                "a field changed on re-iteration"
+            )
+        _outcome_again = tuple(itertools.islice(
+            shape.outcome.items() if isinstance(shape.outcome, Mapping) else shape.outcome,
+            _MAX_TRANSPORT_ITEMS + 1))
+        if _outcome_again != outcome_bounded:
+            raise PriorGraphRecordError(
+                f"{operation}: transport returned malformed GraphShape: "
+                "a field changed on re-iteration"
+            )
+    except PriorGraphRecordError:
+        raise
     except Exception as exc:
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed GraphShape: {type(exc).__name__}"
@@ -1297,7 +1326,7 @@ class PriorGraphClient:
         source = None
         try:
             source = getattr(response, "source", None)
-            if not isinstance(source, str) or not source.strip():
+            if not _is_plain_str(source) or not source.strip():
                 raise PriorGraphRecordError(f"history: transport returned malformed source {_safe_repr(source)}")
             if source != requested_source:
                 raise PriorGraphRecordError(
@@ -1315,9 +1344,11 @@ class PriorGraphClient:
         shapes = self._checked_shapes(getattr(response, "shapes", None), "history", None)
         for shape in shapes:
             try:
-                # `==`, not `!=`: a str subclass overriding only __eq__ must
-                # fail typed here rather than be skipped by str.__ne__.
-                mismatch = not (shape.source == requested_source)
+                if not _is_plain_str(shape.source):
+                    raise PriorGraphRecordError(
+                        f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"
+                    )
+                mismatch = _plain_str_value(shape.source) != _plain_str_value(requested_source)
             except Exception as exc:
                 raise PriorGraphRecordError(
                     f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"

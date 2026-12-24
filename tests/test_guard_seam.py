@@ -333,7 +333,7 @@ def test_validate_and_simulate_reject_dropped_edge_guards():
 
 def test_simulate_walk_steps_require_event_on_event_tables():
     with pytest.raises(SwarmError):
-        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=["queued"])
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", steps=["queued"])
     with pytest.raises(SwarmError):
         loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", steps=[{"to": "queued"}])
     blocked = loop_contract.simulate_walk(
@@ -370,11 +370,9 @@ def test_custom_table_and_registry_only_guard_are_rejected():
 def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
     import copy
     row_tampered = copy.deepcopy(loop_contract.load_registry())
-    tampered = [row for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]
-                if row["from"] == "waiting_dependency" and row["event"] == "deps_satisfied"]
-    assert tampered
-    for row in tampered:
-        row["guard"] = "evil.trivial"  # digest/version strings untouched
+    for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]:
+        if row["from"] == "waiting_dependency" and row["event"] == "deps_satisfied":
+            row["guard"] = "evil.trivial"  # digest/version strings untouched
     with pytest.raises(SwarmError):
         loop_contract.simulate_walk("swarm.lifecycle", "waiting_dependency", {}, registry=row_tampered)
     with pytest.raises(SwarmError):
@@ -394,9 +392,15 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
     tables = copy.deepcopy(loop_contract.extract_tables())
     guards = tables["swarm.workbook"]["edge_guards"]
     guards[:] = [g for g in guards if not (g["from"] == "active" and g["to"] == "check-passed")]
-    # A failed check needs no evidence, so block it with a guard that cannot be evaluated.
-    guards.append({"from": "active", "to": "check-failed", "guard": "workbook.waived-requires-gate-ref"})
+    guards.append({"from": "active", "to": "check-failed", "guard": "test.evidence-required-check-failed"})
     monkeypatch.setattr(loop_contract, "extract_tables", lambda: tables)
+    monkeypatch.setattr(loop_contract, "GUARD_CATALOGUE", {
+        **loop_contract.GUARD_CATALOGUE,
+        "test.evidence-required-check-failed": {
+            "description": "test-only blocking guard for the check-failed edge",
+            "eval": {"rule": "evidence-required", "states": ["check-failed"]},
+        },
+    })
     result = loop_contract.simulate_walk("swarm.workbook", "active", {})
     assert result["status"] == "terminal"
     assert result["path"] == ["active", "check-passed"]

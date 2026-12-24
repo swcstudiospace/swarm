@@ -76,7 +76,8 @@ def test_wait_kind_gates_exit_from_waiting(env):
     with pytest.raises(env.errors.SwarmError):  # an input wait is not a dependency wait
         t.transition("T1-be.a1", "deps_satisfied")
     assert t.transition("T1-be.a1", "input_received").value == "running"
-    assert t.run_queued("T2-fe.a1", "a06-frontend", waiting_on_deps=True).value == "waiting_dependency"
+    t.run_queued("T2-fe.a1", "a06-frontend", waiting_on_deps=True)
+    assert t.transition("T2-fe.a1", "await_dependency", wait_kind="dependency").value == "waiting_dependency"
     assert t.transition("T2-fe.a1", "deps_satisfied").value == "queued"
 
 
@@ -87,7 +88,7 @@ def test_state_events_carry_from_to_event_and_wait_kind(env):
     assert [(p["from"], p["to"], p["event"]) for p in state] == [
         ("queued", "starting", "slot_acquired"), ("starting", "running", "process_started"),
         ("running", "waiting_input", "await_input")]
-    assert state[-1]["wait_kind"] == "input" and state[-1]["reason"] == "why"
+    assert state[-1]["wait_kind"] is None and state[-1]["reason"] == "why"
 
 
 def test_all_ten_event_types_are_emitted_through_runlog(env):

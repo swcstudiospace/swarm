@@ -62,7 +62,6 @@ def _intent_proof(store: HitlLedgerStore, position: dict, approver: str) -> str:
 
 
 def _client(tmp_path: Path) -> tuple[HitlLedgerStore, HitlLedgerClient]:
-    path = tmp_path / "hitl.jsonl"
     ledger = HitlLedger(
         items=[HitlItem(
             id="HITL-05", phase="XSTACK", header="anchor publish approver",
@@ -73,15 +72,27 @@ def _client(tmp_path: Path) -> tuple[HitlLedgerStore, HitlLedgerClient]:
         )],
         phase_blockers={"XSTACK": ["HITL-05"]},
     )
+    store_path = tmp_path / "hitl.jsonl"
     store = HitlLedgerStore(
-        path, signing_key=_KEY,
+        store_path, signing_key=_KEY,
         authorized_approvers={FIXTURE_APPROVER, _OPERATOR}, migrator=_OPERATOR,
         migrator_proof=migrate_approval_token(
-            _KEY, _OPERATOR, ledger_digest=f"{ledger_content_digest(ledger)}:{path.resolve()}"),
+            _KEY, _OPERATOR,
+            ledger_digest=f"{ledger_content_digest(ledger)}:{store_path.resolve()}"),
     )
     store.migrate_ledger(ledger)
     return store, HitlLedgerClient(store)
 
+
+
+def _intent_proof(store: HitlLedgerStore, position: dict, who: str) -> str:
+    """Bound answer proof record_anchor_intent forwards to the store."""
+    return answer_approval_token(
+        _KEY, who, item_id="HITL-05",
+        answer=(f"anchor_position dry-run intent root={position['root']} "
+                f"hour={position['hour']} correlation_id={position['correlation_id']}"),
+        idempotency_key=f"anchor-intent:HITL-05:{who}:{position['root']}",
+        store_id=str(store.path.resolve()))
 
 def _answers(store: HitlLedgerStore) -> list:
     return [r for r in store.records() if r.kind == "answer"]

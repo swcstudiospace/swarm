@@ -38,6 +38,10 @@ _SCAN_BUDGET_S = 5.0
 _STATES = frozenset(s.value for s in TaskState)
 
 
+_INT64_MAX = 2**63 - 1
+_INT_TEXT = re.compile(r"-?[0-9]+")
+
+
 def _int_param(name: str, value: Any, *, default: int) -> int:
     if value is None:
         return default
@@ -45,14 +49,20 @@ def _int_param(name: str, value: Any, *, default: int) -> int:
         raise SwarmError(ErrorCode.E_INPUT, f"{name} must be an integer, got {value!r}")
     if isinstance(value, str):
         text = value.strip()
-        # ASCII-only: str.isdigit() accepts '--5' prefixes after lstrip('-') and
-        # Unicode digits (e.g. superscript two) that int() then rejects.
-        if not re.fullmatch(r"-?[0-9]+", text) or len(text.lstrip("-")) > 18:
+        # ASCII digits only: str.isdigit() also accepts non-ASCII digits
+        # (e.g. superscripts) that int() then rejects with a bare
+        # ValueError, and lstrip("-") would let "--5" through to int().
+        if _INT_TEXT.fullmatch(text) is None:
             raise SwarmError(ErrorCode.E_INPUT, f"{name} must be an integer, got {value!r}")
+        # Bound digit count before int(): CPython refuses str->int
+        # conversions over 4300 digits with a bare ValueError, and any
+        # value this long is outside the int64 range anyway.
+        if len(text.lstrip("-")) > 18:
+            raise SwarmError(ErrorCode.E_INPUT, f"{name} out of range")
         return int(text)
-    if value > _INT64_MAX or value < -_INT64_MAX - 1:
-        raise SwarmError(ErrorCode.E_INPUT, f"{name} is out of range, got {value!r}")
-    return value
+    if not -_INT64_MAX - 1 <= value <= _INT64_MAX:
+        raise SwarmError(ErrorCode.E_INPUT, f"{name} out of range, got {value!r}")
+    return int(value)
 
 
 def _validate(*, correlation_id: Any, state: Any, limit: Any, offset: Any) -> tuple[str | None, str | None, int, int]:
@@ -76,8 +86,7 @@ def _open(store_path: str | Path) -> TaskStore:
     try:
         return TaskStore(store_path, read_only=True)
     except sqlite3.Error as exc:  # absent / not-a-database file: connect_readonly raises sqlite3.Error
-        # Generic message: the path/sqlite detail must not reach API clients.
-        raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
+        raise SwarmError(ErrorCode.E_DEP, f"task store unavailable: {exc}") from exc
 
 
 def list_tasks(
@@ -133,7 +142,7 @@ def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:
     return {"task_id": task_id, "history": history}
 
 
-_VALUE_OPTS = frozenset({"--store", "--correlation-id", "--state", "--limit", "--offset", "--task-id"})
+_VALUE_OPTIONS = ("--store", "--correlation-id", "--state", "--limit", "--offset", "--task-id")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -141,17 +150,15 @@ class _Parser(argparse.ArgumentParser):
         raise SwarmError(ErrorCode.E_INPUT, f"invalid arguments ({message})")
 
 
-def _normalize_argv(argv: list[str]) -> list[str]:
-    # Merge separate-token values into '--opt=value' so values starting with
-    # '--' (e.g. '--limit --5', '--task-id --help') reach validation as values
-    # instead of being consumed by argparse as new options.
+def _join_value_options(argv: list[str]) -> list[str]:
+    """Rewrite `--opt value` pairs to `--opt=value` so dash-led values
+    (``--limit --5``, ``--task-id --help``) reach validation as values
+    instead of tripping argparse's option detection (exit 2)."""
     out: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in _VALUE_OPTS:
-            if i + 1 >= len(argv):
-                raise SwarmError(ErrorCode.E_INPUT, f"{tok} requires a value")
+        if tok in _VALUE_OPTIONS and i + 1 < len(argv):
             out.append(f"{tok}={argv[i + 1]}")
             i += 2
         else:
@@ -169,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offset", default=None, help=">= 0 (validated in-module)")
     parser.add_argument("--task-id", default=None, help="when set, return this task's history instead of a list page")
     try:
-        args = parser.parse_args(_normalize_argv(list(sys.argv[1:]) if argv is None else list(argv)))
+        args = parser.parse_args(_join_value_options(list(argv) if argv is not None else sys.argv[1:]))
         result = (task_history(args.store, args.task_id) if args.task_id is not None else
                   list_tasks(args.store, correlation_id=args.correlation_id, state=args.state,
                              limit=args.limit, offset=args.offset))

@@ -167,7 +167,7 @@ def test_nonfinite_and_overflow_are_invalid_json_on_every_path():
     for raw in (
         _wire(LIST_REQUEST).replace(b'"now_wall": 0.0', b'"now_wall": 1e999'),
         _wire(LIST_REQUEST).replace(b'"now_wall": 0.0', b'"now_wall": -1e999'),
-        _wire({**LIST_REQUEST, "event_walls": {"T-A": [123456789]}}).replace(b"123456789", b"1e999"),
+        json.dumps({**LIST_REQUEST, "event_walls": {"T-A": [1]}}, separators=(",", ":")).encode().replace(b"[1]", b"[1e999]"),
     ):
         assert b"1e999" in raw
         with pytest.raises(OrchStatusCodecError) as excinfo:

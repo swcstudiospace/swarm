@@ -27,6 +27,7 @@ from swarm.lifecycle import (  # noqa: E402
     TRANSITIONS,
     WAIT_BUS,
     WAIT_FOREIGN,
+    WAIT_KIND_STATES,
     WAIT_KINDS,
     WAIT_PLANE,
     RunEvent,
@@ -67,14 +68,20 @@ def _snapshot(rows):
                                         (WAIT_PLANE, RunEvent.PLANE_RESOLVED)])
 def test_new_wait_kinds_resolve_only_through_their_own_event(kind, event):
     assert kind in WAIT_KINDS
-    # Legacy `waiting` never resolves directly: refine into the kind state first.
+    # F-24/F-26: legacy `waiting` has no direct resolution edges; refine
+    # into the kind state first, then resolve through its own event.
+    kind_state = WAIT_KIND_STATES[kind]
     assert (RunState.WAITING, event) not in TRANSITIONS
-    kind_state = next_state("waiting", f"await_{kind}", wait_kind=kind)
     assert TRANSITIONS[(kind_state, event)] is RunState.RUNNING
     assert next_state(kind_state, event.value, wait_kind=kind) is RunState.RUNNING
     with pytest.raises(SwarmError) as ei:
+        next_state("waiting", event.value, wait_kind=kind)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    with pytest.raises(SwarmError) as ei:
         next_state(kind_state, event.value, wait_kind="input")
     assert ei.value.code is ErrorCode.E_CONTRACT
+    assert can_transition("waiting", event.value, wait_kind=kind) is False
+    assert can_transition(kind_state, event.value, wait_kind="input") is False
     assert can_transition("running", event.value, wait_kind=kind) is False
 
 

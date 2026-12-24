@@ -221,8 +221,12 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
     binds at least one of item/answer/idempotency key, payload digest or store, so
     an observed token cannot be replayed elsewhere. Use the bound forms below.
     """
-    if all(v is None for v in (item_id, answer, idempotency_key, payload_digest, store_id)):
-        raise ValueError("unbound approval_token is not mintable; use answer_approval_token or migrate_approval_token")
+    if item_id is None and answer is None and idempotency_key is None \
+            and payload_digest is None and store_id is None:
+        raise ValueError(
+            "unbound approval tokens are not mintable; bind the token to an "
+            "item/answer/idempotency key (answer_approval_token) or a "
+            "ledger digest (migrate_approval_token)")
     if isinstance(signing_key, str):
         try:
             key = signing_key.encode("utf-8")
@@ -606,35 +610,13 @@ class HitlLedgerStore:
             obj = json.loads(self._gen_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return ""
-        if not isinstance(obj, dict) or not isinstance(obj.get("genesis_mac"), str):
-            return ""
-        genesis_mac: str = obj["genesis_mac"]
-        if "nonce" not in obj:  # written before per-incarnation nonces
-            return genesis_mac
-        nonce, mac = obj.get("nonce"), obj.get("mac")
-        if not (isinstance(nonce, str) and _is_hex_digest(mac)
-                and hmac.compare_digest(mac, self._gen_mac(genesis_mac, nonce))):
-            return ""
-        return nonce
-
-    def _gen_mac(self, genesis_mac: str, nonce: str) -> str:
-        return _record_hash({"purpose": "gen", "genesis": genesis_mac, "nonce": nonce}, self._key())
-
-    def _write_generation_locked(self) -> None:
-        """Give this store incarnation a random identity that pending markers bind to."""
-        genesis_mac, nonce = self._genesis_mac(), secrets.token_hex(32)
-        self._atomic_write_json_locked(
-            self._gen_path,
-            {"genesis_mac": genesis_mac, "nonce": nonce, "mac": self._gen_mac(genesis_mac, nonce)})
-
-    def _upgrade_generation_locked(self) -> None:
-        """Add a nonce to an older sidecar. Call only with no append in flight."""
-        try:
-            obj = json.loads(self._gen_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return
-        if isinstance(obj, dict) and "nonce" not in obj:
-            self._write_generation_locked()
+        if isinstance(obj, dict):
+            incarnation = obj.get("incarnation")
+            if isinstance(incarnation, str) and incarnation:
+                return incarnation
+            if isinstance(obj.get("genesis_mac"), str):
+                return str(obj["genesis_mac"])
+        return ""
 
     @property
     def _init_path(self) -> Path:
@@ -836,7 +818,10 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
         if not self._gen_path.is_file():
-            self._write_generation_locked()
+            _gmac = self._genesis_mac()
+            self._atomic_write_json_locked(
+                self._gen_path, {"genesis_mac": _gmac, "incarnation": secrets.token_hex(16),
+                                 "mac": _record_hash({"purpose": "gen", "genesis": _gmac}, self._key())})
 
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
@@ -1093,9 +1078,6 @@ class HitlLedgerStore:
         start = fh.tell()
         appended = False
         try:
-            # No marker is in flight here (the caller's read recovered any), so
-            # an older sidecar can safely gain its nonce before we bind to it.
-            self._upgrade_generation_locked()
             # Intent marker first: a crash after this point is recoverable by
             # _recover_pending_locked instead of bricking the store on desync.
             self._atomic_write_json_locked(self._pending_path, {

@@ -145,12 +145,12 @@ def test_native_surface_is_31_symbols_when_built(tmp_path):
     names = native_public_names(module)
     if module is not None:
         assert len(names) == 31
-        assert names == native_surface()
+        assert names == song_31()
     # Python-only fallback never fabricates a native count.
     assert native_public_names(None) == []
 
 
-def native_surface() -> list[str]:
+def song_31() -> list[str]:
     return sorted(
         [
             "AimdLimiter",
@@ -527,7 +527,7 @@ def test_stub_matches_runtime_module_ac34_ac35():
             stubbed.add(node.name)
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             stubbed.add(node.name)
-    assert len(stubbed) == 30
+    assert len(stubbed) == 31
     ctx = AppContext(root=ROOT)
     names = set(native_public_names(native_module(ctx)))
     if names:

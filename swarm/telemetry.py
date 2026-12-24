@@ -422,6 +422,9 @@ _FOREIGN_REASON_EXTRA_KEYS = {
 }
 
 
+_KIND_OF_STATE_VALUE = {state.value: kind for state, kind in WAIT_KIND_OF_STATE.items()}
+
+
 def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     """The `waiting_reason` for one run row, or None when the row is not waiting.
 
@@ -433,13 +436,14 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     """
     state = row.get("state")
     state = state.value if isinstance(state, RunState) else state
+    kind_of_state = _KIND_OF_STATE_VALUE.get(state) if isinstance(state, str) else None
     if state not in _WAITING_VALUES:
         return None
     explicit = row.get("waiting_reason")
     if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
         detail = explicit.get("detail")
         return {"kind": explicit["kind"], "detail": dict(detail) if isinstance(detail, dict) else {}}
-    kind = _WAIT_KIND_TO_REASON.get(row.get("wait_kind"))  # type: ignore[arg-type]
+    kind = _WAIT_KIND_TO_REASON.get(row.get("wait_kind") or kind_of_state)  # type: ignore[arg-type]
     if kind == "deps":
         blocking = row.get("deps") or row.get("blocking") or []
         return {"kind": "deps", "detail": {"blocking": list(blocking)}}
@@ -692,7 +696,7 @@ class Telemetry:
     def run_queued(self, run_id: str, agent: str, *, attempt: int = 1, priority: str | None = None,
                    deps: Iterable[str] = (), queue_depth: int = 0, task_id: str | None = None,
                    waiting_on_deps: bool = False, parent: str | None = None) -> RunState:
-        """Register a new run at `queued` (or `waiting_dependency`) and emit `swarm.run.queued`."""
+        """Register a new run at `queued` (or `waiting` on dependencies) and emit `swarm.run.queued`."""
         if not isinstance(run_id, str) or not run_id:
             raise SwarmError(ErrorCode.E_INPUT, "run_id must be a non-empty string")
         if not isinstance(agent, str) or not agent:
@@ -705,8 +709,7 @@ class Telemetry:
             now = self.clock.monotonic()
             tid = task_id or (run_id.rsplit(".a", 1)[0] if ".a" in run_id else run_id)
             dep_list = [str(d) for d in deps]
-            # Park in the kind state: legacy `waiting` has no resolution edge.
-            run = _Run(run_id, tid, agent, attempt, RunState.WAITING_DEPENDENCY if waiting_on_deps else RunState.QUEUED,
+            run = _Run(run_id, tid, agent, attempt, RunState.WAITING if waiting_on_deps else RunState.QUEUED,
                        WAIT_DEPENDENCY if waiting_on_deps else None, now, priority, dep_list)
             run.parent = parent
             self._runs[run_id] = run
@@ -772,7 +775,7 @@ class Telemetry:
             run.stalled = False
             self._t_end = now if all(r.end_mono is not None for r in self._runs.values()) else None
         self.emit("swarm.run.state", {"run_id": run.run_id, "agent": run.agent, "from": before.value, "to": after.value,
-                              "event": ev.value, "reason": reason, "wait_kind": run.wait_kind}, task_id=run.task_id)
+                              "event": ev.value, "reason": reason, "wait_kind": run.wait_kind if after is RunState.WAITING else None}, task_id=run.task_id)
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,
@@ -791,6 +794,13 @@ class Telemetry:
         """Drive `queued -> starting -> running` as needed and emit `swarm.run.started`."""
         with self._lock:
             run = self._run(run_id)
+            if run.state is RunState.WAITING:
+                # Refine-first (F-24): a dep-waiting run resolves via its
+                # kind state, never directly from legacy WAITING.
+                self._apply(run, RunEvent.AWAIT_DEPENDENCY, reason=None,
+                            wait_kind=run.wait_kind or WAIT_DEPENDENCY)
+            if run.state is RunState.WAITING_DEPENDENCY:
+                self._apply(run, RunEvent.DEPS_SATISFIED, reason=None, wait_kind=None)
             if run.state is RunState.QUEUED:
                 self._apply(run, RunEvent.SLOT_ACQUIRED, reason=None, wait_kind=None)
             self._apply(run, RunEvent.PROCESS_STARTED, reason=None, wait_kind=None)

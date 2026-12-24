@@ -13,12 +13,19 @@ from swarm.graph_finding_guard import (
 )
 from swarm.hitl_ledger_store import (
     AnswerRequest, HitlDecision, answer_approval_token,
-    approval_token, ledger_content_digest, migrate_approval_token,
+    ledger_content_digest, migrate_approval_token,
 )
 
 _LEDGER_KEY = b"ledger-ephemeral-key-0123456789"
-# A well-formed token of the same approver that is not bound to any finding.
-_PROOF = approval_token(_LEDGER_KEY, "alice", store_id="unrelated-store")
+def _legacy_token(key, who: str) -> str:
+    """Pre-binding legacy token, replicated via the raw record hash:
+    approval_token() no longer mints unbound tokens."""
+    from swarm.hitl_ledger_store import _record_hash
+    raw = key.encode("utf-8") if isinstance(key, str) else key
+    return _record_hash({"approver": who, "purpose": "hitl-approval-token"}, raw.strip().lower())
+
+
+_PROOF = _legacy_token(_LEDGER_KEY, "alice")
 
 # Ephemeral per-test keys: never production values, never the public dev key.
 _KEY = b"u10-ephemeral-key-0123456789ab"
@@ -473,7 +480,7 @@ def test_non_string_approver_is_typed_error_not_attribute_error():
 
 
 def test_anchoring_with_separated_ledger_key(tmp_path):
-    from swarm.hitl_ledger_store import HitlLedgerStore, approval_token
+    from swarm.hitl_ledger_store import HitlLedgerStore
 
     ledger_key = b"ledger-ephemeral-key-0123456789"
     assert ledger_key != _KEY
@@ -485,6 +492,8 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
     assert client.requests[0].approver_proof == _bound(signed, ledger_key=ledger_key, store_id=str(client.store.path.resolve()))
+    assert client.requests[0].approver_proof != _legacy_token(ledger_key, "alice")
+    assert client.requests[0].approver_proof != _legacy_token(_KEY, "alice")
     client2 = _FakeHitlClient()
     anchor_signed_finding(signed, client=client2, approver="alice", key=_KEY,
                           approver_proof=_bound(signed, ledger_key=ledger_key))
@@ -492,7 +501,7 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
     # Padded ledger keys are the same key in the store and in tokens.
     store = HitlLedgerStore(tmp_path / "ledger.jsonl", signing_key=b"  " + ledger_key + b"\n")
     assert store._key() == ledger_key
-    assert approval_token(b"  " + ledger_key + b"\n", "alice", store_id="s") == approval_token(ledger_key, "alice", store_id="s")
+    assert _legacy_token(b"  " + ledger_key + b"\n", "alice") == _legacy_token(ledger_key, "alice")
 
 
 class _KeylessForgingClient:
