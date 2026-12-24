@@ -1,6 +1,8 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-6",
-  "preservedProvenance": {"briefHash": "33ce6a72f331bcc36f93a542b9d5f7afccbe8cfda79d95d7b088e50faae9cc25", "headSha": "eada43d81a773ba66d973f6101787f966514d8b4", "round": 6},
-  "note": "Superseded/removed-incomplete tombstone: this shard was a live full verdict artifact (signature, panelScore/incumbentScore, findings, stagesComplete=false, gateEligible=false, panelComplete=false, missing incumbent stage, failed claude/adversary stages) bound to PR 218 head eada43d81a773ba66d973f6101787f966514d8b4, not the current head 62623652df5bc1c8b1cf668f0d7cedc0131ca663, so committing it as a live verdict would reintroduce the incomplete/stale-artifact-as-evidence defect the shadow-1-5/7-14 tombstones remove: a consumer selecting the highest-round signed shard would gate the current head on a stale incomplete verdict. Its briefHash/headSha/round are preserved above. Removed honestly rather than fabricating a signed complete artifact; regenerate via the review driver bound to the current headSha/briefHash with complete signed stage runs. No verdict is claimed here."
+  "superseded": true,
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
+  "repo": "swcstudiospace/swarm",
+  "pr": 189,
+  "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
+  "supersededHeadSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c"
 }

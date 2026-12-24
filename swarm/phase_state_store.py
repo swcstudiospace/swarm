@@ -525,9 +525,7 @@ class PhaseStateStore:
                         "raw put cannot plant/change holds; holds are owned "
                         "by transition_phase/apply_verdict", field="holds")
             return
-        if mapped is not None and _existing_stage == mapped \
-                and _existing_verdict is not None \
-                and _existing_verdict.value in _REST_VERDICTS:
+        if mapped is not None and _existing_stage == mapped:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "stage of a verdict-parked row is bound to its verdict; "
@@ -829,10 +827,7 @@ class PhaseStateStore:
 
                 last_ev: dict[str, Any] | None = None
                 for entry_id, payload in entries:
-                    try:
-                        ev = loop_contract.emit_transition(**payload)
-                    except Exception:  # noqa: BLE001 - post-commit audit is fail-open (drop already counted); entry stays pending, write already succeeded
-                        return last_ev
+                    ev = loop_contract.emit_transition(**payload)
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -946,16 +941,6 @@ class PhaseStateStore:
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
                     if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                         raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
-                    # F-63: the owner writer itself must not manufacture
-                    # verdicts -- a 'passed' verdict or any hold exit
-                    # requires owner mint authority (the trusted-secret-
-                    # bound token gate), not merely a 64-hex digest string
-                    # or a non-empty ruling_ref from any store caller.
-                    # Workers (no such token in their environment) are
-                    # refused E-POLICY here before any row is written.
-                    if value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value) or from_state in ("blocked_hold", "conflict_hold"):
-                        from .loop_contract import _require_mint_authority
-                        _require_mint_authority()
                     nxt = dict(current)
                     nxt.update(fields)
                     nxt["phase_id"] = phase_id
@@ -1150,9 +1135,6 @@ class PhaseStateStore:
                                      f"illegal transition {from_state} -> {to_stage}", field="to_stage")
                 if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                     raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
-                if from_state in ("blocked_hold", "conflict_hold"):
-                    from .loop_contract import _require_mint_authority
-                    _require_mint_authority()
                 # F37: a ruling_ref is only meaningful on a hold exit;
                 # supplying one on any other non-verdict transition
                 # plants provenance a later verdict would inherit.
@@ -1169,27 +1151,22 @@ class PhaseStateStore:
                 nxt["phase_id"] = phase_id
                 nxt["correlation_id"] = correlation_id
                 nxt["stage"] = to_stage
-                # Guard first, against the stored evidence as-is: a row
-                # whose verdict is already 'passed' legitimately carries
-                # its digest, and the F14 strip below (persistence only)
-                # must not make that guard unsatisfiable.
-                ev = dict(nxt.get("evidence") or {})
-                nxt["evidence"] = ev
-                if ruling_ref:
-                    ev["ruling_ref"] = ruling_ref
-                nxt["updated_at"] = _now()
-                self._check_guards(nxt["verdict"], nxt)
                 # F14: never carry a verifier digest on a non-verdict
                 # transition — strip any inherited/stored one so it
                 # cannot be inherited into a later passed verdict.
+                ev = dict(nxt.get("evidence") or {})
                 ev.pop("verifier_digest", None)
                 # F37: likewise strip an inherited ruling_ref on the
                 # non-verdict path (a ruling supplied here is set below,
                 # hold exits only).
                 ev.pop("ruling_ref", None)
-                if ruling_ref:
-                    ev["ruling_ref"] = ruling_ref
                 nxt["evidence"] = ev
+                if ruling_ref:
+                    ev = dict(nxt.get("evidence") or {})
+                    ev["ruling_ref"] = ruling_ref
+                    nxt["evidence"] = ev
+                nxt["updated_at"] = _now()
+                self._check_guards(nxt["verdict"], nxt)
                 guards = []
                 if from_state in ("blocked_hold", "conflict_hold"):
                     guards.append("phase.hold-exit-requires-ruling")

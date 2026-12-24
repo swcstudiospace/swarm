@@ -498,13 +498,6 @@ class HitlLedgerStore:
         return self.path.with_name(self.path.name + ".genesis")
 
     @property
-    def _hwm_path(self) -> Path:
-        # Append-only high-water log: one MACed line per new maximum seq.
-        # Recovery consults it so restoring a captured predecessor .head
-        # alone cannot rewind the chain past records already appended.
-        return self.path.with_name(self.path.name + ".hwm")
-
-    @property
     def _pending_path(self) -> Path:
         return self.path.with_name(self.path.name + ".pending")
 
@@ -584,25 +577,6 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
-        _exp = (len(records), records[-1].hash if records else _GENESIS)
-        _local = self._hwm_last_locked()
-        if _local is not None and (_local[0], _local[1]) != _exp:
-            raise HitlStoreCorruptError(
-                f"{self.path}: high-water mark ({_local[0]}, {_local[1]!r}) does not "
-                f"match chain head {_exp!r} (rollback/truncation?)")
-        if _local is None and (records or self._genesis_path.is_file()):
-            raise HitlStoreCorruptError(
-                f"{self.path}: high-water log missing for an established chain (deleted/truncated .hwm?)")
-        _ext = self._external_hwm_last_locked()
-        if _ext is not None:
-            if (_ext[0], _ext[1]) != _exp:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: external high-water anchor ({_ext[0]}, {_ext[1]!r}) does not "
-                    f"match chain head {_exp!r} (rollback/truncation?)")
-        elif _local is not None and _local[0] > 0:
-            raise HitlStoreCorruptError(
-                f"{self.path}: external high-water anchor missing for an established chain "
-                "(deleted external anchor?)")
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records and not genesis_present:
@@ -672,184 +646,9 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
-    def _hwm_mac(self, seq: int, head: str, prev: str) -> str:
-        return _record_hash(
-            {"purpose": "hitl-hwm", "seq": seq, "head": head, "prev": prev}, self._key())
-
-    @property
-    def _external_hwm_path(self) -> Path:
-        # Monotonic anchor in a separate trust domain from the store
-        # (F-61): the default is NOT under swarm_dir()/the store tree --
-        # both were snapshot-restorable by an attacker with swarm_dir
-        # write access, whose captured predecessor HWM lines stay
-        # MAC-valid. Default to the operator's XDG data home, and refuse
-        # (E-DEP, fail closed) any configured/default anchor that resolves
-        # inside the store directory or swarm_dir: no separate trust
-        # domain, no rollback protection, no commit.
-        anchor_dir = os.environ.get("SWARM_HITL_LEDGER_ANCHOR_DIR")
-        if anchor_dir:
-            base = Path(anchor_dir)
-        else:
-            xdg = os.environ.get("XDG_DATA_HOME")
-            base = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "swarm" / "hitl-ledger-anchors"
-        try:
-            from .paths import swarm_dir
-            _swarm = swarm_dir().resolve()
-        except Exception:  # noqa: BLE001 - fall back to store-tree check only
-            _swarm = None
-        _base = base.resolve()
-        _store_dir = self.path.resolve().parent
-        if _base == _store_dir or _store_dir in _base.parents or _base in _store_dir.parents \
-                or (_swarm is not None and (_base == _swarm or _swarm in _base.parents or _base in _swarm.parents)):
-            raise HitlStoreError(ErrorCode.E_DEP,
-                f"{base}: external HITL anchor directory must be outside the store "
-                "directory and swarm_dir (separate trust domain); set "
-                "SWARM_HITL_LEDGER_ANCHOR_DIR to a location outside both")
-        digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:32]
-        return base / f"{digest}.hwm"
-
-    def _hwm_last_locked(self) -> tuple[int, str, str] | None:
-        return self._hwm_last_at(self._hwm_path)
-
-    def _external_hwm_last_locked(self) -> tuple[int, str, str] | None:
-        ext = self._external_hwm_path
-        if not ext.is_file():
-            return None
-        return self._hwm_last_at(ext)
-
-    @staticmethod
-    def _hwm_truncate_torn_at(hwm: Path, start: int) -> None:
-        try:
-            with open(hwm, "r+b") as fh:
-                fh.truncate(start)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except OSError as exc:
-            raise HitlStoreCorruptError(
-                f"{hwm}: torn high-water suffix at {start} could not be recovered ({exc})") from exc
-
-    def _hwm_last_at(self, hwm: Path) -> tuple[int, str, str] | None:
-        if not hwm.is_file():
-            return None
-        try:
-            data = hwm.read_bytes()
-        except OSError as exc:
-            raise HitlStoreCorruptError(f"{hwm}: unreadable high-water log ({exc})") from exc
-        last: tuple[int, str, str] | None = None
-        prev = _GENESIS
-        segments = data.split(b"\n")
-        offset = 0
-        for idx, raw in enumerate(segments):
-            start = offset
-            offset += len(raw) + 1
-            if not raw.strip():
-                continue
-            # Only an unterminated final line can be a crash-torn append;
-            # every newline-terminated line must verify exactly.
-            terminated = idx < len(segments) - 1
-            try:
-                obj = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                if not terminated:
-                    self._hwm_truncate_torn_at(hwm, start)
-                    return last
-                raise HitlStoreCorruptError(f"{hwm}: invalid high-water line ({exc})") from exc
-            if (
-                not isinstance(obj, dict) or set(obj) != {"seq", "head", "prev", "mac"}
-                or type(obj.get("seq")) is not int or obj["seq"] < 0
-                or not _is_hex_digest(obj.get("head")) or obj.get("prev") != prev
-                or not _is_hex_digest(obj.get("mac"))
-                or not hmac.compare_digest(obj["mac"], self._hwm_mac(obj["seq"], obj["head"], obj["prev"]))
-            ):
-                if not terminated:
-                    self._hwm_truncate_torn_at(hwm, start)
-                    return last
-                raise HitlStoreCorruptError(f"{hwm}: invalid high-water entry (tampered?)")
-            last = (obj["seq"], obj["head"], obj["mac"])
-            prev = obj["mac"]
-        return last
-
-    def _hwm_append_locked(self, seq: int, head: str) -> None:
-        local_size = self._hwm_path.stat().st_size if self._hwm_path.is_file() else 0
-        self._hwm_append_at(self._hwm_path, seq, head)
-        try:
-            ext = self._external_hwm_path
-            ext.parent.mkdir(parents=True, exist_ok=True)
-            self._hwm_append_at(ext, seq, head)
-        except OSError as exc:
-            # Undo the premature local advance: _append_locked_impl's
-            # rollback re-writes the predecessor anchor, and
-            # _hwm_append_at early-returns for seq <= last, so a local
-            # HWM left at the failed seq/head would brick _check_anchor.
-            try:
-                with open(self._hwm_path, "r+b") as fh:
-                    fh.truncate(local_size)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                if self._hwm_path.stat().st_size != local_size:
-                    raise HitlStoreCorruptError(
-                        f"{self._hwm_path}: local high-water rollback did not restore size {local_size}; "
-                        "local HWM is ahead of the external anchor and the store must be repaired before use")
-            except HitlStoreCorruptError:
-                raise
-            except OSError as trunc_exc:
-                # Never swallow rollback failure: a local HWM left at the
-                # new seq/head while external/chain anchors rolled back
-                # bricks _check_anchor_locked permanently, and the caller
-                # must learn the store is corrupt instead of seeing only
-                # the original external-anchor E-DEP.
-                raise HitlStoreCorruptError(
-                    f"{self._hwm_path}: local high-water rollback after external anchor failure "
-                    f"also failed ({trunc_exc}); local HWM may be ahead of the external anchor "
-                    "and the store must be repaired before use") from trunc_exc
-            raise HitlStoreError(ErrorCode.E_DEP,
-                f"{self._external_hwm_path}: external high-water anchor unavailable ({exc}); "
-                "refusing to commit without the external monotonic anchor") from exc
-
-    def _hwm_append_at(self, hwm: Path, seq: int, head: str) -> None:
-        # _hwm_last_at first truncates any torn unterminated suffix, so
-        # this append never concatenates onto a partial line.
-        last = self._hwm_last_at(hwm)
-        if last is not None and seq <= last[0]:
-            return
-        prev = last[2] if last is not None else _GENESIS
-        entry = {"seq": seq, "head": head, "prev": prev,
-                 "mac": self._hwm_mac(seq, head, prev)}
-        payload = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-        prefix = b""
-        try:
-            if hwm.is_file() and hwm.stat().st_size:
-                with open(hwm, "rb") as fh:
-                    fh.seek(-1, os.SEEK_END)
-                    if fh.read(1) != b"\n":
-                        prefix = b"\n"
-        except OSError:
-            prefix = b""
-        fd = os.open(hwm, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
-        try:
-            view = memoryview(prefix + payload)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            dir_fd = os.open(str(hwm.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-
     def _write_head_locked(self, seq: int, head: str) -> None:
-        # Anchor first, HWM second: a crash between them leaves the HWM at
-        # the predecessor, which pending recovery (still present until both
-        # writes land) completes; HWM-first would leave an append-only HWM
-        # ahead of a rolled-back predecessor and brick the store (F-34).
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
-        self._hwm_append_locked(seq, head)
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
@@ -893,56 +692,6 @@ class HitlLedgerStore:
         if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
                 mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
-        # Bind recovery to the stored head anchor: it must be exactly the
-        # pending predecessor (seq-1, prev_hash) or the pending record
-        # itself (crash after the anchor write, before pending was
-        # cleared). An anchor beyond the predecessor proves the chain
-        # advanced past this append, so re-anchoring the captured pending
-        # record would silently erase later records (tail truncation).
-        if not self._anchor_path.is_file():
-            raise HitlStoreCorruptError(
-                f"{self.path}: head anchor missing during pending recovery (truncation or rewrite?)")
-        try:
-            _anchor_obj = json.loads(self._anchor_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HitlStoreCorruptError(f"{self._anchor_path}: unreadable head anchor ({exc})") from exc
-        if (
-            not isinstance(_anchor_obj, dict) or set(_anchor_obj) != {"seq", "head", "mac"}
-            or type(_anchor_obj.get("seq")) is not int or _anchor_obj["seq"] < 0
-            or not _is_hex_digest(_anchor_obj.get("head")) or not _is_hex_digest(_anchor_obj.get("mac"))
-            or not hmac.compare_digest(_anchor_obj["mac"], self._head_mac(_anchor_obj["seq"], _anchor_obj["head"]))
-        ):
-            raise HitlStoreCorruptError(f"{self._anchor_path}: invalid head anchor during pending recovery")
-        if (_anchor_obj["seq"], _anchor_obj["head"]) not in {
-                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
-            raise HitlStoreCorruptError(
-                f"{self.path}: head anchor ({_anchor_obj['seq']}, {_anchor_obj['head']!r}) is beyond "
-                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
-                "refusing pending recovery (truncation or rewrite?)")
-        # The .head anchor sits in the same writable directory, so the bind
-        # above alone is capturable/restorable. Consult the append-only
-        # high-water log: recovery may only proceed when the recorded
-        # maximum is the pending predecessor or the pending record itself;
-        # a higher recorded maximum proves the chain advanced past this
-        # append, so re-anchoring it would silently erase later records.
-        _hwm = self._hwm_last_locked()
-        if _hwm is None:
-            raise HitlStoreCorruptError(
-                f"{self.path}: high-water log missing during pending recovery "
-                "(deleted/truncated .hwm?); refusing recovery")
-        if (_hwm[0], _hwm[1]) not in {
-                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
-            raise HitlStoreCorruptError(
-                f"{self.path}: high-water mark ({_hwm[0]}, {_hwm[1]!r}) is beyond "
-                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
-                "refusing pending recovery (truncation or rewrite?)")
-        _ext_hwm = self._external_hwm_last_locked()
-        if _ext_hwm is not None and (_ext_hwm[0], _ext_hwm[1]) not in {
-                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
-            raise HitlStoreCorruptError(
-                f"{self.path}: external high-water anchor ({_ext_hwm[0]}, {_ext_hwm[1]!r}) is beyond "
-                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
-                "refusing pending recovery (captured-snapshot rollback?)")
         fh.seek(0)
         data = fh.read()
         # start must be an exact record boundary (0 or just past a newline)
@@ -1041,27 +790,31 @@ class HitlLedgerStore:
             try:
                 _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
             except FileExistsError:
-                pass
+                existed = True
             else:
                 os.close(_fd)
+                existed = False
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                # Decide bootstrap under the flock, never from a pre-lock
-                # existence probe: a concurrent creator may have made the
-                # empty file but not yet bootstrapped when this opener
-                # wins the flock. An empty ledger with no sidecars and no
-                # external HWM is fresh under the lock, so converge on
-                # bootstrap; surviving sidecars block it (rollback).
+                # Recheck under the flock: `existed` predates the lock and another
+                # instance may have bootstrapped (and appended) while we waited.
+                # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
+                # a missing JSONL with surviving sidecars is a rollback, not fresh.
                 fh.seek(0, 2)
+                # Bootstrap only a file this open("a+b") just created: a
+                # pre-existing empty file with no sidecars may be a ledger
+                # truncated to empty with its sidecars deleted, so it must
+                # fall through to _check_anchor_locked's E-CONTRACT rollback
+                # refusal instead of being silently re-bootstrapped as fresh.
+                # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
+                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
-                    and not self._hwm_path.is_file()
-                    and self._external_hwm_last_locked() is None
                 ):
                     self._bootstrap_locked()
                 yield fh

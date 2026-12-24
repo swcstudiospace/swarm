@@ -48,7 +48,6 @@ import threading
 import time
 import datetime as _dt
 import json
-import logging
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -59,9 +58,6 @@ __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
     "extract_tables", "build_registry", "load_registry", "table_entry",
-    "REGISTRY_TRANSPORT_ENV", "RegistryTransport", "FileTransport",
-    "DeferredTransport", "RegistryTransportDeferredError",
-    "resolve_replay_table", "resolve_replay_for_record",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
@@ -441,169 +437,17 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-#: Env var selecting the registry transport (``file`` default, ``deferred``).
-REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_CONTRACT_TRANSPORT"
-
-#: Legacy env var name, still honored when the current name is unset.
-_LEGACY_REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_REGISTRY_TRANSPORT"
-
-
-class RegistryTransportDeferredError(SwarmError):
-    """The hosted registry transport is deferred (D1/D10); no live call was made."""
-
-    def __init__(self, message: str | None = None) -> None:
-        super().__init__(ErrorCode.E_DEP, message or (
-            "loop-contract registry transport deferred (D1/D10): the hosted "
-            "Substrate registry is not available yet; use the file transport "
-            "fallback (set SWARM_LOOP_CONTRACT_TRANSPORT=file)"))
-
-
-class RegistryTransport:
-    """Registry transport seam (D1): fetch a registry document by (name, version)."""
-
-    def fetch(self, name: str, version: str) -> dict[str, Any]:
-        raise RegistryTransportDeferredError(
-            "loop-contract registry transport deferred (D1/D10): base transport "
-            "fetches nothing; use the file transport fallback")
-
-
-class FileTransport(RegistryTransport):
-    """In-repo file registry transport (the default)."""
-
-    def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path) if path is not None else REGISTRY_PATH
-
-    def fetch(self, name: str, version: str) -> dict[str, Any]:
-        if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
-            raise SwarmError(ErrorCode.E_INPUT,
-                             f"unknown loop-contract registry {(name, version)!r}; "
-                             f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
-        return _load_file_registry(self.path)
-
-
-class DeferredTransport(RegistryTransport):
-    """Hosted-registry transport, deferred until the Substrate program lands it (D1/D10)."""
-
-    def fetch(self, name: str, version: str) -> dict[str, Any]:
-        raise RegistryTransportDeferredError()
-
-
-def _load_file_registry(path: str | Path | None = None) -> dict[str, Any]:
-    registry_path = Path(path) if path is not None else REGISTRY_PATH
+def load_registry() -> dict[str, Any]:
+    """Load the registry document on disk. Raises SwarmError(E_INPUT)
+    when it is missing or malformed — the registry is load-bearing for
+    fsm_map, so absence fails loudly here, never silently."""
     try:
-        doc = json.loads(registry_path.read_text(encoding="utf-8"))
+        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {registry_path}: {exc}") from exc
+        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {registry_path} is not a {CONTRACT_NAME} document")
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
     return doc
-
-
-def load_registry(name: str | None = None, version: str | None = None,
-                  transport: RegistryTransport | None = None) -> dict[str, Any]:
-    """Load the registry document. Raises SwarmError(E_INPUT) when it is
-    missing or malformed — the registry is load-bearing for fsm_map, so
-    absence fails loudly here, never silently.
-
-    Compatibility shim: ``name``/``version`` pin the requested registry
-    (only the current pair is known) and ``transport`` selects the fetch
-    seam explicitly; without one, ``REGISTRY_TRANSPORT_ENV`` selects
-    ``file`` (default) or ``deferred`` (E-DEP). An explicitly supplied
-    transport's document is digest- and drift-checked before use."""
-    name = CONTRACT_NAME if name is None else name
-    version = CONTRACT_VERSION if version is None else version
-    if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
-        raise SwarmError(ErrorCode.E_INPUT,
-                         f"unknown loop-contract registry {(name, version)!r}; "
-                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
-    explicit = transport is not None
-    if transport is None:
-        env = (os.environ.get(REGISTRY_TRANSPORT_ENV)
-               or os.environ.get(_LEGACY_REGISTRY_TRANSPORT_ENV) or "").strip().lower()
-        if env in ("", "file"):
-            transport = FileTransport()
-        elif env == "deferred":
-            transport = DeferredTransport()
-        else:
-            raise SwarmError(ErrorCode.E_INPUT,
-                             f"unknown loop-contract registry transport {env!r} "
-                             f"(via {REGISTRY_TRANSPORT_ENV}); known: 'file', 'deferred'")
-    doc = transport.fetch(name, version)
-    if not isinstance(doc, dict) or doc.get("contract") != name:
-        raise SwarmError(ErrorCode.E_INPUT,
-                         f"loop-contract registry fetched via {type(transport).__name__} "
-                         f"is not a {name} document")
-    if doc.get("contract_version") != version:
-        raise SwarmError(ErrorCode.E_INPUT,
-                         f"loop-contract registry fetched via {type(transport).__name__} "
-                         f"has contract_version {doc.get('contract_version')!r}, expected {version!r}")
-    if explicit:
-        expected_digest = _digest({k: v for k, v in doc.items() if k != "digest"})
-        if doc.get("digest") != expected_digest:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"loop-contract registry digest mismatch: fetched digest "
-                             f"{doc.get('digest')!r} != computed {expected_digest!r}", table=None)
-        validate_registry(doc)
-    return doc
-
-
-def resolve_replay_table(table_id: str | None = None, version: str | None = None,
-                         registry: dict[str, Any] | None = None, *,
-                         table: str | None = None,
-                         table_version: str | None = None) -> dict[str, Any]:
-    # Compatibility shims for the former ``table=``/``table_version=`` names.
-    if table_id is None:
-        table_id = table
-    if table_id is None:
-        raise TypeError("resolve_replay_table requires a table id")
-    if version is None:
-        version = table_version
-    """Resolve the table entry to replay a historical event under.
-
-    A stamped ``version`` must match the registry's current version for
-    the table (unknown versions fail loud with E-CONTRACT); legacy
-    unstamped rows (``version=None``) resolve to the current version
-    with the inference logged, never silent."""
-    entry = table_entry(table_id, registry)
-    if version is None:
-        logging.getLogger(__name__).warning(
-            "inferring current table_version %r for unstamped %s replay record",
-            entry["version"], table_id)
-        return {"table": table_id, "version": entry["version"], "entry": entry, "inferred": True}
-    if version != entry["version"]:
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"unknown table_version {version!r} for {table_id}; "
-                         f"registry names {entry['version']!r}",
-                         table=table_id)
-    return {"table": table_id, "version": entry["version"], "entry": entry, "inferred": False}
-
-
-def resolve_replay_for_record(table_id: str | None = None, record: dict[str, Any] | None = None,
-                              registry: dict[str, Any] | None = None, *,
-                              table: str | None = None) -> dict[str, Any]:
-    """Resolve replay for one stored record carrying an optional stamp."""
-    if table_id is None:
-        table_id = table
-    if table_id is None:
-        raise TypeError("resolve_replay_for_record requires a table id")
-    if not isinstance(record, dict):
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"replay record must be a mapping, got {type(record).__name__}",
-                         table=table_id)
-    state = None
-    for _state_key in ("to_state", "state", "to"):
-        if _state_key in record:
-            state = record[_state_key]
-            break
-    if _state_key in record and not state:
-        # Present-but-falsy state (absent keys alone fall through): fail
-        # loud rather than replaying under a substitute later key (F-37).
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"replay record carries a present-but-empty {_state_key!r} state; "
-                         "refusing to replay under a substitute state",
-                         table=table_id)
-    resolved = resolve_replay_table(table_id, record.get("table_version"), registry)
-    return {**resolved, "state": state}
 
 
 def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -634,11 +478,6 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     if not isinstance(reg, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry must be a mapping, got {type(reg).__name__}")
-    if reg.get("contract") != CONTRACT_NAME or reg.get("contract_version") != CONTRACT_VERSION:
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"registry contract/contract_version "
-                         f"{(reg.get('contract'), reg.get('contract_version'))!r} != "
-                         f"{(CONTRACT_NAME, CONTRACT_VERSION)!r}")
     tables = reg.get("tables")
     if not isinstance(tables, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -901,12 +740,6 @@ def _load_wait_kind_key() -> bytes:
             if len(key) < 16:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  "SWARM_WAIT_KIND_KEY is too short (<16 bytes); refusing ephemeral wait-kind key fallback")
-            _pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
-            if not _pin or not hmac.compare_digest(hashlib.sha256(key).hexdigest(), _pin):
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 "SWARM_WAIT_KIND_KEY requires a matching "
-                                 "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key) pin; "
-                                 "refusing to trust an unpinned env-supplied wait-kind key (F-62)")
             _WAIT_KIND_KEY = key
             return key
         try:
@@ -937,9 +770,9 @@ def _load_wait_kind_key() -> bytes:
                         actual = hashlib.sha256(key).hexdigest()
                         if pin and not hmac.compare_digest(actual, pin):
                             raise SwarmError(ErrorCode.E_CONTRACT,
-                                             "pre-existing wait-kind key file does not match the supplied "
-                                             "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key) pin; "
-                                             "refusing to trust a mismatched same-uid key file")
+                                             "pre-existing wait-kind key file does not match "
+                                             "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
+                                             "refusing to trust it")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -975,28 +808,12 @@ def _load_wait_kind_key() -> bytes:
 
 
 _WAIT_PROOF_MAX_AGE_S = 300.0
-_CONSUMED_WAIT_NONCES: set[str] = set()
-_PERSISTED_NONCE_CACHE: dict[str, tuple[int, int, set[str]]] = {}
 
 
-_WAIT_KIND_INTERNAL = object()
-
-
-def _wait_kind_digest_with_key(key: bytes, entity_id: Any, event: Any, wait_kind: Any, *,
-                               issued_at: Any = None, nonce: Any = None,
-                               episode: Any = None, attempt: Any = None,
-                               _internal: Any = None) -> str:
-    """Internal HMAC over an explicitly supplied key. Verification
-    (:func:`_wait_attested`) and the authority-gated mint entry point
-    (:func:`_wait_kind_digest`, after _require_mint_authority) are the
-    only callers, via the module-private _WAIT_KIND_INTERNAL capability;
-    a same-uid worker importing this helper with key material read from
-    its env/key file but without that capability (and, for a usable
-    proof, without a signed envelope -- see _wait_attested) is refused
-    E-POLICY. This helper alone never mints an accepted proof."""
-    if _internal is not _WAIT_KIND_INTERNAL:
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "wait-kind digest helper requires internal mint/verify authority (F-62)")
+def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
+                      issued_at: Any = None, nonce: Any = None,
+                      episode: Any = None, attempt: Any = None) -> str:
+    key = _load_wait_kind_key()
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
         body["issued_at"] = issued_at
@@ -1014,106 +831,6 @@ def _wait_kind_digest_with_key(key: bytes, entity_id: Any, event: Any, wait_kind
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
-def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
-                      issued_at: Any = None, nonce: Any = None,
-                      episode: Any = None, attempt: Any = None) -> str:
-    """Mint-side digest: requires owner authority (_require_mint_authority)
-    exactly like _mint_wait_kind_proof, so a same-uid worker importing
-    this private helper cannot compute fresh proofs bypassing the gate.
-    Verifier-side _wait_attested uses _wait_kind_digest_with_key."""
-    _require_mint_authority()
-    return _wait_kind_digest_with_key(_load_wait_kind_key(), entity_id, event, wait_kind,
-                                      issued_at=issued_at, nonce=nonce, episode=episode, attempt=attempt,
-                                      _internal=_WAIT_KIND_INTERNAL)
-
-
-def _wait_nonce_store_path() -> Path:
-    raw = os.environ.get("SWARM_WAIT_KIND_CONSUMED_FILE") or ""
-    if raw:
-        return Path(raw)
-    key_file_env = os.environ.get("SWARM_WAIT_KIND_KEY_FILE") or ""
-    if key_file_env:
-        return Path(key_file_env).parent / "wait-kind-consumed-nonces"
-    from .paths import swarm_dir
-
-    return swarm_dir() / "wait-kind-consumed-nonces"
-
-
-def _persisted_consumed_wait_nonces() -> set[str]:
-    """Cross-process consumed-nonce set (append-only file beside the key):
-    replay protection must not end at the validating process's memory.
-    Incremental: only bytes past the cached offset are parsed, and
-    entries whose issued_at is older than the proof freshness window
-    are pruned (such proofs are rejected on age regardless)."""
-    path = _wait_nonce_store_path()
-    ckey = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        _PERSISTED_NONCE_CACHE.pop(ckey, None)
-        return set()
-    ent = _PERSISTED_NONCE_CACHE.get(ckey)
-    if ent is None or ent[0] != st.st_ino or st.st_size < ent[1]:
-        offset, seen = 0, set()
-    else:
-        offset, seen = ent[1], ent[2]
-    if st.st_size != offset:
-        try:
-            with open(path, "rb") as fh:
-                fh.seek(offset)
-                data = fh.read()
-        except OSError:
-            return seen
-        if data and not data.endswith(b"\n"):
-            cut = data.rfind(b"\n")
-            data = data[: cut + 1] if cut >= 0 else b""
-        offset += len(data)
-        now = time.time()
-        for line in data.decode("utf-8", errors="ignore").splitlines():
-            parts = line.split()
-            if not parts:
-                continue
-            expired = False
-            if len(parts) > 1:
-                try:
-                    expired = (now - float(parts[1])) > _WAIT_PROOF_MAX_AGE_S
-                except ValueError:
-                    pass
-            if expired:
-                seen.discard(parts[0])
-            else:
-                seen.add(parts[0])
-    _PERSISTED_NONCE_CACHE[ckey] = (st.st_ino, offset, seen)
-    return seen
-
-
-def _consume_wait_nonce(nonce: str, issued_at: Any = None) -> bool:
-    """Burn a nonce in-process and in the shared append-only store.
-    Returns False when already consumed (replay). A store write
-    failure raises SwarmError (fail closed) rather than silently
-    leaving cross-process replay open."""
-    if nonce in _CONSUMED_WAIT_NONCES or nonce in _persisted_consumed_wait_nonces():
-        return False
-    _CONSUMED_WAIT_NONCES.add(nonce)
-    try:
-        path = _wait_nonce_store_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = f"{nonce} {issued_at if issued_at is not None else ''}\n".encode("utf-8")
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            view = memoryview(payload)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        _CONSUMED_WAIT_NONCES.discard(nonce)
-        raise SwarmError(ErrorCode.E_DEP,
-                         f"cannot persist consumed wait-kind nonce to {_wait_nonce_store_path()}: {exc}") from exc
-    return True
-
-
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
                           episode: Any, attempt: Any = 0,
                           issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
@@ -1121,27 +838,13 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
-    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
     att = 0 if attempt is None else attempt
     dig = _wait_kind_digest(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
-    # Signed envelope (F-62): the HMAC digest alone is computable by any
-    # same-uid holder of the shared wait-kind key, so an accepted proof
-    # must also carry this owner-signed envelope binding the same fields.
-    # Signing fails closed (E-POLICY) without a configured signing key.
-    from . import envelope
-
-    _env = envelope.build_envelope(source="swarm.wait-kind", target="swarm.lifecycle",
-                                   msg_type="wait-kind.attested",
-                                   payload={"entity_id": str(entity_id), "event": event,
-                                            "wait_kind": wait_kind, "digest": dig,
-                                            "issued_at": iat, "nonce": n,
-                                            "episode": ep, "attempt": att})
-    envelope.sign_envelope(_env, audit=False)
     return {"wait_kind": wait_kind, "digest": dig, "issued_at": iat,
-            "nonce": n, "episode": ep, "attempt": att, "envelope": _env}
+            "nonce": n, "episode": ep, "attempt": att}
 
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
@@ -1168,35 +871,10 @@ def _require_mint_authority() -> None:
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
     _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing:
-        if not hmac.compare_digest(tok, _signing):
-            raise SwarmError(ErrorCode.E_POLICY,
-                             "attestation mint requires owner authority: "
-                             "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
-    else:
-        # No SWARM_SIGNING_KEY: bind the caller token to a trusted secret
-        # the caller did not merely self-assert (F-25). The token must
-        # equal the provisioned HMAC signing secret when one is loaded
-        # (env or owner-provisioned source). Never derive it from the
-        # wait-kind key: that key is same-uid-readable by worker processes
-        # (env or the shared 0600 key file, trusted without a fingerprint
-        # pin by default), so deriving the mint token from it would let
-        # the very workers the separation excludes compute the token and
-        # mint proofs themselves (F-38). The global
-        # real_key_configured() property alone authenticates no caller.
-        from . import envelope
-
-        _trusted: str | None = None
-        _hmac_mat = envelope._signing_hmac()  # noqa: SLF001 - same-package custody
-        if _hmac_mat is not None:
-            _secret = _hmac_mat[0].decode("utf-8", "surrogateescape")
-            if not envelope._is_public_dev_value(_secret):  # noqa: SLF001
-                _trusted = _secret
-        if _trusted is None or not hmac.compare_digest(tok, _trusted):
-            raise SwarmError(ErrorCode.E_POLICY,
-                             "attestation mint requires owner authority: "
-                             "SWARM_ATTESTATION_MINT_TOKEN does not match a trusted "
-                             "provisioned secret (a self-set token alone is insufficient)")
+    if _signing and not hmac.compare_digest(tok, _signing):
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1251,7 +929,7 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
     attempt = _norm_attempt(attempt)
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
         raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
 
     if verifier_digest:
@@ -1349,7 +1027,7 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
         raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
@@ -1475,50 +1153,27 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     if (isinstance(issued, bool) or not isinstance(issued, (int, float))
             or not isinstance(nonce, str) or not nonce or episode is None):
         return False
-    if nonce in _CONSUMED_WAIT_NONCES or nonce in _persisted_consumed_wait_nonces():
-        return False
     try:
         age = time.time() - float(issued)
     except (TypeError, ValueError, OverflowError):
         return False
     if not (0.0 <= age <= _WAIT_PROOF_MAX_AGE_S):
         return False
-    att = proof.get("attempt")
+    att = proof.get("attempt", 0)
     if isinstance(att, bool) or not isinstance(att, int) or att < 0:
         return False
-    # Episode and attempt are mandatory on the event (not bound only
-    # when present): a proof minted for another waiting episode or
-    # attempt must not replay into an event that omits them.
+    # An event carrying an attempt must match the proof's attempt.
     ev_att = ev.get("attempt")
-    if ev_att is None or isinstance(ev_att, bool) or not isinstance(ev_att, int) or ev_att != att:
+    if ev_att is not None and ev_att != att:
         return False
+    # Bind to the current episode carried in the event (when present):
+    # a proof minted for an earlier waiting episode must not replay.
     ev_ep = ev.get("episode")
-    if ev_ep is None or ev_ep != episode:
-        return False
-    # F-62: a digest computed from the shared wait-kind key (readable by
-    # same-uid workers) is not enough -- require the owner-signed envelope
-    # minted by _mint_wait_kind_proof, bound to entity/event/kind/episode/
-    # attempt/nonce/digest, verified against the signing key.
-    _env = proof.get("envelope")
-    if not isinstance(_env, dict) or _env.get("source") != "swarm.wait-kind" or _env.get("type") != "wait-kind.attested":
-        return False
-    _pl = _env.get("payload") if isinstance(_env.get("payload"), dict) else {}
-    if (_pl.get("entity_id") != str(entity.get("id")) or _pl.get("event") != ev.get("event")
-            or _pl.get("wait_kind") != required or _pl.get("nonce") != nonce
-            or _pl.get("episode") != episode or _pl.get("attempt") != att
-            or _pl.get("issued_at") != issued or _pl.get("digest") != proof.get("digest")):
+    if ev_ep is not None and ev_ep != episode:
         return False
     try:
-        from . import envelope
-
-        if not envelope.verify_envelope(_env):
-            return False
-    except Exception:  # noqa: BLE001 - a broken verifier attests nothing
-        return False
-    try:
-        expected = _wait_kind_digest_with_key(_load_wait_kind_key(), entity.get("id"), ev.get("event"), required,
-                                              issued_at=issued, nonce=nonce, episode=episode, attempt=att,
-                                              _internal=_WAIT_KIND_INTERNAL)
+        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
+                                     issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
     digest = proof.get("digest")
@@ -1612,20 +1267,7 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     # tables normalise the event to None, so a spoofed event there
     # cannot bypass the guard either.
     if kind == "event-transitions" and ev.get("event") is None:
-        _matching_rows = [r for r in _normalised_edges(entry)
-                          if r["from"] == frm and r["to"] == to]
-        _matching = {r["event"] for r in _matching_rows}
-        _guarded = sorted({r["guard"] for r in _matching_rows if r.get("guard")})
-        if len(_matching) > 1 or _guarded:
-            # An omitted event must not dodge a guarded edge (or pick
-            # ambiguously among several events): refuse instead of
-            # falling through with no guard enforced.
-            raise SwarmError(
-                ErrorCode.E_CONTRACT,
-                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires an explicit "
-                f"event (matching events={sorted(e for e in _matching if e)!r}, "
-                f"guards={_guarded!r}); eventless validation refused",
-                table=str(ev["table"]), guard=_guarded[0] if _guarded else None)
+        _matching = {r["event"] for r in transitions if r["from"] == frm and r["to"] == to}
         effective_event = _matching.pop() if len(_matching) == 1 else None
     else:
         effective_event = ev.get("event") if kind == "event-transitions" else None
@@ -1723,16 +1365,6 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         _dropped += 1
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-    _evd = ev.get("evidence")
-    if isinstance(_evd, dict) and isinstance(_evd.get("nonce"), str) and _evd.get("nonce"):
-        # Burn the wait-kind nonce and never publish the bearer proof
-        # (digest/nonce) to the ring/runlog audit trail (F-26).
-        if not _consume_wait_nonce(_evd["nonce"], _evd.get("issued_at")):
-            _dropped += 1
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             "wait-kind proof nonce already consumed; replay refused",
-                             table=table)
-        ev["evidence"] = {"wait_kind": _evd.get("wait_kind"), "redacted": True}
     _RING.append(ev)
     try:
         if _sink is None:
@@ -1924,19 +1556,6 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                        "to": edge["to"], "event": edge["event"]}, registry)
         else:
             verdict = {"guard": None, "verdict": "pass", "reason": "no guard on edge"}
-        if name == "workbook.evidence-required":
-            # Direct content check mirroring validate_event, never the
-            # evaluate_guard state shortcut: a guarded edge must not
-            # pass merely because its destination is outside the spec's
-            # states list (e.g. ->evidence-attached without signed evidence).
-            _entity_id = ctx.get("entity_id") or ctx.get("step_key")
-            if not _entity_id and isinstance(ctx.get("entity"), dict):
-                _entity_id = ctx["entity"].get("id")
-            _ewb, _estep = _entity_gate_binding(_entity_id)
-            if not evidence_attested(ctx.get("evidence"), entity_id=_entity_id,
-                                     workbook_digest=_ewb, step_id=_estep, attempt=ctx.get("attempt")):
-                verdict = {"guard": name, "verdict": "fail",
-                           "reason": "guarded edge requires entity-bound signed evidence (direct check)"}
         if verdict["verdict"] != "pass":
             return {"state": edge["from"], "to": edge["to"], "guard": name,
                     "verdict": verdict["verdict"], "reason": verdict["reason"]}
@@ -2007,20 +1626,11 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         if not candidates:
             return result("incomplete")
         first_blocked = None
-        blocked_dests: set[Any] = set()
         for cand in candidates:
-            # Never fall back to an alternate edge to a destination whose
-            # edge was just guard-blocked at this step: reaching that
-            # destination via an unguarded event would report terminal/
-            # completed for a destination the intended guarded edge
-            # never proved. Other destinations may still be explored.
-            if cand["to"] in blocked_dests:
-                continue
             blocked = take(cand)
             if blocked is None:
                 break
             skipped_log.append(blocked)
-            blocked_dests.add(cand["to"])
             if first_blocked is None:
                 first_blocked = blocked
         else:
