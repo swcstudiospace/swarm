@@ -37,6 +37,15 @@ def ids(payload):
     return sorted((f["id"], f["severity"], f["location"]) for f in payload["findings"])
 
 
+def test_privileged_rollout_fails_the_scan(tmp_path):
+    spec = pod(privileged=True)["spec"]
+    write_json(tmp_path / "rollout.json", {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                                           "metadata": {"name": "web", "namespace": "prod"}, "spec": {"template": {"spec": spec}}})
+    result, payload = scan(tmp_path)
+    assert result.returncode == 1 and payload["manifest_count"] == 1
+    assert any(f["id"].startswith("pss.privileged") for f in payload["findings"])
+
+
 # --- dry run --------------------------------------------------------------------------------------------------
 
 

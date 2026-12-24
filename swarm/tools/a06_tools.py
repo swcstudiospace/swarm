@@ -454,26 +454,44 @@ def _attributes(tag: str) -> dict[str, str]:
     return {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None) for m in _ATTR_RE.finditer(tag)}
 
 
+def _code_part(line: str) -> str:
+    """The part of a line after its leading comments: empty for a // line or a comment that does not close."""
+    rest = line.lstrip()
+    while rest.startswith(_COMMENT_STARTS):
+        if rest.startswith("//"):
+            return ""
+        closer = "-->" if rest.startswith("<!--") else "*/"
+        end = rest.find(closer, 2 if rest.startswith(("/*", "<!--")) else 0)
+        if end < 0:
+            return ""
+        rest = rest[end + len(closer) :].lstrip()
+    return rest
+
+
 def _scan_text(text: str, sanitizers: tuple[str, ...]) -> set[tuple[int, str]]:
     lines = text.splitlines()
     hits: set[tuple[int, str]] = set()
     for number, line in enumerate(lines, 1):
-        if line.lstrip().startswith(_COMMENT_STARTS):
+        code = _code_part(line)
+        if not code:
             continue
         window = " ".join(lines[number - 1 : number + 2])
         for kind, rule, sanitizable in _LINE_RULES:
-            if rule.search(line) and not (sanitizable and any(name in window for name in sanitizers)):
+            if rule.search(code) and not (sanitizable and any(name in window for name in sanitizers)):
                 hits.add((number, kind))
-        keys = [m.group(2) for m in _STORAGE_SETITEM_RE.finditer(line)]
-        keys += [m.group(2) for m in _STORAGE_INDEX_RE.finditer(line)]
-        keys += [m.group(1) for m in _STORAGE_PROP_RE.finditer(line)]
+        keys = [m.group(2) for m in _STORAGE_SETITEM_RE.finditer(code)]
+        keys += [m.group(2) for m in _STORAGE_INDEX_RE.finditer(code)]
+        keys += [m.group(1) for m in _STORAGE_PROP_RE.finditer(code)]
         if any(_pii_key(key) for key in keys):
             hits.add((number, "pii_storage"))
     for tag in _OPEN_TAG_RE.finditer(text):
         handler = _INLINE_HANDLER_RE.search(tag.group(0))
         if handler:
-            number = text.count("\n", 0, tag.start() + handler.start()) + 1
-            if not lines[number - 1].lstrip().startswith(_COMMENT_STARTS):
+            position = tag.start() + handler.start() + 1  # the "on" itself, not the whitespace before it
+            number = text.count("\n", 0, position) + 1
+            line = lines[number - 1]
+            column = position - (text.rfind("\n", 0, position) + 1)
+            if column >= len(line) - len(_code_part(line)):
                 hits.add((number, "inline_handler"))
     for match in _TAG_RE.finditer(text):
         attrs = _attributes(match.group(0))

@@ -143,6 +143,18 @@ def test_sensitive_paths_matches_whole_word_tokens_case_insensitively_with_backs
     assert result["categories"] == ["iac", "payments"]
 
 
+@pytest.mark.parametrize("path", [
+    "src/main/java/AuthController.java", "src/PaymentService.cs", "src/UserPermissions.ts", "app/authentication/views.py",
+    "lib/oauth2/token.py", "pkg/authorization/policy.go", "src/OAuth2Client.java",
+])
+def test_camel_case_and_long_form_paths_are_sensitive_and_never_auto_approved(path):
+    flagged = call("rev_sensitive_paths", {"paths": [path]})
+    assert flagged["flagged_paths"] == [path] and flagged["co_sign_required"] is True
+    verdict = call("rev_auto_approve_check", {"added": 20, "deleted": 5, "changed_paths": [path], "sast_findings": 0,
+                                              "tests_present": True, "first_pass_pct": 99})
+    assert verdict["auto_approve"] is False and verdict["failed_criteria"] == ["restricted_paths"]
+
+
 def test_sensitive_paths_duplicates_are_reported_once_in_first_seen_order():
     result = call("rev_sensitive_paths", {"paths": ["b/auth.py", "a/openapi.json", "b/auth.py", "a/openapi.json"]})
     assert result["flagged_paths"] == ["b/auth.py", "a/openapi.json"]

@@ -29,7 +29,7 @@ _BLOCKING_FROM = _SEVERITIES.index("major")  # same threshold as swarm.gates.BLO
 # Restricted-path categories, matched on whole word tokens of the path.
 _CATEGORY_WORDS = {
     "contracts": {"openapi", "asyncapi", "swagger", "proto", "graphql", "contract", "contracts"},
-    "auth": {"auth", "authn", "authz", "oauth", "oidc", "login", "logout", "session", "sessions", "jwt",
+    "auth": {"auth", "authn", "authz", "authentication", "authorization", "oauth", "oauth2", "oidc", "login", "logout", "session", "sessions", "jwt",
              "rbac", "acl", "permission", "permissions", "password", "passwords", "credential",
              "credentials", "sso", "saml", "mfa"},
     "payments": {"payment", "payments", "billing", "invoice", "invoices", "checkout", "stripe", "ledger",
@@ -41,6 +41,7 @@ _CATEGORY_WORDS = {
 }
 _CO_SIGN_CATEGORIES = frozenset({"auth", "payments", "pii", "iac"})  # high-risk: A10 co-sign required
 _TOKEN = re.compile(r"[a-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 _CODE_EXTENSIONS = frozenset({".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt",
                               ".rb", ".rs", ".cs", ".php", ".swift", ".scala", ".c", ".h", ".cc", ".cpp",
@@ -62,7 +63,9 @@ def _bad(field: str, message: str) -> dict[str, Any]:
 
 
 def _categories(path: str) -> set[str]:
-    tokens = set(_TOKEN.findall(path.replace("\\", "/").lower()))
+    # Union of the path's own word tokens and its CamelCase parts, so AuthController and app.oauth2 both count.
+    tokens = set(_TOKEN.findall(path.lower()))
+    tokens.update(_TOKEN.findall(_CAMEL_BOUNDARY.sub(" ", path.replace("OAuth", "Oauth")).lower()))
     return {name for name, words in _CATEGORY_WORDS.items() if tokens & words}
 
 

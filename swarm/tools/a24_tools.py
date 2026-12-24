@@ -267,15 +267,20 @@ def _workloads(items: list[Any], field: str) -> list[dict[str, Any]]:
     """Pod-bearing manifests as {kind, loc, spec, meta}. Other kinds (Service, ConfigMap, ...) are ignored.
 
     Pod -> spec; Deployment/StatefulSet/DaemonSet/ReplicaSet/ReplicationController/Job -> spec.template;
-    CronJob -> spec.jobTemplate.spec.template. meta is the pod metadata (annotations live there).
+    Argo Rollout -> spec.template (one without a template, such as a workloadRef Rollout, is skipped);
+    PodTemplate -> template.spec; CronJob -> spec.jobTemplate.spec.template.
+    meta is the pod metadata (annotations live there).
     """
     out = []
     for manifest in _manifests(items, field):
         kind = manifest["kind"]
         if kind == "Pod":
             spec, meta = manifest.get("spec"), _meta(manifest)
-        elif kind in _TEMPLATE_KINDS:
+        elif kind in _TEMPLATE_KINDS or (kind == "Rollout" and "template" in _dict(manifest.get("spec"))):
             template = _dict(_dict(manifest.get("spec")).get("template"))
+            spec, meta = template.get("spec"), _dict(template.get("metadata"))
+        elif kind == "PodTemplate":
+            template = _dict(manifest.get("template"))
             spec, meta = template.get("spec"), _dict(template.get("metadata"))
         elif kind == "CronJob":
             template = _dict(_dict(_dict(_dict(manifest.get("spec")).get("jobTemplate")).get("spec")).get("template"))
@@ -1785,7 +1790,8 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
     (privileged < baseline < restricted; unpinned enforce-version and missing warn/audit are info); a ResourceQuota
     bounding cpu and memory (requests.*, limits.* or the bare names) and, as minor, pods; a LimitRange (minor); NetworkPolicy
     default-deny for ingress (major) and egress (minor). Policies are additive, so an allow-all rule on an empty
-    podSelector cancels a default-deny; an ingress peer whose namespaceSelector is {} admits every namespace (major).
+    podSelector cancels a default-deny; an ingress peer whose namespaceSelector is {} admits every namespace (major), and one
+    whose selector matches another listed tenant, or whose ipBlock is 0.0.0.0/0 or ::/0, admits that traffic too (major).
     spec.policyTypes defaults to Ingress, plus Egress only when egress rules exist. RoleBindings that grant to service
     accounts of another tenant namespace, to system:serviceaccounts or to system:serviceaccounts:<other tenant> are major.
     A tenant is `isolated` when it has no major or blocker finding.
@@ -1805,6 +1811,14 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
 
         def in_namespace(kind: str, namespace: str) -> list[dict[str, Any]]:
             return [m for m in manifests if m["kind"] == kind and str(_meta(m).get("namespace", "default")) == namespace]
+
+        tenant_labels: dict[str, dict[str, Any]] = {tenant: {} for tenant in tenants}
+        for manifest in manifests:
+            name = _meta(manifest).get("name")
+            if manifest["kind"] == "Namespace" and isinstance(name, str) and name in tenant_labels:
+                tenant_labels[name].update(_dict(_meta(manifest).get("labels")))
+        for tenant, labels in tenant_labels.items():
+            labels["kubernetes.io/metadata.name"] = tenant  # set by the API server on every namespace
 
         for namespace in tenants:
             home = f"Namespace/{namespace}"
@@ -1859,6 +1873,13 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
                             peer = _dict(peer)
                             if "namespaceSelector" in peer and _empty_selector(peer["namespaceSelector"]):
                                 add(namespace, "tenant.netpol-all-namespaces", "major", location, "an ingress peer with namespaceSelector {} admits pods from every namespace")
+                            elif "namespaceSelector" in peer:
+                                selector = _dict(peer["namespaceSelector"])
+                                admitted = [other for other in tenants if other != namespace and _selector_matches(selector, tenant_labels[other])]
+                                if admitted:
+                                    add(namespace, "tenant.netpol-cross-tenant-ingress", "major", location, f"an ingress peer namespaceSelector admits pods of tenant namespace {', '.join(admitted)}")
+                            if _dict(peer.get("ipBlock")).get("cidr") in ("0.0.0.0/0", "::/0"):
+                                add(namespace, "tenant.netpol-all-addresses", "major", location, "an ingress peer ipBlock covers every address, which can include other tenants' pods")
             if not ingress_deny or allow_all_ingress:
                 add(namespace, "tenant.ingress-default-deny-missing", "major", home, "no effective default-deny ingress NetworkPolicy (empty podSelector, no ingress rules)")
             if not egress_deny or allow_all_egress:

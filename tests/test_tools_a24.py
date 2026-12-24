@@ -339,6 +339,24 @@ def test_pss_finds_pod_specs_in_every_workload_kind_and_lists():
     assert listed["workload_count"] == 3
 
 
+def test_rollout_and_pod_template_pod_specs_are_checked_by_pss_and_image_admission():
+    spec = {"hostNetwork": True, "containers": [{"name": "app", "image": "evil.example.com/x:latest", "securityContext": {"privileged": True}}]}
+    rollout = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": {"name": "r"}, "spec": {"template": {"spec": spec}}}
+    template = {"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "t"}, "template": {"spec": spec}}
+    for manifest in (rollout, template):
+        result = pss([manifest])
+        assert result["workload_count"] == 1 and result["verdict"] == "fail"
+        admission = ok("kpol_image_admission_check", {"workloads": [manifest], "allowed_registries": ["ghcr.io/acme"],
+                                                      "require_digest": True, "require_signature": True})
+        assert admission["image_count"] == 1 and admission["verdict"] == "fail"
+
+
+def test_rollout_without_a_template_is_skipped_not_rejected():
+    reference = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": {"name": "r"},
+                 "spec": {"workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}}}
+    assert pss([reference])["workload_count"] == 0
+
+
 def test_pss_rejects_malformed_manifests_naming_workloads():
     invalid("kpol_pss_check", {"workloads": [{"metadata": {}}], "level": "baseline"}, "workloads")
     invalid("kpol_pss_check", {"workloads": ["pod"], "level": "baseline"}, "workloads")
@@ -1455,6 +1473,20 @@ def test_tenant_ingress_from_every_namespace_is_cross_tenant():
     assert tenants([*isolated_tenant(), labelled])["finding_count"] == 0
     egress_only = netpol("e", podSelector={"matchLabels": {"app": "web"}}, policyTypes=["Egress"], egress=[{"to": [{"namespaceSelector": {}}]}])
     assert tenants([*isolated_tenant(), egress_only])["finding_count"] == 0
+
+
+@pytest.mark.parametrize("peer, rule", [
+    ({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "team-b"}}}, "tenant.netpol-cross-tenant-ingress"),
+    ({"namespaceSelector": {"matchExpressions": [{"key": "pod-security.kubernetes.io/enforce", "operator": "Exists"}]}},
+     "tenant.netpol-cross-tenant-ingress"),
+    ({"ipBlock": {"cidr": "0.0.0.0/0"}}, "tenant.netpol-all-addresses"),
+    ({"ipBlock": {"cidr": "::/0"}}, "tenant.netpol-all-addresses"),
+])
+def test_tenant_ingress_admitting_another_tenant_breaks_isolation(peer, rule):
+    allow = netpol("allow", podSelector={"matchLabels": {"app": "web"}}, policyTypes=["Ingress"], ingress=[{"from": [peer]}])
+    result = tenants([*isolated_tenant(), *isolated_tenant("team-b"), allow], names=("team-a", "team-b"))
+    assert rules_of(result) == [(rule, "major")]
+    assert result["isolated_count"] == 1
 
 
 def test_tenant_cross_tenant_role_bindings():
