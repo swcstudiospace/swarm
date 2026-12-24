@@ -61,7 +61,7 @@ defmodule SwarmControl.BootTest do
     assert Boot.validate_version(%{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}) == :ok
     assert Boot.validate(port: 4041, token: "t", version_payload: %{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}) == :ok
 
-    for bad <- [nil, %{}, %{"api" => "v0", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "  "}, %{"api" => "swarm.nif.v1", api: "swarm.nif.v1", "crate" => "1"}, %{"api" => "swarm.nif.v1", api: "evil", "crate" => "1"}, "not a map"] do
+    for bad <- [nil, %{}, %{"api" => "v0", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "  "}, %{"api" => "swarm.nif.v1", "crate" => "1", api: "swarm.nif.v1"}, %{"api" => "swarm.nif.v1", "crate" => "1", api: "evil"}, "not a map"] do
       assert Boot.decode_version(bad) == {:error, :version_mismatch}
       assert Boot.validate_version(bad) == {:error, :version_mismatch}
     end

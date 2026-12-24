@@ -219,7 +219,7 @@ impl HistogramCell {
     fn backoff(attempts: &mut u64) {
         const SPIN_BUDGET: u64 = 64;
         *attempts = attempts.wrapping_add(1);
-        if *attempts % SPIN_BUDGET == 0 {
+        if (*attempts).is_multiple_of(SPIN_BUDGET) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
