@@ -11,10 +11,11 @@ import builtins
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -67,6 +68,123 @@ SATISFIED_STATES = {S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value}
 # A gate task in one of these states had its result accepted by apply_result (never refused, FAILED or BLOCKED).
 ACCEPTED_ISSUER_STATES = frozenset({S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value})
 DEFAULT_MAX_ATTEMPTS = 3
+
+#: U9 (SPE-51670): RETRY-bound edges budgeted as transition metadata.
+#: Entering RETRY is the retry request; the re-dispatch exits
+#: RETRY->{PLANNED,CLAIMED} are not budget edges (CLAIMED-from-RETRY already
+#: enforces the task's attempt cap in `transition`). Order is pinned.
+RETRY_EDGES: tuple[tuple[TaskState, TaskState], ...] = (
+    (TaskState.CLAIMED, TaskState.RETRY),
+    (TaskState.IN_PROGRESS, TaskState.RETRY),
+    (TaskState.FAILED, TaskState.RETRY),
+)
+#: Exhaustion target: the outcome the rework-cap path in `transition` already
+#: uses. FAILED is unreachable from RETRY and TIMED_OUT names a deadline.
+RETRY_EXHAUSTION_STATE = TaskState.ESCALATED
+RETRY_EXHAUSTION_REASON = "retry budget exhausted"
+#: Backoff defaults mirror swarm/retry.py (DEFAULT_BASE_S/DEFAULT_CAP_S,
+#: jitter default 0.25 in `backoff_s`) — the same (base, cap, jitter) shape
+#: as native `sched_backoff_s`. Values are mirrored, not imported, to keep
+#: this module's lazy-import cost unchanged; `retry_backoff_s` delegates.
+DEFAULT_RETRY_BACKOFF: dict[str, float] = {"base_s": 0.1, "cap_s": 5.0, "jitter": 0.25}
+_RETRY_BUDGET_FIELDS = frozenset({"max_attempts", "base_s", "cap_s", "jitter"})
+
+
+def _canonical_retry_edge(edge: object) -> tuple[TaskState, TaskState]:
+    try:
+        pair: tuple[Any, ...] = tuple(edge)  # type: ignore[arg-type]
+        frm_raw: Any = pair[0]
+        to_raw: Any = pair[1]
+        frm, to = TaskState(frm_raw), TaskState(to_raw)
+    except Exception:  # noqa: BLE001 - any malformed edge config refuses as E_CONTRACT
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry edge must be a (from_state, to_state) pair, got {edge!r}") from None
+    if (frm, to) not in RETRY_EDGES:
+        known = [f"{f.value}->{t.value}" for f, t in RETRY_EDGES]
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown retry edge {frm.value}->{to.value}; known: {known}")
+    return frm, to
+
+
+def _validate_retry_budget(partial: Mapping[str, Any], *, edge: tuple[TaskState, TaskState]) -> dict[str, Any]:
+    """Validate one budget field-set (partial overrides allowed); loud on
+    unknown fields or invalid values, mirroring `swarm.retry.backoff_s`."""
+    if not isinstance(partial, Mapping):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {edge[0].value}->{edge[1].value} must be a mapping, got {type(partial).__name__}")
+    bad = [k for k in partial if k not in _RETRY_BUDGET_FIELDS]
+    if bad:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown retry budget field(s) {bad} for {edge[0].value}->{edge[1].value}; "
+                         f"known: {sorted(_RETRY_BUDGET_FIELDS)}")
+    out: dict[str, Any] = {}
+    for field, value in partial.items():
+        if field == "max_attempts":
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget max_attempts for {edge[0].value}->{edge[1].value} "
+                                 f"must be a positive int, got {value!r}")
+            out[field] = value
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} "
+                                 f"must be a finite number, got {value!r}")
+            num = float(value)
+            if not math.isfinite(num) or (field == "jitter" and not 0.0 <= num <= 1.0) or (field != "jitter" and num <= 0):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} is out of range, got {value!r}")
+            out[field] = num
+    return out
+
+
+def retry_budget_for(edge: object, *, task_max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+                     overrides: Mapping[object, Any] | None = None) -> dict[str, Any]:
+    """Resolved retry budget for a known RETRY edge: defaults (task
+    ``max_attempts``, swarm.retry backoff primitives) merged with a validated
+    per-edge override. Unknown edges/config refuse loudly (E_CONTRACT)."""
+    canonical = _canonical_retry_edge(edge)
+    if isinstance(task_max_attempts, bool) or not isinstance(task_max_attempts, int) or task_max_attempts <= 0:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"task max_attempts must be a positive int, got {task_max_attempts!r}")
+    budget: dict[str, Any] = {"max_attempts": task_max_attempts, **DEFAULT_RETRY_BACKOFF}
+    if overrides is None:
+        return budget
+    if not isinstance(overrides, Mapping):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget overrides must be a mapping edge -> budget, got {type(overrides).__name__}")
+    for key, partial in overrides.items():
+        key_edge = _canonical_retry_edge(key)  # every configured edge must be known, loud even if unused here
+        if not isinstance(partial, Mapping):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {key_edge[0].value}->{key_edge[1].value} must be a mapping, got {type(partial).__name__}")
+        validated = _validate_retry_budget(partial, edge=key_edge)
+        if key_edge == canonical:
+            budget.update(validated)
+    return budget
+
+
+def retry_backoff_s(budget: Mapping[str, Any], attempt: int, *, rng: Any = None, edge: object = None) -> float:
+    """Delay before retry `attempt` under a resolved budget, delegated to
+    `swarm.retry.backoff_s` (the Python surface `sched_backoff_s` mirrors).
+    Metadata only — computing a delay never sleeps. `budget` must be a
+    complete resolved budget (all of max_attempts/base_s/cap_s/jitter, as
+    from `retry_budget_for`); `attempt` must be a positive int (1-based,
+    per `swarm.retry.backoff_s`). Passing `edge` pins validation errors to
+    that known RETRY edge and refuses unknown edges loudly."""
+    import random as _random
+
+    from .retry import backoff_s
+
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"retry attempt must be a positive int, got {attempt!r}")
+    canonical = _canonical_retry_edge(edge) if edge is not None else RETRY_EDGES[0]
+    resolved = _validate_retry_budget(budget, edge=canonical)
+    missing = [f for f in ("max_attempts", "base_s", "cap_s", "jitter") if f not in resolved]
+    if missing:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {canonical[0].value}->{canonical[1].value} is missing field(s) {missing}; "
+                         f"use retry_budget_for for that edge")
+    return backoff_s(attempt, base=resolved["base_s"], cap=resolved["cap_s"],
+                     jitter=resolved["jitter"], rng=rng if rng is not None else _random)
 GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"], "high": ["review", "quality", "security", "release"]}
 
 _LOG = logging.getLogger(__name__)
@@ -453,7 +571,19 @@ def transition_guards(to_state: TaskState) -> list[str]:
 
 
 class TaskStore:
-    def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False):
+    def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False,
+                 retry_budgets: Mapping[object, Any] | None = None):
+        # U9: validate per-edge retry budget overrides eagerly (loud on
+        # unknown edges/fields) and keep the canonicalised copies.
+        self._retry_budgets: dict[tuple[TaskState, TaskState], dict[str, Any]] = {}
+        if retry_budgets is not None:
+            if not isinstance(retry_budgets, Mapping):
+                raise SwarmError(ErrorCode.E_CONTRACT, f"retry_budgets must be a mapping edge -> budget, got {type(retry_budgets).__name__}")
+            for _edge, _partial in retry_budgets.items():
+                _canonical = _canonical_retry_edge(_edge)
+                if not isinstance(_partial, Mapping):
+                    raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {_canonical[0].value}->{_canonical[1].value} must be a mapping, got {type(_partial).__name__}")
+                self._retry_budgets[_canonical] = _validate_retry_budget(_partial, edge=_canonical)
         self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
         if read_only:  # a read route: an existing store, opened without creating anything; no schema, no migration
             self.path = Path(path) if path else swarm_dir(root) / "tasks.db"
@@ -1549,6 +1679,13 @@ class TaskStore:
     # ---- state machine (A01 only) ----------------------------------------
     def transition(self, task_id: str, to_state: TaskState | str, *, actor: str = "A01", reason: str = "") -> TaskRow:
         to_state = TaskState(to_state)
+        # Caller reasons must not forge the exhaustion audit rows that
+        # retry_metrics keys on; only transition()'s internal budget
+        # path writes those reasons.
+        if reason == RETRY_EXHAUSTION_REASON or reason.startswith(f"{RETRY_EXHAUSTION_REASON} for "):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "reason is reserved for retry-budget exhaustion audit rows",
+                             task_id=task_id)
         # WR-02: read, legality/cap checks and every write run under one BEGIN IMMEDIATE write lock, so
         # concurrent callers serialize and a state change never commits without its audit row.
         with self.transaction():
@@ -1564,6 +1701,25 @@ class TaskStore:
                     ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
                 ) from None
             extra = {}
+            # U9: RETRY-edge budget, counted per (task, edge) from the existing
+            # U3-stamped transition rows (no new store). Exhaustion escalates
+            # via RETRY in one audited transaction, like the rework cap below.
+            retry_exhausted = False
+            retry_budget: dict[str, Any] | None = None
+            retry_used = 0
+            if (from_state, to_state) in RETRY_EDGES:
+                retry_budget = retry_budget_for(
+                    (from_state, to_state),
+                    task_max_attempts=int(task["max_attempts"]) if task["max_attempts"] is not None else DEFAULT_MAX_ATTEMPTS,
+                    overrides=getattr(self, "_retry_budgets", None) or None,
+                )
+                edge_used = self._retry_edge_count(task_id, from_state)
+                explicit = (getattr(self, "_retry_budgets", None) or {}).get((from_state, to_state)) or {}
+                # Default budgets are the task's total budget across edges in
+                # the current progress window; an explicit per-edge
+                # max_attempts override is honoured per-edge as configured.
+                retry_used = edge_used if "max_attempts" in explicit else self._retry_total_count(task_id)
+                retry_exhausted = retry_used + 1 > int(retry_budget["max_attempts"])
             if to_state is S.CHANGES_REQUESTED:
                 loops = task["rework_loops"] + 1
                 notes = task["notes_json"]
@@ -1612,10 +1768,85 @@ class TaskStore:
                     raise SwarmError(
                         ErrorCode.E_POLICY, f"fail-closed: {task_id} has unaccepted gates {sorted(unaccepted)}", task_id=task_id
                     )
-            self._apply(task_id, from_state, to_state, actor, reason,
-                        correlation_id=task["correlation_id"], **extra)
+            if retry_exhausted:
+                assert retry_budget is not None
+                if not _fsm_allowed(LEGAL_TRANSITIONS, S.RETRY, RETRY_EXHAUSTION_STATE):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"illegal transition {S.RETRY.value} → {RETRY_EXHAUSTION_STATE.value} for {task_id}: "
+                                     f"retry exhaustion target is not a legal edge", task_id=task_id)
+                self._apply(task_id, from_state, S.RETRY, actor,
+                            f"{RETRY_EXHAUSTION_REASON} for {from_state.value}->RETRY "
+                            f"({retry_used}/{retry_budget['max_attempts']}); {reason}",
+                            correlation_id=task["correlation_id"])
+                self._apply(task_id, S.RETRY, RETRY_EXHAUSTION_STATE, actor, RETRY_EXHAUSTION_REASON,
+                            correlation_id=task["correlation_id"])
+            else:
+                self._apply(task_id, from_state, to_state, actor, reason,
+                            correlation_id=task["correlation_id"], **extra)
         self._notify_committed()
         return self.get(task_id)
+
+    def _retry_cutoff_id(self, task_id: str) -> int:
+        """Last audit row in which the task made progress (IN_REVIEW/APPROVED/DONE); retry attempts before it are stale."""
+        placeholders = ",".join("?" * len(SATISFIED_STATES))
+        row = self.conn.execute(
+            f"SELECT COALESCE(MAX(id),0) FROM transitions WHERE task_id=? AND to_state IN ({placeholders})",
+            (task_id, *sorted(SATISFIED_STATES)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_edge_count(self, task_id: str, from_state: TaskState) -> int:
+        """Prior attempts on one (task, RETRY edge) in the current progress window."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND from_state=? AND to_state=? AND id>?",
+            (task_id, from_state.value, S.RETRY.value, self._retry_cutoff_id(task_id)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_total_count(self, task_id: str) -> int:
+        """All RETRY attempts in the current progress window, across edges."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND to_state=? AND id>?",
+            (task_id, S.RETRY.value, self._retry_cutoff_id(task_id)),
+        ).fetchone()
+        return int(row[0])
+
+    def retry_metrics(self, task_id: str | None = None) -> dict[str, Any]:
+        """Per-attempt retry counters snapshot, derived on read from the
+        U3-stamped transition rows: attempts per known RETRY edge (zero-
+        initialised) plus budget exhaustions. Store-wide, or one task."""
+        counts = {f"{frm.value}->{to.value}": 0 for frm, to in RETRY_EDGES}
+        clauses, args = ["to_state=?"], [S.RETRY.value]
+        if task_id is not None:
+            clauses.append("task_id=?")
+            args.append(task_id)
+        for frm, n in self.conn.execute(
+            f"SELECT from_state, COUNT(*) FROM transitions WHERE {' AND '.join(clauses)} GROUP BY from_state", args
+        ):
+            key = f"{frm}->{S.RETRY.value}"
+            if key in counts:
+                counts[key] = int(n)
+        # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
+        # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
+        # The exact reason alone is caller-suppliable on a manual RETRY->ESCALATED
+        # transition, so also require the budget path's immediately preceding row:
+        # the ->RETRY audit row whose reason carries the structured
+        # "<reason> for <FROM>->RETRY (<used>/<max>); ..." discriminator that
+        # transition() writes in the same transaction before escalating.
+        _prefix = f"{RETRY_EXHAUSTION_REASON} for "
+        xclauses = ["t.from_state=?", "t.to_state=?", "t.reason=?",
+                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id="
+                    "(SELECT MAX(p2.id) FROM transitions p2 WHERE p2.task_id=t.task_id AND p2.id<t.id) "
+                    "AND p.task_id=t.task_id AND p.to_state=? AND substr(p.reason,1,?)=?)"]
+        xargs: list[Any] = [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON,
+                            S.RETRY.value, len(_prefix), _prefix]
+        if task_id is not None:
+            xclauses.append("t.task_id=?")
+            xargs.append(task_id)
+        exhausted = int(self.conn.execute(
+            f"SELECT COUNT(*) FROM transitions t WHERE {' AND '.join(xclauses)}", xargs
+        ).fetchone()[0])
+        return {"attempts_by_edge": counts, "exhausted": exhausted}
 
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
