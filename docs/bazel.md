@@ -16,8 +16,8 @@ standard for how it is wired here, mirroring `docs/bazel.md` in Core
   `WORKSPACE` file. `MODULE.bazel.lock` is committed and
   `--lockfile_mode=error` is set in `.bazelrc`, so a stale lockfile fails the
   build instead of silently re-resolving. After changing `MODULE.bazel` or
-  `Cargo.toml` / `Cargo.lock`, run `bazelisk mod deps` (or any build) without
-  the CI config once to regenerate the lockfile, and commit the result.
+  `Cargo.toml` / `Cargo.lock`, run `bazelisk mod deps --lockfile_mode=update`
+  (it overrides the `.bazelrc` setting) and commit the result.
 - `.bazelrc` also provides `--config=ci` (remote-free CI settings: no remote
   cache, test output on failure, `TEST_TMPDIR` under the sandbox).
 
@@ -71,8 +71,8 @@ standard for how it is wired here, mirroring `docs/bazel.md` in Core
 ## Build and test
 
 ```sh
-bazelisk build //...            # 95 targets: 21 workspace members, binaries, tests
-bazelisk test //... --config=ci # 64 test targets pass
+bazelisk build //...            # 21 workspace members, binaries, tests
+bazelisk test //... --config=ci # every test target not tagged manual
 ```
 
 ## Coverage and exclusions
@@ -113,9 +113,10 @@ them):
   `[lib] name` in its `Cargo.toml`. Producing the installable Python
   extension module remains maturin's job; Bazel-native PyO3 packaging is a
   follow-up, not part of this wave.
-- **protoc**: `gsd-proto`'s build script (prost-build) finds `protoc` on
-  the host `PATH`, as it does under cargo. A hermetic protobuf toolchain is
-  a follow-up.
+- **protoc**: `gsd-proto`'s build script (prost-build) uses the release
+  binary pinned by version and sha256 in `MODULE.bazel` (`//:protoc`, for
+  Linux x86_64 / arm64 and macOS arm64), so Bazel needs no installed
+  `protoc`. Cargo builds still find `protoc` on the host `PATH`.
 - The TypeScript trees (`omp/`, `web/`) are not modelled; they keep their
   existing tooling. The Python pytest suite likewise keeps running under
   the existing maturin-based tooling — `//:swarm_py` is a source target,

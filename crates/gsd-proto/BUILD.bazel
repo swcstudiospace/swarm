@@ -41,6 +41,8 @@ cargo_build_script(
         "proto.digest",
         "src/gsd.proto",
     ],
+    build_script_env = {"PROTOC": "$(execpath //:protoc)"},
+    tools = ["//:protoc", "//:protoc_include"],
     visibility = ["//visibility:private"],
 )
 

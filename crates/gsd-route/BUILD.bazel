@@ -44,8 +44,32 @@ rust_test(
 )
 
 rust_test(
+    name = "gsd-route_itest_contract_vectors",
+    srcs = ["tests/contract_vectors.rs"] + glob(["tests/*/**/*.rs"]),
+    crate_root = "tests/contract_vectors.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-route",
+        "CARGO_PKG_NAME": "gsd-route",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-route",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
     name = "gsd-route_itest_core_invoke",
-    srcs = ["tests/core_invoke.rs"],
+    srcs = ["tests/core_invoke.rs"] + glob(["tests/*/**/*.rs"]),
     crate_root = "tests/core_invoke.rs",
     compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
     # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
@@ -56,6 +80,9 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
         "CARGO_TARGET_TMPDIR": "/tmp",
     },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
@@ -66,7 +93,7 @@ rust_test(
 
 rust_test(
     name = "gsd-route_itest_transition_wire",
-    srcs = ["tests/transition_wire.rs"],
+    srcs = ["tests/transition_wire.rs"] + glob(["tests/*/**/*.rs"]),
     crate_root = "tests/transition_wire.rs",
     compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
     # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
@@ -77,6 +104,9 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
         "CARGO_TARGET_TMPDIR": "/tmp",
     },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",

@@ -42,6 +42,30 @@ rust_test(
 )
 
 rust_test(
+    name = "gsd-nif-core_itest_contract_vectors",
+    srcs = ["tests/contract_vectors.rs"],
+    crate_root = "tests/contract_vectors.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-nif-core",
+        "CARGO_PKG_NAME": "gsd-nif-core",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
+    edition = "2021",
+    deps = [
+        ":gsd-nif-core",
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
     name = "gsd-nif-core_itest_primitives",
     srcs = ["tests/primitives.rs"],
     crate_root = "tests/primitives.rs",
@@ -54,6 +78,9 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
         "CARGO_TARGET_TMPDIR": "/tmp",
     },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
     edition = "2021",
     deps = [
         ":gsd-nif-core",

@@ -60,3 +60,39 @@ filegroup(
     srcs = glob(["tests/omp_contract/**"]),
     visibility = ["//visibility:public"],
 )
+
+# The pinned protoc (MODULE.bazel) for the build host.
+config_setting(
+    name = "linux_arm64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:arm64"],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+config_setting(
+    name = "macos_arm64",
+    constraint_values = ["@platforms//os:macos", "@platforms//cpu:arm64"],
+)
+
+alias(
+    name = "protoc",
+    actual = select({
+        ":linux_arm64": "@protoc_linux-aarch_64//:bin/protoc",
+        ":linux_x86_64": "@protoc_linux-x86_64//:bin/protoc",
+        ":macos_arm64": "@protoc_osx-aarch_64//:bin/protoc",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_include",
+    actual = select({
+        ":linux_arm64": "@protoc_linux-aarch_64//:include",
+        ":linux_x86_64": "@protoc_linux-x86_64//:include",
+        ":macos_arm64": "@protoc_osx-aarch_64//:include",
+    }),
+    visibility = ["//visibility:public"],
+)

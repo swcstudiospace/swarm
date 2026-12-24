@@ -5,6 +5,8 @@ module(
     version = "0.0.0",
 )
 
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
@@ -32,3 +34,29 @@ crate.from_cargo(
     manifests = ["//:Cargo.toml"],
 )
 use_repo(crate, "crates")
+
+# protoc for gsd-proto's prost-build script: pinned upstream release binaries,
+# so no host package is needed. Only the archive for the build host is fetched.
+PROTOC_BUILD = """
+exports_files(["bin/protoc"])
+
+filegroup(
+    name = "include",
+    srcs = glob(["include/**"]),
+    visibility = ["//visibility:public"],
+)
+"""
+
+[
+    http_archive(
+        name = "protoc_" + platform,
+        build_file_content = PROTOC_BUILD,
+        sha256 = sha256,
+        url = "https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-%s.zip" % platform,
+    )
+    for platform, sha256 in {
+        "linux-aarch_64": "9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462",
+        "linux-x86_64": "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8",
+        "osx-aarch_64": "54960dc0dd71d714d653ec2050bd3f3b0e8393f4c3f174dffc89445e5cee601f",
+    }.items()
+]

@@ -21,7 +21,3 @@ swarm/_native*.so
 # Bazel (see docs/bazel.md)
 bazel-*
 user.bazelrc
-
-# Bazel (Wave 3 introduction)
-bazel-*
-user.bazelrc

@@ -10,7 +10,9 @@ rust_test targets in the estate pattern:
 Excluded crates get a comment-only BUILD.bazel stating the reason.
 """
 import glob
+import json
 import os
+import subprocess
 import sys
 import tomllib
 
@@ -38,20 +40,16 @@ EXCLUDED = {
     "concurrency": "Not a member of the cargo workspace (stray crate directory); not built by cargo either.",
 }
 
-# Proc-macro crates in the resolved graph (from `cargo metadata`): rules_rust
-# requires these in proc_macro_deps, not deps.
-import json as _json
-PROC_MACROS = set()
-for _p in ("/tmp/proc_macros.json", "proc_macros.json"):
-    if os.path.exists(_p):
-        PROC_MACROS = set(_json.load(open(_p)))
-        break
-
-
-def is_proc_macro(crate_name):
-    return crate_name in PROC_MACROS or crate_name.replace("-", "_") in {
-        n.replace("-", "_") for n in PROC_MACROS
-    }
+# Proc-macro crates in the resolved graph: rules_rust requires these in
+# proc_macro_deps, not deps.
+_metadata = json.loads(
+    subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"])
+)
+PROC_MACROS = {
+    p["name"]
+    for p in _metadata["packages"]
+    if any("proc-macro" in t["kind"] for t in p["targets"])
+}
 
 
 root = tomllib.load(open("Cargo.toml", "rb"))
@@ -80,20 +78,18 @@ def resolve_dep(dep_name, spec):
         return ("crates", {"version": spec})
     if not isinstance(spec, dict):
         return ("crates", {})
-    if "path" in spec:
-        return ("path", spec)
     if spec.get("workspace"):
         ws = ws_deps.get(dep_name)
-        if ws is None:
-            return ("crates", spec)
-        if isinstance(ws, dict) and "path" in ws:
-            return ("path", ws)
-        merged = dict(ws) if isinstance(ws, dict) else {"version": ws}
-        for k in ("features", "default-features", "optional"):
-            if k in spec:
-                merged[k] = spec[k]
-        return ("crates", merged)
-    return ("crates", spec)
+        if ws is not None:
+            merged = dict(ws) if isinstance(ws, dict) else {"version": ws}
+            for k in ("default-features", "optional"):
+                if k in spec:
+                    merged[k] = spec[k]
+            # Cargo features are additive: the member's add to the workspace's.
+            if "features" in spec:
+                merged["features"] = merged.get("features", []) + spec["features"]
+            spec = merged
+    return ("path" if "path" in spec else "crates", spec)
 
 
 def dep_target_name(dep_name, spec):
@@ -167,11 +163,10 @@ for d, m in sorted(manifests.items()):
                 if tdir is None:
                     print(f"WARN {name}: path dep {tgt} not a member", file=sys.stderr)
                     continue
-                labels.append(f"//crates/{tdir}:{tgt}")
-            elif is_proc_macro(tgt):
-                proc_labels.append(f"@crates//:{tgt}")
+                label = f"//crates/{tdir}:{tgt}"
             else:
-                labels.append(f"@crates//:{tgt}")
+                label = f"@crates//:{tgt}"
+            (proc_labels if tgt in PROC_MACROS else labels).append(label)
         return sorted(set(labels)), sorted(set(proc_labels))
 
     deps, pm_deps = collect("dependencies")
@@ -221,8 +216,10 @@ for d, m in sorted(manifests.items()):
     }
     ITEST_DATA = {
         "gsd-codes": ["//:swarm/errors.py"],
+        "gsd-nif-core": ["//:ws_tests_fixtures"],
         "gsd-python": ["//:swarm/errors.py"],
         "gsd-redact": ["//:ws_tests_fixtures"],
+        "gsd-route": ["//:ws_tests_fixtures"],
         "gsd-sdk": ["//:omp_src_tree"],
     }
     # Integration suites that drive the Python implementation in a writable
@@ -251,7 +248,7 @@ for d, m in sorted(manifests.items()):
         # others rust_library. The attribute tail below is shared.
         out.append("rust_shared_library(" if cdylib_only else "rust_library(")
         out.append(f'    name = "{name}",')
-        out.append(f'    srcs = glob(["src/**/*.rs"]),')
+        out.append('    srcs = glob(["src/**/*.rs"]),')
         out.append(f'    crate_root = "{lib_path}",')
         lib_name = lib.get("name")
         if lib_name and lib_name != name:
@@ -309,12 +306,17 @@ for d, m in sorted(manifests.items()):
         if os.path.exists(os.path.join("crates", d, "proto.digest")):
             extra_data.append("proto.digest")
         # Non-Rust sources the build script reads (e.g. .proto files).
-        for pf in sorted(glob.glob(os.path.join("crates", d, "src", "**", "*.proto"), recursive=True)):
-            extra_data.append(os.path.relpath(pf, os.path.join("crates", d)))
+        protos = sorted(glob.glob(os.path.join("crates", d, "src", "**", "*.proto"), recursive=True))
+        extra_data += [os.path.relpath(pf, os.path.join("crates", d)) for pf in protos]
         if extra_data:
             out.append("    data = [")
             out += [f'        "{x}",' for x in extra_data]
             out.append("    ],")
+        if protos:
+            # prost-build reads PROTOC: the pinned release from MODULE.bazel,
+            # never a protoc installed on the host.
+            out.append('    build_script_env = {"PROTOC": "$(execpath //:protoc)"},')
+            out.append('    tools = ["//:protoc", "//:protoc_include"],')
         out.append('    visibility = ["//visibility:private"],')
         out.append(")")
         out.append("")
@@ -327,7 +329,7 @@ for d, m in sorted(manifests.items()):
         tname = bname + "_bin" if (has_lib and bname == name) else bname
         out.append("rust_binary(")
         out.append(f'    name = "{tname}",')
-        out.append(f'    srcs = glob(["src/**/*.rs"]),')
+        out.append('    srcs = glob(["src/**/*.rs"]),')
         out.append(f'    crate_root = "{bpath}",')
         out.append(f'    edition = "{edition}",')
         out += rustc_env_lines
@@ -373,7 +375,11 @@ for d, m in sorted(manifests.items()):
             tname = os.path.splitext(os.path.basename(tf))[0].replace("-", "_")
             out.append("rust_test(")
             out.append(f'    name = "{name}_itest_{tname}",')
-            out.append(f'    srcs = ["tests/{os.path.basename(tf)}"],')
+            srcs = f'    srcs = ["tests/{os.path.basename(tf)}"]'
+            # Modules shared between suites (`mod` files in tests/ subdirectories).
+            if glob.glob(os.path.join(tests_dir, "*", "**", "*.rs"), recursive=True):
+                srcs += ' + glob(["tests/*/**/*.rs"])'
+            out.append(srcs + ",")
             out.append(f'    crate_root = "tests/{os.path.basename(tf)}",')
             cd = '    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"])'
             if name in ITEST_COMPILE_DATA_LABELS:

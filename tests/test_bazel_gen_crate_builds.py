@@ -1,0 +1,70 @@
+"""bazel/gen_crate_builds.py: the generated BUILD files follow the cargo manifests."""
+
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GENERATOR = ROOT / "bazel" / "gen_crate_builds.py"
+
+
+def _run(workspace: Path, *command: str) -> None:
+    # The suite points HOME at a scratch directory; cargo needs the real one for its toolchain.
+    env = {**os.environ, "HOME": pwd.getpwuid(os.getuid()).pw_dir}
+    subprocess.run(command, cwd=workspace, env=env, check=True, capture_output=True)
+
+
+def _generate(workspace: Path) -> None:
+    _run(workspace, sys.executable, str(GENERATOR))
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_inherited_path_dependency_keeps_member_features_and_proc_macros(tmp_path: Path) -> None:
+    _write(tmp_path / "Cargo.toml", """
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/util", "crates/derive"]
+
+[workspace.dependencies]
+util = { path = "crates/util" }
+derive = { path = "crates/derive" }
+""")
+    for name, extra in (
+        ("app", '[dependencies]\nutil = { workspace = true, features = ["extra"] }\n'
+                "derive = { workspace = true }\n"),
+        ("util", "[features]\nextra = []\n"),
+        ("derive", "[lib]\nproc-macro = true\n"),
+    ):
+        crate = tmp_path / "crates" / name
+        _write(crate / "Cargo.toml",
+               f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{extra}')
+        _write(crate / "src" / "lib.rs", "")
+    _run(tmp_path, "cargo", "generate-lockfile", "--offline")
+
+    _generate(tmp_path)
+
+    assert 'crate_features = ["extra"]' in (tmp_path / "crates/util/BUILD.bazel").read_text()
+    app = (tmp_path / "crates/app/BUILD.bazel").read_text()
+    assert 'proc_macro_deps = [\n        "//crates/derive:derive",' in app
+
+
+def test_committed_build_files_match_the_generator(tmp_path: Path) -> None:
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy(ROOT / name, tmp_path / name)
+    shutil.copytree(ROOT / "crates", tmp_path / "crates", ignore=shutil.ignore_patterns("target"))
+
+    _generate(tmp_path)
+
+    stale = [
+        str(built.relative_to(tmp_path))
+        for built in sorted(tmp_path.glob("crates/*/BUILD.bazel"))
+        if built.read_text() != (ROOT / built.relative_to(tmp_path)).read_text()
+    ]
+    assert not stale, f"run python3 bazel/gen_crate_builds.py and commit: {stale}"
