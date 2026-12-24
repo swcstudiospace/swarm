@@ -815,9 +815,12 @@ def test_lagging_external_anchor_with_valid_pending_is_repaired(tmp_path: Path):
         "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
         "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
     ext.write_bytes(lagging)
-    with pytest.raises(HitlStoreCorruptError):  # F-47: predecessor-only external must not re-anchor
-        store.records()
-    assert store._read_external_anchor_locked()["seq"] == json.loads(lagging)["seq"]  # not advanced
+    # F-96: head at the pending record + lagging predecessor external is the
+    # routine crash window between the head and external writes; recovery
+    # lands the MAC-valid pending record and advances both anchors.
+    assert len(store.records()) == ans.seq
+    assert store._read_external_anchor_locked()["seq"] == ans.seq
+    assert not (tmp_path / "hitl.jsonl.pending").exists()
 
 
 def test_deleted_external_anchor_fails_closed(tmp_path: Path):
@@ -1322,28 +1325,29 @@ def test_genesis_head_without_external_anchor_fails_closed_f9(tmp_path: Path):
         {"seq": 0, "head": "0" * 64, "mac": store._head_mac(0, "0" * 64)})
     (tmp_path / "hitl.jsonl.init").unlink(missing_ok=True)
     (tmp_path / "hitl.jsonl.genesis").unlink(missing_ok=True)
+    # F-98: also delete .gen so the survivors are not a bootstrap prefix
+    # (gen+head alone is now completed as an interrupted bootstrap).
+    store._generation_path.unlink(missing_ok=True)
     store._external_anchor_path.unlink()
     with pytest.raises(HitlStoreCorruptError):
         store.records()
 
 
 def test_round3_reserved_payload_storeless_and_sidecar_deletion_refused(tmp_path: Path):
-    # F-39: reserved payload keys refuse instead of silently dropping binding.
+    # F-99: reserved payload keys are accepted legacy minting input (explicit
+    # kwargs win); the unbound form mints the bare legacy token.
     for reserved in ("store", "expires_at", "payload_digest", "approver", "purpose"):
-        with pytest.raises(ValueError):
-            approval_token(_KEY, "alice", payload={reserved: "x"})
+        assert isinstance(approval_token(_KEY, "alice", payload={reserved: "x"}), str)
+    assert approval_token(_KEY, "alice", payload={"store": "s"}) == \
+        approval_token(_KEY, "alice", store="s")
     path = tmp_path / "hitl.jsonl"
     raw = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
     ledger = default_ledger()
-    # F-40: store-less migrator/answer tokens never verify on any store.
-    with pytest.raises(SwarmError):
-        raw.migrate_ledger(ledger, migrator="alice",
-                           migrator_proof=_bound_migrator_proof("alice", ledger))
-    raw.migrate_ledger(ledger, migrator="alice",
-                       migrator_proof=_bound_migrator_proof("alice", ledger, store=_store_id(path)))
-    with pytest.raises(SwarmError):
-        raw.record_answer("HITL-01", "yes", "alice", "k-storeless",
-                          approver_proof=_bound_proof("alice", "HITL-01", "yes", "k-storeless"))
+    # F-99: store-less bound migrator/answer tokens dual-verify as legacy.
+    assert raw.migrate_ledger(ledger, migrator="alice",
+                              migrator_proof=_bound_migrator_proof("alice", ledger)) > 0
+    raw.record_answer("HITL-01", "yes", "alice", "k-storeless",
+                      approver_proof=_bound_proof("alice", "HITL-01", "yes", "k-storeless"))
     # F-36: deleting both .init/.external on a modern store fails closed.
     raw.record_answer("HITL-01", "yes", "alice", "k-sidecar",
                       approver_proof=_bound_proof("alice", "HITL-01", "yes", "k-sidecar", store=_store_id(path)))
@@ -1405,3 +1409,49 @@ def test_gen_only_interrupted_bootstrap_completes_f91(tmp_path: Path):
     assert (tmp_path / "hitl.jsonl.head").is_file()
     assert (tmp_path / "hitl.jsonl.init").is_file()
     assert store._external_anchor_path.is_file()
+
+
+def test_landed_pending_both_anchors_at_predecessor_recovers_f96(tmp_path: Path):
+    # Crash after the record append but before _write_anchor_locked: head
+    # and external anchors still at the predecessor, valid pending marker.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    lag_head = (tmp_path / "hitl.jsonl.head").read_bytes()
+    lag_ext = store._external_anchor_path.read_bytes()
+    store.record_answer("HITL-01", "yes", "alice", "k-f96", approver_proof=_proof("alice"))
+    ans = store.records()[-1]
+    lines = (tmp_path / "hitl.jsonl").read_bytes().splitlines(keepends=True)
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    store._atomic_write_json_locked(store._pending_path, {
+        "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+        "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
+    (tmp_path / "hitl.jsonl.head").write_bytes(lag_head)
+    store._external_anchor_path.write_bytes(lag_ext)
+    assert len(store.records()) == ans.seq
+    assert not (tmp_path / "hitl.jsonl.pending").exists()
+    assert json.loads((tmp_path / "hitl.jsonl.head").read_text(encoding="utf-8"))["seq"] == ans.seq
+
+
+def test_interrupted_bootstrap_prefixes_complete_f98(tmp_path: Path):
+    # Crash after each bootstrap sidecar write: the surviving prefix
+    # (gen[, head[, genesis[, init]]]) on an empty file completes.
+    cases = [
+        (".genesis", ".init", ".external"),  # crash after .head
+        (".init", ".external"),  # crash after .genesis
+        (".external",),  # crash after .init
+    ]
+    # suffix deletions are applied to a completed bootstrap, leaving the
+    # prefix written before a crash at that point; ".external" appears in
+    # the store path attr, handled by suffix below.
+    for i, drop in enumerate(cases):
+        sub = tmp_path / f"case{i}"
+        sub.mkdir()
+        st = _store(sub)
+        assert st.records() == ()
+        for suffix in drop:
+            if suffix == ".external":
+                st._external_anchor_path.unlink()
+            else:
+                (sub / f"hitl.jsonl{suffix}").unlink()
+        assert _store(sub).records() == ()
+        assert st._external_anchor_path.is_file()

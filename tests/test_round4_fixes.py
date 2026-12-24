@@ -30,15 +30,22 @@ def test_wait_attested_requires_episode_and_attempt_on_event():
         loop_contract.validate_event(ev)
 
 
-def test_unbound_approval_token_refused():
-    with pytest.raises(ValueError):
-        approval_token("k" * 32, "alice")
+def test_unbound_approval_token_mints_legacy_form():
+    # F-99: the unbound (approver+purpose only) form mints the bare legacy
+    # token again (guard-transform minters); store verification still
+    # requires a bound proof, so the bare token authorizes no store write.
+    bare = approval_token("k" * 32, "alice")
+    assert bare == approval_token("k" * 32, "alice", purpose="hitl-approval-token")
+    assert bare == approval_token("k" * 32, "alice", payload={})
+    assert bare != approval_token("k" * 32, "alice", payload={"kind": "answer"})
 
 
 def test_expires_at_and_migrator_payload_contracts():
-    with pytest.raises(ValueError):
-        approval_token("k" * 32, "alice", payload={"kind": "answer"}, expires_at=1)
-    with pytest.raises(ValueError):  # non-serialisable, payload=None: ValueError, not TypeError
+    # F-99: expires_at is bound into the token (legacy minting) instead of
+    # raising; kwarg and payload spellings mint the identical token.
+    assert approval_token("k" * 32, "alice", payload={"kind": "answer"}, expires_at=1) == \
+        approval_token("k" * 32, "alice", payload={"kind": "answer", "expires_at": 1})
+    with pytest.raises(ValueError):  # non-serialisable: ValueError, not TypeError
         approval_token("k" * 32, "alice", payload={"kind": "answer"}, expires_at=object())
     with pytest.raises(ValueError):
         migrator_token("k" * 32, "alice", payload={"ledger_digest": "d" * 64, "approver": "mallory"})
@@ -128,9 +135,9 @@ def test_modern_store_three_sidecar_deletion_not_legacy_backfilled(tmp_path):
         store.records()
 
 
-def test_storeless_migrator_proof_refused_for_proof_not_allowlist(tmp_path):
-    # F-65: authorized store + authorized migrator, so only the store-less
-    # proof binding can be the cause of refusal.
+def test_storeless_migrator_proof_dual_verified_f99(tmp_path):
+    # F-99: a store-less but ledger-bound migrator proof dual-verifies as
+    # the legacy form (a proof bound to a different store still fails).
     import secrets as _secrets
     from swarm.hitl_ledger import default_ledger
     from swarm.hitl_ledger_store import ledger_content_digest
@@ -139,9 +146,7 @@ def test_storeless_migrator_proof_refused_for_proof_not_allowlist(tmp_path):
     path = tmp_path / "hitl.jsonl"
     store = HitlLedgerStore(path, signing_key=key, authorized_approvers={"alice"}, migrator="alice")
     storeless = migrator_token(key, "alice", ledger_digest=ledger_content_digest(default_ledger()))
-    with pytest.raises(SwarmError) as ei:
-        store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=storeless)
-    assert "migrator proof" in str(ei.value)
+    assert store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=storeless) > 0
 
 
 def test_retry_metrics_counts_exhaustion_with_interleaved_other_task(tmp_path):

@@ -1,6 +1,443 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-9",
-  "preservedProvenance": {"briefHash": "3d876f09dc7a28851e196ef65caf89ed52b323b8d6f9577a466806f5c2598758", "headSha": "51c0794572c82214d71391e68965ff74e5e33fab", "round": 9},
-  "note": "F51 (same defect, current round's artifact): this shard was a full verdict artifact (stagesComplete=false, gateEligible=false, panelComplete=false, missing incumbent stage, ember/claude stages failed, non-empty signature notwithstanding), so committing it would reintroduce the incomplete-artifact defect the shadow-1..8 tombstones remove. Its briefHash/headSha/round are preserved above. Removed honestly rather than fabricating a signed complete artifact; regenerate via the review driver bound to the current headSha/briefHash with complete signed stage runs. No verdict is claimed here."
+  "briefHash": "9c2e6ed25acc9cbb0aba85c9d68399b9bfafaef4f33ea14fad35f7f09e9b5642",
+  "verdict": {
+    "briefHash": "9c2e6ed25acc9cbb0aba85c9d68399b9bfafaef4f33ea14fad35f7f09e9b5642",
+    "repo": "swcstudiospace/swarm",
+    "pr": 213,
+    "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+    "round": 9,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 6,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch: requires _anch_ok (head anchor already at pending seq/head) and _external_valid(seq, head), but _write_anchor_locked writes head then ",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch: requires _anch_ok (head anchor already at pending seq/head) and _external_valid(seq, head), but _write_anchor_locked writes head then external after the record append, so a legitimate crash after-append/before-head or after-head/before-external permanently raises HitlStoreCorruptError on every open with no repair path, bricking the store.",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _locked bootstrap (F-91 gen-only and no-sidecar paths): an empty file with no sidecars or only a MAC-valid .gen calls _bootstrap_locked and re-mints seq-0 sidecars, bypassin",
+        "body": "swarm/hitl_ledger_store.py _locked bootstrap (F-91 gen-only and no-sidecar paths): an empty file with no sidecars or only a MAC-valid .gen calls _bootstrap_locked and re-mints seq-0 sidecars, bypassing the F-89 fail-closed checks in _check_anchor_locked; truncating a populated store to empty and deleting sidecars except .gen therefore resets it to genesis (the new test asserts records()==() after exactly such a wipe), erasing history.",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch still passes on a complete captured state: restoring post-append .head/.external at seq N plus the transient .pending (init/gen are per",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch still passes on a complete captured state: restoring post-append .head/.external at seq N plus the transient .pending (init/gen are per-incarnation, not per-record) and truncating the chain to N satisfies _anch_ok, _check_init_locked and _external_valid(seq, head), so _write_anchor_locked revalidates N and silently erases records N+1..M; the F-88 predecessor-external guard only stops predecessor captures.",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-8.json is added as a live non-superseded verdict bound to headSha 0f0cb0900a5e3723430a8f8afdf081258842fec2, not the reviewed head b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "body": ".muse-review-artifacts/shadow-8.json is added as a live non-superseded verdict bound to headSha 0f0cb0900a5e3723430a8f8afdf081258842fec2, not the reviewed head b2235fcdc028cafdfd36e7c143a10ea70c0d0947, so consumers ingest stale scores/findings for the wrong head (the F-52 defect the superseded stubs for the other shadow files claim to fix).",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/telemetry.py waiting-refinement dedup trusts unauthenticated on-disk loop.transition payloads from runlog.read_events (plain field matching, no validate_event or signature check in the diff) to ",
+        "body": "swarm/telemetry.py waiting-refinement dedup trusts unauthenticated on-disk loop.transition payloads from runlog.read_events (plain field matching, no validate_event or signature check in the diff) to set _already_refined and skip emit_transition; a planted matching payload suppresses the legitimate waiting->waiting_* audit event, leaving the resolution event with frm=waiting_* and no preceding refinement in the audit chain.",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py approval_token now raises ValueError for the unbound approver+purpose form that the removed docstring in this diff described as legacy minting input for the graph-finding gu",
+        "body": "swarm/hitl_ledger_store.py approval_token now raises ValueError for the unbound approver+purpose form that the removed docstring in this diff described as legacy minting input for the graph-finding guard transform, and record_answer/migrate_ledger only verify store-bound tokens; no in-diff caller updates or dual-accept migration path are shown for existing minters using the previously documented unbound/payload-key forms (the diff's own tests had to migrate payload approver/store keys to kwargs).",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Gen-only interrupted-bootstrap completion (F-91) legitimises wipe-to-genesis: a MAC-valid .gen alone on an empty file is indistinguishable from a crash after the generation write, yet _locked complete",
+        "body": "Gen-only interrupted-bootstrap completion (F-91) legitimises wipe-to-genesis: a MAC-valid .gen alone on an empty file is indistinguishable from a crash after the generation write, yet _locked completes bootstrap under the surviving generation instead of failing closed as it does for other missing-sidecar shapes.\n\nChain: 1. Attacker with store-directory write access (no signing key) truncates the JSONL in place to empty and deletes .head/.genesis/.init/.external/.pending, leaving only the MAC-valid .gen (or restoring a captured .gen). 2. Next open: _locked sees tell()==0, _generation_id() valid, and no other sidecars, so it calls _bootstrap_locked() under the surviving generation and writes fresh seq-0 head/genesis/init/external anchors. 3. All records 1..M, including superseding answers/gates, are silently erased and the store validates as a genuine empty ledger; subsequent appends continue seamlessly from genesis.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: _generation_mac is deliberately not store-bound and no external monotonic record pins the generation (F-72/F-25 comments), and test_surviving_generation_is_prior_incarnation_evidence_f8 now asserts records()==() after wiping everything except .gen\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Landed-pending recovery still permits same-incarnation rollback-and-replay when the attacker captures the complete post-anchor state at record N: _pending_mac binds only the pending record's own prede",
+        "body": "Landed-pending recovery still permits same-incarnation rollback-and-replay when the attacker captures the complete post-anchor state at record N: _pending_mac binds only the pending record's own predecessor (anchor_seq=seq-1, anchor_head=prev_hash are derived from the pending object itself) plus generation, and the landed branch requires head/external already at N, which a captured crash-window state supplies exactly.\n\nChain: 1. Attacker watches append of record N and captures the transient MAC-valid .pending between _write_anchor_locked (head and external already advanced to N) and pending clear, plus record line N and the .head/.external/.init/.gen sidecars at N. 2. History advances to M>N with records superseding N. 3. Attacker truncates the JSONL in place to N, plants captured line N, and restores the captured .pending/.head/.external (same generation; init is seq-0 and unchanged). 4. Next read: _pending_mac recomputes identically (gen and predecessor fields match the captured pending), _anch_ok passes on the restored head, _check_init_locked and _external_valid(N,hash) pass on the restored sidecars, and _write_anchor_locked clears pending. 5. Records N+1..M are silently erased and record N is honoured as current.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: _head_mac/_external_mac are purpose-bound but explicitly not store-path or latest-head bound (F-72) and the external anchor lives in the same directory as the store, so a restored captured anchor set is indistinguishable from the live one\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-9",
+        "repo": "swcstudiospace/swarm",
+        "pr": 213,
+        "headSha": "b2235fcdc028cafdfd36e7c143a10ea70c0d0947",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Generation repair defeats rotation across incarnations: _repair_generation_locked re-derives .gen from any surviving self-valid .init (or .external) pin, and _self_valid_init_gen/_external_gen validat",
+        "body": "Generation repair defeats rotation across incarnations: _repair_generation_locked re-derives .gen from any surviving self-valid .init (or .external) pin, and _self_valid_init_gen/_external_gen validate the pin's MAC using the pin's own gen field with no store or monotonic binding, so restoring a prior incarnation's pin set re-legitimises its captured pending/head/external state under the repaired old generation.\n\nChain: 1. Attacker captures a complete record-N state from a prior incarnation: .pending, line N, .head at N, .init/.external pinning the old generation. 2. Victim resets/re-bootstraps the store (new generation minted by rotation) and history advances; identical re-migration reproduces the same record hashes/offsets for the prefix 1..N-1. 3. Attacker restores the prefix, appends captured line N, restores old .init/.external/.head/.pending, and deletes the new .gen. 4. Recovery/_check_anchor calls _repair_generation_locked first, which rewrites .gen to the old pinned generation; _init_mac/_external_mac/_head_mac (none store-bound) and _pending_mac (bound to the now-repaired generation) all validate. 5. The landed branch re-anchors record N from the prior incarnation as current, erasing intervening history despite generation rotation.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: _repair_generation_locked is invoked before init/external checks in both the non-empty _check_anchor_locked path and the landed-pending branch, and _write_init_locked deliberately never rewrites a self-valid prior-generation init (F-48), preserving the old pin as a valid trust anchor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "5 parts across 36 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 1 confidence 0.75"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (36 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798074446641,
+    "signature": "0fe2cda74a00bfaa2027e0323ec097b7735fef75136add1469d9dab8e6be5f68"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 6,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 1,
+    "openMajors": 5,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (19 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Gen-only interrupted-bootstrap completion (F-91) legitimises wipe-to-genesis: a MAC-valid .gen alone on an empty file is",
+      "swarm/hitl_ledger_store.py|security|Generation repair defeats rotation across incarnations: _repair_generation_locked re-derives .gen from any surviving sel",
+      "swarm/hitl_ledger_store.py|security|Landed-pending recovery still permits same-incarnation rollback-and-replay when the attacker captures the complete post-",
+      "|correctness|.muse-review-artifacts/shadow-8.json is added as a live non-superseded verdict bound to headSha 0f0cb0900a5e3723430a8f8a",
+      "|correctness|swarm/hitl_ledger_store.py _locked bootstrap (F-91 gen-only and no-sidecar paths): an empty file with no sidecars or onl",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked landed branch still passes on a complete captured state: restoring po",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked landed branch: requires _anch_ok (head anchor already at pending seq/",
+      "|correctness|swarm/hitl_ledger_store.py approval_token now raises ValueError for the unbound approver+purpose form that the removed d",
+      "|correctness|swarm/telemetry.py waiting-refinement dedup trusts unauthenticated on-disk loop.transition payloads from runlog.read_eve"
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-8.json|correctness|.muse-review-artifacts/shadow-8.json is committed as a live, non-superseded signed verdict (panelScore 0, open findings ",
+      "swarm/hitl_ledger_store.py|correctness|Bootstrap completion only heals the gen-only crash window (F-91): _bootstrap_locked writes .gen, .head, .genesis, .init,",
+      "swarm/hitl_ledger_store.py|correctness|Landed-pending recovery now bricks the store on legitimate append crashes: it raises permanently unless the head anchor ",
+      "swarm/hitl_ledger_store.py|correctness|approval_token now raises ValueError for the unbound (approver+purpose only) form its removed docstring documented as le",
+      "swarm/hitl_ledger_store.py|security|Gen-only bootstrap (F-91) re-legitimises a wiped store: _locked completes bootstrap when the file is empty, a MAC-valid ",
+      "swarm/hitl_ledger_store.py|security|Landed-pending recovery (F-74/F-88) still accepts a coherently captured transient snapshot: _pending_mac binds generatio",
+      "swarm/telemetry.py|security|Telemetry refinement dedup trusts unauthenticated runlog payloads: the F-82 scan of recent_events() and runlog.read_even"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 6,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-213-b2235fcdc028",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
 }

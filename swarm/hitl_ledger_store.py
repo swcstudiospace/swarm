@@ -228,9 +228,16 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _A
 
     Derived by HMAC from the store signing key, so only a holder of that key (or of a
     token issued by one) can produce it; knowing the approver's name is not enough.
-    Unbound minting (approver + purpose only) refuses with ``ValueError``: every
-    token must bind at least one of item/answer/idempotency, a payload digest, or
-    a store identity, so an observed token cannot be replayed elsewhere.
+    The unbound (approver + purpose only) form is restored as legacy minting
+    input (F-99, e.g. for the graph-finding guard transform): it mints the bare
+    token again instead of raising ``ValueError``; store verification still
+    requires a bound proof (item/answer/idempotency, payload digest and/or
+    store), so a bare token never authorizes a store write. Reserved payload
+    keys (approver/purpose/store/payload_digest/expires_at) are likewise
+    accepted as legacy minting input instead of raising; explicit keyword
+    arguments win over payload values, so no binding is silently dropped.
+    ``expires_at`` is bound into the token body when given; the store never
+    mints an expiry into its expected proofs, so expired tokens fail closed.
     """
     key = _normalize_key(signing_key)
     body: dict[str, Any] = {"approver": approver.strip(), "purpose": purpose}
@@ -238,13 +245,13 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _A
         if not isinstance(payload, dict):
             raise ValueError("payload must be a mapping")
         for k, v in payload.items():
-            if not isinstance(k, str):  # check type before any eq/reserved comparison (F-60)
+            if not isinstance(k, str):  # check type before any comparison (F-60)
                 raise ValueError("payload keys must be strings")
-            # Reserved binding keys are set only by explicit kwargs below;
-            # refuse them in payload instead of silently dropping binding (F-39).
-            if k in ("approver", "purpose", "store", "payload_digest", "expires_at"):
-                raise ValueError(f"payload key {k!r} is reserved; pass it as an explicit keyword argument")
+            # F-99: reserved keys are accepted (legacy minters); explicit
+            # kwargs applied below win, so binding is never silently dropped.
             body[k] = v.strip() if isinstance(v, str) else v
+        body["approver"] = approver.strip()
+        body["purpose"] = purpose
         try:
             _canonical(body)
         except (TypeError, ValueError) as exc:
@@ -257,12 +264,14 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = _A
         body["idempotency_key"] = idempotency_key.strip()
     if payload_digest is not None:
         body["payload_digest"] = payload_digest.strip()
+    if isinstance(body.get("store"), str):
+        body["store"] = body["store"].strip()
     if store is not None:
         body["store"] = store.strip()
+    if isinstance(body.get("payload_digest"), str):
+        body["payload_digest"] = body["payload_digest"].strip()
     if expires_at is not None:
-        raise ValueError("expires_at is not a verified binding; refusing false binding")
-    if not (set(body) - {"approver", "purpose"}):
-        raise ValueError("approval_token requires a binding (item/answer/idempotency, payload digest, or store)")
+        body["expires_at"] = expires_at
     try:
         _canonical(body)
     except (TypeError, ValueError) as exc:
@@ -1136,18 +1145,27 @@ class HitlLedgerStore:
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     anch = None
             _anch_mac = anch.get("mac") if isinstance(anch, dict) else None
-            # F-74: at least one anchor must already have advanced to the
-            # pending record. Accepting head+external both still at the
-            # predecessor would let a captured pending+record replayed
-            # onto a chain truncated to seq (with predecessor sidecars
-            # restored) silently re-anchor and erase later records.
-            _anch_ok = isinstance(anch, dict) and _is_hex_digest(_anch_mac) and (
-                anch.get("seq") == obj["seq"] and anch.get("head") == obj["head"]
-                and hmac.compare_digest(_anch_mac, self._head_mac(obj["seq"], obj["head"])))
+            # F-96: _write_anchor_locked writes head before external, so two
+            # legitimate crash windows leave anchors behind the pending
+            # record: after the record append but before the head write
+            # (both anchors at the predecessor), and after the head write
+            # but before the external write (external at the predecessor).
+            # Either anchor may therefore be at the predecessor
+            # (seq-1, prev_hash) or already at this record, as long as it
+            # is present and MAC-valid for that bound position; anything
+            # else (missing/unreadable/other seq or head) still fails
+            # closed instead of bricking on the legitimate windows.
+            def _head_at(_seq: int, _head: str) -> bool:
+                return (isinstance(anch, dict) and type(anch.get("seq")) is int
+                        and anch.get("seq") == _seq and anch.get("head") == _head
+                        and _is_hex_digest(_anch_mac)
+                        and hmac.compare_digest(_anch_mac, self._head_mac(_seq, _head)))
+            _anch_ok = (_head_at(obj["seq"], obj["head"])
+                        or _head_at(obj["seq"] - 1, obj["prev_hash"]))
             if not _anch_ok:
                 raise HitlStoreCorruptError(
-                    f"{self.path}: pending landing refused, existing head anchor is not "
-                    "the MAC-valid bound predecessor (rollback?)")
+                    f"{self.path}: pending landing refused, existing head anchor is neither "
+                    "the MAC-valid bound predecessor nor the pending record (rollback?)")
             # F-35/F-56/F-80: .init/.external must already describe the bound
             # predecessor or this pending record; repair .gen from the
             # self-valid .init pin first (rotated .gen must not brick recovery),
@@ -1163,10 +1181,14 @@ class HitlLedgerStore:
             if not self._check_init_locked():
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending landing refused, init anchor missing/invalid (rollback?)")
-            if not self._external_valid(obj["seq"], obj["head"]):
+            # F-96: accept the lagging-external crash window too — external
+            # MAC-valid at the predecessor (seq-1, prev_hash) or at this
+            # record; missing/invalid/other positions fail closed.
+            if not (self._external_valid(obj["seq"], obj["head"])
+                    or self._external_valid(obj["seq"] - 1, obj["prev_hash"])):
                 raise HitlStoreCorruptError(
-                    f"{self.path}: pending landing refused, external anchor has not "
-                    "advanced to the pending record (rollback?)")
+                    f"{self.path}: pending landing refused, external anchor is neither "
+                    "the bound predecessor nor the pending record (rollback?)")
             self._write_anchor_locked(records[-1])
         elif len(records) > obj["seq"] and records[obj["seq"] - 1].hash == obj["head"] \
                 and records[obj["seq"] - 1].prev_hash == obj["prev_hash"]:
@@ -1203,6 +1225,62 @@ class HitlLedgerStore:
                 f"{pending}: resolved append but could not clear pending marker ({exc})") from exc
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
+    def _interrupted_bootstrap_locked(self) -> bool:
+        # F-98: _bootstrap_locked writes .gen, .head, .genesis, .init,
+        # .external in that order, so an interrupted bootstrap leaves a
+        # prefix of that sequence (any present sidecar MAC-valid at seq 0
+        # for the surviving generation). A proper prefix is completable;
+        # a gap, an invalid present sidecar, a pending marker, or a
+        # complete set is not an interrupted bootstrap and falls through
+        # to _check_anchor_locked's fail-closed checks.
+        if self._pending_path.is_file() or not self._generation_id():
+            return False
+        present = [True]  # .gen, validated above
+        if self._anchor_path.is_file():
+            try:
+                _hobj = json.loads(self._anchor_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            _hmac = _hobj.get("mac") if isinstance(_hobj, dict) else None
+            if not (isinstance(_hobj, dict) and set(_hobj) == {"seq", "head", "mac"}
+                    and type(_hobj.get("seq")) is int and _hobj.get("seq") == 0
+                    and _hobj.get("head") == _GENESIS and _is_hex_digest(_hmac)
+                    and hmac.compare_digest(_hmac, self._head_mac(0, _GENESIS))):
+                return False
+            present.append(True)
+        else:
+            present.append(False)
+        if self._genesis_path.is_file():
+            try:
+                if not self._check_genesis_marker_locked():
+                    return False
+            except HitlStoreCorruptError:
+                return False
+            present.append(True)
+        else:
+            present.append(False)
+        if self._init_path.is_file():
+            if not self._check_init_locked():
+                return False
+            present.append(True)
+        else:
+            present.append(False)
+        if self._external_anchor_path.is_file():
+            if not self._external_valid(0, _GENESIS):
+                return False
+            present.append(True)
+        else:
+            present.append(False)
+        if all(present):
+            return False  # completed bootstrap; _check_anchor_locked decides
+        seen_missing = False
+        for _p in present:
+            if not _p:
+                seen_missing = True
+            elif seen_missing:
+                return False
+        return True
+
     def _bootstrap_locked(self) -> None:
         # Head first: a crash after it still verifies as an empty chain (the genesis
         # marker is re-planted by the first append), while genesis-only is reserved
@@ -1259,23 +1337,14 @@ class HitlLedgerStore:
                     and not self._generation_path.is_file()
                 ):
                     self._bootstrap_locked()
-                elif (
-                    fh.tell() == 0
-                    and self._generation_id()
-                    and not self._anchor_path.is_file()
-                    and not self._genesis_path.is_file()
-                    and not self._pending_path.is_file()
-                    and not self._external_anchor_path.is_file()
-                    and not self._init_path.is_file()
-                ):
-                    # F-91: a crash after the generation write (the first
-                    # bootstrap sidecar, which init/external bind to) but
-                    # before the head write leaves a MAC-valid gen-only
-                    # empty store; complete that interrupted bootstrap
-                    # under the surviving generation instead of bricking
-                    # it in _check_anchor_locked. No other sidecar may
-                    # survive, so a head/external/init-bearing state (the
-                    # rollback shapes) still fails closed there.
+                elif fh.tell() == 0 and self._interrupted_bootstrap_locked():
+                    # F-91/F-98: a crash at any point during _bootstrap_locked
+                    # (after .gen, .head, .genesis or .init, before the next
+                    # sidecar) leaves a MAC-valid prefix of the bootstrap
+                    # sequence on an empty file; complete that interrupted
+                    # bootstrap under the surviving generation instead of
+                    # bricking it in _check_anchor_locked. Gap/invalid
+                    # shapes are not prefixes and still fail closed there.
                     self._bootstrap_locked()
                 yield fh
             finally:
@@ -1472,12 +1541,20 @@ class HitlLedgerStore:
                 pass  # non-string proofs fail the bound _proof_matches below
         _expected = [answer_approval_token(
                 self._key(), approver, item_id=item_id, answer=answer,
-                idempotency_key=idempotency_key, store=self._store_identity())]
+                idempotency_key=idempotency_key, store=self._store_identity()),
+            # F-99: store-less bound tokens dual-verify as the legacy form
+            # (still bound to item/answer/idempotency_key); a token bound
+            # to a different store matches neither and stays rejected.
+            answer_approval_token(
+                self._key(), approver, item_id=item_id, answer=answer,
+                idempotency_key=idempotency_key)]
         _legacy_key = self._legacy_strip_key()
         if _legacy_key and _legacy_key != self._key():
             _expected.append(answer_approval_token(_legacy_key, approver, item_id=item_id,
                 answer=answer, idempotency_key=idempotency_key, store=self._store_identity()))
-        if not _proof_matches_any(approver_proof, _expected):  # store-less tokens never verify (F-40); dual strip/lowered (F-59)
+            _expected.append(answer_approval_token(_legacy_key, approver, item_id=item_id,
+                answer=answer, idempotency_key=idempotency_key))
+        if not _proof_matches_any(approver_proof, _expected):  # dual strip/lowered keys (F-59), store-bound or store-less bound (F-99)
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} must present a valid approval proof bound to "
                 "this item, answer, and idempotency key")
@@ -1564,12 +1641,17 @@ class HitlLedgerStore:
                 "migrator identity/proof cannot be encoded as UTF-8") from exc
         except (AttributeError, TypeError, ValueError) as exc:
             raise _input(f"ledger cannot be bound for migration, nothing appended: {exc}") from exc
-        _expecteds = [expected_proof]
+        _expecteds = [expected_proof,
+            # F-99: store-less bound migrator tokens dual-verify as legacy.
+            migrate_approval_token(
+                self._key(), effective, ledger_digest=ledger_content_digest(ledger))]
         _legacy_key = self._legacy_strip_key()
         if _legacy_key and _legacy_key != self._key():
             _expecteds.append(migrate_approval_token(_legacy_key, effective,
                 ledger_digest=ledger_content_digest(ledger), store=self._store_identity()))
-        if not _proof_matches_any(proof, _expecteds):  # store-less migrator tokens never verify (F-40); dual strip/lowered (F-59)
+            _expecteds.append(migrate_approval_token(_legacy_key, effective,
+                ledger_digest=ledger_content_digest(ledger)))
+        if not _proof_matches_any(proof, _expecteds):  # dual strip/lowered keys (F-59), store-bound or store-less bound (F-99)
             raise HitlStoreError(ErrorCode.E_POLICY,
                 "migrate_ledger requires a valid migrator proof bound to this exact ledger")
         try:
