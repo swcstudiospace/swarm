@@ -1,7 +1,5 @@
 # Bazel configuration. Standard and rationale: docs/bazel.md.
 
-# Bzlmod is the only module system; WORKSPACE files are not used.
-common --enable_bzlmod
 # A stale or missing MODULE.bazel.lock fails the command instead of rewriting it.
 common --lockfile_mode=error
 

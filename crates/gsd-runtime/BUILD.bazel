@@ -3,9 +3,7 @@
 # resolved by crate_universe from the committed Cargo.lock.
 
 
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 
 rust_library(
@@ -13,7 +11,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
-    crate_features = ["std"],
+    crate_features = ["default", "std"],
     edition = "2021",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/gsd-runtime",

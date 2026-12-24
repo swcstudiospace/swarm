@@ -45,16 +45,18 @@ standard for how it is wired here, mirroring `docs/bazel.md` in Core
   - path dependencies become `//crates/<dir>:<name>` labels; third-party
     dependencies become `@crates//:<name>`; proc-macro crates are routed to
     `proc_macro_deps` (a rules_rust requirement);
-  - features are the union of what dependents request plus the crate's own
-    plain default features — the same set cargo's resolver would activate
-    for a full-workspace build;
+  - features are read from `cargo tree` (normal and build edges): the set
+    cargo's resolver activates for a full-workspace build, without
+    dev-dependency features (run `cargo fetch --locked` once first, the
+    generator runs cargo offline);
   - a member's `build.rs` becomes a `cargo_build_script` consumed through
     the library's `deps` (rules_rust picks up its `BuildInfo` from there);
   - `CARGO_PKG_NAME` / `CARGO_PKG_VERSION` / `CARGO_MANIFEST_DIR` are set
     via `rustc_env` (rules_rust does not provide them for hand-written
     targets). `CARGO_MANIFEST_DIR` is the workspace-relative package path:
-    test binaries run from the runfiles root, so
-    `CARGO_MANIFEST_DIR`-relative reads resolve exactly as under cargo;
+    test binaries run from the runfiles root, so runtime reads relative to it
+    resolve as under cargo. Unlike cargo's it is not absolute, so do not build
+    an `include_str!` path from it (use a path relative to the source file);
   - every target carries `compile_data` with the crate's non-Rust files
     (test vectors, fixtures, WIT files), because cargo sees the whole crate
     directory and sources `include_str!` from it. Cross-tree compile-time
@@ -115,8 +117,8 @@ them):
   follow-up, not part of this wave.
 - **protoc**: `gsd-proto`'s build script (prost-build) uses the release
   binary pinned by version and sha256 in `MODULE.bazel` (`//:protoc`, for
-  Linux x86_64 / arm64 and macOS arm64), so Bazel needs no installed
-  `protoc`. Cargo builds still find `protoc` on the host `PATH`.
+  Linux x86_64 / arm64 and macOS arm64; other platforms fail with a message
+  naming this list), so Bazel needs no installed `protoc`. Cargo builds still find `protoc` on the host `PATH`.
 - The TypeScript trees (`omp/`, `web/`) are not modelled; they keep their
   existing tooling. The Python pytest suite likewise keeps running under
   the existing maturin-based tooling — `//:swarm_py` is a source target,

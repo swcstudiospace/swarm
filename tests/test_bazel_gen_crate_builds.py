@@ -26,7 +26,7 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text)
 
 
-def test_inherited_path_dependency_keeps_member_features_and_proc_macros(tmp_path: Path) -> None:
+def test_features_and_proc_macros_follow_cargo_resolution(tmp_path: Path) -> None:
     _write(tmp_path / "Cargo.toml", """
 [workspace]
 resolver = "2"
@@ -38,19 +38,25 @@ derive = { path = "crates/derive" }
 """)
     for name, extra in (
         ("app", '[dependencies]\nutil = { workspace = true, features = ["extra"] }\n'
-                "derive = { workspace = true }\n"),
-        ("util", "[features]\nextra = []\n"),
+                "derive = { workspace = true }\n"
+                '[dev-dependencies]\nutil = { workspace = true, features = ["devonly"] }\n'),
+        ("util", '[features]\ndefault = ["base"]\nbase = []\nextra = ["implied"]\nimplied = []\ndevonly = []\n'),
         ("derive", "[lib]\nproc-macro = true\n"),
     ):
         crate = tmp_path / "crates" / name
         _write(crate / "Cargo.toml",
                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{extra}')
         _write(crate / "src" / "lib.rs", "")
+    # A stray directory whose manifest names no package is skipped, not fatal.
+    _write(tmp_path / "crates/stray/Cargo.toml", "[features]\n")
     _run(tmp_path, "cargo", "generate-lockfile", "--offline")
 
     _generate(tmp_path)
 
-    assert 'crate_features = ["extra"]' in (tmp_path / "crates/util/BUILD.bazel").read_text()
+    util = (tmp_path / "crates/util/BUILD.bazel").read_text()
+    assert 'crate_features = ["base", "default", "extra", "implied"]' in util
+    assert 'load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")\n' in util
+    assert "cargo_build_script" not in util and "rust_binary" not in util
     app = (tmp_path / "crates/app/BUILD.bazel").read_text()
     assert 'proc_macro_deps = [\n        "//crates/derive:derive",' in app
 

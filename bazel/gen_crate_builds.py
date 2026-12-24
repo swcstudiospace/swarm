@@ -6,7 +6,7 @@ from the root [workspace.dependencies], and emits rust_library/rust_binary/
 rust_test targets in the estate pattern:
   - path deps        -> //crates/<dir>:<crate>
   - third-party deps -> @crates//:<dep>   (crate_universe)
-  - crate_features   -> union of features requested by all dependents + defaults
+  - crate_features   -> what cargo activates for a normal (non-dev) workspace build
 Excluded crates get a comment-only BUILD.bazel stating the reason.
 """
 import glob
@@ -40,36 +40,56 @@ EXCLUDED = {
     "concurrency": "Not a member of the cargo workspace (stray crate directory); not built by cargo either.",
 }
 
+if not os.path.exists("Cargo.toml"):
+    sys.exit("gen_crate_builds.py: run from the repository root (no Cargo.toml here)")
+
+
+def cargo(*args):
+    # Offline and locked: the graph is the committed Cargo.lock (`cargo fetch` first).
+    return subprocess.check_output(["cargo", *args, "--locked", "--offline"], text=True)
+
+
+def load_toml(path):
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
 # Proc-macro crates in the resolved graph: rules_rust requires these in
 # proc_macro_deps, not deps.
-_metadata = json.loads(
-    subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"])
-)
 PROC_MACROS = {
     p["name"]
-    for p in _metadata["packages"]
+    for p in json.loads(cargo("metadata", "--format-version", "1"))["packages"]
     if any("proc-macro" in t["kind"] for t in p["targets"])
 }
 
 
-root = tomllib.load(open("Cargo.toml", "rb"))
+root = load_toml("Cargo.toml")
 ws_deps = root.get("workspace", {}).get("dependencies", {})
-members = root["workspace"]["members"]
-member_dirs = {os.path.basename(m.rstrip("/")): m for m in members}
 
 # dir -> parsed manifest
 manifests = {}
+name_of = {}  # package name -> dir
 for d in sorted(glob.glob("crates/*")):
     if not os.path.isdir(d):
         continue
     try:
-        manifests[os.path.basename(d)] = tomllib.load(open(os.path.join(d, "Cargo.toml"), "rb"))
-    except Exception as e:
-        print(f"WARN: cannot parse {d}/Cargo.toml: {e}", file=sys.stderr)
+        manifest = load_toml(os.path.join(d, "Cargo.toml"))
+        name_of[manifest["package"]["name"]] = os.path.basename(d)
+    except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
+        print(f"WARN: skipping {d}: unusable Cargo.toml: {e!r}", file=sys.stderr)
+        continue
+    manifests[os.path.basename(d)] = manifest
 
-name_of = {}
-for d, m in manifests.items():
-    name_of[m["package"]["name"]] = d
+# package name -> features cargo's resolver activates for a normal build of the
+# workspace (dev-dependency features are not unified into it).
+FEATURES = {}
+for line in cargo(
+    "tree", "--workspace", "--edges", "normal,build", "--target", "all",
+    "--prefix", "none", "--format", "{p}|{f}",
+).splitlines():
+    if line:
+        package, _, features = line.partition("|")
+        FEATURES[package.split()[0]] = features.split(" ")[0]
 
 
 def resolve_dep(dep_name, spec):
@@ -98,21 +118,7 @@ def dep_target_name(dep_name, spec):
     return dep_name
 
 
-# First pass: gather features requested on each workspace crate by dependents.
-features_wanted = {}  # crate name -> set of features
-for d, m in manifests.items():
-    for sect in ("dependencies", "dev-dependencies", "build-dependencies"):
-        for dep_name, spec in m.get(sect, {}).items():
-            kind, data = resolve_dep(dep_name, spec)
-            if kind == "path":
-                tgt = dep_target_name(dep_name, data)
-                feats = data.get("features", []) if isinstance(data, dict) else []
-                features_wanted.setdefault(tgt, set()).update(feats)
-
 header = "# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace\n# deps map to //crates/<dir> targets; third-party deps to @crates//: targets\n# resolved by crate_universe from the committed Cargo.lock.\n\n"
-loads = ('load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")\n'
-         'load("@rules_rust//cargo:defs.bzl", "cargo_build_script")\n\n')
-
 for d, m in sorted(manifests.items()):
     pkg = m["package"]
     name = pkg["name"]
@@ -177,13 +183,7 @@ for d, m in sorted(manifests.items()):
     dev_pm_deps = sorted(set(_dpm) | set(pm_deps))
     build_deps, build_pm_deps = collect("build-dependencies")
     has_build_rs = os.path.exists(os.path.join("crates", d, "build.rs"))
-    my_features = sorted(features_wanted.get(name, set()))
-    default_feats = m.get("features", {}).get("default", [])
-    # cargo default features may name deps (dep:x) or other features; keep only
-    # plain feature names that exist in the features table.
-    feat_table = set(m.get("features", {}).keys())
-    default_plain = [f for f in default_feats if f in feat_table]
-    all_features = sorted(set(my_features) | set(default_plain))
+    all_features = sorted(f for f in FEATURES.get(name, "").split(",") if f)
 
     cdylib_only = crate_type == ["cdylib"]
     if name == "gsd-route":
@@ -242,7 +242,7 @@ for d, m in sorted(manifests.items()):
         "gsd-taskwriter": ["//crates/gsd-route:tests/vectors/transition.json"],
     }
 
-    out = [header, loads, out_extra]
+    out = [header, out_extra]
     if has_lib:
         # cdylib-only crates (the wasm guest) become rust_shared_library; all
         # others rust_library. The attribute tail below is shared.
@@ -431,6 +431,14 @@ for d, m in sorted(manifests.items()):
             out.append('    visibility = ["//visibility:private"],')
             out.append(")")
             out.append("")
+    # Load only the rules this package instantiates.
+    rules = {line[:-1] for line in out if line.startswith(("rust_", "cargo_")) and line.endswith("(")}
+    loads = []
+    for bzl, used in (("rust", rules - {"cargo_build_script"}), ("cargo", rules & {"cargo_build_script"})):
+        if used:
+            names = ", ".join(f'"{r}"' for r in sorted(used))
+            loads.append(f'load("@rules_rust//{bzl}:defs.bzl", {names})\n')
+    out.insert(1, "".join(loads))
     with open(build_path, "w") as f:
         f.write("\n".join(out))
     print(f"{name}: lib={has_lib} bins={[b[0] for b in bins]} deps={len(deps)} devdeps={len(dev_deps)} features={all_features} buildrs={has_build_rs}")
