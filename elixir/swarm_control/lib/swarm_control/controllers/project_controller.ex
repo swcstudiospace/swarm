@@ -236,7 +236,7 @@ defmodule SwarmControl.ProjectController do
   def task_history(conn, %{"task_id" => task_id}) do
     case {task_store_path(), swarm_root()} do
       {store, root} when is_binary(store) and is_binary(root) ->
-        args = ["-m", "swarm.task_read", "--store", store, "--task-id", task_id]
+        args = ["-m", "swarm.task_read", "--store", store, "--task-id=#{task_id}"]
         run_task_read(conn, root, args, ["task_id", "history"])
 
       _other ->
@@ -250,7 +250,7 @@ defmodule SwarmControl.ProjectController do
   defp query_args(params, keys) do
     Enum.flat_map(keys, fn key ->
       case Map.fetch(params, key) do
-        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-"), value]
+        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-") <> "=" <> value]
         _other -> []
       end
     end)

@@ -70,6 +70,23 @@ defmodule SwarmControl.SupervisionTest do
     end
   end
 
+
+  # A start_link'ed supervisor/agent whose parent (the test pid) has
+  # exited terminates with :shutdown, so GenServer.stop/3 exits with
+  # that reason in the on_exit handler instead of returning :ok. The
+  # teardown goal is only "process gone", so swallow the exit.
+  defp stop_quietly(pid) do
+    if Process.alive?(pid) do
+      try do
+        GenServer.stop(pid, :normal, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
   defp child_ids(supervisor) do
     supervisor
     |> Supervisor.which_children()
@@ -90,10 +107,11 @@ defmodule SwarmControl.SupervisionTest do
 
     expected = [
       SwarmControl.NativeLifecycle,
-      Phoenix.PubSub,
+      Phoenix.PubSub.Supervisor,
       SwarmControl.PollingHits,
       SwarmControl.LoopTransitionTailer,
       SwarmControl.ProjectRegistry,
+      SwarmControl.ControlMutationSeen,
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint
     ]
@@ -111,6 +129,7 @@ defmodule SwarmControl.SupervisionTest do
       SwarmControl.NativeLifecycle,
       SwarmControl.PollingHits,
       SwarmControl.LoopTransitionTailer,
+      SwarmControl.ControlMutationSeen,
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint
     ]
@@ -121,7 +140,7 @@ defmodule SwarmControl.SupervisionTest do
 
   test "a supervisor starts children in list order (the order Application uses)" do
     {:ok, agent} = Agent.start_link(fn -> [] end)
-    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+    on_exit(fn -> stop_quietly(agent) end)
 
     specs =
       for label <- [:first, :second, :third] do
@@ -133,7 +152,7 @@ defmodule SwarmControl.SupervisionTest do
       end
 
     {:ok, supervisor} = Supervisor.start_link(specs, strategy: :one_for_one)
-    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+    on_exit(fn -> stop_quietly(supervisor) end)
 
     assert Agent.get(agent, & &1) == [:first, :second, :third]
   end
@@ -153,7 +172,7 @@ defmodule SwarmControl.SupervisionTest do
       end
 
     {:ok, supervisor} = Supervisor.start_link(specs, strategy: :one_for_one)
-    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+    on_exit(fn -> stop_quietly(supervisor) end)
 
     alpha = pid_of(supervisor, :alpha)
     beta = pid_of(supervisor, :beta)
@@ -201,7 +220,7 @@ defmodule SwarmControl.SupervisionTest do
     {:ok, supervisor} =
       Supervisor.start_link([spec], strategy: :one_for_one, max_restarts: 10, max_seconds: 5)
 
-    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+    on_exit(fn -> stop_quietly(supervisor) end)
 
     first = pid_of(supervisor, probe)
     assert is_pid(first)
@@ -252,7 +271,7 @@ defmodule SwarmControl.SupervisionTest do
     {:ok, supervisor} =
       Supervisor.start_link([spec], strategy: :one_for_one, max_restarts: 2, max_seconds: 5)
 
-    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+    on_exit(fn -> stop_quietly(supervisor) end)
     ref = Process.monitor(supervisor)
 
     crash_once = fn ->

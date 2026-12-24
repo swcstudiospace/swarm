@@ -290,6 +290,8 @@ def test_deferred_substrate_transport_raises_and_writes_nothing(tmp_path: Path):
 def test_real_repo_ledger_migrates_with_parity(tmp_path: Path):
     root = Path(__file__).resolve().parents[1]
     json_path = root / ".planning" / "HITL_DECISIONS.json"
+    if not json_path.is_file():
+        pytest.skip("repo HITL ledger (.planning/HITL_DECISIONS.json) not in this checkout")
     ledger = load_ledger(json_path, json_path)
     store = _store(tmp_path)
     store.migrate_from_json(json_path)
@@ -698,12 +700,15 @@ def test_deleting_jsonl_and_sidecars_but_init_is_rollback_not_fresh(tmp_path: Pa
         store.records()
 
 
-def test_preexisting_empty_file_bootstraps(tmp_path: Path):
+def test_preexisting_empty_file_refused_as_possible_truncation(tmp_path: Path):
+    # F-53: a pre-existing empty file with no sidecars may be a ledger
+    # truncated to empty with sidecars deleted; refuse rather than
+    # silently re-bootstrap it as fresh. (A file _locked itself creates
+    # bootstraps normally on first open.)
     (tmp_path / "hitl.jsonl").touch()
     store = _store(tmp_path)
-    assert store.records() == ()
-    store.migrate_ledger(default_ledger())
-    assert len(store.records()) > 0
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
 
 
 def test_torn_pending_marker_does_not_brick_intact_chain(tmp_path: Path):
@@ -995,9 +1000,9 @@ def test_corrupt_chain_recovery_parses_at_most_anchor_prefix(tmp_path: Path, mon
 
 def test_preexisting_file_permissions_tightened_to_0600(tmp_path: Path):
     path = tmp_path / "hitl.jsonl"
-    path.touch()
-    path.chmod(0o644)
     store = _store(tmp_path)
+    store.records()
+    path.chmod(0o644)
     store.records()
     assert path.stat().st_mode & 0o777 == 0o600
     store.migrate_ledger(default_ledger())
@@ -1008,7 +1013,7 @@ def test_permissions_tightened_before_flock(tmp_path: Path, monkeypatch):
     import swarm.hitl_ledger_store as mod
 
     path = tmp_path / "hitl.jsonl"
-    path.touch()
+    _store(tmp_path).records()
     path.chmod(0o644)
     modes_at_flock: list[int] = []
     real_flock = mod.fcntl.flock

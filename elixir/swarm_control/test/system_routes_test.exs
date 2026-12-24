@@ -164,7 +164,7 @@ defmodule SwarmControl.SystemRoutesTest do
     Application.put_env(:swarm_control, :hitl_ledger_path, path)
     Application.put_env(:swarm_control, :hitl_ledger_store_path, store)
     Application.put_env(:swarm_control, :swarm_root, Path.expand("../../..", __DIR__))
-    System.put_env("SWARM_HITL_LEDGER_KEY", "test-signing-key-0123456789abcdef")
+    System.put_env("SWARM_HITL_LEDGER_KEY", "elixir-hitl-test-key-7c3e9a1f")
     System.put_env("SWARM_HITL_APPROVERS", "alice")
 
     try do

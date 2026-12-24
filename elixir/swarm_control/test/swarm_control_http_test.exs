@@ -214,6 +214,14 @@ defmodule SwarmControl.HttpTest do
     expires_at = System.os_time(:microsecond) + 300_000_000
     assert :ok == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
 
+    # Supervisor.restart_child/2 refuses a running child
+    # ({:error, :running}); terminate first, then restart it so the
+    # new Agent re-derives its seen map from the persisted file.
+    case Supervisor.terminate_child(SwarmControl.Supervisor, SwarmControl.ControlMutationSeen) do
+      :ok -> :ok
+      other -> flunk("seen-store terminate failed: #{inspect(other)}")
+    end
+
     case Supervisor.restart_child(SwarmControl.Supervisor, SwarmControl.ControlMutationSeen) do
       {:ok, _pid} -> :ok
       {:ok, _pid, _info} -> :ok

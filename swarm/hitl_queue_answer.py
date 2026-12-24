@@ -24,8 +24,16 @@ import sys
 from pathlib import Path
 
 from .errors import ErrorCode, SwarmError
-from .hitl_ledger import save_json
-from .hitl_ledger_store import AnswerRequest, HitlDecision, HitlLedgerClient, HitlLedgerStore, approval_token
+from .hitl_ledger import load_ledger, save_json
+from .hitl_ledger_store import (
+    AnswerRequest,
+    HitlDecision,
+    HitlLedgerClient,
+    HitlLedgerStore,
+    answer_approval_token,
+    ledger_content_digest,
+    migrate_approval_token,
+)
 
 __all__ = ["answer_queue_item", "queue_idempotency_key", "refusals_path"]
 
@@ -56,6 +64,7 @@ def answer_queue_item(
     *,
     seed_json: Path | None = None,
     approver_proof: str | None = None,
+    migrator_proof: str | None = None,
 ) -> HitlDecision:
     """Record ``answer`` for a queue item, or return the recorded winner.
 
@@ -75,7 +84,7 @@ def answer_queue_item(
             # on every retry (the synced status/answer differ from the seed).
             known = {r.item_id for r in store.records() if r.kind == "item"}
             if item_id.strip() not in known:
-                store.migrate_from_json(seed_json, migrator=approver, migrator_proof=approver_proof)
+                store.migrate_from_json(seed_json, migrator=approver, migrator_proof=migrator_proof)
         decision = client.record_answer(AnswerRequest(
             item_id=item_id.strip(),
             answer=answer.strip(),
@@ -103,15 +112,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     client = HitlLedgerClient(HitlLedgerStore(args.store))
     _env_key = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
-    try:
-        _proof = approval_token(_env_key, args.approver.strip()) if _env_key else None
-    except UnicodeEncodeError:
-        _proof = None
+    _proof = None
+    _migrator_proof = None
+    if _env_key:
+        try:
+            _proof = answer_approval_token(
+                _env_key, args.approver.strip(),
+                item_id=args.item_id.strip(), answer=args.answer.strip(),
+                idempotency_key=queue_idempotency_key(args.item_id),
+                store_id=str(Path(args.store).resolve()),
+            )
+            if args.json:
+                _ledger = load_ledger(Path(args.json), Path(args.json))
+                _migrator_proof = migrate_approval_token(
+                    _env_key, args.approver.strip(),
+                    ledger_digest=f"{ledger_content_digest(_ledger)}:{Path(args.store).resolve()}",
+                )
+        except (UnicodeEncodeError, ValueError):
+            _proof = None
+            _migrator_proof = None
     try:
         decision = answer_queue_item(
             client, args.item_id, args.answer, args.approver,
             seed_json=Path(args.json) if args.json else None,
             approver_proof=_proof,
+            migrator_proof=_migrator_proof,
         )
     except SwarmError as exc:
         print(json.dumps({"error": str(exc)}))

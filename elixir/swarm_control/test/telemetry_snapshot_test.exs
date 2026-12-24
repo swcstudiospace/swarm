@@ -27,12 +27,25 @@ defmodule SwarmControl.TelemetrySnapshotTest do
     :ok
   end
 
+  # The NIF reads GSD_NIF_CALLER_PROJECTS from the C process
+  # environment at call time; Erlang's System.put_env only updates the
+  # emulator's own env table (os:getenv), which std::env::var never
+  # sees. The scoped-denial proof therefore runs in a fresh BEAM whose
+  # process env carries the scoped identity from startup.
   test "project-scoped caller is denied the global aggregates" do
-    System.put_env("GSD_NIF_CALLER_PROJECTS", "only_my_project")
-    attach_telemetry()
+    script =
+      "Application.ensure_all_started(:swarm_control) |> IO.inspect(label: \"boot\"); " <>
+        "SwarmControl.Projects.telemetry_snapshot() |> IO.inspect(label: \"TELEMETRY_RESULT\")"
 
-    assert {:error, "E-POLICY: " <> _reason} = Projects.telemetry_snapshot()
-    refute_received {:telemetry, @event, _, _}
+    {out, 0} =
+      System.cmd("mix", ["run", "--no-start", "-e", script],
+        cd: Path.expand("..", __DIR__),
+        env: [{"GSD_NIF_CALLER_PROJECTS", "only_my_project"}, {"MIX_ENV", "test"}],
+        stderr_to_stdout: true
+      )
+
+    assert out =~ "TELEMETRY_RESULT:"
+    assert out =~ "global telemetry snapshot requires wildcard caller identity"
   end
 
   test "wildcard caller gets numeric-only measurements with buckets in metadata" do
