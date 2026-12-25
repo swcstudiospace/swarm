@@ -537,9 +537,6 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
         try:
             with store.transaction():
                 fresh = store.get(tid)
-                # a headless result belongs to the attempt that was dispatched, never to a newer one (as in reject)
-                if mode == "headless" and fresh["attempt"] != task["attempt"]:
-                    return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                 digest = result_digest(result)
                 # A replay is skipped only where the state machine would accept the move today; an illegal one
                 # (IN_REVIEW → IN_REVIEW, anything from DONE) falls through and is refused by `transition` as before.
@@ -551,6 +548,9 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                         err = _gate_result_error(store, fresh, result)
                         if err is not None:
                             raise err
+                    # a headless result belongs to the attempt that was dispatched, never to a newer one (as in reject)
+                    if mode == "headless" and fresh["attempt"] != task["attempt"]:
+                        return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                     store.transition(tid, target, actor=agent_id, reason=reason)
                     store.set_notes(tid, result=result, meta=meta)
                     if workbook_steps_state is not None:

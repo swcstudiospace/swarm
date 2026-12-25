@@ -7,7 +7,8 @@ import pytest
 
 from conftest import ROOT
 
-from swarm import hook_trigger
+from swarm import hook_trigger, workbook_dispatch
+from swarm.errors import ErrorCode, SwarmError
 from swarm.results import apply_result
 from swarm.taskstore import TaskState as S, TaskStore
 
@@ -54,6 +55,29 @@ def test_a_claim_lost_to_a_peer_is_skipped_and_leaves_its_task_alone(tmp_path):
 
     row = store.get("T1")
     assert (row["state"], row["notes_json"]["running"]) == ("IN_PROGRESS", 123.0)
+
+
+def test_a_refused_workbook_dispatch_leaves_a_newer_attempt_and_its_mark_alone(tmp_path, monkeypatch):
+    mod = _runner()
+    store = _planned(tmp_path / "tasks.db")
+    store.set_notes("T1", workbook_ref={"digest": "d"})
+
+    def peer_takes_over_then_refuse(*_a, **_k):
+        peer = TaskStore(store.path)
+        peer.transition("T1", S.FAILED)
+        peer.transition("T1", S.RETRY)
+        peer.transition("T1", S.CLAIMED)
+        peer.transition("T1", S.IN_PROGRESS)
+        peer.set_notes("T1", running=123.0, running_deadline=456.0)
+        raise SwarmError(ErrorCode.E_POLICY, "no ticket")
+
+    monkeypatch.setattr(workbook_dispatch, "issue_ticket", peer_takes_over_then_refuse)
+    ctx = SimpleNamespace(emit=lambda *a, **k: None)
+    args = SimpleNamespace(dry_run=True, task_timeout=30)
+
+    assert mod.execute_one(store.path, store.get("T1"), AGENT, args, ctx, tmp_path) == ("T1", "A05", "IN_PROGRESS")
+    notes = store.get("T1")["notes_json"]
+    assert (notes["running"], notes["running_deadline"]) == (123.0, 456.0)
 
 
 @pytest.mark.parametrize("outputs", [[], [{"kind": "code.patch", "uri": "file://x"}]], ids=["result", "failing-intake"])

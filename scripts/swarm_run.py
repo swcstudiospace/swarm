@@ -2135,6 +2135,13 @@ def _fail_attempt(store: TaskStore, tid: str, attempt: int, reason: str) -> str:
         return str(row["state"])
 
 
+def _clear_running(store: TaskStore, tid: str, started: float) -> None:
+    """Clear the running mark only while it is the one this dispatch set, never a peer's."""
+    with store.transaction():
+        if store.get(tid)["notes_json"].get("running") == started:
+            store.set_notes(tid, running=None, running_deadline=None)
+
+
 def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     store = TaskStore(store_path)  # sqlite: one connection per thread
     sdir = store.path.parent
@@ -2206,7 +2213,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         except SwarmError as e:
             ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
             outcome = _fail_attempt(store, tid, attempt, str(e)[:500])
-            store.set_notes(tid, running=None, running_deadline=None)
+            _clear_running(store, tid, started)
             return tid, agent["id"], outcome
     _poll_child = None
     if _sandbox_binding is not None:
@@ -2383,9 +2390,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     finally:
         if leases is not None:
             leases.watch(tid, None)
-        with store.transaction():
-            if store.get(tid)["notes_json"].get("running") == started:  # never a peer's mark
-                store.set_notes(tid, running=None, running_deadline=None)
+        _clear_running(store, tid, started)
     # X2 hindsight write-back: the ONE unit-close call site. Builds + offers the lane lesson
     # fail-open — memory down, a skipped offer and any error only record notes["hindsight"].
     try:
