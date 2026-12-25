@@ -2125,11 +2125,13 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
             leases.settle(task["task_id"])
 
 
-def _fail_attempt(store: TaskStore, tid: str, attempt: int, reason: str) -> str:
-    """FAIL the row only while it is still on `attempt`; a row that moved on keeps its state, which is returned."""
+def _fail_attempt(store: TaskStore, tid: str, attempt: int, started: float, reason: str) -> str:
+    """FAIL the row only while it is still this dispatch's (same attempt and running mark: a peer's rework keeps the
+    attempt); a row that moved on keeps its state, which is returned."""
     with store.transaction():
         row = store.get(tid)
-        if row["attempt"] == attempt and S.FAILED in LEGAL_TRANSITIONS[S(row["state"])]:
+        ours = row["attempt"] == attempt and row["notes_json"].get("running") == started
+        if ours and S.FAILED in LEGAL_TRANSITIONS[S(row["state"])]:
             store.transition(tid, S.FAILED, reason=reason)
             return S.FAILED.value
         return str(row["state"])
@@ -2212,7 +2214,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             _wd.release_tools(store, store.get(tid))
         except SwarmError as e:
             ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
-            outcome = _fail_attempt(store, tid, attempt, str(e)[:500])
+            outcome = _fail_attempt(store, tid, attempt, started, str(e)[:500])
             _clear_running(store, tid, started)
             return tid, agent["id"], outcome
     _poll_child = None
@@ -2369,7 +2371,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         write_evidence(sdir, tid, task["attempt"], e.text or "")
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": e.meta})
         store.set_notes(tid, meta=e.meta)
-        outcome = _fail_attempt(store, tid, attempt, "E-TIMEOUT: task_timeout exceeded")
+        outcome = _fail_attempt(store, tid, attempt, started, "E-TIMEOUT: task_timeout exceeded")
     except LeaseStopped as e:
         # LEASE-06: the substrate says another session (or nobody) holds the node, or the task moved on elsewhere, so
         # this result is never applied, whether the stop came during the session, the gate script or before the write
@@ -2382,11 +2384,11 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         if state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
             outcome = state
         else:
-            outcome = _fail_attempt(store, tid, attempt, e.reason[:500])
+            outcome = _fail_attempt(store, tid, attempt, started, e.reason[:500])
     except subprocess.TimeoutExpired:
-        outcome = _fail_attempt(store, tid, attempt, "E-TIMEOUT: task_timeout exceeded")
+        outcome = _fail_attempt(store, tid, attempt, started, "E-TIMEOUT: task_timeout exceeded")
     except SwarmError as e:
-        outcome = _fail_attempt(store, tid, attempt, str(e)[:500])
+        outcome = _fail_attempt(store, tid, attempt, started, str(e)[:500])
     finally:
         if leases is not None:
             leases.watch(tid, None)

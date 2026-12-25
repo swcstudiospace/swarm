@@ -14,7 +14,8 @@ from swarm.taskstore import TaskState as S, TaskStore
 
 SECRETS = ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_HITL_LEDGER_KEY",
            "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY", "SWARM_WAIT_KIND_KEY",
-           "SWARM_WAIT_KIND_KEY_FILE")
+           "SWARM_WAIT_KIND_KEY_FILE", "SWARM_HITL_LEDGER_KEY_FILE", "SWARM_CONTROL_MUTATION_KEY_FILE",
+           "SWARM_BINDING_RECEIPT_KEY_FILE", "SWARM_GRAPH_FINDING_KEY_FILE", "SWARM_PHOENIX_TOKEN")
 AGENT = {"id": "A05", "slug": "a05-backend"}
 
 
@@ -57,17 +58,16 @@ def test_a_claim_lost_to_a_peer_is_skipped_and_leaves_its_task_alone(tmp_path):
     assert (row["state"], row["notes_json"]["running"]) == ("IN_PROGRESS", 123.0)
 
 
-def test_a_refused_workbook_dispatch_leaves_a_newer_attempt_and_its_mark_alone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("peer_moves", [(S.FAILED, S.RETRY, S.CLAIMED, S.IN_PROGRESS), ()], ids=["new-attempt", "same-attempt-rework"])
+def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_path, monkeypatch, peer_moves):
     mod = _runner()
     store = _planned(tmp_path / "tasks.db")
     store.set_notes("T1", workbook_ref={"digest": "d"})
 
     def peer_takes_over_then_refuse(*_a, **_k):
         peer = TaskStore(store.path)
-        peer.transition("T1", S.FAILED)
-        peer.transition("T1", S.RETRY)
-        peer.transition("T1", S.CLAIMED)
-        peer.transition("T1", S.IN_PROGRESS)
+        for state in peer_moves:
+            peer.transition("T1", state)
         peer.set_notes("T1", running=123.0, running_deadline=456.0)
         raise SwarmError(ErrorCode.E_POLICY, "no ticket")
 

@@ -29,11 +29,13 @@ from .observability import emit_hook_fired
 from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for subagent lifecycle on trigger spawn (unique ID + ts log; prior init/trigger integration)
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
-# HITL and control-plane signing keys: only the controller signs with them, so no session scripts/swarm_run.py or a
-# follow-on starts gets one.
+# HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
+# so no session scripts/swarm_run.py or a follow-on starts gets one.
 CONTROL_SECRET_ENV = (
     "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
     "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",
+    "SWARM_HITL_LEDGER_KEY_FILE", "SWARM_CONTROL_MUTATION_KEY_FILE", "SWARM_BINDING_RECEIPT_KEY_FILE",
+    "SWARM_GRAPH_FINDING_KEY_FILE", "SWARM_PHOENIX_TOKEN",
 )
 # Same names scripts/swarm_run.py strips (AGENT_SESSION_STRIPPED). Follow-on model sessions get no signing material and no dev-key opt-in.
 SIGNING_ENV_STRIPPED = (
