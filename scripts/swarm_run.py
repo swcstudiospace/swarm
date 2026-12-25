@@ -2207,7 +2207,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         )
         attempt = store.get(tid)["attempt"]
     # (attempt, running_token): the token is a str, not the old float start time. Its only reader is
-    # Scheduler._internal_failure (`attempt, mark = task.get("claimed")`), which matches it against notes.running_token.
+    # Scheduler._internal_failure (`attempt, mark = task.get("claimed")`), which matches it against notes.running_token
+    # (repo-wide, `task["claimed"]` is written only here; swarm/lease_contract.py and swarm/substrate_lease.py read
+    # `"claimed"` from a lease reply dict, not from this task dict).
     task["claimed"] = (attempt, token)
     # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
     # against a digest-verified dispatch ticket, and its tools are released (claim state

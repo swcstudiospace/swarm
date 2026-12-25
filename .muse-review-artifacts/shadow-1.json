@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "921a47c99308a8aadc8946807d48ba64dc026c3f686ddddcf31d316171575ca0",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "921a47c99308a8aadc8946807d48ba64dc026c3f686ddddcf31d316171575ca0",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 261,
+    "headSha": "37caa6251c5c70fe5cba12ef54b00c969850239e",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,36 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 261,
+        "headSha": "37caa6251c5c70fe5cba12ef54b00c969850239e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hook_trigger.py",
+          "lineStart": 32,
+          "side": "RIGHT"
+        },
+        "title": "The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE forms to CONTROL_SECRET_ENV and says swarm_run.py headless_command and dry_run_invocation read that tuple directly. This diff does not change headl",
+        "body": "The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE forms to CONTROL_SECRET_ENV and says swarm_run.py headless_command and dry_run_invocation read that tuple directly. This diff does not change headless_command, so whether agent sessions actually lose these names depends on code outside the hunks shown. If that consumer does not read CONTROL_SECRET_ENV, an agent session could still inherit SWARM_PHOENIX_TOKEN or a control-plane key file path.\n\nChain: 1) An agent session is spawned by headless_command. 2) If headless_command filters only AGENT_SESSION_STRIPPED and not CONTROL_SECRET_ENV, the new names pass through into the session env. 3) The session, running model-driven tool calls, can read SWARM_PHOENIX_TOKEN or the *_KEY_FILE contents and use them against the controller's Phoenix or control-plane endpoints. The new test is the only check, and it relies on the same unverified consumer.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Unverified: the claim that headless_command reads CONTROL_SECRET_ENV is not visible in this diff. No deterministic finding corroborates it.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "3 parts across 3 files"
       },
       {
         "stage": "ember",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798200281241,
+    "signature": "48a4c7cb7d5defaaaaa0e12a18a2655d055a678430f1b2f911f01195096d3e60"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +229,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hook_trigger.py|security|The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE forms to CONTROL_SECRET_ENV and says swarm_run.py headless_command "
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "scripts/swarm_run.py|pattern-consistency|`task[\"claimed\"]` changes from `(attempt, started_float)` to `(attempt, token_str)`. The new comment says `Scheduler._in",
+      "swarm/hook_trigger.py|correctness|The `CONTROL_SECRET_ENV` comment says `headless_command` and `dry_run_invocation` in scripts/swarm_run.py already consum"
     ]
   },
   "perLens": [
@@ -244,9 +271,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +285,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-261-37caa6251c5c",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

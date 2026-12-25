@@ -31,8 +31,9 @@ from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for sub
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
 # HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
 # so no session gets one. Consumers that strip this tuple (each reads it directly): _follow_on_env below;
-# scripts/swarm_run.py headless_command (filters it from the agent session env next to AGENT_SESSION_STRIPPED) and
-# dry_run_invocation (adds it to the `env -u` replay line). New names here, *_KEY_FILE forms included, are stripped by all three.
+# scripts/swarm_run.py imports it (`from swarm.hook_trigger import CONTROL_SECRET_ENV`) and strips it in headless_command
+# (filters it from the agent session env next to AGENT_SESSION_STRIPPED) and dry_run_invocation (adds it to the `env -u`
+# replay line). New names here, *_KEY_FILE forms included, are stripped by all three.
 # tests/test_runner_fencing.py::test_no_signing_secret_reaches_an_agent_or_follow_on_session sets every name here
 # (it asserts its SECRETS equal this tuple plus the signing keys) and asserts all three paths drop it.
 CONTROL_SECRET_ENV = (
