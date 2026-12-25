@@ -14,25 +14,41 @@ permissions:
   contents: read
 
 jobs:
+  # Branch protection requires a check named `test`. A matrix job reports `pytest (N)` instead, so this job reports the
+  # shards, the coverage floors and the lint checks under that name. `always()` keeps a failed or cancelled job from
+  # skipping it, because a skipped required check counts as passed.
   test:
+    needs: [pytest, coverage, checks]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+      - name: pytest shards, coverage floors and checks succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs results: $RESULTS"
+          [ "$RESULTS" = "success success success" ]
+  pytest:
     # Every job runs on a GitHub-hosted runner (ubuntu-24.04). The repository is public, so hosted
     # standard runners are free. The fork-PR condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    # Measured on the omega pool 2026-12-24: pytest alone projects ~185 minutes
-    # (59% at 109 minutes when the old 120-minute job budget cancelled it), plus
-    # ~12 minutes of native-build/ruff/prep steps. The v3 test growth roughly
-    # tripled the 65-70 minute suite the 120-minute bound was set against.
-    # Bound at 300 (still under the 6-hour self-hosted default) so a genuinely
-    # stuck test fails the job instead of holding a runner indefinitely.
-    timeout-minutes: 300
-    # Tooling and the omp suite import swarm; wheel.yml builds and gates the native extension.
+    # pytest takes well over 100 minutes on one runner, so the files are split across the matrix
+    # (scripts/_ci_pytest_shard.py). The bound makes a stuck test fail its shard.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # The tests import swarm; wheel.yml builds and gates the native extension.
     env:
       SWARM_PURE_PYTHON: "1"
       # U38 fixed-seed budget CI: seeded suites draw from this one pinned seed
-      # (override locally with SWARM_TEST_SEED / --swarm-test-seed). Interim proxy
-      # (CONFLICT-04): branch protection returns 404, so required-check membership
-      # is NOT armed; this named test job + pin is the proxy, never claimed armed.
+      # (override locally with SWARM_TEST_SEED / --swarm-test-seed).
       SWARM_TEST_SEED: "20261222"
     steps:
       - uses: actions/checkout@v4
@@ -78,12 +94,43 @@ jobs:
           echo "GSD_ENGINE_BIN=$target_dir/release/gsd_engine" >> "$GITHUB_ENV"
       - name: engine binary present and fresh
         run: python3 scripts/check_engine_binary.py
-      - name: ruff
-        run: ruff check .
-      - name: pytest
-        run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest --cov=swarm --cov-report=json:coverage.json
+      - name: pytest (one shard)
+        env:
+          COVERAGE_FILE: coverage-data.${{ matrix.shard }}
+        run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest -p scripts._ci_pytest_shard --shard ${{ matrix.shard }}/${{ strategy.job-total }} --cov=swarm --cov-report=
+      - name: upload this shard's coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-data-${{ matrix.shard }}
+          path: coverage-data.${{ matrix.shard }}
+          if-no-files-found: error
+  # Coverage is measured over all shards together.
+  coverage:
+    needs: pytest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SWARM_PURE_PYTHON: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install coverage
+        run: python3 -m pip install coverage pyyaml
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-data-*
+          merge-multiple: true
+      - name: combine the shards
+        run: |
+          python3 -m coverage combine coverage-data.*
+          python3 -m coverage json -o coverage.json
       # U35 coverage floors — interim proxy per CONFLICT-04 (named CI job step, never claimed
-      # "armed required-check": main branch protection returns 404). The pytest step above
+      # "armed required-check": main branch protection returns 404). The step above
       # generates coverage.json (parent-process coverage of the swarm package; subprocess-spawned
       # swarm code is not counted, so the measurement understates). This step fails the job when
       # a baselined surface measures below its floor in coverage-floors.json; while a floor is
@@ -99,6 +146,29 @@ jobs:
           name: coverage-json
           path: coverage.json
           if-no-files-found: ignore
+  # Lint, generated-file drift and the TS suites: minutes, so they report without waiting for pytest.
+  checks:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SWARM_PURE_PYTHON: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: oven-sh/setup-bun@v2
+      # A venv for the reason given in the `pytest` job; the omp suite runs a real pytest.
+      - name: install check dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install pytest ruff pyyaml cryptography
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: ruff
+        run: ruff check .
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
@@ -147,9 +217,9 @@ jobs:
         run: cargo fetch --locked
       - name: Build (locked)
         run: cargo build --workspace --locked
-      # The signing-key tests (phase 14.5, unit U3.4e) run the real debug binary, so they run here and not in the `test` job, which
+      # The signing-key tests (phase 14.5, unit U3.4e) run the real debug binary, so they run here and not in the `pytest` job, which
       # has no cargo build. Under CI a missing binary or one older than the Rust sources FAILS the tests instead of skipping them.
-      # Python comes as in the `test` job: a venv beside the interpreter, the same as there.
+      # Python comes as in the `pytest` job: a venv beside the interpreter, the same as there.
       - name: key tests - Python environment
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -315,7 +385,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
           protoc --version
-      # The packages go into a venv beside the interpreter (see the `test` job).
+      # The packages go into a venv beside the interpreter (see the `pytest` job).
       - name: Python environment
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"

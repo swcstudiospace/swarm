@@ -19,7 +19,7 @@ below.
 
 | Unit | Artifact | Cadence | Blocking? |
 | --- | --- | --- | --- |
-| U35 coverage floors | `coverage-floors.json` (repo root), `scripts/coverage_floors.py` | Every PR (CI `test` leg, report + enforcement for baselined surfaces) | Only a baselined surface below its floor fails |
+| U35 coverage floors | `coverage-floors.json` (repo root), `scripts/coverage_floors.py` | Every PR (CI `coverage` job, report + enforcement for baselined surfaces) | Only a baselined surface below its floor fails |
 | U36 chaos suite | `tests/test_chaos.py` | Nightly (also runnable locally) | Nightly job only; not per-PR |
 | U37 soak | `scripts/swarm_soak.py`, soak report | Nightly, bounded window starting at 2 h | Nightly job only; never per-PR |
 
@@ -58,7 +58,7 @@ below.
 
 ### Semantics: null is not a pass
 
-| Surface state | CI `test` leg behaviour |
+| Surface state | CI `coverage` job behaviour |
 | --- | --- |
 | `floor` is `null` (not-yet-baselined) | Reported **visibly** as `not-yet-baselined` in the step output. This is neither a pass nor a fail of that surface: the leg does not claim coverage it never measured (never a vacuous pass), and it does not block the PR on a floor that does not exist yet. |
 | `floor` is a number, measured ≥ floor | Surface passes; measured value and floor are both printed. |
@@ -97,7 +97,7 @@ surface is a small tooling PR of its own:
    (or a link to the CI artifact holding it) so a reviewer can reproduce
    the number.
 4. From that PR on, the surface is enforced: a later drop below the floor
-   fails the CI `test` leg.
+   fails the CI `coverage` job.
 
 Surfaces without tooling stay `null` and keep reporting
 `not-yet-baselined`. That is the correct state, not a gap to paper over.
@@ -160,7 +160,7 @@ bound, not a number to quietly grow or shrink in the workflow file.
 
 ## Cadence summary and current state
 
-- **Per PR:** the U35 floors step on the CI `test` leg — report for every
+- **Per PR:** the U35 floors step on the CI `coverage` job — report for every
   surface, enforcement only where a floor is baselined.
 - **Nightly:** the U36 chaos suite and the U37 2 h soak.
 - **Today:** U35's floors file and aggregator exist as specified above with
