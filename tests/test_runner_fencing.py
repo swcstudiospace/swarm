@@ -115,6 +115,8 @@ def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_pa
 
 def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch, capsys):
     mod = _runner()
+    # every name the runner and follow-on paths strip as a controller secret is exercised here
+    assert set(hook_trigger.CONTROL_SECRET_ENV) <= set(SECRETS)
     # delimited values: no secret's value is a substring of another's (SWARM_ED25519_KEY vs SWARM_ED25519_KEY_FILE)
     for name in SECRETS:
         monkeypatch.setenv(name, f"<leak:{name}>")

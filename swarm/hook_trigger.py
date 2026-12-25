@@ -30,22 +30,20 @@ from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for sub
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
 # HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
-# so no session gets one. Every session env path strips this tuple directly, so a name added here is dropped by all of them:
-# _follow_on_env below, and scripts/swarm_run.py, which imports it (`from swarm.hook_trigger import CONTROL_SECRET_ENV`)
-# and filters `k not in CONTROL_SECRET_ENV` in headless_command's agent env and unpacks `*CONTROL_SECRET_ENV` into
-# dry_run_invocation's `env -u` replay line.
-# tests/test_runner_fencing.py::test_no_signing_secret_reaches_an_agent_or_follow_on_session sets each name and asserts
-# all three paths drop it.
+# so no session gets one. Consumers that strip this tuple: _follow_on_env below; scripts/swarm_run.py headless_command
+# (agent session env) and dry_run_invocation (`env -u` replay line).
+# tests/test_runner_fencing.py::test_no_signing_secret_reaches_an_agent_or_follow_on_session sets every name here
+# (it asserts its SECRETS cover this tuple) and asserts all three paths drop it.
 CONTROL_SECRET_ENV = (
     "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
     "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",
     "SWARM_HITL_LEDGER_KEY_FILE", "SWARM_CONTROL_MUTATION_KEY_FILE", "SWARM_BINDING_RECEIPT_KEY_FILE",
     "SWARM_GRAPH_FINDING_KEY_FILE", "SWARM_PHOENIX_TOKEN",
 )
-# Same names as AGENT_SESSION_STRIPPED in scripts/swarm_run.py (tests/test_keys_never_in_guest.py pins the two equal).
-# Both strip lists are applied together with CONTROL_SECRET_ENV on every path, so controller-only secrets
-# (SWARM_PHOENIX_TOKEN, the control-plane *_KEY_FILE forms) go in CONTROL_SECRET_ENV only. Follow-on model sessions get no signing
-# material and no dev-key opt-in.
+# SIGNING_ENV_STRIPPED holds exactly the names of AGENT_SESSION_STRIPPED in scripts/swarm_run.py; that pin
+# (tests/test_keys_never_in_guest.py::test_the_two_lists_that_strip_signing_material_agree) covers those two lists only,
+# not CONTROL_SECRET_ENV. Controller-only secrets (SWARM_PHOENIX_TOKEN, the control-plane *_KEY_FILE forms) go in
+# CONTROL_SECRET_ENV, which every path strips in addition. Follow-on model sessions get no signing material and no dev-key opt-in.
 SIGNING_ENV_STRIPPED = (
     "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY", "SWARM_ALLOW_INSECURE_DEV_KEY",
     "SWARM_ATTESTATION_MINT_TOKEN",
