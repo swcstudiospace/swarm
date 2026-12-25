@@ -406,6 +406,22 @@ def test_dod_check_does_not_mark_a_contradicted_criterion_met(env):
     assert out["all_met"] is False
 
 
+@pytest.mark.parametrize("line, status", [
+    ("unit tests: 3 errors", "unknown"),
+    ("- unit tests crashed with exit code 139", "unknown"),
+    ("unit tests timed out", "unknown"),
+    ("unit tests: errors=2", "unknown"),
+    ("unit tests exited with status 1", "unknown"),
+    ("unit tests ended in a segfault", "unknown"),
+    ("unit tests: 0 errors", "met"),
+    ("unit tests pass, 3 errors fixed", "met"),
+])
+def test_dod_check_reads_failure_wording_as_not_met(env, line, status):
+    out = env.call("shared_dod_check", "A08", {"criteria": ["unit tests pass"], "result": {"summary_md": line}})
+    assert out["results"][0]["status"] == status
+    assert out["all_met"] is (status == "met")
+
+
 def test_dod_check_takes_the_tasks_acceptance_criteria(env):
     make_world(env)
     out = env.call("shared_dod_check", "A08", {"task_id": "T-be", "result": {"summary_md": "The export endpoint returns CSV"}})
