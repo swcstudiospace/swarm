@@ -105,7 +105,28 @@ def test_pip_audit_audits_the_repository_manifests(tmp_path, monkeypatch, manife
 def test_a_tool_only_pyproject_is_not_a_dependency_manifest(tmp_path, monkeypatch):
     shim(tmp_path, monkeypatch, "pip-audit", "sys.exit(1)")
     write(tmp_path / "repo", "pyproject.toml", "[tool.ruff]\nline-length = 100\n")
-    assert sec.dep_audit(tmp_path / "repo", 60) == ([], {})
+    assert sec.dep_audit(tmp_path / "repo", 60) == ([], {"pip-audit": "skipped:no-dependencies"})
+
+
+def test_a_literal_replacement_char_and_nul_in_valid_utf8_is_scanned(repo):
+    # A literal U+FFFD in valid UTF-8 must not mark a non-source file binary (strict-decode test, not a U+FFFD test).
+    write(repo, "notes.txt", '\ufffd \x00 {"password": "%s"}\n' % VALUE)
+    assert review_secrets(repo) == ["notes.txt:1"]
+
+
+@pytest.mark.parametrize("osv", [123, None], ids=["int-osv", "null-osv"])
+def test_a_govulncheck_finding_with_a_non_string_osv_fails_closed(tmp_path, monkeypatch, osv):
+    shim(tmp_path, monkeypatch, "govulncheck", f"print({json.dumps({'finding': {'osv': osv, 'trace': []}})!r})")
+    write(tmp_path / "repo", "go.mod", "module x\n")
+    findings, runs = sec.dep_audit(tmp_path / "repo", 60)
+    assert runs == {"govulncheck": "fail"} and [f["severity"] for f in findings] == ["major"]
+
+
+def test_a_govulncheck_finding_without_an_osv_id_fails_closed(tmp_path, monkeypatch):
+    shim(tmp_path, monkeypatch, "govulncheck", f"print({json.dumps({'finding': {'trace': []}})!r})")
+    write(tmp_path / "repo", "go.mod", "module x\n")
+    findings, runs = sec.dep_audit(tmp_path / "repo", 60)
+    assert runs == {"govulncheck": "fail"} and [f["severity"] for f in findings] == ["major"]
 
 
 def git(root: Path, *args: str) -> None:
@@ -162,3 +183,13 @@ def test_a_root_below_the_top_level_reports_paths_under_the_root(repo):
 def test_a_failed_diff_is_an_error_not_an_empty_change_set(repo):
     with pytest.raises(SwarmError, match="git failed"):
         rev.collect_changes(repo, "no-such-ref")
+
+
+@pytest.mark.parametrize("tracked", [True, False], ids=["diff", "untracked"])
+def test_one_undecodable_line_does_not_hide_a_text_file(repo, tracked):
+    write(repo, "settings.json", "{}\n")
+    if tracked:
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "two")
+    write(repo, "settings.json", b'// caf\xe9\n{"password": "' + VALUE.encode() + b'"}\n')
+    assert review_secrets(repo) == ["settings.json:2"]

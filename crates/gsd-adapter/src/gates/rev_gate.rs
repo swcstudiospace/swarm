@@ -833,16 +833,25 @@ fn whole(path: &Path) -> Result<Change, SeamError> {
         .to_str()
         .is_some_and(|name| CODE_EXTS.contains(&py_suffix(name)));
     let text = match std::str::from_utf8(&bytes) {
-        // A source file is analysed whatever its encoding: Python decodes it with replacement.
-        Err(_) if is_code && !over_cap => {
-            return Err(decline("an undecodable source file; Python answers"));
-        }
-        // Over the cap, an incomplete sequence at the read's end is text the cap cut, not binary.
-        Err(error) if !is_code && (!over_cap || error.error_len().is_some()) => {
+        // Python `whole()`: binary only when not source, undecodable and holding a NUL. Over the cap a genuine
+        // invalid sequence in the capped prefix proves that (NUL in the prefix is NUL in the file); without a NUL
+        // in the prefix Python may still find one past the cap, or none, so it must answer. An incomplete sequence
+        // at the capped end (`error_len` None) is text the cap cut: oversized text is scan-incomplete, as below.
+        Err(error) if !is_code && bytes.contains(&0) && (!over_cap || error.error_len().is_some()) => {
             return Ok(Change {
                 binary: true,
                 ..Change::default()
             });
+        }
+        Err(error) if over_cap && error.error_len().is_none() => {
+            return Ok(unscanned(
+                format!("over the {SCAN_LIMIT}-byte scan cap"),
+                false,
+            ));
+        }
+        // Every other undecodable file is text Python decodes with replacement and scans.
+        Err(_) => {
+            return Err(decline("an undecodable text file; Python answers"));
         }
         Ok(text) if !over_cap => text,
         _ => {
@@ -1937,8 +1946,11 @@ mod tests {
     fn oversized_binary_is_binary_not_incomplete() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("blob.bin");
-        // 0xFF is never valid UTF-8, so the file is binary. The read cap must not turn it into an incomplete entry.
-        fs::write(&path, vec![0xFF_u8; 2_100_000]).expect("write blob.bin");
+        // 0xFF is never valid UTF-8 and the file holds a NUL, so Python `whole()` calls it binary. The read cap
+        // must not turn it into an incomplete entry.
+        let mut blob = vec![0xFF_u8; 2_100_000];
+        blob[0] = 0;
+        fs::write(&path, blob).expect("write blob.bin");
         let change = whole(&path).expect("whole");
         assert!(
             change.binary && change.incomplete.is_none(),
@@ -1946,6 +1958,16 @@ mod tests {
             change.binary,
             change.incomplete
         );
+    }
+
+    #[test]
+    fn oversized_undecodable_without_nul_declines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big.txt");
+        // Genuinely undecodable over the cap but no NUL in the capped prefix: Python `whole()` may find a NUL past
+        // the cap (binary) or none (scanned text), so the route declines instead of guessing binary.
+        fs::write(&path, vec![0xFF_u8; 2_100_000]).expect("write big.txt");
+        assert!(whole(&path).is_err(), "over-cap undecodable text without NUL must decline to Python");
     }
 
     #[test]

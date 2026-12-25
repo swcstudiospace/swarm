@@ -251,7 +251,9 @@ def _govulncheck_counts(out: str) -> tuple[int, int]:
         finding = message.get("finding") if isinstance(message, dict) else None
         if not isinstance(finding, dict):
             continue
-        osv, trace = str(finding.get("osv")), finding.get("trace")
+        osv, trace = finding.get("osv"), finding.get("trace")
+        if not isinstance(osv, str):
+            raise ValueError("a govulncheck finding has no osv id")
         seen.add(osv)
         if isinstance(trace, list) and trace and isinstance(trace[0], dict) and trace[0].get("function"):
             called.add(osv)
@@ -264,8 +266,8 @@ def _audit_counts(name: str, out: str) -> tuple[int, int, int, int]:
     if name == "govulncheck":
         try:
             high, other = _govulncheck_counts(out)
-        except ValueError:
-            high = 1  # the audit did not complete: fail closed
+        except (ValueError, TypeError):
+            high = 1  # the audit did not complete (incl. a non-string/missing osv): fail closed as one major
         return crit, high, other, kev
     try:
         data = json.loads(out) if out.strip().startswith(("{", "[")) else None
@@ -294,6 +296,7 @@ def dep_audit(root: Path, timeout: int, scopes: list[Path] | None = None) -> tup
             continue
         commands = _audit_commands(name, root, cmd)
         if not commands:
+            runs[name] = "skipped:no-dependencies"
             continue
         if not which(binary):
             runs[name] = "skipped:tool-missing"
@@ -365,7 +368,7 @@ def run(args, ctx) -> dict:
     findings += dep_findings
     if args.strict:
         for name, state in runs.items():
-            if state.startswith("skipped"):
+            if state == "skipped:tool-missing":
                 findings.append(make_finding(fid("deps", name, "missing"), "major", "deps", f"{name} unavailable ({state}); fail-closed under --strict"))
     findings, suppressed = apply_allow_list(findings, args.allow_list)
     blocking = {"major", "critical", "blocker"}

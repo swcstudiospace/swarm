@@ -1,10 +1,10 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "a4a3f5764e0862d365904d49ee04fe3d8be5a57f0e14d11dc1e16ead513cf5dc",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "a4a3f5764e0862d365904d49ee04fe3d8be5a57f0e14d11dc1e16ead513cf5dc",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 259,
+    "headSha": "f55ad42a55cf17f71d2ed4541e917d652f1a9dda",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "5 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 27 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798196411413,
+    "signature": "91b5bd2f7be336b356a94197bc459c0e37d4798332d75dd4eeb795664d29e14f"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 1,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +205,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 27 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "crates/gsd-adapter/src/gates/rev_gate.rs|correctness|Rust whole() now declines undecodable non-code files without NUL to Python, but the over-cap arm below declines non-code",
+      "crates/gsd-adapter/src/gates/rev_gate.rs|security|In crates/gsd-adapter/src/gates/rev_gate.rs whole(), undecodable files decline to Python only when !over_cap && (is_code",
+      "scripts/receipt_export.py|correctness|Adding optional ['\\\"]? after the credential name makes SECRET_RES match quoted JSON keys such as \"password\": \"...\", dupl",
+      "scripts/receipt_export.py|security|scripts/receipt_export.py broadens CREDENTIAL_RES to allow an optional quote between the credential name and the separat",
+      "scripts/rev_gate.py|correctness|Binary test uses decoded U+FFFD as a proxy for invalid UTF-8: a non-source valid UTF-8 file containing a literal U+FFFD ",
+      "scripts/rev_gate.py|security|The new Python whole-file binary test in rev_gate.py requires both a NUL byte and U+FFFD before a non-code file is skipp",
+      "scripts/sec_gate.py|runtime|_govulncheck_counts raises ValueError for a non-string osv, but callers that only expect the previous str() coercion may",
+      "scripts/sec_gate.py|security|sec_gate.py now records runs[name]='skipped:no-dependencies' when _audit_commands returns no commands, and the --strict "
     ]
   },
   "perLens": [
@@ -258,7 +265,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-259-f55ad42a55cf",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
