@@ -115,7 +115,7 @@ def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_pa
 def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch, capsys):
     mod = _runner()
     for name in SECRETS:
-        monkeypatch.setenv(name, "s" * 64)
+        monkeypatch.setenv(name, f"leak-{name}")
     args = SimpleNamespace(runtime="claude", claude_bin="claude", model=None, max_turns=1, allowed_tools="",
                            permission_mode="default", approval_mode="write")
 
@@ -125,8 +125,14 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
     assert [n for n in SECRETS if n in hook_trigger._follow_on_env()] == []
     # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
     mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
-    replay = capsys.readouterr().err.split()
+    text = capsys.readouterr().err
+    replay = text.split()
+    assert replay[:2] == ["dry-run", "T1"] and "env" in replay
     unset = {replay[i + 1] for i, tok in enumerate(replay[:-1]) if tok == "-u"}
     assert [n for n in SECRETS if n not in unset] == []
     # strict: every occurrence of a secret name must be an `-u` operand, not just the first one
     assert [i for i, tok in enumerate(replay) if tok in SECRETS and (i == 0 or replay[i - 1] != "-u")] == []
+    # no assignment form (`NAME=value`, also inside a quoted or flag token) for any secret name
+    assert [tok for tok in replay for n in SECRETS if f"{n}=" in tok] == []
+    # no secret value in any form; *_FILE values are key-file paths the signer deny list names on purpose
+    assert [n for n in SECRETS if not n.endswith("_FILE") and f"leak-{n}" in text] == []
