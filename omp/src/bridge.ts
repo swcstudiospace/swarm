@@ -223,8 +223,8 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
       await eofWithin(EXIT_PIPE_GRACE_MS);
       // not a JSON result yet: read the whole output, until the deadline or a cancel stops the run
       if (!parseObject(out.text())) await Promise.race([eof, halted]);
-      // settling on the verdict while a descendant holds the pipes: it must not keep running in the child's group
-      if (!stopped && !drained) killGroup(pid, "SIGKILL");
+      // settling while a descendant holds the pipes: kill the child's group, unless its reaped pid now names another process
+      if (!stopped && !drained && !pidInUse(pid)) killGroup(pid, "SIGKILL");
     }
     // a stopped run waits long enough for the SIGKILL escalation to reach a grandchild in the group, never longer
     if (stopped) await eofWithin(KILL_GRACE_MS + EXIT_PIPE_GRACE_MS);
@@ -259,3 +259,17 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
 
 /** The production bridge: scripts limited to the `Script` union. */
 export const runPy: Bridge = (req) => runScript(req);
+
+/**
+ * Whether a process (live or unreaped) holds `pid`. Once the child is reaped its pid can be reused, but the kernel
+ * never reallocates a pid that a live process group still uses as its pgid: with no process holding the pid, `-pid`
+ * can only name the child's own group.
+ */
+function pidInUse(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !(e instanceof Error && "code" in e && e.code === "ESRCH"); // EPERM: held by another user's process
+  }
+}

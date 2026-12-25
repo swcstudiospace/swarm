@@ -161,7 +161,9 @@ defmodule SwarmControl.ProjectController do
   with the server key, so it must never run for an unproven name. A proof is
   single-use: it is consumed in the control-mutation replay store before the
   write, so presenting it again is `E-POLICY` (a retry signs a fresh
-  `issued_at`); an unavailable replay store is `E-DEP` (503).
+  `issued_at`); an unavailable replay store is `E-DEP` (503). A write that
+  fails after the proof was consumed still burns it: the error names the
+  consumed proof, and the retry signs a fresh `issued_at`.
 
   The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
   (run from the swarm root): the python store is the single writer and the
@@ -322,25 +324,28 @@ defmodule SwarmControl.ProjectController do
       error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
+  # the approver proof is consumed before the helper runs, so every failure here burns it
+  @proof_burned "; approver_proof consumed, sign a fresh issued_at to retry"
+
   defp run_hitl_answer(conn, root, args) do
     case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
       {output, _exit_status} ->
         case Jason.decode(String.trim(output)) do
           {:ok, %{"error" => message}} when is_binary(message) ->
-            error(conn, message)
+            error(conn, message <> @proof_burned)
 
           {:ok, %{"item_id" => _item_id, "seq" => seq} = decision} when is_integer(seq) ->
             json(conn, decision)
 
           _other ->
-            error(conn, "E-DEP: malformed HITL answer response")
+            error(conn, "E-DEP: malformed HITL answer response" <> @proof_burned)
         end
     end
   rescue
-    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
+    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}" <> @proof_burned)
   catch
     kind, reason ->
-      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}" <> @proof_burned)
   end
 
   defp task_store_path do

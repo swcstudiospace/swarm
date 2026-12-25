@@ -1,73 +1,28 @@
 {
-  "briefHash": "6d7f0b4afdfa6c63189df71be334bd13f7be87bff529916720bf506dbba9fbf2",
+  "briefHash": "ca8c0c42676894fe92077195406eba001c6e6b66088d156fe426c358e31da307",
   "verdict": {
-    "briefHash": "6d7f0b4afdfa6c63189df71be334bd13f7be87bff529916720bf506dbba9fbf2",
+    "briefHash": "ca8c0c42676894fe92077195406eba001c6e6b66088d156fe426c358e31da307",
     "repo": "swcstudiospace/swarm",
     "pr": 260,
-    "headSha": "eaae7ac4226f14db28931863aa7f1105a0cbf78e",
+    "headSha": "39104c359539801c01dd568d91fbf18315755da1",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 2,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 260,
-        "headSha": "eaae7ac4226f14db28931863aa7f1105a0cbf78e",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex",
-          "lineStart": 170,
-          "side": "RIGHT"
-        },
-        "title": "The HITL answer proof now binds issued_at, but a captured proof stays valid for the full 300s window. Any party who captures one within that window can replay it and get the recorded winner back. The ",
-        "body": "The HITL answer proof now binds issued_at, but a captured proof stays valid for the full 300s window. Any party who captures one within that window can replay it and get the recorded winner back. The docs acknowledge this, but the replay is still accepted and the proof is not single-use.\n\nChain: 1) An approver's request carrying answer, approver, issued_at and approver_proof is captured in transit or from logs. 2) Within 300s the attacker replays the same body. 3) The proof still verifies and freshness passes. 4) The idempotency key queue-answer:<item_id> returns the existing winner with already_recorded:true, so no second answer is written. Impact is limited to re-triggering the response path and confirming the item was answered, unless the response path has side effects.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Single-signal review; no deterministic finding in this round corroborates it.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 260,
-        "headSha": "eaae7ac4226f14db28931863aa7f1105a0cbf78e",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "elixir/swarm_control/lib/swarm_control/control_mutation.ex",
-          "lineStart": 806,
-          "side": "RIGHT"
-        },
-        "title": "verify_freshness is now public and its window check is not visible in this diff. If it only rejects stale timestamps and does not bound future ones, an issued_at far in the future is accepted indefini",
-        "body": "verify_freshness is now public and its window check is not visible in this diff. If it only rejects stale timestamps and does not bound future ones, an issued_at far in the future is accepted indefinitely. That is only exploitable by someone who already holds the approver key, so it is a hardening gap rather than an attacker path by itself.\n\nChain: 1) A holder of an approver key signs an entry with issued_at in the far future. 2) If the age check is one-sided (age <= 300s only), the proof stays valid until that future time. 3) This extends the replay window of a leaked approver proof beyond 300s.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Single-signal review; the window logic is not shown in the diff.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
@@ -87,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -102,12 +57,12 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
+        "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -206,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798197632098,
-    "signature": "801ce80dd595a32ae683fd33c28a5820ca06f6d5a55c6c9bfc495560dda3c816"
+    "synthesisAt": 1798197972275,
+    "signature": "eac28cb60c4e20995117eb93162c8870dd247af8ddf048a09f15da51e183b80a"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 3,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -253,19 +210,16 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
+      "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|verify_freshness is now public and its window check is not visible in this diff. If it only rejects stale timestamps and",
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|The HITL answer proof now binds issued_at, but a captured proof stays valid for the full 300s window. Any party who capt"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|The HITL answer proof now binds issued_at, but the proof is still replayable for the full 300s window. The docs state th",
-      "elixir/swarm_control/lib/swarm_control/router.ex|security|The signed resume proof is not single-use. Within the 300s freshness window, a captured resume proof can be replayed to ",
-      "tests/omp_contract/vectors.json|correctness|The line references in tests/omp_contract/vectors.json were rewritten for omp/src/tools.ts and omp/src/guard.ts, which t"
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|correctness|The HITL answer path consumes the approver proof in the replay store before run_hitl_answer writes the ledger. If the le",
+      "omp/src/bridge.ts|runtime|The kill-after-verdict path calls killGroup(pid, \"SIGKILL\") after the child has already been reaped via child.exited. By",
+      "tests/omp_contract/vectors.json|correctness|The vectors.json source line references were rewritten for A-ORCH-STATUS-TRANSITION-* (now tools.ts:436-438, previously "
     ]
   },
   "perLens": [
@@ -292,9 +246,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -306,7 +260,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-260-eaae7ac4226f",
+    "runId": "ci-swcstudiospace/swarm-260-39104c359539",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
