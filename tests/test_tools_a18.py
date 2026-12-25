@@ -2280,12 +2280,13 @@ def test_new14_a_user_longer_than_300_characters_is_masked_in_the_bare_and_schem
     assert a18._echo_value("a" * 5000 + ":hunter2@host") == "(value with an @, not echoed)"
 
 
-def test_new14_adversarial_shapes_at_100k_and_1mib_each_finish_in_under_a_second():
+def test_new14_adversarial_shapes_at_100k_and_1mib_each_finish_in_linear_time():
     import time
 
     a18 = importlib.import_module("swarm.tools.a18_tools")
-    for n in (100_000, 1 << 20):
-        shapes = [
+
+    def shapes(n):
+        return [
             "a:" * (n // 2),
             "a:" * (n // 2) + "@",
             "a" * n + ":hunter2@host",
@@ -2298,12 +2299,22 @@ def test_new14_adversarial_shapes_at_100k_and_1mib_each_finish_in_under_a_second
             "gh:o/r@x:hunter2@" * (n // 16),
             "u:@" * (n // 3),
         ]
-        for value in shapes:
-            for function in (a18._scrub, a18._echo_value):
-                started = time.perf_counter()
-                function(value)
-                assert time.perf_counter() - started < 1.0, (n, value[:20], function.__name__)
 
+    for small_value, big_value in zip(shapes(100_000), shapes(1 << 20)):
+        for function in (a18._scrub, a18._echo_value):
+            # 10.5x the input: linear stays well under 30x, a quadratic scan is near 110x (see _scan_linear in test_redact.py:
+            # ratio for slow or traced runners, 50 ms noise floor, 20 s absolute ceiling, retried so one stall does not fail).
+            for _ in range(3):
+                started = time.perf_counter()
+                function(small_value)
+                small = time.perf_counter() - started
+                started = time.perf_counter()
+                function(big_value)
+                big = time.perf_counter() - started
+                if big < min(max(small, 0.05) * 30, 20.0):
+                    break
+            else:
+                raise AssertionError((small_value[:20], function.__name__, small, big))
 
 def test_new16_an_npm_scoped_reference_with_an_at_in_its_version_is_the_documented_class():
     a18 = importlib.import_module("swarm.tools.a18_tools")
