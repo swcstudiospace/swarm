@@ -1741,8 +1741,11 @@ mod tests {
                 set(&mut notes, key, value.clone());
                 set(row, "notes", Json::Str(to_python_dumps(&Json::Obj(notes))));
             }
-            assert!(
-                plan_reconcile(&facts, case.approve, case.now).is_err(),
+            assert_eq!(
+                plan_reconcile(&facts, case.approve, case.now).err(),
+                Some(NotStarted(
+                    "the rework of a workbook task's steps is Python's".to_string()
+                )),
                 "{}: {key}",
                 case.name
             );
