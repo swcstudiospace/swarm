@@ -55,6 +55,9 @@
 //!   `outputs`, `depends_on` or `notes` column Rust cannot read, a task state outside the fourteen;
 //! * a verdict envelope outside the provable JSON subset with a valid signature, an `issued_at` that Python's `float()` reads by a rule Rust
 //!   does not reproduce;
+//! * a gate this planner does not make: a `code.patch` output of a non-gate IN_REVIEW result (the intake gate), an IN_REVIEW result of a
+//!   task with `required_workbooks`, `workbook_ref` or `dispatch_ticket`, and a result with `workbook_steps`. The tool-use gate is
+//!   declined by the selector (`parse_ingest_argv`);
 //! * every refusal of [`decide_transition`] and of [`plan_reconcile`] that is not Python's own answer.
 //!
 //! # Clock
@@ -945,6 +948,31 @@ impl<'a> Sim<'a> {
         Ok(())
     }
 
+    /// The checks of `apply_result` this planner does not make (workbook read proof, dispatch ticket, workbook steps and the
+    /// `code.patch` intake gate): a call one of them could refuse or redirect is left to Python.
+    fn decline_unported_gates(&self, result: &Fields, reported: &str) -> Planned<()> {
+        if obj_get(result, "workbook_steps").is_some_and(truthy) {
+            return not_started("workbook_steps are validated by Python");
+        }
+        if reported != "IN_REVIEW" {
+            return Ok(());
+        }
+        let notes = self.notes()?;
+        if ["required_workbooks", "workbook_ref", "dispatch_ticket"]
+            .iter()
+            .any(|key| obj_get(&notes, key).is_some_and(truthy))
+        {
+            return not_started("a workbook task's proof is checked by Python");
+        }
+        let code_patch = matches!(obj_get(result, "outputs"), Some(Json::Arr(outputs))
+            if outputs.iter().any(|output| matches!(output, Json::Obj(fields)
+                if obj_get(fields, "kind").is_some_and(|kind| json_is(kind, "code.patch")))));
+        if code_patch && self.gate_of_task()?.is_none() {
+            return not_started("the intake gate of a code.patch result is Python's");
+        }
+        Ok(())
+    }
+
     /// `apply_result`: returns the task's new state.
     fn apply_result(&mut self) -> Planned<String> {
         let facts = self.facts;
@@ -981,6 +1009,7 @@ impl<'a> Sim<'a> {
             );
             return Err(self.refuse(error));
         }
+        self.decline_unported_gates(fields, reported)?;
         if reported == "IN_REVIEW" {
             if let Some(error) = self.gate_result_error(fields)? {
                 return self.refuse_gate(error, &snapshot_attempt);

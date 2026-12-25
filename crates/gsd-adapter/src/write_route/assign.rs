@@ -415,6 +415,13 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
             "an assignment with upstream or substrate context is Python's",
         )));
     }
+    // `orch_assign.py` resolves the Realm lane of a sandbox-required task before it hands out an assignment.
+    if task.notes.get("sandbox").is_some_and(Value::is_object) {
+        return Err(before_any_write(SeamError::new(
+            ErrorCode::Dep,
+            "the sandbox spawn gate of an assignment is Python's",
+        )));
+    }
     if !keys.real_key_configured() {
         return Ok(refusal(
             "E-POLICY",

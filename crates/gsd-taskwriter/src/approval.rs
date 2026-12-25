@@ -185,6 +185,14 @@ pub trait ApprovalSource: Send + Sync + fmt::Debug {
     /// `ts` of the write and is only a lower bound here. There is no default: an implementation that returned `requested_now` would
     /// accept a verdict that expired during the wait.
     fn clock(&self, requested_now: f64) -> f64;
+
+    /// The `now` of the whole decision (`verdicts_since`, `updated_at`, audit `ts`), read ONCE, INSIDE the transaction, right after
+    /// the write lock was taken: Python reads `time.time()` inside its transaction, so a row another writer committed while the
+    /// call waited for the lock is older than this call's stamps. `requested_now` is the call's own reading and the lower bound; a
+    /// source without a wall clock keeps it.
+    fn decision_clock(&self, requested_now: f64) -> f64 {
+        requested_now
+    }
 }
 
 /// The host's check of its own approval answer (phase 14.5, pin P2): the sandbox verifies, inside the writer's transaction, the answer
@@ -219,6 +227,10 @@ impl ApprovalSource for EnvApprovalSource {
             .duration_since(UNIX_EPOCH)
             .map_or(requested_now, |elapsed| elapsed.as_secs_f64());
         wall.max(requested_now)
+    }
+
+    fn decision_clock(&self, requested_now: f64) -> f64 {
+        self.clock(requested_now)
     }
 }
 

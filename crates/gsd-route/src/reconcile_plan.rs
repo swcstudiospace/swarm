@@ -712,6 +712,14 @@ impl<'a> Sim<'a> {
                 .push(format!("{task_id}: ESCALATED after {before} rework loops"));
             return Ok(());
         }
+        let notes = &self.find(task_id)?.notes;
+        if obj_get(notes, "workbook_steps").is_some_and(|steps| *steps != Json::Null)
+            || obj_get(notes, "workbook_ref").is_some_and(truthy)
+        {
+            return Err(NotStarted(
+                "the rework of a workbook task's steps is Python's".to_string(),
+            ));
+        }
         self.transition(task_id, "IN_PROGRESS", "rework loop")?;
         let Json::Int(loops) = self.find(task_id)?.rework_loops else {
             return Err(NotStarted("rework_loops is not an integer".to_string()));
@@ -1691,6 +1699,52 @@ mod tests {
                 plan_reconcile(&shuffled, true, case.now),
                 Ok(want),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rework_of_a_workbook_task_is_left_to_python() {
+        let reworks = |plan: &ReconcilePlan| {
+            plan.ops.iter().find_map(|op| match op {
+                ReconcileOp::Transition { task_id, plan } if plan.to == "CHANGES_REQUESTED" => {
+                    Some(task_id.clone())
+                }
+                _ => None,
+            })
+        };
+        let (case, task_id) = cases()
+            .into_iter()
+            .filter(|case| !case.refused)
+            .find_map(|case| {
+                let plan = plan_reconcile(&case.facts(), case.approve, case.now).ok()?;
+                let task_id = reworks(&plan)?;
+                Some((case, task_id))
+            })
+            .expect("a recorded rework");
+        for (key, value) in [
+            (
+                "workbook_ref",
+                Json::Obj(vec![("digest".to_string(), jstr("d"))]),
+            ),
+            ("workbook_steps", Json::Obj(Vec::new())),
+        ] {
+            let mut facts = case.facts();
+            for row in &mut facts.tasks {
+                if text(member_of(row, "task_id")) != task_id {
+                    continue;
+                }
+                let mut notes = match text_column(row, "notes") {
+                    Ok(stored) => fields(&parse_json(&stored).expect("notes")),
+                    Err(_) => Vec::new(),
+                };
+                set(&mut notes, key, value.clone());
+                set(row, "notes", Json::Str(to_python_dumps(&Json::Obj(notes))));
+            }
+            assert!(
+                plan_reconcile(&facts, case.approve, case.now).is_err(),
+                "{}: {key}",
+                case.name
             );
         }
     }

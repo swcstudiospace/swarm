@@ -29,8 +29,8 @@ use gsd_route::transition_plan::{
 };
 use gsd_route::{jstr, obj_get, parse_json, Fields, Json};
 use gsd_taskwriter::{
-    open_for_write, Applied, ApplyCause, Decider, ErrorKind, HostDecider, PlanValidator,
-    PlanViolation, TaskStoreWriter, WriteState, WriterConfig,
+    open_for_write, Applied, ApplyCause, Decider, EnvApprovalSource, ErrorKind, HostDecider,
+    PlanValidator, PlanViolation, TaskStoreWriter, WriteState, WriterConfig,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, TypeInfo, ValueRef};
@@ -529,7 +529,7 @@ async fn every_vector_replays_against_a_python_seeded_store() {
             Outcome::NotStarted => not_started += 1,
         }
     }
-    assert_eq!((committed.len(), refused, not_started), (121, 196, 34));
+    assert_eq!((committed.len(), refused, not_started), (118, 196, 37));
 
     // The row `Applied` returns prints exactly as `TaskStore.get` prints it on the committed store.
     let jobs = Json::Arr(
@@ -1178,4 +1178,60 @@ async fn audit_history_only_grows_and_every_row_carries_the_one_clock_reading() 
         Some(&Json::Float(20.5 + 0.001)),
         "verdicts_since is the clock reading plus the decider's 0.001"
     );
+}
+
+/// A verdict a gate script commits while the rework waits for the write lock is older than the rework: `verdicts_since` is read under
+/// the lock, so that verdict is stale.
+#[tokio::test]
+async fn a_rework_stamps_verdicts_since_with_a_clock_read_under_the_write_lock() {
+    let unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tasks.db");
+    seeded(&path, &[]).await;
+    exec(
+        &path,
+        "INSERT INTO tasks (task_id, correlation_id, capability, state, created_at, updated_at) VALUES ('T-1', 'c', 'code.backend', 'IN_REVIEW', 1.0, 1.0)",
+    )
+    .await;
+    let mut holder = connect(&path).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .expect("hold the write lock");
+    let store = TaskStoreWriter::with_approval(
+        open_for_write(&WriterConfig::new(&path))
+            .await
+            .expect("open_for_write"),
+        Arc::new(EnvApprovalSource),
+    );
+    let requested = unix();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let verdict_ts = unix();
+        sqlx::query("COMMIT")
+            .execute(&mut holder)
+            .await
+            .expect("release");
+        verdict_ts
+    };
+    let rework = request("T-1", "CHANGES_REQUESTED");
+    let (applied, verdict_ts) =
+        tokio::join!(store.transition(&rework, requested, &HostDecider), release);
+    applied.expect("the rework applies");
+    store.close().await;
+    holder.close().await.expect("close");
+    let mut conn = connect(&path).await;
+    let since: f64 = sqlx::query_scalar(
+        "SELECT json_extract(notes, '$.verdicts_since') FROM tasks WHERE task_id='T-1'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("verdicts_since");
+    conn.close().await.expect("close");
+    assert!(since > verdict_ts, "{since} does not postdate {verdict_ts}");
 }
