@@ -803,7 +803,7 @@ defmodule SwarmControl.ControlMutation do
   defp normalize_jason_escapes(<<byte, rest::binary>>),
     do: <<byte>> <> normalize_jason_escapes(rest)
 
-  @doc "`issued_at` (unix microseconds) of an entry inside the freshness window."
+  @doc "Parses the entry's ISO 8601 `issued_at`: `{:ok, unix_microseconds}` inside the freshness window, else `{:error, reason}`."
   def verify_freshness(body) do
     case DateTime.from_iso8601(String.trim(body["issued_at"])) do
       {:ok, issued, _offset} ->

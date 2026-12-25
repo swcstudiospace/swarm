@@ -1,10 +1,10 @@
 {
-  "briefHash": "1d67907c3b229ffd99ce9479b51708668969087c6ebbbc5eabecc8a0813172cf",
+  "briefHash": "7c69bbdd0555eb3d5500820e998bae4cfd152cd2364e453a23ebda168cd0a52e",
   "verdict": {
-    "briefHash": "1d67907c3b229ffd99ce9479b51708668969087c6ebbbc5eabecc8a0813172cf",
+    "briefHash": "7c69bbdd0555eb3d5500820e998bae4cfd152cd2364e453a23ebda168cd0a52e",
     "repo": "swcstudiospace/swarm",
     "pr": 260,
-    "headSha": "d9ee103eafa1224fbfa83619e42768e7af9b162a",
+    "headSha": "9695e06d8da57ac762a744e24ed639826297ad64",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "7 parts across 14 files"
+        "detail": "8 parts across 15 files"
       },
       {
         "stage": "ember",
@@ -52,12 +52,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (15 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
       },
       {
         "stage": "adversary",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1798196464291,
-    "signature": "997e84624c12fa2d90620450171f3b56e7cd17a604ff70d886bbe533c8aab8bb"
+    "synthesisAt": 1798197256807,
+    "signature": "02e13d319e1572ee3674de0a6626bc529100ba52c13810c478713d28f6c68517"
   },
   "panelScore": {
     "score": 4,
@@ -181,16 +181,14 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [
-      "1 open blocker(s): capped at 2/5"
-    ],
+    "minorDeduction": 1.5,
+    "caps": [],
     "missingStages": [],
     "stagesComplete": true
   },
@@ -207,21 +205,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (15 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|HITL answer replay after freshness fix is mitigated at the proof layer but the ledger idempotency key remains determinis",
-      "tests/omp_contract/vectors.json|correctness|Vector line numbers do not match the files in this PR: bridge.ts entries shift by +2 at old line 196 and +11 at old line",
-      "tests/test_loop_transition_stream.py|test-quality|test_a_replacement_sink_creates_no_counter_file replaces the global sink via set_sink and never restores the previous si"
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|correctness|The doc comment on the now-public verify_freshness says `issued_at` is unix microseconds, but the function parses an ISO",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|The HITL answer proof now binds issued_at, which narrows replay to a 300s window. Within that window, a captured proof c",
+      "tests/omp_contract/vectors.json|correctness|The tests/omp_contract/vectors.json line references were rewritten for files this PR does not change (omp/src/tools.ts, ",
+      "tests/test_loop_transition_stream.py|test-quality|test_a_replacement_sink_creates_no_counter_file restores the global sink with set_sink(None) instead of saving and resto"
     ]
   },
   "perLens": [
@@ -262,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-260-d9ee103eafa1",
+    "runId": "ci-swcstudiospace/swarm-260-9695e06d8da5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

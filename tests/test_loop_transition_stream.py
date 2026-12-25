@@ -21,9 +21,10 @@ from swarm.runlog import read_events
 
 @pytest.fixture(autouse=True)
 def _default_sink():
+    previous = loop_contract._sink
     loop_contract.set_sink(None)
     yield
-    loop_contract.set_sink(None)
+    loop_contract.set_sink(previous)
 
 
 def _emit_two(state_dir: str) -> tuple[dict, dict]:
@@ -107,9 +108,10 @@ def test_an_unreadable_counter_is_replaced_whole(tmp_path):
 
 
 def test_a_replacement_sink_creates_no_counter_file(tmp_path):
+    previous = loop_contract._sink
     loop_contract.set_sink(lambda event: None)
     try:
         _emit_one(str(tmp_path), "S")
         assert list(tmp_path.iterdir()) == []
     finally:
-        loop_contract.set_sink(None)
+        loop_contract.set_sink(previous)
