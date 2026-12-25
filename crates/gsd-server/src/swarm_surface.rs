@@ -91,6 +91,9 @@ fn legal_transition(from: &str, to: &str) -> bool {
     targets.contains(&to)
 }
 
+/// `RETRY_EXHAUSTION_REASON` of `swarm/taskstore.py`: retry metrics key on audit rows carrying it, so no caller may write it.
+const RETRY_EXHAUSTION_REASON: &str = "retry budget exhausted";
+
 /// Configuration for the swarm surface, env-first (`SWARM_*` convention).
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
@@ -330,8 +333,8 @@ pub struct SwarmSurface {
 /// Decrements the in-flight counter when dropped, so a dropped dispatch
 /// future (e.g. the handler is aborted mid-write after a client
 /// disconnect) still releases its admission slot.
-struct InFlightGuard<'a> {
-    counter: &'a AtomicU64,
+pub(crate) struct InFlightGuard<'a> {
+    pub(crate) counter: &'a AtomicU64,
 }
 
 impl Drop for InFlightGuard<'_> {
@@ -569,8 +572,19 @@ impl SwarmSurface {
         self.store_unavailable.store(false, Ordering::SeqCst);
     }
 
-    /// Health slice for this surface.
-    pub fn health(&self) -> SwarmHealth {
+    /// Health slice for this surface. A latched store failure is re-probed here, so a recovered
+    /// store reports `accepting` again even when no task request arrives to clear the latch.
+    pub async fn health(&self) -> SwarmHealth {
+        if let Some(pool) = &self.pool {
+            if self.store_unavailable.load(Ordering::SeqCst)
+                && sqlx::query("SELECT 1 FROM tasks LIMIT 1")
+                    .fetch_optional(pool)
+                    .await
+                    .is_ok()
+            {
+                self.mark_store_available();
+            }
+        }
         let dispatch = if self.pool.is_none() || self.store_unavailable.load(Ordering::SeqCst) {
             "unavailable"
         } else if self.is_draining() {
@@ -613,14 +627,9 @@ impl SwarmSurface {
                 format!("invalid agent id {:?}", req.agent),
             ));
         }
-        if req.title.is_empty() || req.title.len() > 500 {
-            return Err(SwarmError::new("E_INPUT", "title must be 1..=500 bytes"));
-        }
-        if req.acceptance.len() > 10 || req.acceptance.iter().any(|a| a.len() > 1000) {
-            return Err(SwarmError::new(
-                "E_INPUT",
-                "acceptance must be at most 10 entries of at most 1000 bytes",
-            ));
+        // No length caps: the planner and `TaskStore.create` have none (the request body limit bounds both).
+        if req.title.is_empty() {
+            return Err(SwarmError::new("E_INPUT", "title must not be empty"));
         }
         if !matches!(req.risk_class.as_str(), "low" | "medium" | "high") {
             return Err(SwarmError::new(
@@ -839,11 +848,14 @@ impl SwarmSurface {
             state = to;
         }
         if let Some(target) = &req.initial_transition {
+            // A claim consumes an attempt, as in `TaskStore.transition`.
             let updated = sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, updated_at = ?, attempt = attempt + ? \
+                 WHERE task_id = ? AND state = ?",
             )
             .bind(target)
             .bind(now_s())
+            .bind(i64::from(target == "CLAIMED"))
             .bind(&req.task_id)
             .bind(state)
             .execute(&mut *tx)
@@ -881,6 +893,10 @@ impl SwarmSurface {
     /// is recorded in the surface refusal log (the store's audit table only
     /// holds applied transitions, matching `TaskStore.transition`, which
     /// raises before writing on an illegal move).
+    ///
+    /// `APPROVED`, `CHANGES_REQUESTED` and `RETRY` are refused: `TaskStore.transition` guards them
+    /// with gate verdicts, the signing key, rework bookkeeping and retry budgets, none of which this
+    /// surface can check. `CLAIMED` consumes an attempt and is refused past `max_attempts`.
     pub async fn transition(
         &self,
         task_id: &str,
@@ -896,6 +912,26 @@ impl SwarmSurface {
                     task.state
                 ),
             );
+            self.record_refusal(&err);
+            return Err(err);
+        }
+        let refusal = if matches!(to_state, "APPROVED" | "CHANGES_REQUESTED" | "RETRY") {
+            Some(SwarmError::new(
+                "E_POLICY",
+                format!("{to_state} is guarded: use `orch_status --transition` for {task_id}"),
+            ))
+        } else if reason
+            .strip_prefix(RETRY_EXHAUSTION_REASON)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" for "))
+        {
+            Some(SwarmError::new(
+                "E_CONTRACT",
+                "reason is reserved for retry-budget exhaustion audit rows",
+            ))
+        } else {
+            None
+        };
+        if let Some(err) = refusal {
             self.record_refusal(&err);
             return Err(err);
         }
@@ -921,13 +957,17 @@ impl SwarmSurface {
                 return Err(err);
             }
         };
+        let claim = i64::from(to_state == "CLAIMED");
         let cur = match sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+            "UPDATE tasks SET state = ?, updated_at = ?, attempt = attempt + ? \
+             WHERE task_id = ? AND state = ? AND (? = 0 OR attempt < max_attempts)",
         )
         .bind(to_state)
         .bind(now_s())
+        .bind(claim)
         .bind(task_id)
         .bind(&task.state)
+        .bind(claim)
         .execute(&mut *tx)
         .await
         {
@@ -940,9 +980,24 @@ impl SwarmSurface {
             }
         };
         if cur.rows_affected() != 1 {
+            let exhausted = claim == 1
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT attempt >= max_attempts FROM tasks WHERE task_id = ? AND state = ?",
+                )
+                .bind(task_id)
+                .bind(&task.state)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten()
+                    == Some(true);
             let _ = tx.rollback().await;
             self.mark_store_available();
-            let err = SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"));
+            let err = if exhausted {
+                SwarmError::new("E_POLICY", format!("max_attempts exceeded for {task_id}"))
+            } else {
+                SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"))
+            };
             self.record_refusal(&err);
             return Err(err);
         }
@@ -1208,7 +1263,7 @@ mod tests {
         })
         .await
         .expect("surface opens");
-        assert_eq!(surface.health().dispatch, "accepting");
+        assert_eq!(surface.health().await.dispatch, "accepting");
         {
             let pool = surface.pool.as_ref().unwrap();
             sqlx::query("DROP TABLE tasks")
@@ -1218,7 +1273,7 @@ mod tests {
         }
         let err = surface.get_task("SWU-test-1").await.unwrap_err();
         assert_eq!(err.code, "E_UNAVAILABLE");
-        assert_eq!(surface.health().dispatch, "unavailable");
+        assert_eq!(surface.health().await.dispatch, "unavailable");
         {
             let pool = surface.pool.as_ref().unwrap();
             for stmt in STORE_SCHEMA.split(';') {
@@ -1228,9 +1283,10 @@ mod tests {
                 }
             }
         }
+        // No task operation: the health probe alone clears the latch.
+        assert_eq!(surface.health().await.dispatch, "accepting");
         let err = surface.get_task("SWU-test-1").await.unwrap_err();
         assert_eq!(err.code, "E_NOT_FOUND");
-        assert_eq!(surface.health().dispatch, "accepting");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1249,6 +1305,6 @@ mod tests {
         assert_eq!(err.code, "E_UNAVAILABLE");
         assert_eq!(err.status(), 503);
         assert_eq!(surface.refusal_log().len(), 1);
-        assert_eq!(surface.health().dispatch, "unavailable");
+        assert_eq!(surface.health().await.dispatch, "unavailable");
     }
 }

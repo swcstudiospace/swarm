@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   agentKey,
@@ -2889,5 +2890,25 @@ describe("realm slow poll", () => {
     const lines = factory({ requestRender() {} }, undefined).render(120);
     expect(visible(lines[0])).toContain("realm disconnected stale");
     bar.stop();
+  });
+
+  test("a hanging `realm` on PATH never blocks the JS thread", () => {
+    const dir = mkdtempSync(join(tmpdir(), "swarm-bar-realm-"));
+    writeFileSync(join(dir, "realm"), "#!/bin/sh\nexec sleep 2\n", { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${dir}:${path}`;
+    const timers = new StubTimers();
+    const bar = createSwarmBar({}, { env: {}, now: () => T0, timers, swarmDir: () => "/none", realmWorkspace: () => "/ws" });
+    try {
+      const ctx = { ...fakeCtx("/ws"), ui: uiCtx({}) as never, mode: "tui" as const, hasUI: true as const, agent: { kind: "main", id: "Main", name: "main", depth: 0 } as never };
+      const started = performance.now();
+      bar.event(ctx, "session_start");
+      timers.fire(REALM_POLL_MS_DEFAULT); // a second poll while the first is in flight
+      expect(performance.now() - started).toBeLessThan(1_000);
+    } finally {
+      bar.stop();
+      process.env.PATH = path;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -148,11 +148,14 @@ const BEARER = /(?<![A-Za-z0-9])([Bb]earer[ \t\r\n\f\v]{1,16})[A-Za-z0-9._~+/=-]
 /** `Authorization: Basic <base64>` (and Proxy-Authorization); a bare "basic <word>" in prose is not touched. */
 const BASIC = /(?<![A-Za-z0-9])((?:Proxy-)?Authorization[ \t]{0,3}[:=][ \t]{0,3}["']?Basic[ \t]{1,16})[A-Za-z0-9+/_-]{4,}={0,2}/gi;
 /**
- * Any other `Cookie:` / `Set-Cookie:` / `Authorization:` header: the rest of the line is the credential (Bearer/Basic keep their scheme).
+ * Any `Cookie:` / `Set-Cookie:` / `Authorization:` header: the rest of the line is the credential, whatever its shape (a Bearer/Basic
+ * scheme stays visible and the value starts after it, inside the quote that opens a quoted token).
  * The regex matches the lead only; `headerEnd` asks the lexer for the TRUE end of the value (line end, or the quote that encloses the header):
  * never a length cap, a cap would leave the tail of a long session token readable.
  */
-const HEADER = /(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:(?![ \t]*(?:Bearer|Basic)\b)[ \t]*)(?=[^ \t\r\n\f\v"'])/gi;
+const HEADER = /(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:[ \t]*(?:(?:Bearer|Basic)\b[ \t]+(?:["'](?=[A-Za-z0-9_~/-]))?|(?!(?:Bearer|Basic)\b)))(?=[^ \t\r\n\f\v"'])/gi;
+/** `os.environ["NAME"] = value`, `config['NAME']=value`: the name sits inside a subscript, out of reach of `NAME_SEP`. */
+const SUBSCRIPT = /\[[ \t]{0,8}(["'])([^"'\\\n]{1,80})\1[ \t]{0,8}\][ \t]{0,8}=(?![=>])[ \t]{0,8}/g;
 /**
  * scheme://user:password@host: the password runs to the LAST '@' before the first '/' or whitespace. Neither part is length-capped: a scan
  * stops at the next '/' (every `://` ends the previous scan), so the scans of different schemes never overlap.
@@ -259,7 +262,7 @@ function commentAt(s: string, p: number): boolean {
 /**
  * (offset, ends at `;`/`&` too) for every value of a SENSITIVE name in `line` (one comment, from its `#`), ascending (twin of `_value_starts`).
  * The offset is the end of `NAME<sep>` (`=` is tested loosely, `:` strictly, as in `_scan`; a `//` after `NAME:` is a URL scheme, not a
- * value), of a `"NAME": ` / `\"NAME\": ` pair (as in `_pair_spans`), or of `--flag<blank>` (strict). A NAME or pair value stops at `;` and `&`
+ * value), of a `"NAME": ` / `\"NAME\": ` pair (as in `_pair_spans`), of a `["NAME"] =` subscript, or of `--flag<blank>` (strict). A NAME or pair value stops at `;` and `&`
  * too (`_NAME_BARE_RE`); a flag value does not (`_FLAG_BARE_RE`).
  */
 function valueStarts(line: string): Array<[number, boolean]> {
@@ -275,6 +278,8 @@ function valueStarts(line: string): Array<[number, boolean]> {
   for (const m of line.matchAll(FLAG_SEP)) if (isNameHit(m[1]!, false)) out.push([m.index! + m[0].length, false]);
   PAIR.lastIndex = 0;
   for (const m of line.matchAll(PAIR)) if (isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
+  SUBSCRIPT.lastIndex = 0;
+  for (const m of line.matchAll(SUBSCRIPT)) if (isSensitiveKey(m[2]!)) out.push([m.index! + m[0].length, true]);
   ESC_PAIR.lastIndex = 0;
   for (const m of line.matchAll(ESC_PAIR)) {
     if (m.groups!.bs!.length % 2 === 1 && isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
@@ -758,7 +763,8 @@ class Reader {
       if (o < 0 || lex.how[o] === HOW_UNCLOSED) return -1;
       const t = lex.link[o]!;
       const end = lex.pos[t]! - lex.lvl[t]!;
-      if (end === 0 || this.s.charCodeAt(end - 1) !== 61) return end;
+      // `="x` opens a value; `==' url` (base64 padding, then a blank or the end) closes the enclosing quote
+      if (end === 0 || this.s.charCodeAt(end - 1) !== 61 || " \t".includes(this.s.charAt(lex.pos[t]! + 1))) return end;
       o = lex.par[o]!;
     }
     return -1;
@@ -1218,6 +1224,20 @@ function headerEnd(rd: Reader, valueStart: number): number {
   return close > valueStart && close < end ? close : end; // a header that starts at the closing quote of an enclosing one is ambiguous: its line
 }
 
+/** The value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value. */
+function subscriptSpans(s: string, spans: number[], rd: Reader): void {
+  SUBSCRIPT.lastIndex = 0;
+  for (let m = SUBSCRIPT.exec(s); m !== null; m = SUBSCRIPT.exec(s)) {
+    if (!isSensitiveKey(m[2]!)) continue;
+    const start = SUBSCRIPT.lastIndex;
+    const end = rd.read(start, BARE_NAME);
+    if (end > start) {
+      spans.push(start, end);
+      SUBSCRIPT.lastIndex = end;
+    }
+  }
+}
+
 function headerSpans(s: string, spans: number[], rd: Reader): void {
   let pos = 0;
   for (;;) {
@@ -1289,6 +1309,7 @@ function collectSpans(s: string): number[] {
     for (const m of s.matchAll(rx)) spans.push(m.index as number, (m.index as number) + m[0].length);
   }
   pairSpans(s, spans, rd);
+  subscriptSpans(s, spans, rd);
   return spans;
 }
 
@@ -2413,6 +2434,8 @@ function tokenSegments(model: SwarmBarModel, theme: BarTheme | undefined): BarSe
 export const REALM_POLL_MS_DEFAULT = 10_000;
 /** The slow poll never runs more often than this, however it is configured. */
 export const REALM_POLL_MIN_MS = 5_000;
+/** Deadline for one `realm status` probe; the child is killed past it (below the poll floor, so probes never overlap). */
+const REALM_PROBE_TIMEOUT_MS = 3_000;
 /** Droppable before every core segment (`summary` runs 0..6; the largest priority number goes first). */
 export const REALM_PRIORITY = 7;
 
@@ -2550,7 +2573,7 @@ export interface SwarmBarOptions {
    * Realm state probe for `workspaceRoot` (default: `realm status --workspace <root>`, JSON `snapshot.state`).
    * Returns the state, or undefined when the poll fails. Injected by tests to count polls without spawning.
    */
-  realmRun?: (workspaceRoot: string) => string | undefined;
+  realmRun?: (workspaceRoot: string) => string | undefined | Promise<string | undefined>;
   /** Workspace root the Realm probe runs against (default `ctx.cwd`). */
   realmWorkspace?: (cwd: string) => string;
 }
@@ -2608,6 +2631,8 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
   const remountTimers = new Set<unknown>();
   let remountPending = false;
   let generation = 0;
+  /** The generation whose Realm probe is still running, so only one is in flight. */
+  let probingGeneration: number | undefined;
   let turnActive = false;
   let inflight = 0;
   let lastRender = -Infinity;
@@ -2780,13 +2805,24 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
   }
 
   /** `realm status --workspace <root>`, JSON `snapshot.state`; undefined when realm is missing, failing or unreadable. */
-  function defaultRealmRun(root: string): string | undefined {
+  async function defaultRealmRun(root: string): Promise<string | undefined> {
+    let deadline: Timer | undefined;
     try {
-      const proc = Bun.spawnSync(["realm", "status", "--workspace", root], { stdout: "pipe", stderr: "ignore" });
-      if (proc.exitCode !== 0) return undefined;
-      return parseRealmStatus(JSON.parse(proc.stdout.toString("utf8")));
+      // asynchronous: a wedged `realm` must never block omp's JS thread
+      const proc = Bun.spawn(["realm", "status", "--workspace", root], { stdout: "pipe", stderr: "ignore", env: process.env });
+      const expired = Promise.withResolvers<undefined>();
+      deadline = setTimeout(() => {
+        proc.kill("SIGKILL");
+        expired.resolve(undefined); // a grandchild may still hold stdout: do not wait for EOF
+      }, REALM_PROBE_TIMEOUT_MS);
+      const done = Promise.all([new Response(proc.stdout).text(), proc.exited]).then(([text, code]) =>
+        code === 0 ? parseRealmStatus(JSON.parse(text)) : undefined,
+      );
+      return await Promise.race([done, expired.promise]);
     } catch {
       return undefined; // realm not on PATH, or its output is not JSON: the bar stays on the last-known state
+    } finally {
+      clearTimeout(deadline);
     }
   }
 
@@ -2794,16 +2830,28 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
    * The slow Realm poll: one probe per interval, never per tick. A failed probe keeps the last-known state
    * (marked stale at render), so a realm outage never blanks the bar.
    */
-  function pollRealm(now: number): void {
-    if (mode !== "ui" || workspaceRoot === undefined) return;
-    let state: string | undefined;
+  function pollRealm(): void {
+    const born = generation;
+    if (mode !== "ui" || workspaceRoot === undefined || probingGeneration === born) return;
+    const settle = (state: string | undefined) => {
+      if (born !== generation) return; // the session that asked is gone
+      ingestRealm(model, state, clock());
+      render(true);
+    };
+    let probe: string | undefined | Promise<string | undefined>;
     try {
-      state = (options.realmRun ?? defaultRealmRun)(workspaceRoot);
+      probe = (options.realmRun ?? defaultRealmRun)(workspaceRoot);
     } catch {
-      state = undefined;
+      probe = undefined;
     }
-    ingestRealm(model, state, now);
-    render(true);
+    if (!(probe instanceof Promise)) return settle(probe);
+    probingGeneration = born;
+    void probe
+      .then(settle, () => settle(undefined))
+      .catch(() => {}) // a render failure must not become an unhandled rejection
+      .finally(() => {
+        if (probingGeneration === born) probingGeneration = undefined;
+      });
   }
 
   function pollLive(now: number): void {
@@ -3001,8 +3049,8 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
       }
       if (workspaceRoot !== undefined) {
         // one prompt poll so the bar opens with the Realm state, then the slow interval only (never per tick)
-        safe(() => pollRealm(clock()));
-        const handle = timers.setInterval(() => pollRealm(clock()), realmPollMs);
+        safe(pollRealm);
+        const handle = timers.setInterval(pollRealm, realmPollMs);
         (handle as { unref?: () => void } | undefined)?.unref?.();
         realmTimer = handle;
       }
