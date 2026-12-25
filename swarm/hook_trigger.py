@@ -30,11 +30,10 @@ from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for sub
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
 # HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
-# so no session gets one. scripts/swarm_run.py imports this tuple (`from swarm.hook_trigger import CONTROL_SECRET_ENV`,
-# module top) and strips every name in it, *_FILE forms and SWARM_PHOENIX_TOKEN included: headless_command filters the
-# agent session env with `k not in AGENT_SESSION_STRIPPED and k not in CONTROL_SECRET_ENV`, and dry_run_invocation's
-# `env -u` replay list is `[*AGENT_SESSION_STRIPPED, *CONTROL_SECRET_ENV, …]` (tests/test_runner_fencing.py pins both);
-# _follow_on_env strips it here.
+# so no session gets one. _follow_on_env strips them here; scripts/swarm_run.py imports this tuple and drops every name
+# in it from headless_command's agent session env and from dry_run_invocation's `env -u` replay line.
+# tests/test_runner_fencing.py::test_no_signing_secret_reaches_an_agent_or_follow_on_session sets each name and asserts
+# all three paths drop it.
 CONTROL_SECRET_ENV = (
     "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
     "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",

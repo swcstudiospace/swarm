@@ -1,10 +1,10 @@
 {
-  "briefHash": "6232f8f6632227277669290137466c44e39992ad7520fd989c06fc36f9f7dc27",
+  "briefHash": "36b5d92f339bfb4b3496378c68c47426dd9f8e2c9529fe9bd8232686d7f7391f",
   "verdict": {
-    "briefHash": "6232f8f6632227277669290137466c44e39992ad7520fd989c06fc36f9f7dc27",
+    "briefHash": "36b5d92f339bfb4b3496378c68c47426dd9f8e2c9529fe9bd8232686d7f7391f",
     "repo": "swcstudiospace/swarm",
     "pr": 261,
-    "headSha": "199880589db4de059a1e28317b2d626fb080fffd",
+    "headSha": "4e863de4abaac810eec453ef2196026cc231dc43",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 261,
-        "headSha": "199880589db4de059a1e28317b2d626fb080fffd",
+        "headSha": "4e863de4abaac810eec453ef2196026cc231dc43",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
@@ -36,9 +36,9 @@
           "lineStart": 32,
           "side": "RIGHT"
         },
-        "title": "The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it in headless_command's agent session env filter and in the dry-run replay. This diff does not show any suc",
-        "body": "The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it in headless_command's agent session env filter and in the dry-run replay. This diff does not show any such import or change in swarm_run.py. If that filter is an explicit name list rather than a prefix match, the newly added SWARM_PHOENIX_TOKEN and the *_KEY_FILE names may still reach agent sessions, where an agent could read them and use them.\n\nChain: 1) An agent session runs with an env built by swarm_run.py's headless_command filter. 2) That filter is an explicit list (AGENT_SESSION_STRIPPED) that does not include SWARM_PHOENIX_TOKEN or the *_FILE names added to CONTROL_SECRET_ENV. 3) The variables survive into the agent env. 4) The agent, which may be attacker-influenced through task content, reads the Phoenix token or the key file path and uses the secret outside the controller's control.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Unverified: the test_no_signing_secret_reaches_an_agent_or_follow_on_session test in this diff appears to cover these names, but the diff does not show the filter code that would make it pass, so the claim cannot be confirmed from the diff alone.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it from agent session envs, but this diff makes no such change to swarm_run.py. If headless_command's filter",
+        "body": "The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it from agent session envs, but this diff makes no such change to swarm_run.py. If headless_command's filter is an explicit name list rather than derived from CONTROL_SECRET_ENV, the newly added SWARM_PHOENIX_TOKEN and *_KEY_FILE names may still reach agent sessions.\n\nChain: 1) An agent session is launched via headless_command in scripts/swarm_run.py, which builds the session env from os.environ with a filter. 2) The diff does not modify that filter. If it is an explicit AGENT_SESSION_STRIPPED list that does not include SWARM_PHOENIX_TOKEN or the new *_KEY_FILE names, those variables pass through. 3) The agent session, which can be influenced by task content, reads SWARM_PHOENIX_TOKEN or a key-file path and uses the secret outside the controller's control. 4) The new test uses sentinel values and checks only that the names and sentinels are absent from env, so it may not exercise the real filter. Confirming this needs the headless_command filter code, which is not in the diff.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the diff shows no change to swarm_run.py's import or env filter, and the panel finding F-1 raised the same concern. No deterministic D-ref applies to this round.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,7 +51,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "4 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -76,7 +76,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -185,8 +185,8 @@
         }
       ]
     },
-    "synthesisAt": 1798198547500,
-    "signature": "351f6eca342a6d295b4710f14db508a910bf4890c52a26f593c2772881a3bc36"
+    "synthesisAt": 1798199510423,
+    "signature": "8a5e104bd7d674ed6cd9413d5498d8d132372a3f21ff85c23d927ca08d80b75a"
   },
   "panelScore": {
     "score": 4,
@@ -205,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -229,21 +229,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
+      "detail": "1 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hook_trigger.py|security|The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it in headless_command's age"
+      "swarm/hook_trigger.py|security|The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it from agent session envs, "
     ],
     "incumbentOnly": [
-      "scripts/swarm_run.py|correctness|In Scheduler._internal_failure, the fallback `mark` is None when `task` has no `claimed` entry. A legacy pre-upgrade row"
+      "swarm/hook_trigger.py|security|The hook_trigger.py comment says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips its names from agent session",
+      "swarm/hook_trigger.py|security|The new CONTROL_SECRET_ENV comment says scripts/swarm_run.py imports this tuple and strips it in headless_command and dr"
     ]
   },
   "perLens": [
@@ -284,7 +285,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-261-199880589db4",
+    "runId": "ci-swcstudiospace/swarm-261-4e863de4abaa",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
