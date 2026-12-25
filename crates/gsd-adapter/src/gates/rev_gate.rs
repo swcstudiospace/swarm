@@ -833,9 +833,10 @@ fn whole(path: &Path) -> Result<Change, SeamError> {
         .to_str()
         .is_some_and(|name| CODE_EXTS.contains(&py_suffix(name)));
     let text = match std::str::from_utf8(&bytes) {
-        // A source file is analysed whatever its encoding: Python decodes it with replacement.
-        Err(_) if is_code && !over_cap => {
-            return Err(decline("an undecodable source file; Python answers"));
+        // Text is analysed whatever its encoding: Python decodes it with replacement. Only a file that is not source and
+        // holds a NUL is binary.
+        Err(_) if !over_cap && (is_code || !bytes.contains(&0)) => {
+            return Err(decline("an undecodable text file; Python answers"));
         }
         // Over the cap, an incomplete sequence at the read's end is text the cap cut, not binary.
         Err(error) if !is_code && (!over_cap || error.error_len().is_some()) => {

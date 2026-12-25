@@ -30,7 +30,7 @@ from swarm.taskstore import TaskStore  # noqa: E402
 CREDENTIAL_RES = [re.compile(p) for p in (
     r"AKIA[0-9A-Z]{16}", r"\bgh[pousr]_[A-Za-z0-9]{36,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
+    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
 # Quoted JSON keys never match SECRET_RES: a quote sits between the name and the colon.
 JSON_CREDENTIAL_RES = [re.compile(
     r'(?i)"(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)"'

@@ -57,19 +57,10 @@ def _git_output(root: Path, cmd: list[str]) -> bytes:
     """The stdout bytes of a git command. A failed command is an error, never an empty change set."""
     proc = subprocess.run(cmd, cwd=root, capture_output=True, timeout=600)
     if proc.returncode:
-        raise SwarmError(ErrorCode.E_DEP, f"git failed (exit {proc.returncode}): {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+        # One line: git echoes ref and file names, which must not forge log lines.
+        stderr = " ".join(proc.stderr.decode("utf-8", "replace").split())[-300:]
+        raise SwarmError(ErrorCode.E_DEP, f"git failed (exit {proc.returncode}): {stderr}")
     return proc.stdout
-
-
-def _opaque(line: bytes) -> bool:
-    """True for a diff line of a binary file: a NUL byte or bytes that are not UTF-8."""
-    if b"\0" in line:
-        return True
-    try:
-        line.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    return False
 
 
 def resolve_base(root: Path, requested: str | None) -> str | None:
@@ -143,9 +134,12 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
 
     def whole(p: Path, rel: str):
         try:
-            # A source file is analysed whatever its encoding; another file that is not UTF-8 is binary.
-            text = p.read_text(encoding="utf-8", errors="replace" if p.suffix in CODE_EXTS else "strict")
-        except (UnicodeDecodeError, OSError):
+            data = p.read_bytes()
+        except OSError:
+            data = None
+        # Text is analysed whatever its encoding. Only a file that is not source, not UTF-8 and holds a NUL is binary.
+        text = None if data is None else data.decode("utf-8", "replace")
+        if text is None or (p.suffix not in CODE_EXTS and b"\0" in data and "\ufffd" in text):
             changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
             return
         lines = text.splitlines()
@@ -181,12 +175,12 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
             m = re.search(rb"\+(\d+)", line)
             new_no = int(m.group(1)) if m else 0
         elif line.startswith(b"+") and not line.startswith(b"+++"):
-            cur["binary"] |= not is_code and _opaque(line)
+            cur["binary"] |= not is_code and b"\0" in line
             cur["added"] += 1
             cur["lines"] += [(new_no, part) for part in line[1:].decode("utf-8", "replace").splitlines() or [""]]
             new_no += 1
         elif line.startswith(b"-") and not line.startswith(b"---"):
-            cur["binary"] |= not is_code and _opaque(line)
+            cur["binary"] |= not is_code and b"\0" in line
             cur["deleted"] += 1
     for change in changes.values():
         if change["binary"]:

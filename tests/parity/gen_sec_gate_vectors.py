@@ -175,14 +175,14 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
     ))
     add(Case(
         "invalid_utf8_source_declines", False, ["--json"],
-        files={"src/bad.py": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
-               "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+        files={"src/bad.py": b"\xff\xfe key = \"AKIA" b"ABCDEFGHIJKLMNOP\"\n",
+               "src/good.py": "key = \"AKIA" "QWERTYUIOPASDFGH\"\n"},
         note="a source file is decoded with replacement and scanned: Python answers",
     ))
     add(Case(
         "invalid_utf8_binary_is_skipped", True, ["--json"],
-        files={"img/blob.bin": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
-               "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+        files={"img/blob.bin": b"\xff\xfe key = \"AKIA" b"ABCDEFGHIJKLMNOP\"\n",
+               "src/good.py": "key = \"AKIA" "QWERTYUIOPASDFGH\"\n"},
     ))
     add(Case(
         "quoted_credential_key", True, ["--json"],
