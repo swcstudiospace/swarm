@@ -114,15 +114,17 @@ def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_pa
 
 def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch, capsys):
     mod = _runner()
+    # delimited values: no secret's value is a substring of another's (SWARM_ED25519_KEY vs SWARM_ED25519_KEY_FILE)
     for name in SECRETS:
-        monkeypatch.setenv(name, f"leak-{name}")
+        monkeypatch.setenv(name, f"<leak:{name}>")
     args = SimpleNamespace(runtime="claude", claude_bin="claude", model=None, max_turns=1, allowed_tools="",
                            permission_mode="default", approval_mode="write")
 
     _argv, env, _cwd = mod.headless_command("claude", AGENT, tmp_path, tmp_path / ".swarm", args)
 
-    assert [n for n in SECRETS if n in env] == []
-    assert [n for n in SECRETS if n in hook_trigger._follow_on_env()] == []
+    assert [n for n in SECRETS if n in env or f"<leak:{n}>" in "\0".join(env.values())] == []
+    follow_on = hook_trigger._follow_on_env()
+    assert [n for n in SECRETS if n in follow_on or f"<leak:{n}>" in "\0".join(follow_on.values())] == []
     # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
     mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
     text = capsys.readouterr().err
@@ -134,5 +136,26 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
     assert [i for i, tok in enumerate(replay) if tok in SECRETS and (i == 0 or replay[i - 1] != "-u")] == []
     # no assignment form (`NAME=value`, also inside a quoted or flag token) for any secret name
     assert [tok for tok in replay for n in SECRETS if f"{n}=" in tok] == []
-    # no secret value in any form; *_FILE values are key-file paths the signer deny list names on purpose
-    assert [n for n in SECRETS if not n.endswith("_FILE") and f"leak-{n}" in text] == []
+    # no secret value in any form, *_FILE key-file paths included
+    assert [n for n in SECRETS if f"<leak:{n}>" in text] == []
+
+
+@pytest.mark.parametrize("claimed", ["mine", None], ids=["claimed-with-token", "unclaimed"])
+def test_a_legacy_tokenless_running_mark_survives_a_worker_failure_until_recover_stranded_expires_it(tmp_path, claimed):
+    mod = _runner()
+    store = _planned(tmp_path / "tasks.db")
+    _peer_claims(store.path)  # a pre-upgrade runner: `running` with no running_token and no deadline
+    task = store.get("T1")
+    if claimed is not None:
+        task["claimed"] = (task["attempt"], claimed)
+    ctx = SimpleNamespace(emit=lambda *a, **k: None)
+    runner = SimpleNamespace(_internal={}, store_path=store.path, ctx=ctx, leases=None)
+
+    assert mod.Scheduler._internal_failure(runner, task, AGENT, RuntimeError("boom")).outcome == "IN_PROGRESS"
+    row = store.get("T1")
+    assert (row["state"], row["notes_json"]["running"]) == ("IN_PROGRESS", 123.0)
+
+    assert mod.recover_stranded(store, "c1", now=123.0 + mod.STRANDED_STALE_S - 1) == []
+    assert mod.recover_stranded(store, "c1", now=123.0 + mod.STRANDED_STALE_S + 1) == ["T1"]
+    row = store.get("T1")
+    assert (row["state"], row["notes_json"].get("running")) == ("FAILED", None)
