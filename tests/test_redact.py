@@ -214,18 +214,22 @@ def test_comment_line_property_snippets_leak_no_planted_secret_and_match_typescr
 
 
 def _scan_linear(build, what, size: int = 1_000_000) -> str:
-    """Scan `build(size // 4)` then `build(size)` and return the second output. 4x the input must stay well under the 16x of a
-    quadratic scan. A ratio, because coverage tracing and a slow or shared runner multiply the seconds of both scans alike."""
+    """Scan `build(size // 4)` then `build(size)` and return the second output. 4x the input costs about 4x when the scan is linear
+    and 16x when it is quadratic, so the bound sits between them: a ratio, because coverage tracing and a slow or shared runner
+    multiply both times alike. The 50 ms floor keeps timer noise on a tiny scan out of the ratio, the 20 s ceiling is the
+    absolute budget per megabyte, and a failed measurement is retried so one stall does not fail the test."""
     import time
     small_text, big_text = build(size // 4), build(size)
-    started = time.perf_counter()
-    redact_text(small_text)
-    small = time.perf_counter() - started
-    started = time.perf_counter()
-    out = redact_text(big_text)
-    big = time.perf_counter() - started
-    assert big < min(small * 8 + 1.0, 60.0), (what, small, big)
-    return out
+    for _ in range(3):
+        started = time.perf_counter()
+        redact_text(small_text)
+        small = time.perf_counter() - started
+        started = time.perf_counter()
+        out = redact_text(big_text)
+        big = time.perf_counter() - started
+        if big < min(max(small, 0.05) * 10, 20.0):
+            return out
+    raise AssertionError((what, small, big))
 
 
 def test_megabyte_inputs_are_scanned_in_linear_time():

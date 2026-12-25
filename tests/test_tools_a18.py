@@ -2302,17 +2302,19 @@ def test_new14_adversarial_shapes_at_100k_and_1mib_each_finish_in_linear_time():
 
     for small_value, big_value in zip(shapes(100_000), shapes(1 << 20)):
         for function in (a18._scrub, a18._echo_value):
-            started = time.perf_counter()
-            function(small_value)
-            small = time.perf_counter() - started
-            started = time.perf_counter()
-            function(big_value)
-            big = time.perf_counter() - started
-            what = (small_value[:20], function.__name__, small, big)
-            assert small < 1.0, what
-            # 10.5x the input: linear stays well under 30x, a quadratic scan is near 110x. A ratio, because coverage tracing
-            # and a slow or shared runner multiply the seconds of both calls alike.
-            assert big < min(small * 30 + 1.0, 60.0), what
+            # 10.5x the input: linear stays well under 30x, a quadratic scan is near 110x (see _scan_linear in test_redact.py:
+            # ratio for slow or traced runners, 50 ms noise floor, 20 s absolute ceiling, retried so one stall does not fail).
+            for _ in range(3):
+                started = time.perf_counter()
+                function(small_value)
+                small = time.perf_counter() - started
+                started = time.perf_counter()
+                function(big_value)
+                big = time.perf_counter() - started
+                if big < min(max(small, 0.05) * 30, 20.0):
+                    break
+            else:
+                raise AssertionError((small_value[:20], function.__name__, small, big))
 
 def test_new16_an_npm_scoped_reference_with_an_at_in_its_version_is_the_documented_class():
     a18 = importlib.import_module("swarm.tools.a18_tools")

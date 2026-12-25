@@ -1,7 +1,7 @@
-# The review job runs on the runner label in the CI_REVIEW_RUNNER variable,
-# otherwise on GitHub-hosted ubuntu-24.04. That label is for this job only:
-# the job holds write credentials, so it never shares the CI_RUNNER pool
-# that builds and tests pull request code.
+# Owner reversal (2026-12-08): the review job is back on
+# ubuntu-24.04 - GitHub-hosted runners are free and unlimited for
+# public repositories. The self-hosted migration is undone same-day;
+# self-hosted runners remain available as a fallback if needed.
 #
 # Muse Review caller (ADR-0021 rollout): this repository runs the one
 # reviewer implementation from swcstudiospace/ultrathink, imported from a
@@ -55,7 +55,7 @@ jobs:
   muse-review:
     name: Ultrathink Muse Review
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_REVIEW_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.

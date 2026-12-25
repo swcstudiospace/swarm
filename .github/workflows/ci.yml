@@ -15,10 +15,10 @@ permissions:
 
 jobs:
   test:
-    # Jobs run on the runner label in the CI_RUNNER variable (the self-hosted pool while it is set),
-    # otherwise on GitHub-hosted ubuntu-24.04. The fork-PR condition on each job below is unchanged.
+    # Every job runs on a GitHub-hosted runner (ubuntu-24.04). The repository is public, so hosted
+    # standard runners are free. The fork-PR condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # Measured on the omega pool 2026-12-24: pytest alone projects ~185 minutes
     # (59% at 109 minutes when the old 120-minute job budget cancelled it), plus
     # ~12 minutes of native-build/ruff/prep steps. The v3 test growth roughly
@@ -60,7 +60,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
       # The parity, graph, engine-selection and envelope tests run the Rust legs: they need the
       # native extension importable and the gsd_engine binary present, like the scheduler job builds.
       # Without them those tests fail (pre-existing main red); the full suite cannot go green.
@@ -125,7 +125,7 @@ jobs:
   # links it). scripts/ci_rust_toolchain.sh installs the toolchain pinned in rust-toolchain.toml.
   rust:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -140,7 +140,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
           protoc --version
       # cargo metadata --offline (the key tests) needs every crate in the lockfile, including those for other targets, so fetch them all first.
       - name: cargo registry (locked)
@@ -245,7 +245,7 @@ jobs:
         run: GSD_ENGINE_BIN="$RUNNER_TEMP/gsd_engine-default" python3 -m pytest tests/test_write_faults.py -p no:cacheprovider
   clippy:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -260,7 +260,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
           protoc --version
       - name: rustfmt
         run: cargo fmt --all --check
@@ -268,7 +268,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
   parity-rust:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -283,7 +283,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
           protoc --version
       - name: parity gate (Python and Rust legs, fault tests, budget record)
         run: scripts/ci_parity_rust.sh parity-out
@@ -298,7 +298,7 @@ jobs:
   # (the plan's release rule) and writes its reports to scheduler-out/. Every leg's children must be witnessed on that leg's engine.
   scheduler:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -313,7 +313,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
           protoc --version
       # The packages go into a venv beside the interpreter (see the `test` job).
       - name: Python environment
@@ -345,7 +345,7 @@ jobs:
   # turns the job off without a code change.
   browser:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BROWSER_GATE != 'skip'
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -360,22 +360,11 @@ jobs:
       - name: install web dependencies (no lifecycle scripts)
         working-directory: web
         run: npm ci --ignore-scripts
-      # GitHub-hosted images ship Chrome; a self-hosted runner may not.
-      - name: install Chrome when the runner has none
-        run: |
-          set -euo pipefail
-          if command -v google-chrome >/dev/null; then exit 0; fi
-          curl -fsSL --proto '=https' --proto-redir '=https' https://dl.google.com/linux/linux_signing_key.pub |
-            sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/google-chrome.gpg
-          echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' |
-            sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
       - name: browser acceptance
         run: python3 scripts/_ci_browser_gate.py
   supply-chain:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -398,7 +387,7 @@ jobs:
 
   elixir:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       GSD_NIF_CALLER_PROJECTS: "*"
@@ -417,7 +406,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y protobuf-compiler
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "25"

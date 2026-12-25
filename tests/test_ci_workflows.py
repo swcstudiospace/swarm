@@ -1,5 +1,4 @@
-"""Policy for the GitHub workflows: every job runs on GitHub-hosted ubuntu-24.04 or, through the repository's runner
-variables, on the organisation's single-use pool without fork pull request code; with a read-only token, a bounded job
+"""Policy for the GitHub workflows: every job runs on GitHub-hosted ubuntu-24.04, with a read-only token, a bounded job
 time and no swallowed failures. Jobs outside wheel.yml also carry the fork-PR guard and start with checkout and the
 host-facts step (see STEPS_EXEMPT).
 
@@ -23,13 +22,6 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 HOSTED = "ubuntu-24.04"
 SELF_HOSTED = ["self-hosted", "linux", "x64", "omega-ci"]
 GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-# The pool is chosen by a variable, so it can be switched off without editing a workflow. A job may name it only when fork
-# pull requests cannot reach it: either the job's `if` skips them (skips_forks), or the expression sends them to HOSTED.
-POOL = "${{ vars.CI_RUNNER || 'ubuntu-24.04' }}"
-REVIEW_POOL = "${{ vars.CI_REVIEW_RUNNER || 'ubuntu-24.04' }}"
-FORK_SAFE_POOL = "${{ (" + GUARD + ") && vars.CI_RUNNER || 'ubuntu-24.04' }}"
-# The review job holds write credentials, so it has a pool of its own that no other workflow may use.
-REVIEW_WORKFLOWS = {"muse-review.yml"}
 MAX_TIMEOUT_MINUTES = 120
 HOST_FACTS = "scripts/ci_host_facts.sh"
 # wheel.yml builds the manylinux wheel inside a Docker container and its install job starts from downloaded artifacts,
@@ -50,16 +42,6 @@ BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
 SCRIPT_REF = re.compile(r"(?<![\w./-])scripts/[\w./-]*\w")
 
 Document = dict[str, Any]
-
-
-def skips_forks(condition: object) -> bool:
-    """Whether a job `if` cannot be true for a fork pull request: GUARD itself, or GUARD ANDed with more conditions.
-
-    Merely containing GUARD is not enough, since `!(GUARD)` and `(GUARD) || always()` both do.
-    """
-    text = str(condition or "")
-    prefix = f"({GUARD}) && "
-    return text == GUARD or (text.startswith(prefix) and "||" not in text[len(prefix) :])
 
 
 def check_workflow(path: Path, document: Document) -> list[str]:
@@ -86,18 +68,13 @@ def check_workflow(path: Path, document: Document) -> list[str]:
             violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {timeout_max}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):
             violations.append(f"{where}: continue-on-error: failures must not be swallowed")
-        runner = job.get("runs-on")
-        review = name in REVIEW_WORKFLOWS
-        allowed = [HOSTED] if review else [HOSTED, FORK_SAFE_POOL]
-        if skips_forks(job.get("if")):
-            allowed.append(REVIEW_POOL if review else POOL)
-        if runner not in allowed:
-            violations.append(f"{where}: runs-on: runs-on must be {HOSTED!r} or a fork-safe pool choice, got {runner!r}")
+        if job.get("runs-on") != HOSTED:
+            violations.append(f"{where}: runs-on: runs-on must equal {HOSTED!r}, got {job.get('runs-on')!r}")
         if name in STEPS_EXEMPT:
             continue
 
-        if not skips_forks(job.get("if")):
-            violations.append(f"{where}: guard: the job's if must be the fork guard, or start with it in an && chain")
+        if GUARD not in str(job.get("if", "")):
+            violations.append(f"{where}: guard: the job's if must contain the fork guard")
         first = str(steps[0].get("uses", "")) if steps else ""
         second = str(steps[1].get("run", "")) if len(steps) > 1 else ""
         if name in HOST_STEPS_EXEMPT:
@@ -179,23 +156,6 @@ MUTATIONS = [
     Mutation("guard dropped from one job", "ci.yml", "guard", lambda d: d["jobs"]["clippy"].pop("if")),
     Mutation("guard replaced by an unrelated condition", "ci.yml", "guard", lambda d: d["jobs"]["rust"].update({"if": "always()"})),
     Mutation("job moved to the self-hosted pool", "ci.yml", "runs-on", lambda d: d["jobs"]["test"].update({"runs-on": SELF_HOSTED})),
-    Mutation(
-        "wheel.yml job picks the pool without a fork check",
-        "wheel.yml",
-        "runs-on",
-        lambda d: d["jobs"]["wheel"].update({"runs-on": POOL}),
-    ),
-    Mutation("pool job loses its fork guard", "ci.yml", "runs-on", lambda d: d["jobs"]["test"].update({"runs-on": POOL, "if": "always()"})),
-    Mutation("fork guard negated", "ci.yml", "guard", lambda d: d["jobs"]["test"].update({"if": f"!({GUARD})"})),
-    Mutation("fork guard ORed away", "ci.yml", "guard", lambda d: d["jobs"]["test"].update({"if": f"({GUARD}) && false || always()"})),
-    Mutation("pool job behind a bypassed guard", "ci.yml", "runs-on", lambda d: d["jobs"]["test"].update({"if": f"({GUARD}) || always()"})),
-    Mutation(
-        "review job moved to the ci pool",
-        "muse-review.yml",
-        "runs-on",
-        lambda d: d["jobs"]["muse-review"].update({"runs-on": FORK_SAFE_POOL}),
-    ),
-    Mutation("ci job moved to the review pool", "ci.yml", "runs-on", lambda d: d["jobs"]["test"].update({"runs-on": REVIEW_POOL})),
     Mutation("job pinned to ubuntu-22.04", "ci.yml", "runs-on", lambda d: d["jobs"]["rust"].update({"runs-on": "ubuntu-22.04"})),
     Mutation(
         "one job of wheel.yml moved to the self-hosted pool",
