@@ -32,6 +32,7 @@ pub use projects::{
     valid_id, valid_project_name, AcceptAllBudget, Project, ProjectConfig, ProjectError,
     ProjectRegistry, ProjectSummary, TicketStatus, DEFAULT_PROJECT,
 };
+use swarm_surface::InFlightGuard;
 pub use swarm_surface::{SwarmConfig, SwarmSurface};
 
 /// Request body for `POST /threads`.
@@ -341,8 +342,12 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
     };
     state.metrics.admitted.fetch_add(1, Ordering::Relaxed);
     state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+    // A client disconnect drops this future mid-await: the guard still releases the gauge.
+    let gauge = InFlightGuard {
+        counter: &state.metrics.in_flight,
+    };
     let outcome = tokio::time::timeout(state.config.request_timeout, next.run(req)).await;
-    state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    drop(gauge);
     drop(permit);
     match outcome {
         Ok(resp) => {
@@ -530,7 +535,10 @@ fn existing_project(state: &AppState, name: &str) -> Result<Arc<Project>, Lookup
 async fn health(State(state): State<AppState>) -> Json<HealthResp> {
     Json(HealthResp {
         status: "ok".to_string(),
-        swarm: state.swarm.as_ref().map(|s| s.health()),
+        swarm: match &state.swarm {
+            Some(s) => Some(s.health().await),
+            None => None,
+        },
     })
 }
 
@@ -1050,5 +1058,29 @@ mod admission_tests {
         assert_eq!(state.metrics.timed_out.load(Ordering::Relaxed), 1);
         assert_eq!(state.metrics.in_flight.load(Ordering::Relaxed), 0);
         assert_eq!(state.admission.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_releases_the_in_flight_gauge() {
+        let state = test_state(ServerConfig::default());
+        let entered = Arc::new(Notify::new());
+        let e = entered.clone();
+        let app = Router::new()
+            .route(
+                "/hang",
+                get(move || {
+                    let e = e.clone();
+                    async move {
+                        e.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(state.clone(), admit));
+        let request = tokio::spawn(app.oneshot(get_req("/hang")));
+        entered.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(state.metrics.in_flight.load(Ordering::Relaxed), 0);
     }
 }

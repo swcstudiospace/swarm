@@ -355,7 +355,14 @@ impl<'a> Reader<'a> {
             }
             let t = lex.link_at(cur)?;
             let end = lex.start_at(t);
-            if end == 0 || self.at(end - 1) != Some('=') {
+            // `="x` opens a value; `==' url` (base64 padding, then a blank or the end) closes the enclosing quote
+            if end == 0
+                || self.at(end - 1) != Some('=')
+                || matches!(
+                    self.at(lex.start_at(t) + lex.lvl_at(t) + 1),
+                    None | Some(' ' | '\t')
+                )
+            {
                 return Some(end);
             }
             o = lex.par().get(cur).copied();
