@@ -29,13 +29,23 @@ from .observability import emit_hook_fired
 from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for subagent lifecycle on trigger spawn (unique ID + ts log; prior init/trigger integration)
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
-# HITL and control-plane signing keys: only the controller signs with them, so no session scripts/swarm_run.py or a
-# follow-on starts gets one.
+# HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
+# so no session gets one. Consumers that strip this tuple (each reads it directly): _follow_on_env below;
+# scripts/swarm_run.py imports it (`from swarm.hook_trigger import CONTROL_SECRET_ENV`) and strips it in headless_command
+# (filters it from the agent session env next to AGENT_SESSION_STRIPPED) and dry_run_invocation (adds it to the `env -u`
+# replay line). New names here, *_KEY_FILE forms included, are stripped by all three.
+# tests/test_runner_fencing.py::test_no_signing_secret_reaches_an_agent_or_follow_on_session sets every name here
+# (it asserts its SECRETS equal this tuple plus the signing keys) and asserts all three paths drop it.
 CONTROL_SECRET_ENV = (
     "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
     "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",
+    "SWARM_HITL_LEDGER_KEY_FILE", "SWARM_CONTROL_MUTATION_KEY_FILE", "SWARM_BINDING_RECEIPT_KEY_FILE",
+    "SWARM_GRAPH_FINDING_KEY_FILE", "SWARM_PHOENIX_TOKEN",
 )
-# Same names scripts/swarm_run.py strips (AGENT_SESSION_STRIPPED). Follow-on model sessions get no signing material and no dev-key opt-in.
+# SIGNING_ENV_STRIPPED holds exactly the names of AGENT_SESSION_STRIPPED in scripts/swarm_run.py; that pin
+# (tests/test_keys_never_in_guest.py::test_the_two_lists_that_strip_signing_material_agree) covers those two lists only,
+# not CONTROL_SECRET_ENV. Controller-only secrets (SWARM_PHOENIX_TOKEN, the control-plane *_KEY_FILE forms) go in
+# CONTROL_SECRET_ENV, which every path strips in addition. Follow-on model sessions get no signing material and no dev-key opt-in.
 SIGNING_ENV_STRIPPED = (
     "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY", "SWARM_ALLOW_INSECURE_DEV_KEY",
     "SWARM_ATTESTATION_MINT_TOKEN",
