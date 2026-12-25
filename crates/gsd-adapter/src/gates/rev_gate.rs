@@ -15,7 +15,7 @@
 //! and a changed file named `rev_gate.py` (Python exempts its own script from three checks).
 //!
 //! The diff parser keeps the defects `scripts/rev_gate.py` has (a `++ ` added line is read as a file header, a `-- ` deleted
-//! line is not counted, a binary change marks the previous file): the port reproduces them, it does not fix them.
+//! line is not counted): the port reproduces them, it does not fix them.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -54,7 +54,7 @@ const DIFF_SKIP: [&str; 7] = [
     "dist",
     "build",
 ];
-/// Path parts `iter_files` skips, matched against the absolute path (`swarm/script_base.py`).
+/// Path parts `iter_files` skips, matched below the root (`swarm/script_base.py`).
 const WALK_SKIP: [&str; 8] = [
     ".git",
     "node_modules",
@@ -601,7 +601,8 @@ fn key_value_secret(bytes: &[u8]) -> Option<&[u8]> {
         let Some(end) = keyword_end(&lower, start) else {
             continue;
         };
-        let mut at = end + bytes[end..].iter().take_while(|&&b| is_py_space(b)).count();
+        let mut at = end + usize::from(matches!(bytes.get(end), Some(b'\'' | b'"')));
+        at += bytes[at..].iter().take_while(|&&b| is_py_space(b)).count();
         if !matches!(bytes.get(at), Some(b':' | b'=')) {
             continue;
         }
@@ -789,16 +790,6 @@ fn has_part(path: &str, skip: &[&str]) -> bool {
     path.split('/').any(|part| skip.contains(&part))
 }
 
-/// The text of a git output or a read: strict UTF-8, ASCII only, universal newlines. Anything else declines.
-fn ascii_text(bytes: &[u8]) -> Result<String, SeamError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| decline("git output is not UTF-8; Python raises"))?;
-    if !text.is_ascii() {
-        return Err(decline("non-ASCII text in the scan; Python answers"));
-    }
-    Ok(translate_newlines(text))
-}
-
 /// The read cap of an analysed file: the 2,000,000-byte cap `sec_gate` applies to the same inputs (`MAX_SCAN_BYTES`).
 const SCAN_LIMIT: u64 = 2_000_000;
 
@@ -838,9 +829,16 @@ fn whole(path: &Path) -> Result<Change, SeamError> {
     }
     // An oversized binary is not in-scope text; only oversized text is scan-incomplete (AGENTS.md doctrine).
     let over_cap = bytes.len() as u64 > SCAN_LIMIT;
+    let is_code = path
+        .to_str()
+        .is_some_and(|name| CODE_EXTS.contains(&py_suffix(name)));
     let text = match std::str::from_utf8(&bytes) {
+        // A source file is analysed whatever its encoding: Python decodes it with replacement.
+        Err(_) if is_code && !over_cap => {
+            return Err(decline("an undecodable source file; Python answers"));
+        }
         // Over the cap, an incomplete sequence at the read's end is text the cap cut, not binary.
-        Err(error) if !over_cap || error.error_len().is_some() => {
+        Err(error) if !is_code && (!over_cap || error.error_len().is_some()) => {
             return Ok(Change {
                 binary: true,
                 ..Change::default()
@@ -872,13 +870,16 @@ fn whole(path: &Path) -> Result<Change, SeamError> {
     })
 }
 
-/// The header-driven parse of `git diff -U0` (`collect_changes`), defects included.
+/// The header-driven parse of [`GIT_DIFF`] output (`collect_changes`), defects included. Lines end at `\n` only, so a
+/// line holding `\r` or a form feed stays one diff line.
 fn parse_diff(diff: &str, changes: &mut BTreeMap<String, Change>) -> Result<(), SeamError> {
     let mut current: Option<String> = None;
     let mut new_no = 0_usize;
-    for line in py_splitlines(diff) {
+    let mut is_code = false;
+    for line in diff.split('\n') {
         if let Some(header) = line.strip_prefix("+++ ") {
             let rel = py_strip(header.strip_prefix("b/").unwrap_or(header));
+            is_code = CODE_EXTS.contains(&py_suffix(rel));
             current = if rel == "/dev/null" {
                 None
             } else {
@@ -896,14 +897,25 @@ fn parse_diff(diff: &str, changes: &mut BTreeMap<String, Change>) -> Result<(), 
         if line.starts_with("@@") {
             new_no = hunk_start(line)?;
         } else if line.starts_with('+') && !line.starts_with("+++") {
+            change.binary |= !is_code && line.contains('\0');
             change.added += 1;
-            change.lines.push((new_no, line[1..].to_string()));
+            let mut parts = py_splitlines(&line[1..]);
+            if parts.is_empty() {
+                parts.push("");
+            }
+            change
+                .lines
+                .extend(parts.into_iter().map(|part| (new_no, part.to_string())));
             new_no += 1;
         } else if line.starts_with('-') && !line.starts_with("---") {
+            change.binary |= !is_code && line.contains('\0');
             change.deleted += 1;
-        } else if line.starts_with("Binary files") {
-            change.binary = true;
         }
+    }
+    for change in changes.values_mut().filter(|change| change.binary) {
+        change.added = 0;
+        change.deleted = 0;
+        change.lines.clear();
     }
     Ok(())
 }
@@ -932,12 +944,6 @@ fn hunk_start(line: &str) -> Result<usize, SeamError> {
 /// test on the absolute path. A symbolic link anywhere in a walked directory declines (Python's `rglob` treatment of
 /// links is not reproduced).
 fn walk_files(root: &Path) -> Result<Vec<(String, PathBuf)>, SeamError> {
-    let root_text = root
-        .to_str()
-        .ok_or_else(|| decline("a non-UTF-8 root; Python answers"))?;
-    if has_part(root_text, &WALK_SKIP) {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -1004,6 +1010,31 @@ fn resolve_base(root: &Path, requested: Option<&str>) -> Result<Option<String>, 
     Ok(None)
 }
 
+/// `GIT_DIFF` of `rev_gate.py`: repository config and `.gitattributes` do not choose what the gate reads.
+const GIT_DIFF: [&str; 13] = [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "-U0",
+    "--inter-hunk-context=0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--text",
+    "--submodule=short",
+    "--relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// The stdout of a git command. A failed command is Python's error, never an empty change set.
+fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, SeamError> {
+    match git(root, args)? {
+        (true, stdout) => Ok(stdout),
+        (false, _) => Err(decline("git failed; Python raises")),
+    }
+}
+
 /// `collect_changes(root, base)`: the diff parse and the untracked files, or the walk of the tree when there is no base.
 fn collect_changes(root: &Path, base: Option<&str>) -> Result<BTreeMap<String, Change>, SeamError> {
     let mut changes = BTreeMap::new();
@@ -1013,11 +1044,24 @@ fn collect_changes(root: &Path, base: Option<&str>) -> Result<BTreeMap<String, C
         }
         return Ok(changes);
     };
-    let (_, diff) = git(root, &["diff", "-U0", "--no-color", base, "--", "."])?;
-    parse_diff(&ascii_text(&diff)?, &mut changes)?;
-    let (_, others) = git(
+    let mut args = GIT_DIFF.to_vec();
+    args.extend([base, "--", "."]);
+    let diff = git_output(root, &args)?;
+    let diff = std::str::from_utf8(&diff)
+        .ok()
+        .filter(|text| text.is_ascii())
+        .ok_or_else(|| decline("non-ASCII or undecodable git diff output; Python answers"))?;
+    parse_diff(diff, &mut changes)?;
+    let others = git_output(
         root,
-        &["ls-files", "-z", "--others", "--exclude-standard", "."],
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ],
     )?;
     for raw in others.split(|&byte| byte == 0) {
         if raw.is_empty() {
@@ -1862,6 +1906,31 @@ mod tests {
                 "the symlink's target must not be read"
             ),
         }
+    }
+
+    #[test]
+    fn git_attributes_cannot_hide_a_quoted_key_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("build/repo");
+        fs::create_dir_all(&root).expect("tree");
+        git_ok(&root, &["init", "-q"]);
+        fs::write(root.join("app.py"), "x = 1\n").expect("write app.py");
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-q", "-m", "base"]);
+        fs::write(root.join(".gitattributes"), "* -diff\n").expect("write attributes");
+        fs::write(
+            root.join("app.py"),
+            "x = 1\n{\"password\": \"S3cretPassw0rd-Value-9x8y\"}\n",
+        )
+        .expect("write app.py");
+        let changes = collect_changes(&root, Some("HEAD")).expect("changes");
+        let locations: Vec<String> = mechanical_checks(&changes, DEFAULT_MAX_LINES)
+            .iter()
+            .filter(|finding| text_field(&finding.kind) == "secret")
+            .map(|finding| text_field(&finding.location).to_string())
+            .collect();
+        assert_eq!(locations, ["app.py:2"]);
+        assert_eq!(walk_files(&root).expect("walk").len(), 2);
     }
 
     #[test]

@@ -38,13 +38,38 @@ CODE_LIKE_RE = re.compile(r"^\s*(#|//)\s*(if|for|while|return|import|from|def|cl
 SECRET_RES = [re.compile(p) for p in (
     r"AKIA[0-9A-Z]{16}", r"\bgh[pousr]_[A-Za-z0-9]{36,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
+    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
 PLACEHOLDER_RE = re.compile(r"(?i)example|placeholder|xxx|changeme|dummy|redacted|<[^>]*>|\$\{|\{\{|your[_-]|\.\.\.|…|\*{3}")
 CONTROL_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _entropy(s: str) -> float:
     return -sum((c / len(s)) * math.log2(c / len(s)) for c in {ch: s.count(ch) for ch in s}.values())
+
+
+# Repository config and .gitattributes must not choose what the gate reads: no external or textconv driver, every file as
+# text, fixed prefixes, unmerged hunks and paths relative to --root.
+GIT_DIFF = ["git", "-c", "core.quotePath=false", "diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff",
+            "--no-textconv", "--text", "--submodule=short", "--relative", "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def _git_output(root: Path, cmd: list[str]) -> bytes:
+    """The stdout bytes of a git command. A failed command is an error, never an empty change set."""
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, timeout=600)
+    if proc.returncode:
+        raise SwarmError(ErrorCode.E_DEP, f"git failed (exit {proc.returncode}): {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+    return proc.stdout
+
+
+def _opaque(line: bytes) -> bool:
+    """True for a diff line of a binary file: a NUL byte or bytes that are not UTF-8."""
+    if b"\0" in line:
+        return True
+    try:
+        line.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def resolve_base(root: Path, requested: str | None) -> str | None:
@@ -118,7 +143,8 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
 
     def whole(p: Path, rel: str):
         try:
-            text = p.read_text(encoding="utf-8")
+            # A source file is analysed whatever its encoding; another file that is not UTF-8 is binary.
+            text = p.read_text(encoding="utf-8", errors="replace" if p.suffix in CODE_EXTS else "strict")
         except (UnicodeDecodeError, OSError):
             changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
             return
@@ -141,31 +167,33 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
                     whole(target, rel)
         return changes
     end = ["--", "."] if scopes is None else ["--", *(f":(literal){rel}" for rel in scopes)]
-    diff = sh(["git", "diff", "-U0", "--no-color", base, *end], cwd=root).stdout
-    cur, new_no = None, 0
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            rel = line[4:].removeprefix("b/").strip()
+    diff = _git_output(root, [*GIT_DIFF, base, *end])
+    cur, new_no, is_code = None, 0, False
+    # Split on "\n" only: a line holding "\r" or a form feed stays one diff line, so none of it is dropped.
+    for line in diff.split(b"\n"):
+        if line.startswith(b"+++ "):
+            rel = os.fsdecode(line[4:]).removeprefix("b/").strip()
+            is_code = Path(rel).suffix in CODE_EXTS
             cur = changes.setdefault(rel, {"added": 0, "deleted": 0, "lines": [], "binary": False}) if rel != "/dev/null" else None
-        elif line.startswith("@@") and cur is not None:
-            m = re.search(r"\+(\d+)", line)
+        elif cur is None:
+            continue
+        elif line.startswith(b"@@"):
+            m = re.search(rb"\+(\d+)", line)
             new_no = int(m.group(1)) if m else 0
-        elif cur is not None and line.startswith("+") and not line.startswith("+++"):
+        elif line.startswith(b"+") and not line.startswith(b"+++"):
+            cur["binary"] |= not is_code and _opaque(line)
             cur["added"] += 1
-            cur["lines"].append((new_no, line[1:]))
+            cur["lines"] += [(new_no, part) for part in line[1:].decode("utf-8", "replace").splitlines() or [""]]
             new_no += 1
-        elif cur is not None and line.startswith("-") and not line.startswith("---"):
+        elif line.startswith(b"-") and not line.startswith(b"---"):
+            cur["binary"] |= not is_code and _opaque(line)
             cur["deleted"] += 1
-        elif line.startswith("Binary files") and cur is not None:
-            cur["binary"] = True
+    for change in changes.values():
+        if change["binary"]:
+            change.update(added=0, deleted=0, lines=[])
     skip = {".swarm", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
     # `-z`: names come back as raw bytes, not quoted octal; decoded with the filesystem encoding so the real path is read.
-    if scopes is None:
-        listed = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "."], cwd=root, capture_output=True, timeout=600).stdout
-    else:
-        listed = subprocess.run(
-            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", *(f":(literal){rel}" for rel in scopes)],
-            cwd=root, capture_output=True, timeout=600).stdout
+    listed = _git_output(root, ["git", "ls-files", "-z", "--others", "--exclude-standard", *end])
     for raw in listed.split(b"\0"):
         rel = os.fsdecode(raw)
         if rel and not skip & set(Path(rel).parts) and (scopes is None or _rel_in_scopes(rel, scopes)):

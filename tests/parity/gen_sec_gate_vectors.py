@@ -174,9 +174,19 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
                "src/unit_sep.py": "password\x1f=\x1f\"Zq3rT8vL2mN5pX7kB1wD\"\n"},
     ))
     add(Case(
-        "invalid_utf8_is_skipped", True, ["--json"],
+        "invalid_utf8_source_declines", False, ["--json"],
         files={"src/bad.py": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
                "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+        note="a source file is decoded with replacement and scanned: Python answers",
+    ))
+    add(Case(
+        "invalid_utf8_binary_is_skipped", True, ["--json"],
+        files={"img/blob.bin": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
+               "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+    ))
+    add(Case(
+        "quoted_credential_key", True, ["--json"],
+        files={"appsettings.json": '{"password": "S3cretPassw0rd-Value-9x8y"}\n'},
     ))
     add(Case(
         "non_ascii_text_declines", False, ["--json"],
@@ -218,7 +228,7 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
     add(Case(
         "root_under_build_directory", True, ["--json"], root_rel="build/repo",
         files={"src/app.py": secrets},
-        note="iter_files tests absolute parts: nothing is scanned under a build ancestor",
+        note="skip directories count below the root only: a build ancestor hides nothing",
     ))
     add(Case(
         "symlinks", True, ["--json"],
@@ -255,9 +265,14 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
     ))
     add(Case(
         "pip_audit_high_and_exploited_word", True, ["--json"],
-        files={"requirements.txt": "requests==2.0\n", "pyproject.toml": "[project]\n"},
+        files={"requirements.txt": "requests==2.0\n"},
         shims={"pip-audit": _shim_json(
             '{"dependencies": [{"name": "a", "vulns": [{"id": "PYSEC-2", "details": "actively Exploited"}, {"id": "PYSEC-3"}]}]}', 1)},
+    ))
+    add(Case(
+        "pip_audit_pyproject_declines", False, ["--json"],
+        files={"pyproject.toml": "[project]\nname = \"x\"\n"},
+        shims={"pip-audit": _shim_json('{"dependencies": []}')},
     ))
     add(Case(
         "pip_audit_list_top_level", True, ["--json"],
@@ -305,8 +320,8 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
     add(Case(
         "govulncheck_findings", True, ["--json"],
         files={"go.mod": "module x\n"},
-        shims={"govulncheck": 'echo \'{"finding": {"osv": "GO-1"}, "trace": [{"module": "m"}]}\'\necho \'{"config": {}}\'\n'
-                              'echo \'{"finding": {"osv": "GO-2"}, "trace": []}\'\nexit 0'},
+        shims={"govulncheck": 'echo \'{\'\necho \'  "finding": {"osv": "GO-1", "trace": [{"module": "m", "function": "F"}]}\'\n'
+                              'echo \'}\'\necho \'{"config": {}}\'\necho \'{"finding": {"osv": "GO-2", "trace": [{"module": "m"}]}}\'\nexit 0'},
     ))
     add(Case(
         "audit_timeout_fails_closed", True, ["--json", "--timeout", "1"],
