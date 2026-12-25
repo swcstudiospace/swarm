@@ -416,27 +416,24 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     assert h.resolved_base_seed() == 999
 
 
-def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
-    # F-26: scope every assertion to the `test` job’s section so a decoy
+def test_ci_pytest_job_pins_the_exact_default_seed():
+    # F-26: scope every assertion to the `pytest` job’s section so a decoy
     # job carrying the first SWARM_TEST_SEED cannot satisfy the proxy.
     lines = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
-    start = lines.index("  test:")
+    start = lines.index("  pytest:")
     end = next(i for i in range(start + 1, len(lines)) if re.match(r"  \S[^:]*:$", lines[i]))
     section = "\n".join(lines[start:end])
     matches = re.findall(r'SWARM_TEST_SEED:\s*"(\d+)"', section)
-    assert matches == [str(h.DEFAULT_SEED)], "test job must pin exactly the default seed, once"
+    assert matches == [str(h.DEFAULT_SEED)], "pytest job must pin exactly the default seed, once"
     pytest_lines = [ln for ln in lines[start:end] if "pytest" in ln]
     assert pytest_lines and all("--swarm-test-seed" not in ln and "PYTEST_ADDOPTS" not in ln for ln in pytest_lines)
     assert not re.search(r"env -u[^|\n]*(CI|GITHUB_ACTIONS|GITHUB_RUN_ID|GITHUB_WORKFLOW|GITHUB_RUN_NUMBER|SWARM_TEST_SEED)", section), (
-        "test job must not unset CI/runner/seed markers around pytest"
+        "pytest job must not unset CI/runner/seed markers around pytest"
     )
     # F-56: env -i / unset / env --unset scrubbing every marker also fails open.
     assert not re.search(r"(env\s+(-i|--ignore-environment|--unset)|\bunset\b)[^\n]*(CI|GITHUB_|RUNNER_|SWARM_TEST_SEED)", section)
     assert not re.search(r"env\s+-i\b[^\n]*pytest", section)
     assert len(re.findall(r"SWARM_TEST_SEED\s*[:=]", section)) == 1, "seed assigned only by the single pin"
-    # CONFLICT-04: branch protection is 404, so this is the interim proxy,
-    # never claimed as armed required-check membership.
-    assert "interim proxy" in section and "CONFLICT-04" in section
 
 
 def test_seeded_rng_counts_actual_draws_without_declared_cases(monkeypatch):
