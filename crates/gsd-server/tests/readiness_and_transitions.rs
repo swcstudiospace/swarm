@@ -1,6 +1,7 @@
 //! Readiness vs liveness (`/ready`, `/health`) and the swarm transition route.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,14 +46,14 @@ struct Scratch {
     surface: Arc<SwarmSurface>,
 }
 
+/// Keeps scratch directories distinct: parallel tests can read the same clock value.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 async fn scratch() -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "gsd-server-readiness-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let agents_path = dir.join("agents.json");
