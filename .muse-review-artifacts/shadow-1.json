@@ -1,10 +1,10 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "1d67907c3b229ffd99ce9479b51708668969087c6ebbbc5eabecc8a0813172cf",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "1d67907c3b229ffd99ce9479b51708668969087c6ebbbc5eabecc8a0813172cf",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 260,
+    "headSha": "d9ee103eafa1224fbfa83619e42768e7af9b162a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "7 parts across 14 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798196464291,
+    "signature": "997e84624c12fa2d90620450171f3b56e7cd17a604ff70d886bbe533c8aab8bb"
   },
   "panelScore": {
     "score": 4,
@@ -181,14 +181,16 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
-    "openBlockers": 0,
+    "openBlockers": 1,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [],
+    "minorDeduction": 1,
+    "caps": [
+      "1 open blocker(s): capped at 2/5"
+    ],
     "missingStages": [],
     "stagesComplete": true
   },
@@ -205,19 +207,21 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|HITL answer replay after freshness fix is mitigated at the proof layer but the ledger idempotency key remains determinis",
+      "tests/omp_contract/vectors.json|correctness|Vector line numbers do not match the files in this PR: bridge.ts entries shift by +2 at old line 196 and +11 at old line",
+      "tests/test_loop_transition_stream.py|test-quality|test_a_replacement_sink_creates_no_counter_file replaces the global sink via set_sink and never restores the previous si"
     ]
   },
   "perLens": [
@@ -258,7 +262,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-260-d9ee103eafa1",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

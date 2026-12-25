@@ -108,5 +108,8 @@ def test_an_unreadable_counter_is_replaced_whole(tmp_path):
 
 def test_a_replacement_sink_creates_no_counter_file(tmp_path):
     loop_contract.set_sink(lambda event: None)
-    _emit_one(str(tmp_path), "S")
-    assert list(tmp_path.iterdir()) == []
+    try:
+        _emit_one(str(tmp_path), "S")
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        loop_contract.set_sink(None)
