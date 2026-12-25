@@ -480,6 +480,18 @@ def test_credential_scan_near_misses_do_not_fire(line):
     assert scan([line])["findings"] == []
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"password": "S3cretPassw0rd-Value-9x8y"}',
+        "config = {'client_secret': 'S3cretPassw0rd-Value-9x8y'}",
+        'const c = {"api_key": "S3cretPassw0rd-Value-9x8y"};',
+    ],
+)
+def test_credential_scan_finds_quoted_keys(line):
+    assert rules([line]) == [(1, "generic_secret_assignment")]
+
+
 def test_credential_scan_line_numbers_are_one_based_and_ordered():
     found = rules(["ok", "AKIAABCDEFGHIJKLMNOP", "ok", "-----BEGIN PRIVATE KEY-----", "sk_live_" + "z" * 16])
     assert found == [(2, "aws_access_key_id"), (4, "private_key_block"), (5, "stripe_live_key")]

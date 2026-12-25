@@ -8,8 +8,9 @@
 //! - The walk is `Path.rglob("*")` on CPython 3.12, which runs on `Path.walk()`: a stack DFS that lists each walked
 //!   directory's child directories as starting points. [`walk_order`] emits in that order.
 //! - `read_text(encoding="utf-8")` translates `\r\n` and `\r` to `\n`, then `str.splitlines` splits on the ASCII
-//!   separators. A scanned file holding valid non-ASCII UTF-8 declines the call: Python's Unicode `\w`, `\s`, `(?i)` and
-//!   `isspace` tables are not reproduced. Invalid UTF-8 is skipped, as Python skips it.
+//!   separators. A scanned file holding non-ASCII text or invalid UTF-8 (which Python decodes with replacement) or one
+//!   that cannot be read declines the call: Python's Unicode `\w`, `\s`, `(?i)` and `isspace` tables are not reproduced.
+//! - A `pyproject.toml` declines the dependency audit: whether it declares dependencies needs a TOML read.
 //! - Python's `\s` on str matches `\t \n \v \f \r \x1c-\x1f` and space. Inside a line that is `[\t \x1f]`.
 //! - `sum()` of floats in CPython 3.12 is Neumaier-compensated; [`entropy`] reproduces it bit for bit.
 //! - Audit output is served only when it is ASCII without `\r`, and parses with `serde_json` into the shapes the Python
@@ -17,7 +18,7 @@
 //! - `--dry-run`, text mode, a per-target file with more than one target or with a `--task-id` (keys are checked
 //!   against the store), an allow list the expiry parser cannot prove, and a self-scan of `sec_gate.py` decline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -49,6 +50,18 @@ const CODE_EXTS: &[&str] = &[
     ".vue", ".svelte",
 ];
 const IAC_EXTS: &[&str] = &[".tf", ".yaml", ".yml"];
+/// With [`CODE_EXTS`] and [`IAC_EXTS`], the suffixes scanned whatever their encoding (`TEXT_EXTS`).
+const CONFIG_EXTS: &[&str] = &[
+    ".json",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".env",
+    ".properties",
+    ".xml",
+    ".sh",
+];
 const PY_EXTS: &[&str] = &[".py"];
 const JS_EXTS: &[&str] = &[".js", ".ts", ".tsx", ".jsx", ".vue", ".svelte"];
 const SKIP_DIRS: &[&str] = &[
@@ -422,11 +435,11 @@ fn patterns() -> &'static Patterns {
             ),
             (
                 "aws-secret-key",
-                r#"(?i)aws_secret_access_key[\t \x1f]*[:=][\t \x1f]*['"]?([A-Za-z0-9/+=]{40})"#,
+                r#"(?i)aws_secret_access_key['"]?[\t \x1f]*[:=][\t \x1f]*['"]?([A-Za-z0-9/+=]{40})"#,
             ),
             (
                 "generic-credential",
-                r#"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b[\t \x1f]*[:=][\t \x1f]*['"]([^'"\t \x1f]{16,})['"]"#,
+                r#"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b['"]?[\t \x1f]*[:=][\t \x1f]*['"]([^'"\t \x1f]{16,})['"]"#,
             ),
         ]
         .into_iter()
@@ -695,21 +708,8 @@ fn binary_prefix(path: &Path) -> bool {
 /// `scan_files`: the secrets, SAST and IAC findings of every scanned file, in Python's order.
 fn scan(root: &Path) -> Result<Scan, SeamError> {
     let mut scan = Scan::default();
-    if root.components().any(|part| match part {
-        Component::Normal(name) => is_skip_name(name),
-        _ => false,
-    }) {
-        // `iter_files` tests the absolute parts, so a root under such a directory yields no file at all.
-        return Ok(scan);
-    }
     let patterns = patterns();
     for path in walk_order(root)? {
-        if path.components().any(|part| match part {
-            Component::Normal(name) => is_skip_name(name),
-            _ => false,
-        }) {
-            continue;
-        }
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
@@ -726,6 +726,13 @@ fn scan(root: &Path) -> Result<Scan, SeamError> {
         let relative = path
             .strip_prefix(root)
             .map_err(|_| decline("a scanned path is outside the root; Python answers"))?;
+        // `iter_files` tests the parts below the root only.
+        if relative
+            .components()
+            .any(|part| matches!(part, Component::Normal(name) if is_skip_name(name)))
+        {
+            continue;
+        }
         let mut parts = Vec::new();
         for part in relative.components() {
             let Component::Normal(name) = part else {
@@ -737,8 +744,14 @@ fn scan(root: &Path) -> Result<Scan, SeamError> {
             parts.push(name);
         }
         let rel = parts.join("/");
+        let name = parts.last().copied().unwrap_or("");
+        let ext = py_suffix(name);
+        let text_file = CODE_EXTS.contains(&ext)
+            || IAC_EXTS.contains(&ext)
+            || CONFIG_EXTS.contains(&ext)
+            || name.starts_with(".env");
         // An oversized binary is not in-scope text; only oversized text is scan-incomplete (AGENTS.md doctrine).
-        if binary_prefix(&path) {
+        if !text_file && binary_prefix(&path) {
             continue;
         }
         // An in-scope input over the cap is not read. It is one major `scan-incomplete` finding (AGENTS.md).
@@ -757,18 +770,16 @@ fn scan(root: &Path) -> Result<Scan, SeamError> {
             scan.findings.push(finding);
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if !text.is_ascii() {
+        let bytes = fs::read(&path)
+            .map_err(|_| decline("a scanned file could not be read; Python answers"))?;
+        let Some(text) = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|text| text.is_ascii())
+        else {
             return Err(decline(
-                "a scanned file holds non-ASCII text; Python answers",
+                "a scanned file holds non-ASCII or undecodable text; Python answers",
             ));
-        }
-        let ext = py_suffix(parts.last().copied().unwrap_or(""));
+        };
         let translated = text.replace("\r\n", "\n").replace('\r', "\n");
         for (index, line) in py_splitlines(&translated).into_iter().enumerate() {
             scan_line(patterns, &mut scan, ext, &rel, index + 1, line);
@@ -824,8 +835,12 @@ const PIPE_GRACE: Duration = Duration::from_secs(1);
 /// pipes read while the child runs, and a direct-child kill at the deadline. The child leads its own process group.
 /// When it exits 0 before the deadline, the group is killed, so a daemon it left behind cannot hold the pipes; the
 /// pipes then get [`PIPE_GRACE`] to reach EOF, and the output read so far is kept.
-fn run_audit(argv: &[&str], cwd: &Path, timeout: u64) -> Result<AuditRun, SeamError> {
-    let mut child = Command::new(argv[0])
+fn run_audit<S: AsRef<std::ffi::OsStr>>(
+    argv: &[S],
+    cwd: &Path,
+    timeout: u64,
+) -> Result<AuditRun, SeamError> {
+    let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -998,10 +1013,7 @@ fn audit_outcome(
         let vulnerabilities = object_or_empty(top.get("vulnerabilities"))?;
         crit = int_field(vulnerabilities, "count")?;
     } else if name == "govulncheck" {
-        high = py_splitlines(out)
-            .iter()
-            .filter(|line| line.contains("\"finding\"") && line.contains("\"trace\""))
-            .count() as i64;
+        (high, other) = govulncheck_counts(out)?;
     }
     if nonzero && crit == 0 && high == 0 && other == 0 {
         // A failed audit with no counted vulnerability did not complete, even when its output parsed.
@@ -1048,6 +1060,70 @@ fn audit_outcome(
         ));
     }
     Ok((state, findings))
+}
+
+/// `_govulncheck_counts`: the (called, uncalled) distinct vulnerabilities of a `govulncheck -json` object stream. Text
+/// that is not a stream serde proves declines, and Python answers.
+fn govulncheck_counts(out: &str) -> Result<(i64, i64), SeamError> {
+    let mut seen = BTreeSet::new();
+    let mut called = BTreeSet::new();
+    for message in serde_json::Deserializer::from_str(out).into_iter::<Value>() {
+        let message = message.map_err(|_| {
+            decline("govulncheck output is not a JSON stream this route proves; Python answers")
+        })?;
+        let Some(Value::Object(finding)) = message.get("finding") else {
+            continue;
+        };
+        let Some(Value::String(osv)) = finding.get("osv") else {
+            return Err(decline(
+                "a govulncheck finding has no osv id; Python answers",
+            ));
+        };
+        seen.insert(osv.clone());
+        if finding
+            .get("trace")
+            .and_then(|trace| trace.get(0))
+            .and_then(|frame| frame.get("function"))
+            .is_some_and(truthy)
+        {
+            called.insert(osv.clone());
+        }
+    }
+    Ok((called.len() as i64, (seen.len() - called.len()) as i64))
+}
+
+/// `_audit_commands`: `pip-audit` is pointed at the root's `requirements*.txt`; the other tools run as listed. A
+/// `pyproject.toml` declines.
+fn audit_argv(name: &str, root: &Path, argv: &[&str]) -> Result<Vec<String>, SeamError> {
+    let mut out: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+    if name != "pip-audit" {
+        return Ok(out);
+    }
+    if root.join("pyproject.toml").exists() {
+        return Err(decline("pyproject.toml needs a TOML read; Python answers"));
+    }
+    let mut requirements = Vec::new();
+    for (entry, _) in list_dir(root)?.unwrap_or_default() {
+        let Some(entry) = entry.to_str() else {
+            return Err(decline("a file name is not UTF-8; Python answers"));
+        };
+        if entry.starts_with("requirements") && entry.ends_with(".txt") {
+            // The timeout text quotes each argument as Python's `repr` does: only plain names are reproduced.
+            if !entry
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'\'' && b != b'\\')
+            {
+                return Err(decline("an unusual requirements file name; Python answers"));
+            }
+            requirements.push(entry.to_string());
+        }
+    }
+    requirements.sort();
+    for requirement in requirements {
+        out.push("-r".to_string());
+        out.push(requirement);
+    }
+    Ok(out)
 }
 
 /// True when Python's `json.loads` also rejects text serde_json rejects. The text must hold none of the forms Python
@@ -1129,11 +1205,12 @@ fn dep_audits(root: &Path, timeout: u64) -> Result<DependencyAuditResults, SeamE
         if !globs.iter().any(|glob| manifest_present(root, glob)) {
             continue;
         }
+        let argv = audit_argv(name, root, argv)?;
         if !which(binary)? {
             runs.push((name.to_string(), "skipped:tool-missing".to_string()));
             continue;
         }
-        match run_audit(argv, root, timeout)? {
+        match run_audit(&argv, root, timeout)? {
             AuditRun::TimedOut => {
                 runs.push((name.to_string(), "fail".to_string()));
                 let repr = format!(
@@ -1987,11 +2064,29 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_directory_above_the_root_hides_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("build/.swarm/repo");
+        std::fs::create_dir_all(root.join("build")).expect("tree");
+        let line = "{\"password\": \"S3cretPassw0rd-Value-9x8y\"}\n";
+        std::fs::write(root.join("app.json"), line).expect("write app.json");
+        std::fs::write(root.join("build/out.json"), line).expect("write out.json");
+        let found = scan(&root).expect("scan");
+        let locations: Vec<&str> = found
+            .findings
+            .iter()
+            .filter_map(|finding| finding.location.as_deref())
+            .collect();
+        assert_eq!(locations, ["app.json:1"]);
+    }
+
+    #[test]
     fn oversized_binary_in_scope_is_skipped_not_incomplete() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // 0xFF is never valid UTF-8, so the file is binary. Python skips it silently; the size check must not turn it
-        // into a scan-incomplete finding.
-        std::fs::write(dir.path().join("big.py"), vec![0xFF_u8; 2_100_000]).expect("write big.py");
+        // 0xFF is never valid UTF-8, so a file that is not source or config is binary. Python skips it silently; the size
+        // check must not turn it into a scan-incomplete finding.
+        std::fs::write(dir.path().join("big.bin"), vec![0xFF_u8; 2_100_000])
+            .expect("write big.bin");
         std::fs::write(dir.path().join("ok.py"), "x = 1\n").expect("write ok.py");
         let found = scan(dir.path()).expect("scan");
         assert!(

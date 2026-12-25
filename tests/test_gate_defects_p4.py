@@ -162,7 +162,6 @@ def test_added_line_starting_with_plusplus(tmp_path):
     assert "X" not in changes
 
 
-@pytest.mark.xfail(strict=True, reason="BLOCKED P4-16: Rust mirror crates/gsd-adapter/src/gates/rev_gate.rs parse_diff must unquote the header path (RS-02)")
 def test_quoted_utf8_path(tmp_path):
     repo = _committed_file(tmp_path, "café.py", "x = 1\n")
     (repo / "café.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
