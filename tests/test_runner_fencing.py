@@ -106,7 +106,7 @@ def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_pa
     assert state == "IN_PROGRESS" and store.get("T1") == newer
 
 
-def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch):
+def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch, capsys):
     mod = _runner()
     for name in SECRETS:
         monkeypatch.setenv(name, "s" * 64)
@@ -117,3 +117,7 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
 
     assert [n for n in SECRETS if n in env] == []
     assert [n for n in SECRETS if n in hook_trigger._follow_on_env()] == []
+    # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
+    mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
+    replay = capsys.readouterr().err.split()
+    assert [n for n in SECRETS if n not in replay or replay[replay.index(n) - 1] != "-u"] == []

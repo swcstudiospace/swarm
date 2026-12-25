@@ -1,10 +1,10 @@
 {
-  "briefHash": "1c782551078a72511fdcec41e5c13450251b70a8b4040f53b6f9234ba46b144a",
+  "briefHash": "6b9c6baf76206d5d85dcaf2005453de6c44b37a56cbd1f5ad52a00644bd4a4a7",
   "verdict": {
-    "briefHash": "1c782551078a72511fdcec41e5c13450251b70a8b4040f53b6f9234ba46b144a",
+    "briefHash": "6b9c6baf76206d5d85dcaf2005453de6c44b37a56cbd1f5ad52a00644bd4a4a7",
     "repo": "swcstudiospace/swarm",
     "pr": 261,
-    "headSha": "dd04bcf74e38f92c78e1338ff7f3572b7572b8ea",
+    "headSha": "aae1394b5100f885707e927e496ddb45f8e5acf6",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 261,
-        "headSha": "dd04bcf74e38f92c78e1338ff7f3572b7572b8ea",
+        "headSha": "aae1394b5100f885707e927e496ddb45f8e5acf6",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
@@ -36,9 +36,9 @@
           "lineStart": 32,
           "side": "RIGHT"
         },
-        "title": "The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but the adjacent comment says SIGNING_ENV_STRIPPED mirrors the names scripts/swarm_ru",
-        "body": "The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but the adjacent comment says SIGNING_ENV_STRIPPED mirrors the names scripts/swarm_run.py strips (AGENT_SESSION_STRIPPED). That list is not updated in this diff, so the two lists may now disagree.\n\nChain: 1) A session launched by scripts/swarm_run.py inherits its environment. 2) If AGENT_SESSION_STRIPPED in swarm_run.py was not extended, SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants are still passed to the agent session. 3) A model-driven session that can read its environment (for example via a tool call) can read the Phoenix API token or a path to a control key file. 4) It can then use those credentials against the observability or control plane. This depends on swarm_run.py not stripping the new names, which this diff does not show either way.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal: the diff's own comment ties SIGNING_ENV_STRIPPED to swarm_run.py's strip list, and only one of the two lists is changed.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants to CONTROL_SECRET_ENV, but this diff does not show that the agent-session strip list in scripts/swarm_run.py (AGENT_SESSION_STRIPPED) pick",
+        "body": "The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants to CONTROL_SECRET_ENV, but this diff does not show that the agent-session strip list in scripts/swarm_run.py (AGENT_SESSION_STRIPPED) picks up the new names. If it does not, a model-driven session could still receive the Phoenix token or a key file path from its inherited environment.\n\nChain: 1) scripts/swarm_run.py launches agent sessions with an inherited environment. 2) The new names are only added to CONTROL_SECRET_ENV in hook_trigger.py. The diff does not change AGENT_SESSION_STRIPPED in swarm_run.py, so whether the new names are stripped there is unverified. 3) If they are not stripped, a session that can read its environment (for example through a tool call) can obtain SWARM_PHOENIX_TOKEN or a *_KEY_FILE path. 4) Those credentials could then be used against the observability or control plane. This depends on swarm_run.py not importing or extending the tuple, which the diff does not show either way.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"The diff's own comment says swarm_run.py mirrors this list, and only the hook_trigger.py side is changed in this diff. No deterministic finding corroborates it.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,7 +51,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "4 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -76,7 +76,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -185,8 +185,8 @@
         }
       ]
     },
-    "synthesisAt": 1798196778176,
-    "signature": "c22e4cec1311a6d31552ad515974ed4db136607906935d8b6c6dfe59aeb3262e"
+    "synthesisAt": 1798197172794,
+    "signature": "0a755fe01781fecb2b37733a252fb714e01a7e1e7d51a83ae165679aa5dd800e"
   },
   "panelScore": {
     "score": 4,
@@ -205,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -229,24 +229,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hook_trigger.py|security|The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but t"
+      "swarm/hook_trigger.py|security|The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants to CONTROL_SECRET_ENV, but this diff does not show that th"
     ],
     "incumbentOnly": [
-      "scripts/swarm_run.py|correctness|New signature _fail_attempt(..., started: float, ...) is internal but call sites in _execute_one pass `started` captured",
-      "scripts/swarm_run.py|correctness|_fail_attempt identity check only compares notes_json['running']==started. Float timestamps are process-local clocks; tw",
-      "swarm/hook_trigger.py|security|CONTROL_SECRET_ENV expansion adds SWARM_PHOENIX_TOKEN and *_KEY_FILE variants for HITL/CONTROL/BINDING/GRAPH keys, but t",
-      "tests/test_runner_fencing.py|test-quality|Parametrized peer_moves=[()] 'same-attempt-rework' case calls peer.set_notes(running=123.0) but never transitions state,"
+      "swarm/hook_trigger.py|security|The diff adds SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants to CONTROL_SECRET_ENV in swarm/hook_trigger.py, but the ag",
+      "swarm/hook_trigger.py|security|The new comment in swarm/hook_trigger.py says scripts/swarm_run.py imports CONTROL_SECRET_ENV and strips it from the age"
     ]
   },
   "perLens": [
@@ -287,7 +285,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-261-dd04bcf74e38",
+    "runId": "ci-swcstudiospace/swarm-261-aae1394b5100",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
