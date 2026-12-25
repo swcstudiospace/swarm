@@ -3516,7 +3516,8 @@ class Scheduler:
                 # process), never by a dispatch of this one, which always writes both. Failing it here could fail that
                 # runner's live session, so during a rolling upgrade such a row stays IN_PROGRESS until recover_stranded
                 # fails it (deadline expired, or a legacy deadline-less mark STRANDED_STALE_S old).
-                if row["attempt"] != attempt or (notes.get("running") is not None and notes.get("running_token") != mark):
+                running_foreign = notes.get("running") is not None and (mark is None or notes.get("running_token") != mark)
+                if row["attempt"] != attempt or running_foreign:
                     outcome = state  # a peer's claim or a newer attempt: not this worker's to fail or unmark
                 else:
                     if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
