@@ -3512,6 +3512,10 @@ class Scheduler:
                 state = row["state"]
                 attempt, mark = task.get("claimed") or (task["attempt"], None)
                 notes = row["notes_json"]
+                # A `running` mark without `running_token` is foreign too: it was written by a pre-upgrade runner (another
+                # process), never by a dispatch of this one, which always writes both. Failing it here could fail that
+                # runner's live session, so during a rolling upgrade such a row stays IN_PROGRESS until recover_stranded
+                # fails it (deadline expired, or a legacy deadline-less mark STRANDED_STALE_S old).
                 if row["attempt"] != attempt or (notes.get("running") is not None and notes.get("running_token") != mark):
                     outcome = state  # a peer's claim or a newer attempt: not this worker's to fail or unmark
                 else:
