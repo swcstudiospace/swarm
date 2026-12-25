@@ -1,0 +1,88 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-python",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    crate_name = "_native",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-python",
+        "CARGO_PKG_NAME": "gsd-python",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-redact:gsd-redact",
+        "//crates/gsd-route:gsd-route",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        "@crates//:pyo3",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-python_test",
+    crate = ":gsd-python",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-python",
+        "CARGO_PKG_NAME": "gsd-python",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-redact:gsd-redact",
+        "//crates/gsd-route:gsd-route",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        "@crates//:pyo3",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-python_itest_binding_roundtrip",
+    srcs = ["tests/binding_roundtrip.rs"],
+    crate_root = "tests/binding_roundtrip.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-python",
+        "CARGO_PKG_NAME": "gsd-python",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:swarm/errors.py",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-redact:gsd-redact",
+        "//crates/gsd-route:gsd-route",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        ":gsd-python",
+        "@crates//:pyo3",
+    ],
+    visibility = ["//visibility:private"],
+)

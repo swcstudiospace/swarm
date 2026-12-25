@@ -1,0 +1,100 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+exports_files([
+    "bazel/python_smoke_test.py",
+    "bazel/smoke_test.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+])
+
+# Bazel smoke tests for the baseline. Real targets live next to their sources.
+sh_test(
+    name = "bazel_smoke",
+    srcs = ["bazel/smoke_test.sh"],
+    size = "small",
+)
+
+py_test(
+    name = "python_smoke",
+    srcs = ["bazel/python_smoke_test.py"],
+    main = "bazel/python_smoke_test.py",
+    python_version = "3.13",
+)
+
+# The Python package sources as a Bazel target. The package imports the
+# maturin-built native extension (swarm._native, from crates/gsd-python) at
+# runtime, so this is a source target only: the pytest suite keeps running
+# under the existing maturin-based tooling (see docs/bazel.md).
+py_library(
+    name = "swarm_py",
+    srcs = glob(["swarm/**/*.py"]),
+    imports = ["."],
+    visibility = ["//visibility:public"],
+)
+
+# Cross-tree files that Rust parity tests read at runtime through
+# CARGO_MANIFEST_DIR-relative paths (see crates/*/BUILD.bazel).
+exports_files(["swarm/errors.py"])
+
+filegroup(
+    name = "omp_src_tree",
+    srcs = glob(["omp/src/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_fixtures",
+    srcs = glob(["tests/fixtures/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_parity",
+    srcs = glob(["tests/parity/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_omp_contract",
+    srcs = glob(["tests/omp_contract/**"]),
+    visibility = ["//visibility:public"],
+)
+
+# The pinned protoc (MODULE.bazel) for the build host.
+NO_PROTOC = "No pinned protoc for this platform (Linux x86_64/arm64 and macOS arm64 only): add its archive in MODULE.bazel, or build with cargo."
+
+config_setting(
+    name = "linux_arm64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:arm64"],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+config_setting(
+    name = "macos_arm64",
+    constraint_values = ["@platforms//os:macos", "@platforms//cpu:arm64"],
+)
+
+alias(
+    name = "protoc",
+    actual = select({
+        ":linux_arm64": "@protoc_linux-aarch_64//:bin/protoc",
+        ":linux_x86_64": "@protoc_linux-x86_64//:bin/protoc",
+        ":macos_arm64": "@protoc_osx-aarch_64//:bin/protoc",
+    }, no_match_error = NO_PROTOC),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_include",
+    actual = select({
+        ":linux_arm64": "@protoc_linux-aarch_64//:include",
+        ":linux_x86_64": "@protoc_linux-x86_64//:include",
+        ":macos_arm64": "@protoc_osx-aarch_64//:include",
+    }, no_match_error = NO_PROTOC),
+    visibility = ["//visibility:public"],
+)

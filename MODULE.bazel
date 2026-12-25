@@ -1,0 +1,62 @@
+"""Bazel module for this repository (bzlmod). See docs/bazel.md."""
+
+module(
+    name = "swarm",
+    version = "0.0.0",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
+bazel_dep(name = "rules_rust", version = "0.76.2")
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(python_version = "3.13", is_default = True)
+
+# The Rust toolchain matches rust-toolchain.toml (channel 1.98.1).
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2021",
+    versions = ["1.98.1"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+# Third-party crates, resolved by crate_universe from the committed
+# Cargo.lock and the workspace manifests. Hub name: crates.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
+)
+use_repo(crate, "crates")
+
+# protoc for gsd-proto's prost-build script: pinned upstream release binaries,
+# so no host package is needed. Only the archive for the build host is fetched.
+PROTOC_BUILD = """
+exports_files(["bin/protoc"])
+
+filegroup(
+    name = "include",
+    srcs = glob(["include/**"]),
+    visibility = ["//visibility:public"],
+)
+"""
+
+[
+    http_archive(
+        name = "protoc_" + platform,
+        build_file_content = PROTOC_BUILD,
+        sha256 = sha256,
+        url = "https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-%s.zip" % platform,
+    )
+    for platform, sha256 in {
+        "linux-aarch_64": "9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462",
+        "linux-x86_64": "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8",
+        "osx-aarch_64": "54960dc0dd71d714d653ec2050bd3f3b0e8393f4c3f174dffc89445e5cee601f",
+    }.items()
+]

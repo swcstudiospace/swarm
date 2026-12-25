@@ -1,0 +1,84 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-redact",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-redact",
+        "CARGO_PKG_NAME": "gsd-redact",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-redact_test",
+    crate = ":gsd-redact",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-redact",
+        "CARGO_PKG_NAME": "gsd-redact",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-redact_itest_fixtures",
+    srcs = ["tests/fixtures.rs"],
+    crate_root = "tests/fixtures.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-redact",
+        "CARGO_PKG_NAME": "gsd-redact",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
+    edition = "2021",
+    deps = [
+        ":gsd-redact",
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-redact_itest_oracle_span_parity",
+    srcs = ["tests/oracle_span_parity.rs"],
+    crate_root = "tests/oracle_span_parity.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-redact",
+        "CARGO_PKG_NAME": "gsd-redact",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:ws_tests_fixtures",
+    ],
+    edition = "2021",
+    deps = [
+        ":gsd-redact",
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)

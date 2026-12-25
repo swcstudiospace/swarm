@@ -1,0 +1,6 @@
+# gsd-sandbox: no Bazel targets at introduction.
+#
+# Excluded from Bazel at introduction: its build.rs runs a nested `cargo build` of the gsd-guest
+# wasm component (wasm32-unknown-unknown) with the host toolchain and network access, which a
+# Bazel build-script sandbox does not provide. The cargo build keeps covering it; modelling the
+# guest component as a Bazel target is a follow-up.

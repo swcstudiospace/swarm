@@ -1,0 +1,55 @@
+name: Bazel
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bazel:
+    name: Build and test with Bazel
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+
+      - name: Resolve the module lockfile
+        run: |
+          set -euo pipefail
+          bazel mod deps --lockfile_mode=update
+          if [ -n "$(git status --porcelain -- MODULE.bazel.lock)" ]; then
+            echo "::error file=MODULE.bazel.lock::MODULE.bazel.lock is missing or stale. Run 'bazel mod deps --lockfile_mode=update' locally and commit the result."
+            exit 1
+          fi
+
+      - name: Build
+        run: bazel build //... --config=ci
+
+      - name: Test
+        run: bazel test //... --config=ci
+
+      - name: Keep the resolved lockfile
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MODULE.bazel.lock
+          path: MODULE.bazel.lock
+          if-no-files-found: ignore

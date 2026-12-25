@@ -1,0 +1,322 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-failure",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-failure_test",
+    crate = ":gsd-failure",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_breaker_policy",
+    srcs = ["tests/breaker_policy.rs"],
+    crate_root = "tests/breaker_policy.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_bulkhead",
+    srcs = ["tests/bulkhead.rs"],
+    crate_root = "tests/bulkhead.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_circuit_registry",
+    srcs = ["tests/circuit_registry.rs"],
+    crate_root = "tests/circuit_registry.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_circuit_store",
+    srcs = ["tests/circuit_store.rs"],
+    crate_root = "tests/circuit_store.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_degradation",
+    srcs = ["tests/degradation.rs"],
+    crate_root = "tests/degradation.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-failure_itest_panic_guard",
+    srcs = ["tests/panic_guard.rs"],
+    crate_root = "tests/panic_guard.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-failure",
+        "CARGO_PKG_NAME": "gsd-failure",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)

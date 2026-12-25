@@ -1,0 +1,91 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+rust_library(
+    name = "gsd-proto",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-proto",
+        "CARGO_PKG_NAME": "gsd-proto",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        ":build_script",
+        "@crates//:prost",
+        "@crates//:prost-types",
+    ],
+    # The build script target rides in deps: rules_rust picks up
+    # its BuildInfo (OUT_DIR, rustc env/flags) from there.
+    visibility = ["//visibility:public"],
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"] + glob(["src/**/*.rs"]),
+    crate_root = "build.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    deps = [
+        "@crates//:prost-build",
+    ],
+    data = [
+        "proto.digest",
+        "src/gsd.proto",
+    ],
+    build_script_env = {"PROTOC": "$(execpath //:protoc)"},
+    tools = ["//:protoc", "//:protoc_include"],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-proto_test",
+    crate = ":gsd-proto",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-proto",
+        "CARGO_PKG_NAME": "gsd-proto",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        ":build_script",
+        "@crates//:prost",
+        "@crates//:prost-types",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-proto_itest_proto_digest",
+    srcs = ["tests/proto_digest.rs"],
+    crate_root = "tests/proto_digest.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-proto",
+        "CARGO_PKG_NAME": "gsd-proto",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: reads the build script's OUT_DIR artefacts at
+    # runtime by their cargo path; Bazel does not stage
+    # build-script outputs into test runfiles at that path.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        ":build_script",
+        ":gsd-proto",
+        "@crates//:prost",
+        "@crates//:prost-types",
+    ],
+    visibility = ["//visibility:private"],
+)

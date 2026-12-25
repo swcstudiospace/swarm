@@ -1,0 +1,7 @@
+# Directories Bazel never loads. See docs/bazel.md.
+node_modules
+.git
+dist
+target
+.venv
+__pycache__
