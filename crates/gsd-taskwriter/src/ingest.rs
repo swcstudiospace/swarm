@@ -378,6 +378,8 @@ impl TaskStoreWriter {
             .begin()
             .await
             .map_err(|error| IngestError::store(&error))?;
+        // The decision's clock is read under the write lock, not before the wait for it.
+        let now = source.decision_clock(now);
         match run(&mut tx, request, now, source, &keys, check).await {
             Ok(applied) => {
                 tx.commit()

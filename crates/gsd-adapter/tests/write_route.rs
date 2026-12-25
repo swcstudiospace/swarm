@@ -1367,3 +1367,49 @@ fn an_approved_transition_with_a_key_file_reference_is_left_to_python_before_any
         "nothing was written by either"
     );
 }
+
+/// A sandbox-required task never gets a signed assignment from the engine: `orch_assign.py` runs the Realm spawn gate first.
+#[test]
+fn an_assignment_of_a_sandbox_task_is_left_to_python() {
+    const SEED: &str = "import sys\nfrom swarm.taskstore import TaskStore\ns = TaskStore(sys.argv[1])\ns.create(task_id='T1', correlation_id='c1', agent_id='A02', capability='req.spec', notes={'sandbox': {'project': 'app'}})\nfor state in ('VALIDATED', 'PLANNED', 'CLAIMED', 'IN_PROGRESS'):\n    s.transition('T1', state)\n";
+    let dir = TempDir::new().expect("tempdir");
+    let seeded = Command::new("python3")
+        .arg("-c")
+        .arg(SEED)
+        .arg(dir.path().join("tasks.db"))
+        .current_dir(repo_root())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("SWARM_PURE_PYTHON", "1")
+        .output()
+        .expect("run python3");
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let request = serde_json::json!({
+        "agent": "A01", "script": "orch_assign",
+        "argv": ["--json", "--task-id", "T1", "--correlation-id", "c1"],
+        "root": repo_root(), "env": {"SWARM_DIR": dir.path()},
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gsd_engine"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("SWARM_ED25519_KEY", "11".repeat(32))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gsd_engine");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(request.to_string().as_bytes())
+        .expect("write request");
+    let output = child.wait_with_output().expect("wait");
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).expect("reply is JSON");
+    assert_eq!(body["error"]["code"], "E-DEP", "{body}");
+    assert_eq!(body["error"]["details"]["write_state"], "not_started");
+}

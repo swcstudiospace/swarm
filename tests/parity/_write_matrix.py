@@ -163,6 +163,8 @@ def refusal(row: Optional[Row], to: str) -> Optional[str]:
     legal = _legal()[state]
     if to not in legal:
         return None  # E-CONTRACT illegal transition
+    if to == "RETRY":
+        return "the retry budget of a RETRY is counted by Python"
     if to == "CHANGES_REQUESTED" and not _is_int(row.get("rework_loops")):
         return "rework_loops is not an integer"
     if to == "CLAIMED" and state in ("PLANNED", "RETRY", "BLOCKED"):

@@ -92,7 +92,9 @@ def _specs() -> list[Spec]:
         for dst in STATES:
             gate_open = (src, dst) == ("IN_REVIEW", "APPROVED")
             specs.append(Spec(f"matrix-{src}-{dst}", "matrix", dst, state=src, reason="matrix",
-                              approval=happy if gate_open else None))
+                              approval=happy if gate_open else None,
+                              # the RETRY budget is counted by Python only
+                              rust_not_started=dst == "RETRY" and src in ("CLAIMED", "IN_PROGRESS", "FAILED")))
     specs += _rework_specs() + _claim_specs() + _gate_specs() + _state_name_specs() + _approval_specs() + _refusal_specs()
     return specs
 

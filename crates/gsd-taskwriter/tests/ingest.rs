@@ -34,8 +34,9 @@ use gsd_route::result_parse::{parse_result, validate_result};
 use gsd_route::transition_plan::{AuditRow, PlanEffect, TransitionPlan};
 use gsd_route::{jstr, obj_get, parse_json, Json};
 use gsd_taskwriter::{
-    open_for_write, ApprovalKeys, ApprovalSource, FixedApprovalSource, IngestApplied, IngestCause,
-    IngestError, IngestRequest, OpsCause, TaskStoreWriter, WriteState, WriterConfig, WriterOp,
+    open_for_write, ApprovalKeys, ApprovalSource, EnvApprovalSource, FixedApprovalSource,
+    IngestApplied, IngestCause, IngestError, IngestRequest, OpsCause, TaskStoreWriter, WriteState,
+    WriterConfig, WriterOp,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Column, ConnectOptions, Connection, Row, SqliteConnection, TypeInfo, ValueRef};
@@ -1962,4 +1963,101 @@ fn ingest_errors_are_plain_data_with_no_secret_in_their_text() {
     fn assert_applied<T: std::fmt::Debug + Clone + PartialEq>() {}
     assert_applied::<IngestApplied>();
     let _: fn(&IngestError) -> &[EmitEvent] = IngestError::events;
+}
+
+// ---- gates Python owns ------------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_ingest_a_python_only_gate_covers_writes_nothing() {
+    let patch =
+        r#"{"task_id":"H-1","state":"IN_REVIEW","outputs":[{"kind":"code.patch","uri":"x"}]}"#;
+    let plain = r#"{"task_id":"H-1","state":"IN_REVIEW"}"#;
+    let steps = r#"{"task_id":"H-1","state":"IN_PROGRESS","workbook_steps":[{"step_id":"s1"}]}"#;
+    for (notes, body) in [
+        (None, patch),
+        (None, steps),
+        (
+            Some(r#"{"gates":[],"required_workbooks":["/w.md"]}"#),
+            plain,
+        ),
+        (Some(r#"{"gates":[],"workbook_ref":{"digest":"d"}}"#), plain),
+        (Some(r#"{"gates":[],"dispatch_ticket":"t"}"#), plain),
+    ] {
+        let fixture = Fixture::new();
+        if let Some(notes) = notes {
+            let mut conn = connect(&fixture.path).await;
+            sqlx::query("UPDATE tasks SET notes=? WHERE task_id='H-1'")
+                .bind(notes)
+                .execute(&mut conn)
+                .await
+                .expect("notes");
+            conn.close().await.expect("close");
+        }
+        let before = fixture.content().await;
+        let writer = fixture.writer().await;
+        let outcome = writer
+            .ingest(&request_of("H-1", body, false), clock(), &keyed())
+            .await;
+        writer.close().await;
+        let error = outcome.expect_err(body);
+        assert_eq!(error.write_state(), WriteState::NotStarted, "{body}");
+        assert_eq!(error.code(), ErrorCode::Dep, "{body}");
+        assert_unchanged(&before, &fixture.content().await, body);
+    }
+}
+
+// ---- the decision clock is read under the write lock ------------------------------------------------------------------------
+
+/// Fixed keys with the production decision clock.
+#[derive(Debug)]
+struct Wall(FixedApprovalSource);
+
+impl ApprovalSource for Wall {
+    fn keys(&self) -> Result<ApprovalKeys, Declined> {
+        self.0.keys()
+    }
+    fn clock(&self, requested_now: f64) -> f64 {
+        EnvApprovalSource.clock(requested_now)
+    }
+    fn decision_clock(&self, requested_now: f64) -> f64 {
+        EnvApprovalSource.decision_clock(requested_now)
+    }
+}
+
+#[tokio::test]
+async fn an_ingest_stamps_its_writes_with_a_clock_read_under_the_write_lock() {
+    let fixture = Fixture::new();
+    let mut holder = connect(&fixture.path).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .expect("hold the write lock");
+    let writer = fixture.writer().await;
+    let source = Wall(keyed());
+    let requested = clock();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let committed_at = clock();
+        sqlx::query("COMMIT")
+            .execute(&mut holder)
+            .await
+            .expect("release");
+        committed_at
+    };
+    let request = request_of("H-1", r#"{"task_id":"H-1","state":"IN_PROGRESS"}"#, false);
+    let (applied, committed_at) =
+        tokio::join!(writer.ingest(&request, requested, &source), release);
+    applied.expect("the heartbeat applies");
+    writer.close().await;
+    holder.close().await.expect("close");
+    let mut conn = connect(&fixture.path).await;
+    let stamped: f64 = sqlx::query_scalar("SELECT updated_at FROM tasks WHERE task_id='H-1'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("updated_at");
+    conn.close().await.expect("close");
+    assert!(
+        stamped >= committed_at,
+        "updated_at {stamped} was read before the lock was taken at {committed_at}"
+    );
 }
