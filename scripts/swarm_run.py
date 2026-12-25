@@ -2206,7 +2206,8 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             retry_after=None,
         )
         attempt = store.get(tid)["attempt"]
-    # (attempt, running_token): read only by Scheduler._internal_failure, which matches it against notes.running_token
+    # (attempt, running_token): the token is a str, not the old float start time. Its only reader is
+    # Scheduler._internal_failure (`attempt, mark = task.get("claimed")`), which matches it against notes.running_token.
     task["claimed"] = (attempt, token)
     # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
     # against a digest-verified dispatch ticket, and its tools are released (claim state
