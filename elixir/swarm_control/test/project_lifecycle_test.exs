@@ -90,7 +90,8 @@ defmodule SwarmControl.ProjectLifecycleTest do
     assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/pause", "pause", name), 200)
     assert json_response(submit.("m1"), 409) == %{"error" => "project is paused"}
 
-    assert json_response(post(authed_conn(), "/api/projects/#{name}/resume"), 200)
+    assert post_json(authed_conn(), "/api/projects/#{name}/resume", %{}).status == 403
+    assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/resume", "resume", name), 200)
     assert json_response(submit.("m2"), 202)
 
     assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/stop", "stop", name), 200)
@@ -149,7 +150,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
     paused_again = signed_post(authed_conn(), "/api/projects/proj-b/pause", "pause", "proj-b")
     assert json_response(paused_again, 409) == %{"error" => "invalid transition"}
 
-    resumed = post(authed_conn(), "/api/projects/proj-b/resume")
+    resumed = signed_post(authed_conn(), "/api/projects/proj-b/resume", "resume", "proj-b")
 
     assert json_response(resumed, 200) == %{
              "name" => "proj-b",
@@ -157,7 +158,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
              "transitions" => 2
            }
 
-    resumed_again = post(authed_conn(), "/api/projects/proj-b/resume")
+    resumed_again = signed_post(authed_conn(), "/api/projects/proj-b/resume", "resume", "proj-b")
     assert json_response(resumed_again, 409) == %{"error" => "invalid transition"}
 
     stopped = signed_post(authed_conn(), "/api/projects/proj-b/stop", "stop", "proj-b")

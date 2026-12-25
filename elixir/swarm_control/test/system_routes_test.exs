@@ -139,10 +139,10 @@ defmodule SwarmControl.SystemRoutesTest do
   end
 
   # HMAC under the approver's own key over the canonical {answer, approver, item_id} entry.
-  defp hitl_body(approver, key, answer \\ "yes") do
-    canonical = ~s({"answer":"#{answer}","approver":"#{approver}","item_id":"HITL-01"})
+  defp hitl_body(approver, key, answer \\ "yes", issued_at \\ DateTime.to_iso8601(DateTime.utc_now())) do
+    canonical = ~s({"answer":"#{answer}","approver":"#{approver}","issued_at":"#{issued_at}","item_id":"HITL-01"})
     proof = :crypto.mac(:hmac, :sha256, key, canonical) |> Base.encode16(case: :lower)
-    %{"answer" => answer, "approver" => approver, "approver_proof" => proof}
+    %{"answer" => answer, "approver" => approver, "issued_at" => issued_at, "approver_proof" => proof}
   end
 
   test "POST /api/hitl/queue/:item_id/answer records through the ledger client" do
@@ -187,14 +187,16 @@ defmodule SwarmControl.SystemRoutesTest do
       for body <- [
             %{"answer" => "yes", "approver" => "alice"},
             hitl_body("alice", "mallory-approver-key-0123456789"),
-            %{hitl_body("alice", "alice-approver-key-0123456789", "no") | "answer" => "yes"}
+            %{hitl_body("alice", "alice-approver-key-0123456789", "no") | "answer" => "yes"},
+            hitl_body("alice", "alice-approver-key-0123456789", "yes", "2020-01-01T00:00:00Z")
           ] do
         assert json_response(post_json(authed_conn(), url, body), 403)["error"] =~ "E-POLICY"
       end
 
       refute File.exists?(store)
 
-      answered = post_json(authed_conn(), url, hitl_body("alice", "alice-approver-key-0123456789"))
+      signed = hitl_body("alice", "alice-approver-key-0123456789")
+      answered = post_json(authed_conn(), url, signed)
 
       body = json_response(answered, 200)
       assert body["item_id"] == "HITL-01"
@@ -204,6 +206,9 @@ defmodule SwarmControl.SystemRoutesTest do
 
       queue = json_response(get(authed_conn(), "/api/hitl/queue"), 200)
       assert queue["open_blocking"] == 0
+
+      # A captured proof is single-use: replaying it is refused even inside the freshness window.
+      assert json_response(post_json(authed_conn(), url, signed), 403)["error"] =~ "already used"
 
       duplicate =
         post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", hitl_body("alice", "alice-approver-key-0123456789"))

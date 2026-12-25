@@ -160,6 +160,16 @@ defmodule SwarmControl.HttpTest do
     assert encoded =~ beta
   end
 
+  test "an approver proof over a truncated or non-string entry is refused" do
+    key = "test-approver-key-0123456789abcdef"
+    proof = :crypto.mac(:hmac, :sha256, key, ~s({"approver":"operator-1"})) |> Base.encode16(case: :lower)
+    check = &SwarmControl.ControlMutation.approver_proof?("operator-1", proof, &1, &2)
+
+    assert check.(%{"approver" => "operator-1"}, ["approver"])
+    refute check.(%{"approver" => "operator-1"}, ["approver", "issued_at"])
+    refute check.(%{"approver" => 1}, ["approver"])
+  end
+
   test "circuit status reports closed and reset succeeds" do
     project = "circuit_project"
 
