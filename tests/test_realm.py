@@ -116,6 +116,17 @@ def test_poll_lane_state_reads_live_cli_status_shape():
     assert poll["waiting_on_realm"] is False
 
 
+@pytest.mark.parametrize("reply", ["inactive", "not active", "REALM_NOT_ACTIVE", "error: session is not active"])
+def test_prose_status_reply_is_not_read_as_active(reply):
+    with pytest.raises(realm.RealmUnavailable):
+        realm._parse_status(reply)
+
+
+@pytest.mark.parametrize("reply", ["active\n", "state: active", '{"state": "active"}'])
+def test_whole_state_reply_is_accepted(reply):
+    assert realm._parse_status(reply)["state"] == "active"
+
+
 def test_default_transport_absent_binary_is_realm_not_active(monkeypatch):
     monkeypatch.setenv("REALM_BIN", "/definitely/not/here/realm-xyz")
     with pytest.raises(SwarmError) as excinfo:
