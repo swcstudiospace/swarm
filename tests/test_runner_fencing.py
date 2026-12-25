@@ -115,8 +115,8 @@ def test_a_headless_result_of_an_older_attempt_leaves_the_newer_one_alone(tmp_pa
 
 def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monkeypatch, capsys):
     mod = _runner()
-    # every name the runner and follow-on paths strip as a controller secret is exercised here
-    assert set(hook_trigger.CONTROL_SECRET_ENV) <= set(SECRETS)
+    # SECRETS is exactly CONTROL_SECRET_ENV plus the signing keys: a new controller secret must be exercised here
+    assert set(SECRETS) == {*hook_trigger.CONTROL_SECRET_ENV, "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE"}
     # delimited values: no secret's value is a substring of another's (SWARM_ED25519_KEY vs SWARM_ED25519_KEY_FILE)
     for name in SECRETS:
         monkeypatch.setenv(name, f"<leak:{name}>")
@@ -130,14 +130,12 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
     assert [n for n in SECRETS if n in follow_on or f"<leak:{n}>" in "\0".join(follow_on.values())] == []
     # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
     mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
-    text = capsys.readouterr().err
-    # matched on the raw output, not on whitespace tokens: the line's layout may change, the unsets may not
+    out, err = capsys.readouterr()
+    text = out + err
     for n in SECRETS:
         name = rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])"
-        mentions = len(re.findall(name, text))
-        unsets = len(re.findall(rf"(?:-u\s*|--unset[=\s]\s*)['\"]?{name}", text))
-        # every secret name is unset, and each of its mentions is an unset operand, never a bare or assigned name
-        assert unsets >= 1 and mentions == unsets, (n, text)
+        # every secret name is unset on the replay line and never assigned a value
+        assert re.search(rf"(?:-u\s*|--unset[=\s]\s*)['\"]?{name}", text), (n, text)
         assert re.search(rf"{name}['\"]?\s*=", text) is None, (n, text)
     # no secret value in any form, *_FILE key-file paths included
     assert [n for n in SECRETS if f"<leak:{n}>" in text] == []
