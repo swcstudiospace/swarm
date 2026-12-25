@@ -53,7 +53,7 @@ def test_signed_mutation_accepted_and_bound():
     out = require_signed_control_mutation(
         signed, key=_KEY, expected_action="pause", expected_target="p1")
     assert out["approver"] == "operator-1"
-    assert CONTROL_MUTATION_ACTIONS == {"pause", "stop", "circuit-reset"}
+    assert CONTROL_MUTATION_ACTIONS == {"pause", "resume", "stop", "circuit-reset"}
 
 
 def test_signing_does_not_mutate_input_and_strips_old_sig():
@@ -106,7 +106,7 @@ def test_replayed_signature_across_action_or_target_refused():
 
 @pytest.mark.parametrize("entry,reason", [
     ({}, "missing-action"),
-    (_entry(action="resume"), "unknown-action"),
+    (_entry(action="restart"), "unknown-action"),
     ({k: v for k, v in _entry().items() if k != "target"}, "missing-target"),
     ({k: v for k, v in _entry().items() if k != "approver"}, "missing-approver"),
     ({k: v for k, v in _entry().items() if k != "issued_at"}, "missing-issued-at"),

@@ -155,7 +155,8 @@ defmodule SwarmControl.ProjectController do
 
   The caller authenticates as the approver with `approver_proof`: the HMAC,
   under that approver's own key, of the canonical
-  `{"answer","approver","item_id"}` JSON. A missing or wrong proof is
+  `{"answer","approver","issued_at","item_id"}` JSON, with `issued_at` inside
+  the control-mutation freshness window. A missing, stale or wrong proof is
   `E-POLICY` (403) and nothing is written: the helper signs the ledger record
   with the server key, so it must never run for an unproven name.
 
@@ -169,8 +170,20 @@ defmodule SwarmControl.ProjectController do
     with {:ok, body} <- body(conn),
          {:ok, answer} <- required_string(body, "answer"),
          {:ok, approver} <- required_string(body, "approver") do
-      entry = %{"answer" => answer, "approver" => approver, "item_id" => item_id}
-      proven? = ControlMutation.approver_proof?(approver, body["approver_proof"], entry)
+      entry = %{
+        "answer" => answer,
+        "approver" => approver,
+        "issued_at" => body["issued_at"],
+        "item_id" => item_id
+      }
+
+      proven? =
+        ControlMutation.approver_proof?(
+          approver,
+          body["approver_proof"],
+          entry,
+          ~w(answer approver issued_at item_id)
+        ) and match?({:ok, _}, ControlMutation.verify_freshness(entry))
 
       case {hitl_store_path(), swarm_root()} do
         {store, root} when is_binary(store) and is_binary(root) and proven? ->
@@ -196,7 +209,7 @@ defmodule SwarmControl.ProjectController do
           run_hitl_answer(conn, root, args)
 
         {store, root} when is_binary(store) and is_binary(root) ->
-          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver")
+          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver, or stale issued_at")
 
         _other ->
           error(

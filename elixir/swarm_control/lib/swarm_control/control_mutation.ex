@@ -514,7 +514,7 @@ end
 
 defmodule SwarmControl.ControlMutation do
   @moduledoc """
-  Server-side verification of signed control mutations (pause/stop/circuit-reset).
+  Server-side verification of signed control mutations (pause/resume/stop/circuit-reset).
   The router runs this plug, with `action:`, on exactly the mutation routes.
 
   Fail-closed: a request to a mutation route must carry the HMAC-signed
@@ -564,15 +564,16 @@ defmodule SwarmControl.ControlMutation do
 
   @doc """
   Whether `proof` is the HMAC, under `approver`'s own registered key, of the
-  canonical JSON of `entry` (string keys and values). Unknown approvers and
-  malformed proofs are false.
+  canonical JSON of `fields` (sorted) taken from `entry`. A missing or
+  non-string field, unknown approver or malformed proof is false.
   """
-  @spec approver_proof?(String.t(), term(), %{String.t() => String.t()}) :: boolean()
-  def approver_proof?(approver, proof, entry) do
-    with key when is_binary(key) <- approver_key(String.trim(approver)),
+  @spec approver_proof?(String.t(), term(), map(), [String.t()]) :: boolean()
+  def approver_proof?(approver, proof, entry, fields) do
+    with true <- Enum.all?(fields, &is_binary(entry[&1])),
+         key when is_binary(key) <- approver_key(String.trim(approver)),
          true <- is_binary(proof) and Regex.match?(~r/\A[0-9a-f]{64}\z/, String.trim(proof)) do
       expected =
-        :crypto.mac(:hmac, :sha256, key, canonical_bytes(entry, Enum.sort(Map.keys(entry))))
+        :crypto.mac(:hmac, :sha256, key, canonical_bytes(entry, fields))
         |> Base.encode16(case: :lower)
 
       Plug.Crypto.secure_compare(String.trim(proof), expected)
@@ -662,7 +663,7 @@ defmodule SwarmControl.ControlMutation do
     action = String.trim(body["action"])
 
     cond do
-      action not in ["pause", "stop", "circuit-reset"] -> {:error, "unknown-action"}
+      action not in ["pause", "resume", "stop", "circuit-reset"] -> {:error, "unknown-action"}
       action != expected_action -> {:error, "action-mismatch"}
       true -> :ok
     end
@@ -697,11 +698,11 @@ defmodule SwarmControl.ControlMutation do
   # config map, or env SWARM_CONTROL_MUTATION_APPROVER_KEYS="name:key,...").
   # A holder of only SWARM_CONTROL_MUTATION_KEY cannot mint it for a victim.
   defp check_approver(body) do
-    approver = String.trim(body["approver"])
+    approver = if is_binary(body["approver"]), do: String.trim(body["approver"]), else: ""
 
     cond do
       approver_key(approver) == nil -> {:error, "missing-approver-key"}
-      approver_proof?(approver, body["approver_proof"], Map.take(body, @canonical_fields)) -> :ok
+      approver_proof?(approver, body["approver_proof"], body, @canonical_fields) -> :ok
       true -> {:error, "bad-approver-proof"}
     end
   end
@@ -802,7 +803,8 @@ defmodule SwarmControl.ControlMutation do
   defp normalize_jason_escapes(<<byte, rest::binary>>),
     do: <<byte>> <> normalize_jason_escapes(rest)
 
-  defp verify_freshness(body) do
+  @doc "`issued_at` (unix microseconds) of an entry inside the freshness window."
+  def verify_freshness(body) do
     case DateTime.from_iso8601(String.trim(body["issued_at"])) do
       {:ok, issued, _offset} ->
         age = DateTime.diff(DateTime.utc_now(), issued, :microsecond)

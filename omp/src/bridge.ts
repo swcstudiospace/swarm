@@ -215,12 +215,16 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
       await Promise.race([eof, elapsed]);
       timers.clearTimeout(graceTimer);
     };
+    let drained = false;
+    void eof.then(() => (drained = true), () => {});
     const code = await child.exited;
     // OSA-03: a grandchild can hold the pipes after the child is gone, so no exit waits for EOF without a bound.
     if (!stopped) {
       await eofWithin(EXIT_PIPE_GRACE_MS);
       // not a JSON result yet: read the whole output, until the deadline or a cancel stops the run
       if (!parseObject(out.text())) await Promise.race([eof, halted]);
+      // settling on the verdict while a descendant holds the pipes: it must not keep running in the child's group
+      if (!stopped && !drained) killGroup(pid, "SIGKILL");
     }
     // a stopped run waits long enough for the SIGKILL escalation to reach a grandchild in the group, never longer
     if (stopped) await eofWithin(KILL_GRACE_MS + EXIT_PIPE_GRACE_MS);
