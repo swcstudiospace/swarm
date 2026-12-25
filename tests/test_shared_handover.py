@@ -414,6 +414,7 @@ def test_dod_check_does_not_mark_a_contradicted_criterion_met(env):
     ("unit tests exited with status 1", "unknown"),
     ("unit tests ended in a segfault", "unknown"),
     ("unit tests: 0 errors", "met"),
+    ("unit tests pass, 3 errors fixed", "met"),
 ])
 def test_dod_check_reads_failure_wording_as_not_met(env, line, status):
     out = env.call("shared_dod_check", "A08", {"criteria": ["unit tests pass"], "result": {"summary_md": line}})

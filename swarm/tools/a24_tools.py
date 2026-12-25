@@ -495,6 +495,15 @@ def pss_check(payload: dict[str, Any]) -> dict[str, Any]:
                     continue
                 severity = "blocker" if control in _PSS_BLOCKERS else "major"
                 findings.append(_finding(f"pss.{control}", severity, workload["loc"], f"{message} (violates {control_level})"))
+        supplied = _manifests(payload["workloads"], "workloads")
+        names = {(m["kind"], _meta(m).get("namespace"), _meta(m).get("name")) for m in supplied}
+        for manifest in supplied:
+            spec = _dict(manifest.get("spec"))
+            if manifest["kind"] == "Rollout" and "template" not in spec and "workloadRef" in spec:
+                ref = _dict(spec["workloadRef"])
+                if (ref.get("kind"), _meta(manifest).get("namespace"), ref.get("name")) not in names:
+                    findings.append(_finding("pss.workload-ref-unchecked", "info", _loc(manifest),
+                                             "the workload named by spec.workloadRef is not in this input, so its pod spec was not checked"))
         result = {"state": "SUCCESS", "level": level, "workload_count": len(workloads), **_report(findings)}
         if workloads:  # with no pod spec checked there is no compliance level to claim, so the key is omitted rather than set
             result["highest_compliant_level"] = highest

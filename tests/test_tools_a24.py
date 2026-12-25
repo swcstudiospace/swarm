@@ -354,7 +354,12 @@ def test_rollout_and_pod_template_pod_specs_are_checked_by_pss_and_image_admissi
 def test_rollout_without_a_template_is_skipped_not_rejected():
     reference = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": {"name": "r"},
                  "spec": {"workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}}}
-    assert pss([reference])["workload_count"] == 0
+    alone = pss([reference])
+    assert alone["workload_count"] == 0 and rules_of(alone) == [("pss.workload-ref-unchecked", "info")]
+    target = {"kind": "Deployment", "metadata": {"name": "web"}, "spec": {"template": {"spec": {"containers": [hardened()]}}}}
+    assert pss([reference, target])["finding_count"] == 0
+    empty = {"kind": "Rollout", "metadata": {"name": "r"}, "spec": {"template": None}}
+    invalid("kpol_pss_check", {"workloads": [empty], "level": "baseline"}, "workloads")
 
 
 def test_pss_rejects_malformed_manifests_naming_workloads():
@@ -1478,6 +1483,8 @@ def test_tenant_ingress_from_every_namespace_is_cross_tenant():
 @pytest.mark.parametrize("peer, rule", [
     ({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "team-b"}}}, "tenant.netpol-cross-tenant-ingress"),
     ({"namespaceSelector": {"matchExpressions": [{"key": "pod-security.kubernetes.io/enforce", "operator": "Exists"}]}},
+     "tenant.netpol-cross-tenant-ingress"),
+    ({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "team-b"}}, "podSelector": {"matchLabels": {"app": "x"}}},
      "tenant.netpol-cross-tenant-ingress"),
     ({"ipBlock": {"cidr": "0.0.0.0/0"}}, "tenant.netpol-all-addresses"),
     ({"ipBlock": {"cidr": "::/0"}}, "tenant.netpol-all-addresses"),

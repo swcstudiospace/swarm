@@ -118,12 +118,20 @@ def data_destructive_ddl_scan(payload: dict[str, Any]) -> dict[str, Any]:
 
 # One identifier: "ansi", `mysql`, [tsql] or bare.
 _IDENT = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[\w$]+)'
-_IDENT_QUOTES = re.compile(r'["`\[\]]')
 _ALTER_TABLE = re.compile(
     rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({_IDENT}(?:\s*\.\s*{_IDENT})*)\s+(.*)$", re.I
 )
 _ADD_COLUMN = re.compile(rf"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({_IDENT})\s+(.*)$", re.I)
 _NOT_COLUMN_WORDS = frozenset({"CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", "INDEX", "KEY"})
+
+
+def _unquote(name: str) -> str:
+    """A dot-qualified name without its quoting; a doubled closing delimiter inside stands for one."""
+    return ".".join(
+        part[1:-1].replace(part[-1] * 2, part[-1]) if part[0] in '"`[' else part for part in re.findall(_IDENT, name)
+    )
+
+
 _NEEDS_VALUE = re.compile(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", re.I)
 _HAS_DEFAULT = re.compile(r"\bDEFAULT\b", re.I)
 
@@ -139,14 +147,14 @@ def data_not_null_default_check(payload: dict[str, Any]) -> dict[str, Any]:
             alter = _ALTER_TABLE.match(statement)
             if not alter:
                 continue
-            table = _IDENT_QUOTES.sub("", alter.group(1))
+            table = _unquote(alter.group(1))
             for part in _top_level_parts(alter.group(2)):
                 add = _ADD_COLUMN.match(part)
                 if not add:
                     continue
                 if add.group(1).upper() in _NOT_COLUMN_WORDS:  # a quoted "key" is a column, a bare KEY is not
                     continue
-                column = _IDENT_QUOTES.sub("", add.group(1))
+                column = _unquote(add.group(1))
                 checked += 1
                 definition = add.group(2)
                 if _NEEDS_VALUE.search(definition) and not _HAS_DEFAULT.search(definition):

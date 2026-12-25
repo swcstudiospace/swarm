@@ -61,8 +61,8 @@ def test_lock_scan_foreign_key_and_check_need_not_valid():
     ("ALTER TABLE [dbo].[orders] ADD [status] int NOT NULL", "dbo.orders.status"),
     ('ALTER TABLE public."user-accounts" ADD COLUMN tenant_id uuid NOT NULL', "public.user-accounts.tenant_id"),
     ('ALTER TABLE "order lines" ADD COLUMN "key" text NOT NULL', "order lines.key"),
-    ("ALTER TABLE `a``b` ADD COLUMN c int NOT NULL", "ab.c"),
-    ("ALTER TABLE [a]]b] ADD c int NOT NULL", "ab.c"),
+    ("ALTER TABLE `a``b` ADD COLUMN c int NOT NULL", "a`b.c"),
+    ("ALTER TABLE [a]]b] ADD c int NOT NULL", "a]b.c"),
 ])
 def test_not_null_check_reads_quoted_identifiers(sql, column):
     result = data_not_null_default_check({"sql": sql})

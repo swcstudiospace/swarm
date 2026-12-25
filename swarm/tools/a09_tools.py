@@ -29,7 +29,7 @@ _BLOCKING_FROM = _SEVERITIES.index("major")  # same threshold as swarm.gates.BLO
 # Restricted-path categories, matched on whole word tokens of the path.
 _CATEGORY_WORDS = {
     "contracts": {"openapi", "asyncapi", "swagger", "proto", "graphql", "contract", "contracts"},
-    "auth": {"auth", "authn", "authz", "authentication", "authorization", "oauth", "oauth2", "oidc", "login", "logout", "session", "sessions", "jwt",
+    "auth": {"auth", "authn", "authz", "authentication", "authorization", "oauth", "oidc", "login", "logout", "session", "sessions", "jwt",
              "rbac", "acl", "permission", "permissions", "password", "passwords", "credential",
              "credentials", "sso", "saml", "mfa"},
     "payments": {"payment", "payments", "billing", "invoice", "invoices", "checkout", "stripe", "ledger",
@@ -65,7 +65,9 @@ def _bad(field: str, message: str) -> dict[str, Any]:
 def _categories(path: str) -> set[str]:
     # Union of the path's own word tokens and its CamelCase parts, so AuthController and app.oauth2 both count.
     tokens = set(_TOKEN.findall(path.lower()))
-    tokens.update(_TOKEN.findall(_CAMEL_BOUNDARY.sub(" ", path.replace("OAuth", "Oauth")).lower()))
+    tokens.update(_TOKEN.findall(_CAMEL_BOUNDARY.sub(" ", path).lower()))
+    if "oauth" in path.lower():  # any casing, also glued as in oauth2client or oAuth2Client
+        tokens.add("oauth")
     return {name for name, words in _CATEGORY_WORDS.items() if tokens & words}
 
 

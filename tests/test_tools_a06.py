@@ -291,9 +291,10 @@ def test_security_scans_code_after_a_closed_leading_comment(call):
     text = ('/*! analytics v2.1 | (c) Acme */!function(e){document.write(e);eval(atob(e));localStorage.setItem("authToken",e)}(window.x)\n'
             "/* eslint-disable */ el.innerHTML = location.hash\n"
             ' */ <img onerror="x()">\n'
-            '<!-- banner --> <img onerror="x()">')
+            '<!-- banner --> <img onerror="x()">\n'
+            '<!-- banner --!><img src=x onerror="x()">')
     assert set(_kinds(_scan(call, text))) == {
-        ("document_write", 1), ("eval", 1), ("pii_storage", 1), ("inner_html", 2), ("inline_handler", 3), ("inline_handler", 4)}
+        ("document_write", 1), ("eval", 1), ("pii_storage", 1), ("inner_html", 2), ("inline_handler", 3), ("inline_handler", 4), ("inline_handler", 5)}
 
 
 def test_security_inline_scripts_and_external_assets_without_integrity(call):

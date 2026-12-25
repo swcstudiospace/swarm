@@ -425,6 +425,8 @@ def fe_cwv_budget_check(payload: dict[str, Any]) -> dict[str, Any]:
 
 MAX_SECURITY_FINDINGS = 500
 _COMMENT_STARTS = ("//", "/*", "*", "<!--")
+_BLOCK_COMMENT_END = re.compile(r"\*/")
+_HTML_COMMENT_END = re.compile(r"--!?>")  # browsers also close a comment on --!>
 _LINE_RULES = (
     ("dangerous_html", re.compile(r"dangerouslySetInnerHTML|(?<![\w-])v-html(?![\w-])"), True),
     ("inner_html", re.compile(r"\.(?:inner|outer)HTML\s*(?:\+)?=(?!=)|\.insertAdjacentHTML\s*\("), True),
@@ -460,11 +462,11 @@ def _code_part(line: str) -> str:
     while rest.startswith(_COMMENT_STARTS):
         if rest.startswith("//"):
             return ""
-        closer = "-->" if rest.startswith("<!--") else "*/"
-        end = rest.find(closer, 2 if rest.startswith(("/*", "<!--")) else 0)
-        if end < 0:
+        closer = _HTML_COMMENT_END if rest.startswith("<!--") else _BLOCK_COMMENT_END
+        end = closer.search(rest, 2 if rest.startswith(("/*", "<!--")) else 0)
+        if end is None:
             return ""
-        rest = rest[end + len(closer) :].lstrip()
+        rest = rest[end.end() :].lstrip()
     return rest
 
 

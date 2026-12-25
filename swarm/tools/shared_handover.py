@@ -721,7 +721,7 @@ _NEGATIVE = re.compile(r"\b(not|never|without|fail(ed|s|ing|ure)?|missing|unmet|
                        r"skipped|broken|outstanding|remaining|remains|unfixed|still|open|"
                        r"cannot|can't|couldn't|isn't|aren't|didn't|wasn't|"
                        r"crashed|timed out|traceback|segfault(ed|s)?|segmentation fault|"
-                       r"[1-9]\d* errors?|errors?\s*[:=]\s*[1-9]\d*|"
+                       r"[1-9]\d* errors?(?! (?:fixed|resolved))|errors?\s*[:=]\s*[1-9]\d*|"
                        r"exit(ed)?( with)? (code|status)\s*[:=]?\s*[1-9]\d*)\b", re.I)
 _PASS = frozenset({"pass", "passed", "ok", "met", "verified", "true", "success", "succeeded", "done", "green"})
 _FAIL = frozenset({"fail", "failed", "false", "unmet", "error", "red", "blocked", "missing"})
