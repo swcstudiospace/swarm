@@ -948,7 +948,7 @@ class Telemetry:
             "handover_in": run.handover_in, "handover_out": run.handover_out, "error": run.error,
         }
         if run.state in _WAITING_STATES:
-            row["wait_kind"] = run.wait_kind
+            row["wait_kind"] = run.wait_kind or WAIT_KIND_OF_STATE.get(run.state)
             row["wait_detail"] = dict(run.wait_detail) if run.wait_detail else {}
             row["deps"] = list(run.deps)
             reason = _waiting_reason(row)
