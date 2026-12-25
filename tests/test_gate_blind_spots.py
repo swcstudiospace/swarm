@@ -108,6 +108,20 @@ def test_a_tool_only_pyproject_is_not_a_dependency_manifest(tmp_path, monkeypatc
     assert sec.dep_audit(tmp_path / "repo", 60) == ([], {"pip-audit": "skipped:no-dependencies"})
 
 
+def test_a_literal_replacement_char_and_nul_in_valid_utf8_is_scanned(repo):
+    # A literal U+FFFD in valid UTF-8 must not mark a non-source file binary (strict-decode test, not a U+FFFD test).
+    write(repo, "notes.txt", '\ufffd \x00 {"password": "%s"}\n' % VALUE)
+    assert review_secrets(repo) == ["notes.txt:1"]
+
+
+@pytest.mark.parametrize("osv", [123, None], ids=["int-osv", "null-osv"])
+def test_a_govulncheck_finding_with_a_non_string_osv_fails_closed(tmp_path, monkeypatch, osv):
+    shim(tmp_path, monkeypatch, "govulncheck", f"print({json.dumps({'finding': {'osv': osv, 'trace': []}})!r})")
+    write(tmp_path / "repo", "go.mod", "module x\n")
+    findings, runs = sec.dep_audit(tmp_path / "repo", 60)
+    assert runs == {"govulncheck": "fail"} and [f["severity"] for f in findings] == ["major"]
+
+
 def test_a_govulncheck_finding_without_an_osv_id_fails_closed(tmp_path, monkeypatch):
     shim(tmp_path, monkeypatch, "govulncheck", f"print({json.dumps({'finding': {'trace': []}})!r})")
     write(tmp_path / "repo", "go.mod", "module x\n")

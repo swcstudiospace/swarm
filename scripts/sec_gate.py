@@ -266,8 +266,8 @@ def _audit_counts(name: str, out: str) -> tuple[int, int, int, int]:
     if name == "govulncheck":
         try:
             high, other = _govulncheck_counts(out)
-        except ValueError:
-            high = 1  # the audit did not complete: fail closed
+        except (ValueError, TypeError):
+            high = 1  # the audit did not complete (incl. a non-string/missing osv): fail closed as one major
         return crit, high, other, kev
     try:
         data = json.loads(out) if out.strip().startswith(("{", "[")) else None

@@ -324,6 +324,12 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
                               'echo \'}\'\necho \'{"config": {}}\'\necho \'{"finding": {"osv": "GO-2", "trace": [{"module": "m"}]}}\'\nexit 0'},
     ))
     add(Case(
+        "govulncheck_non_string_osv_declines", False, ["--json"],
+        files={"go.mod": "module x\n"},
+        shims={"govulncheck": 'echo \'{"finding": {"osv": 123, "trace": []}}\'\nexit 0'},
+        note="the route declines a non-string osv; Python fails closed with one major",
+    ))
+    add(Case(
         "audit_timeout_fails_closed", True, ["--json", "--timeout", "1"],
         files={"package.json": "{}\n"},
         shims={"npm": f"exec {SLEEP} 30"},

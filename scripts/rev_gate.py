@@ -138,8 +138,18 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
         except OSError:
             data = None
         # Text is analysed whatever its encoding. Only a file that is not source, not UTF-8 and holds a NUL is binary.
-        text = None if data is None else data.decode("utf-8", "replace")
-        if text is None or (p.suffix not in CODE_EXTS and b"\0" in data and "\ufffd" in text):
+        # Invalid UTF-8 is tested by a strict decode, never by U+FFFD in the replacement text: a literal U+FFFD in a
+        # valid UTF-8 file is text, and a valid UTF-8 file (NUL included) is analysed.
+        if data is None:
+            changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
+            return
+        try:
+            data.decode("utf-8")
+            undecodable = False
+        except UnicodeDecodeError:
+            undecodable = True
+        text = data.decode("utf-8", "replace")
+        if p.suffix not in CODE_EXTS and b"\0" in data and undecodable:
             changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
             return
         lines = text.splitlines()
