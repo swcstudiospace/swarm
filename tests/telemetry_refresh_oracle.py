@@ -5,6 +5,9 @@ byte for byte, for the same Task Store state. The functions below are VERBATIM c
 difference is exactly what the differential test is there to find). Names this source does not define (clip, clip_id, `_read_tail`,
 `_parse_ts`, `_live_lock`, `_producer_fresh`, the constants, the schema validator) resolve to the live module, which this unit did not change:
 `load(telemetry)` executes the source in a copy of the live module's namespace and returns the frozen functions.
+
+One deliberate behaviour change is mirrored here: the wait-kind run states (`waiting_dependency`, `waiting_input`, ...) count
+as `waiting`, age the pool stall and carry their `wait_kind` on derived rows.
 """
 from __future__ import annotations
 
@@ -370,9 +373,11 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "last_tool": clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": t.get("parent_id"),
             "handover_in": handover_in.get(t["task_id"]), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
         }
-        if state is RunState.WAITING and deps:
-            row["wait_kind"] = WAIT_DEPENDENCY
-            row["deps"] = list(deps)
+        if state in _WAITING_STATES:
+            kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY)
+            row["wait_kind"] = kind
+            if kind == WAIT_DEPENDENCY and deps:
+                row["deps"] = list(deps)
         rows.append(row)
 
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))

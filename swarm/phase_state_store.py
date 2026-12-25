@@ -987,7 +987,7 @@ class PhaseStateStore:
                     nxt["evidence"] = _ev
                     nxt["updated_at"] = _now()
                     self._check_guards(value, nxt)
-                    if value == "passed":
+                    if value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value):
                         # F-74: a passed verdict is an owner act; the
                         # mint-token owner fallback must not self-attest
                         # with the public dev key (real key required).

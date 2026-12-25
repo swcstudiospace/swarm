@@ -1,7 +1,8 @@
 """U39: enumerated Phoenix-vs-Rust route diff.
 
 Enumerates both route inventories from source (no running servers):
-- Phoenix: ``router.ex`` verbs inside ``scope`` blocks + ``endpoint.ex`` socket.
+- Phoenix: ``router.ex`` verbs inside ``scope`` blocks + ``endpoint.ex`` socket
+  (and the channel topics that socket serves).
 - Rust: axum ``.route(...)`` registrations in the production parts of every
   ``crates/gsd-server/src/*.rs`` file, with ``#[cfg(test)]`` items and
   ``mod tests`` blocks excised (the admission-test ``/slow``/``/hang``
@@ -221,7 +222,7 @@ def _extract_quoted(raw: str, start: int = 0) -> str:
 
 
 def _socket_topics() -> set[str]:
-    # F-19: inventory the `channel` topics inside SwarmControl.Socket and
+    # F-19: inventory the `channel` topics inside the socket handler and
     # pin them exactly; a new topic hides behind the pinned (WS, /socket).
     candidates: list[Path] = []
     seen: set[Path] = set()
@@ -967,12 +968,12 @@ PHOENIX_ONLY_ALLOWLIST = {
     ("GET", "/tasks"): "task-store read served from the Python store; Rust swarm surface is dispatch/transition, not store listing",
     ("GET", "/tasks/:p/history"): "task-store history read; no Rust HTTP mirror",
     ("GET", "/polling-hits"): "U11 polling deprecation hit-counter (HITL-11 removal proof); Phoenix-only by design",
-    ("GET", "/projects/:p/polling-hits"): "U11 per-project polling-hits counter; Phoenix ProjectController only, no Rust mirror",
     ("GET", "/hitl/queue"): "HITL ledger queue read (Python ledger); Rust swarm surface has no HITL routes",
     ("POST", "/hitl/queue/:p/answer"): "HITL ledger answer write; Rust swarm surface has no HITL routes",
     ("POST", "/projects"): "project creation via Phoenix ProjectSupervisor; Rust HTTP surface lists/deletes only",
     ("GET", "/projects/:p/workpool"): "Phoenix workpool/circuit summary joining NIF + supervisor state; no Rust HTTP mirror",
     ("GET", "/project-runtimes"): "Phoenix ProjectSupervisor runtime listing; no Rust HTTP mirror",
+    ("GET", "/projects/:p/polling-hits"): "project-scoped form of the U11 polling hit-counter; Phoenix-only by design",
     ("GET", "/projects/:p/status"): "Phoenix ProjectSupervisor lifecycle status; no Rust HTTP mirror",
     ("POST", "/projects/:p/pause"): "Phoenix ProjectSupervisor pause; no Rust HTTP mirror",
     ("POST", "/projects/:p/resume"): "Phoenix ProjectSupervisor resume; no Rust HTTP mirror",

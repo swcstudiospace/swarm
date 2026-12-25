@@ -19,8 +19,9 @@ Answers additionally require a *known* item (an item record must already exist, 
 answer-only/empty store cannot pre-approve a future item) and an approver from the
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``)
 who proves identity with a credential: ``approver_proof`` must equal
-``approval_token(signing_key, approver)`` (an HMAC only a holder of the signing key — or
-of a token issued by one — can produce). Knowing an allowlisted name alone never
+``answer_approval_token(signing_key, approver, ...)`` bound to the item, answer, idempotency
+key and store (an HMAC only a holder of the signing key — or of a token issued by one — can
+produce). Knowing an allowlisted name alone never
 authorizes a write, and every record carries a content-bound ``attestation`` recomputed
 from that credential on read, so API-forged and file-forged records fail verification.
 
@@ -216,10 +217,9 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
 
     Derived by HMAC from the store signing key, so only a holder of that key (or of a
     token issued by one) can produce it; knowing the approver's name is not enough.
-    The unbound form (approver + purpose only) is legacy minting input for the
-    graph-finding guard's transform; verifiers in this store require the bound
-    forms below, so an observed token cannot be replayed for another item,
-    answer, idempotency key, ledger, or purpose.
+    Unbound minting (approver + purpose only) raises ``ValueError``: every token
+    binds at least one of item/answer/idempotency key, payload digest or store, so
+    an observed token cannot be replayed elsewhere. Use the bound forms below.
     """
     if item_id is None and answer is None and idempotency_key is None \
             and payload_digest is None and store_id is None:

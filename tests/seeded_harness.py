@@ -266,8 +266,9 @@ def _require_trusted_caller(what: str) -> None:
     """Refuse unless the first caller outside this module is trusted (F-70).
 
     Skips every frame defined in this module (including _pin_suspended's
-    own), so the guard cannot be satisfied by the module itself; the
-    immediate external caller must be conftest or the harness self-tests.
+    own), so the guard cannot be satisfied by the module itself, and the
+    ``contextlib`` frames of a ``with`` statement; the immediate external
+    caller must be conftest or the harness self-tests.
     """
     import inspect
 

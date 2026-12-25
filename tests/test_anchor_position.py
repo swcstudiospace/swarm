@@ -50,6 +50,17 @@ def _events(n: int = 3) -> list[dict]:
     return events
 
 
+def _intent_proof(store: HitlLedgerStore, position: dict, approver: str) -> str:
+    """The approval proof for exactly the answer `record_anchor_intent` appends for `position`."""
+    root = position["root"]
+    return answer_approval_token(
+        _KEY, approver, item_id="HITL-05",
+        answer=f"anchor_position dry-run intent root={root} hour={position['hour']} "
+               f"correlation_id={position['correlation_id']}",
+        idempotency_key=f"anchor-intent:HITL-05:{approver}:{root}",
+        store_id=str(store.path.resolve()))
+
+
 def _client(tmp_path: Path) -> tuple[HitlLedgerStore, HitlLedgerClient]:
     ledger = HitlLedger(
         items=[HitlItem(

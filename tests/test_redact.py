@@ -213,6 +213,7 @@ def test_comment_line_property_snippets_leak_no_planted_secret_and_match_typescr
 
 
 
+@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_megabyte_inputs_are_scanned_in_linear_time():
     import time
     for unit in ("a://b:b:b:", "--password ", "mode=fast ", "'a':'", "Authorization: Basic ", "-----BEGIN PRIVATE KEY-----", "Bearer ", "a.b-",
@@ -225,6 +226,7 @@ def test_megabyte_inputs_are_scanned_in_linear_time():
         assert time.perf_counter() - started < 3.0, unit  # a quadratic scan of 1 MB takes minutes
 
 
+@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_megabyte_comma_separated_secret_value_is_redacted_whole_and_fast():
     import time
     started = time.perf_counter()
@@ -530,6 +532,7 @@ def test_a_backslash_in_a_bare_value_is_still_consumed_unless_it_starts_an_escap
     assert redact_text(r"C:\x --password a\b\c") == rf"C:\x --password {REDACTED}"
 
 
+@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 @pytest.mark.parametrize("filler", ['\\"' * 500_000, "\\" * 1_000_000, '"\\' * 500_000, 'a=\\"' * 250_000])
 def test_escaped_quote_floods_scan_in_bounded_time(filler):
     # 500k quote marks: the quote lexer keeps five arrays and a stack per mark (about 1 us each); the documented budget is 3 s per MB
@@ -728,6 +731,7 @@ def test_value_scanning_is_idempotent_on_generated_cases():
         assert redact_text(once) == once
 
 
+@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_megabyte_assignment_floods_are_scanned_in_linear_time_and_still_find_the_password():
     import time
     for unit in ("a=", "a=a=", "user=a,", "user=a;", "x=1&"):
@@ -739,6 +743,7 @@ def test_megabyte_assignment_floods_are_scanned_in_linear_time_and_still_find_th
 
 
 # ---- RV-J fixes: new carriers (the same shapes run as shared vectors in both implementations) -----------------------------
+@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_new_carrier_flood_inputs_are_linear_and_still_find_the_password():
     import time
     for unit in ("mysql ", "docker login ", "sshpass -p ", "-u a:b ", "- name: PASSWORD\n  value: ", "password: |\n  ", "STRIPE_KEY=",

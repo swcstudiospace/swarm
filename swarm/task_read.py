@@ -22,8 +22,9 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from .errors import ErrorCode, SwarmError
 from .taskstore import TaskState, TaskStore
@@ -32,6 +33,8 @@ __all__ = ["list_tasks", "task_history", "DEFAULT_LIMIT", "MAX_LIMIT"]
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 1000
+_INT64_MAX = 2**63 - 1
+_SCAN_BUDGET_S = 5.0
 _STATES = frozenset(s.value for s in TaskState)
 
 
@@ -74,8 +77,8 @@ def _validate(*, correlation_id: Any, state: Any, limit: Any, offset: Any) -> tu
     if not 1 <= lim <= MAX_LIMIT:
         raise SwarmError(ErrorCode.E_INPUT, f"limit must be between 1 and {MAX_LIMIT}, got {lim}")
     off = _int_param("offset", offset, default=0)
-    if off < 0:
-        raise SwarmError(ErrorCode.E_INPUT, f"offset must be >= 0, got {off}")
+    if off < 0 or off > _INT64_MAX:
+        raise SwarmError(ErrorCode.E_INPUT, f"offset must be between 0 and {_INT64_MAX}, got {off}")
     return correlation_id, state, lim, off
 
 
@@ -102,8 +105,31 @@ def list_tasks(
     correlation_id, state, lim, off = _validate(
         correlation_id=correlation_id, state=state, limit=limit, offset=offset)
     with _open(store_path) as store:
-        rows = store.list(correlation_id=correlation_id, state=state)
-    return {"tasks": rows[off:off + lim], "total": len(rows), "limit": lim, "offset": off}
+        # One deferred read transaction: count and page read the same snapshot,
+        # so a concurrent write cannot make total disagree with the page.
+        # Bounded scan: a progress-handler deadline aborts COUNT/LIST on a
+        # large store instead of unbounded sort work per request.
+        deadline = time.monotonic() + _SCAN_BUDGET_S
+        store.conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0, 1000)
+        begun = False
+        try:
+            store.conn.execute("BEGIN")
+            begun = True
+            total = store.count(correlation_id=correlation_id, state=state)
+            rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
+        except OverflowError as exc:
+            raise SwarmError(ErrorCode.E_INPUT, "invalid integer parameter") from exc
+        except sqlite3.Error as exc:
+            raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
+        finally:
+            store.conn.set_progress_handler(None, 0)
+            if begun:
+                try:
+                    store.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass  # no transaction / already rolled back: never mask the outcome
+    return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 
 def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:
@@ -117,6 +143,11 @@ def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:
 
 
 _VALUE_OPTIONS = ("--store", "--correlation-id", "--state", "--limit", "--offset", "--task-id")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:  # noqa: D102 - typed E-INPUT instead of exit 2
+        raise SwarmError(ErrorCode.E_INPUT, f"invalid arguments ({message})")
 
 
 def _join_value_options(argv: list[str]) -> list[str]:
@@ -137,20 +168,23 @@ def _join_value_options(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="swarm.task_read")
+    parser = _Parser(prog="swarm.task_read")
     parser.add_argument("--store", required=True, help="Task Store sqlite path (opened read-only)")
     parser.add_argument("--correlation-id", default=None)
     parser.add_argument("--state", default=None)
     parser.add_argument("--limit", default=None, help="1..1000 (validated in-module for typed E-INPUT)")
     parser.add_argument("--offset", default=None, help=">= 0 (validated in-module)")
     parser.add_argument("--task-id", default=None, help="when set, return this task's history instead of a list page")
-    args = parser.parse_args(_join_value_options(list(argv) if argv is not None else sys.argv[1:]))
     try:
+        args = parser.parse_args(_join_value_options(list(argv) if argv is not None else sys.argv[1:]))
         result = (task_history(args.store, args.task_id) if args.task_id is not None else
                   list_tasks(args.store, correlation_id=args.correlation_id, state=args.state,
                              limit=args.limit, offset=args.offset))
     except SwarmError as exc:
         print(json.dumps({"error": str(exc)}))
+        return 1
+    except (ValueError, OverflowError):
+        print(json.dumps({"error": "E-INPUT: invalid integer parameter"}))
         return 1
     print(json.dumps(result))
     return 0

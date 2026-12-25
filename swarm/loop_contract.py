@@ -801,7 +801,7 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     The registry is scoped by ledger identity (the same keying
     ``_next_seq`` uses): ``seq`` is only unique within its ledger, so
     one ledger's record never suppresses another's. First apply
-    stores the record, appends it to the recent-events ring and
+    remembers the record's key, appends it to the recent-events ring and
     counts it (orphan when no ``graph_id`` parent); a duplicate only
     increments the duplicate counter.
     """
@@ -1077,11 +1077,20 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
                           episode: Any, attempt: Any = 0,
                           issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
+    """:func:`_sign_wait_kind_proof` for callers that do not own the run state:
+    requires owner authority (SWARM_ATTESTATION_MINT_TOKEN)."""
+    _require_mint_authority()
+    return _sign_wait_kind_proof(entity_id, event, wait_kind, episode=episode, attempt=attempt,
+                                 issued_at=issued_at, nonce=nonce)
+
+
+def _sign_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
+                          episode: Any, attempt: Any = 0,
+                          issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
     """Owner-side wait-kind proof bound to entity/event/kind plus the
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
-    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
