@@ -61,9 +61,14 @@ def test_a_claim_lost_to_a_peer_is_skipped_and_leaves_its_task_alone(tmp_path):
 NEW_ATTEMPT = (S.FAILED, S.RETRY, S.CLAIMED, S.IN_PROGRESS)
 
 
+# How the peer took the task over while this dispatch waited for its workbook ticket:
+# - new-attempt: the peer failed, retried and re-claimed it (attempt + 1) and wrote its own mark;
+# - same-attempt-rework: no transition (same attempt), only the peer's own mark fences this dispatch;
+# - new-attempt-same-mark: the peer re-claimed it but wrote this dispatch's own mark back, so only the attempt fences.
 @pytest.mark.parametrize(("peer_moves", "same_mark"), [(NEW_ATTEMPT, False), ((), False), (NEW_ATTEMPT, True)],
                          ids=["new-attempt", "same-attempt-rework", "new-attempt-same-mark"])
-def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_path, monkeypatch, peer_moves, same_mark):
+def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone_however_the_peer_took_over(
+        tmp_path, monkeypatch, peer_moves, same_mark):
     mod = _runner()
     store = _planned(tmp_path / "tasks.db")
     store.set_notes("T1", workbook_ref={"digest": "d"})
@@ -72,7 +77,7 @@ def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_
 
     def peer_takes_over_then_refuse(*_a, **_k):
         peer = TaskStore(store.path)
-        if same_mark:  # the peer's mark equals this dispatch's own, so only the attempt fences
+        if same_mark:  # new-attempt-same-mark: copy the running/running_token execute_one just wrote, before the moves
             peer_mark.update({k: peer.get("T1")["notes_json"][k] for k in peer_mark})
         for state in peer_moves:
             peer.transition("T1", state)
@@ -83,6 +88,7 @@ def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_
     ctx = SimpleNamespace(emit=lambda *a, **k: None)
     args = SimpleNamespace(dry_run=True, task_timeout=30)
 
+    # in every case the refusal must not fail the task nor clear the peer's mark: state, mark and deadline stay the peer's
     assert mod.execute_one(store.path, store.get("T1"), AGENT, args, ctx, tmp_path) == ("T1", "A05", "IN_PROGRESS")
     notes = store.get("T1")["notes_json"]
     assert {k: notes[k] for k in ("running", "running_token", "running_deadline")} == {**peer_mark, "running_deadline": 456.0}
@@ -120,4 +126,7 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
     # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
     mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
     replay = capsys.readouterr().err.split()
-    assert [n for n in SECRETS if n not in replay or replay[replay.index(n) - 1] != "-u"] == []
+    unset = {replay[i + 1] for i, tok in enumerate(replay[:-1]) if tok == "-u"}
+    assert [n for n in SECRETS if n not in unset] == []
+    # strict: every occurrence of a secret name must be an `-u` operand, not just the first one
+    assert [i for i, tok in enumerate(replay) if tok in SECRETS and (i == 0 or replay[i - 1] != "-u")] == []
