@@ -1489,6 +1489,17 @@ def test_tenant_ingress_admitting_another_tenant_breaks_isolation(peer, rule):
     assert result["isolated_count"] == 1
 
 
+def test_tenant_selector_on_unknown_labels_of_an_undeclared_tenant_is_not_isolated():
+    def allow(selector):
+        return netpol("allow", podSelector={"matchLabels": {"app": "web"}}, policyTypes=["Ingress"], ingress=[{"from": [{"namespaceSelector": selector}]}])
+
+    both = ("team-a", "team-b")
+    result = tenants([*isolated_tenant(), allow({"matchLabels": {"team": "b"}})], names=both)
+    assert ("tenant.netpol-cross-tenant-ingress", "major") in rules_of(result) and result["isolated_count"] == 0
+    named = tenants([*isolated_tenant(), allow({"matchLabels": {"kubernetes.io/metadata.name": "monitoring", "team": "b"}})], names=both)
+    assert ("tenant.netpol-cross-tenant-ingress", "major") not in rules_of(named) and named["isolated_count"] == 1
+
+
 def test_tenant_cross_tenant_role_bindings():
     def binding_for(subject, ns="team-a"):
         return {"kind": "RoleBinding", "metadata": {"name": "rb", "namespace": ns}, "roleRef": {"kind": "ClusterRole", "name": "edit"}, "subjects": [subject]}

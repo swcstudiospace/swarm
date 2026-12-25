@@ -1763,6 +1763,7 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
 
 PSA_LABEL = "pod-security.kubernetes.io/"
 PSA_LEVELS = {"privileged": 0, "baseline": 1, "restricted": 2}
+NAME_LABEL = "kubernetes.io/metadata.name"
 
 
 def _empty_selector(selector: object) -> bool:
@@ -1791,7 +1792,7 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
     bounding cpu and memory (requests.*, limits.* or the bare names) and, as minor, pods; a LimitRange (minor); NetworkPolicy
     default-deny for ingress (major) and egress (minor). Policies are additive, so an allow-all rule on an empty
     podSelector cancels a default-deny; an ingress peer whose namespaceSelector is {} admits every namespace (major), and one
-    whose selector matches another listed tenant, or whose ipBlock is 0.0.0.0/0 or ::/0, admits that traffic too (major).
+    whose selector matches another listed tenant (or could, when that tenant has no Namespace manifest), or whose ipBlock is 0.0.0.0/0 or ::/0, admits that traffic too (major).
     spec.policyTypes defaults to Ingress, plus Egress only when egress rules exist. RoleBindings that grant to service
     accounts of another tenant namespace, to system:serviceaccounts or to system:serviceaccounts:<other tenant> are major.
     A tenant is `isolated` when it has no major or blocker finding.
@@ -1817,8 +1818,9 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
             name = _meta(manifest).get("name")
             if manifest["kind"] == "Namespace" and isinstance(name, str) and name in tenant_labels:
                 tenant_labels[name].update(_dict(_meta(manifest).get("labels")))
+        declared_tenants = {str(_meta(m).get("name")) for m in manifests if m["kind"] == "Namespace"}
         for tenant, labels in tenant_labels.items():
-            labels["kubernetes.io/metadata.name"] = tenant  # set by the API server on every namespace
+            labels[NAME_LABEL] = tenant  # set by the API server on every namespace
 
         for namespace in tenants:
             home = f"Namespace/{namespace}"
@@ -1875,9 +1877,15 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
                                 add(namespace, "tenant.netpol-all-namespaces", "major", location, "an ingress peer with namespaceSelector {} admits pods from every namespace")
                             elif "namespaceSelector" in peer:
                                 selector = _dict(peer["namespaceSelector"])
-                                admitted = [other for other in tenants if other != namespace and _selector_matches(selector, tenant_labels[other])]
+                                # Without a Namespace manifest a tenant's labels are unknown: only name-label requirements can rule it out.
+                                by_name = {
+                                    "matchLabels": {k: v for k, v in _dict(selector.get("matchLabels")).items() if k == NAME_LABEL},
+                                    "matchExpressions": [e for e in _list(selector.get("matchExpressions")) if _dict(e).get("key") == NAME_LABEL],
+                                }
+                                admitted = [other for other in tenants if other != namespace
+                                            and _selector_matches(selector if other in declared_tenants else by_name, tenant_labels[other])]
                                 if admitted:
-                                    add(namespace, "tenant.netpol-cross-tenant-ingress", "major", location, f"an ingress peer namespaceSelector admits pods of tenant namespace {', '.join(admitted)}")
+                                    add(namespace, "tenant.netpol-cross-tenant-ingress", "major", location, f"an ingress peer namespaceSelector admits, or may admit (no Namespace manifest), pods of tenant namespace {', '.join(admitted)}")
                             if _dict(peer.get("ipBlock")).get("cidr") in ("0.0.0.0/0", "::/0"):
                                 add(namespace, "tenant.netpol-all-addresses", "major", location, "an ingress peer ipBlock covers every address, which can include other tenants' pods")
             if not ingress_deny or allow_all_ingress:

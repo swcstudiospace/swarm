@@ -117,7 +117,7 @@ def data_destructive_ddl_scan(payload: dict[str, Any]) -> dict[str, Any]:
 # --- data_not_null_default_check -----------------------------------------------------
 
 # One identifier: "ansi", `mysql`, [tsql] or bare.
-_IDENT = r'(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[\w$]+)'
+_IDENT = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[\w$]+)'
 _IDENT_QUOTES = re.compile(r'["`\[\]]')
 _ALTER_TABLE = re.compile(
     rf"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({_IDENT}(?:\s*\.\s*{_IDENT})*)\s+(.*)$", re.I
