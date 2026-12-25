@@ -32,6 +32,7 @@ cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"] + glob(["src/**/*.rs"]),
     crate_root = "build.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
     edition = "2021",
     deps = [
         "@crates//:prost-build",

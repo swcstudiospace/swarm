@@ -10,6 +10,3 @@ test --test_output=errors
 # CI profile: no interactive UI and stable, greppable output.
 build:ci --curses=no --color=no
 test:ci --curses=no --color=no
-
-# Developer-local overrides (remote cache, extra flags). Never committed.
-try-import %workspace%/user.bazelrc

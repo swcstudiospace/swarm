@@ -20,4 +20,3 @@ swarm/_native*.so
 
 # Bazel (see docs/bazel.md)
 bazel-*
-user.bazelrc

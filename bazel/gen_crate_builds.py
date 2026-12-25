@@ -72,13 +72,17 @@ name_of = {}  # package name -> dir
 for d in sorted(glob.glob("crates/*")):
     if not os.path.isdir(d):
         continue
+    base = os.path.basename(d)
     try:
         manifest = load_toml(os.path.join(d, "Cargo.toml"))
-        name_of[manifest["package"]["name"]] = os.path.basename(d)
+        name_of[manifest["package"]["name"]] = base
     except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
-        print(f"WARN: skipping {d}: unusable Cargo.toml: {e!r}", file=sys.stderr)
-        continue
-    manifests[os.path.basename(d)] = manifest
+        if base not in EXCLUDED:
+            print(f"WARN: skipping {d}: unusable Cargo.toml: {e!r}", file=sys.stderr)
+            continue
+        # An excluded crate needs no manifest to get its comment-only BUILD file.
+        manifest = {"package": {"name": base}}
+    manifests[base] = manifest
 
 # package name -> features cargo's resolver activates for a normal build of the
 # workspace (dev-dependency features are not unified into it).
@@ -89,7 +93,8 @@ for line in cargo(
 ).splitlines():
     if line:
         package, _, features = line.partition("|")
-        FEATURES[package.split()[0]] = features.split(" ")[0]
+        # A package can repeat (per target); keep every feature it is listed with.
+        FEATURES.setdefault(package.split()[0], set()).update(features.split(" ")[0].split(","))
 
 
 def resolve_dep(dep_name, spec):
@@ -148,7 +153,10 @@ for d, m in sorted(manifests.items()):
     bins = []
     for b in m.get("bin", []):
         bins.append((b["name"], b.get("path", f"src/bin/{b['name']}.rs")))
-    if os.path.exists(os.path.join("crates", d, "src/main.rs")) and not bins:
+    # Cargo adds src/main.rs as the package binary unless a [[bin]] claims the name or the path.
+    if os.path.exists(os.path.join("crates", d, "src/main.rs")) and all(
+        b != name and p != "src/main.rs" for b, p in bins
+    ):
         bins.append((name, "src/main.rs"))
     # Cargo auto-discovers src/bin/*.rs as binaries.
     for bf in sorted(glob.glob(os.path.join("crates", d, "src", "bin", "*.rs"))):
@@ -183,7 +191,7 @@ for d, m in sorted(manifests.items()):
     dev_pm_deps = sorted(set(_dpm) | set(pm_deps))
     build_deps, build_pm_deps = collect("build-dependencies")
     has_build_rs = os.path.exists(os.path.join("crates", d, "build.rs"))
-    all_features = sorted(f for f in FEATURES.get(name, "").split(",") if f)
+    all_features = sorted(FEATURES.get(name, set()) - {""})
 
     cdylib_only = crate_type == ["cdylib"]
     if name == "gsd-route":
@@ -242,6 +250,14 @@ for d, m in sorted(manifests.items()):
         "gsd-taskwriter": ["//crates/gsd-route:tests/vectors/transition.json"],
     }
 
+    # Binaries and the build script compile crate sources too, so they get the library's set.
+    lib_compile_data = '    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"])'
+    if name in LIB_COMPILE_DATA_LABELS:
+        lib_compile_data += " + [\n" + "".join(
+            f'        "{x}",\n' for x in LIB_COMPILE_DATA_LABELS[name]
+        ) + "    ]"
+    lib_compile_data += ","
+
     out = [header, out_extra]
     if has_lib:
         # cdylib-only crates (the wasm guest) become rust_shared_library; all
@@ -257,12 +273,7 @@ for d, m in sorted(manifests.items()):
         # Non-Rust files of the crate (test vectors, fixtures, WIT files):
         # cargo sees the whole crate directory; include_str!/include_bytes!
         # in sources and tests resolve relative paths against it.
-        cd = '    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"])'
-        if name in LIB_COMPILE_DATA_LABELS:
-            cd += " + [\n" + "".join(
-                f'        "{x}",\n' for x in LIB_COMPILE_DATA_LABELS[name]
-            ) + "    ]"
-        out.append(cd + ",")
+        out.append(lib_compile_data)
         if all_features:
             feats = ", ".join(f'"{f}"' for f in all_features)
             out.append(f"    crate_features = [{feats}],")
@@ -291,6 +302,7 @@ for d, m in sorted(manifests.items()):
         out.append('    name = "build_script",')
         out.append('    srcs = ["build.rs"] + glob(["src/**/*.rs"]),')
         out.append('    crate_root = "build.rs",')
+        out.append(lib_compile_data)
         out.append(f'    edition = "{edition}",')
         if build_deps:
             out.append("    deps = [")
@@ -331,6 +343,7 @@ for d, m in sorted(manifests.items()):
         out.append(f'    name = "{tname}",')
         out.append('    srcs = glob(["src/**/*.rs"]),')
         out.append(f'    crate_root = "{bpath}",')
+        out.append(lib_compile_data)
         out.append(f'    edition = "{edition}",')
         out += rustc_env_lines
         bdeps = list(deps)
@@ -371,16 +384,22 @@ for d, m in sorted(manifests.items()):
     # integration tests in tests/*.rs
     tests_dir = os.path.join("crates", d, "tests")
     if os.path.isdir(tests_dir):
-        for tf in sorted(glob.glob(os.path.join(tests_dir, "*.rs"))):
-            tname = os.path.splitext(os.path.basename(tf))[0].replace("-", "_")
+        # Cargo's test targets are tests/*.rs and tests/*/main.rs.
+        suites = glob.glob(os.path.join(tests_dir, "*.rs")) + glob.glob(os.path.join(tests_dir, "*", "main.rs"))
+        for tf in sorted(suites):
+            root_rs = os.path.relpath(tf, os.path.join("crates", d))
+            in_dir = os.path.basename(tf) == "main.rs" and os.path.dirname(tf) != tests_dir
+            stem = os.path.basename(os.path.dirname(tf)) if in_dir else os.path.splitext(os.path.basename(tf))[0]
+            tname = stem.replace("-", "_")
             out.append("rust_test(")
             out.append(f'    name = "{name}_itest_{tname}",')
-            srcs = f'    srcs = ["tests/{os.path.basename(tf)}"]'
-            # Modules shared between suites (`mod` files in tests/ subdirectories).
+            # Modules shared between suites (`mod` files in tests/ subdirectories);
+            # that glob already holds a directory suite's own main.rs.
+            srcs = [] if in_dir else [f'["{root_rs}"]']
             if glob.glob(os.path.join(tests_dir, "*", "**", "*.rs"), recursive=True):
-                srcs += ' + glob(["tests/*/**/*.rs"])'
-            out.append(srcs + ",")
-            out.append(f'    crate_root = "tests/{os.path.basename(tf)}",')
+                srcs.append('glob(["tests/*/**/*.rs"])')
+            out.append(f"    srcs = {' + '.join(srcs)},")
+            out.append(f'    crate_root = "{root_rs}",')
             cd = '    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"])'
             if name in ITEST_COMPILE_DATA_LABELS:
                 cd += " + [\n" + "".join(

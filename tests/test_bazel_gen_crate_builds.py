@@ -49,6 +49,12 @@ derive = { path = "crates/derive" }
         _write(crate / "src" / "lib.rs", "")
     # A stray directory whose manifest names no package is skipped, not fatal.
     _write(tmp_path / "crates/stray/Cargo.toml", "[features]\n")
+    # An excluded crate still gets its comment-only BUILD file when its manifest is unusable.
+    _write(tmp_path / "crates/gsd-cli/Cargo.toml", "[features]\n")
+    for path in ("src/main.rs", "src/tool.rs", "tests/suite/main.rs"):
+        _write(tmp_path / "crates/app" / path, "fn main() {}\n")
+    with (tmp_path / "crates/app/Cargo.toml").open("a") as manifest:
+        manifest.write('[[bin]]\nname = "tool"\npath = "src/tool.rs"\n')
     _run(tmp_path, "cargo", "generate-lockfile", "--offline")
 
     _generate(tmp_path)
@@ -59,6 +65,11 @@ derive = { path = "crates/derive" }
     assert "cargo_build_script" not in util and "rust_binary" not in util
     app = (tmp_path / "crates/app/BUILD.bazel").read_text()
     assert 'proc_macro_deps = [\n        "//crates/derive:derive",' in app
+    rules = {block.split('"')[1]: block for block in app.split("\nrust_")[1:]}
+    assert {"app", "app_bin", "tool", "app_itest_suite"} <= rules.keys()
+    assert all("compile_data = " in rules[name] for name in ("app_bin", "tool"))
+    assert 'crate_root = "tests/suite/main.rs"' in rules["app_itest_suite"]
+    assert (tmp_path / "crates/gsd-cli/BUILD.bazel").read_text().startswith("# gsd-cli: no Bazel targets")
 
 
 def test_committed_build_files_match_the_generator(tmp_path: Path) -> None:

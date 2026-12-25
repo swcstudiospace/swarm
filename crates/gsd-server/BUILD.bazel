@@ -35,6 +35,7 @@ rust_binary(
     name = "gsd-server_bin",
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/main.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
     edition = "2021",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/gsd-server",
@@ -60,6 +61,7 @@ rust_binary(
     name = "soak_two_projects",
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/bin/soak_two_projects.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
     edition = "2021",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/gsd-server",
