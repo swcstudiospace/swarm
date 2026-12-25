@@ -1,5 +1,6 @@
 """Per-attempt fencing of claims and results between two runners, and the secrets kept out of agent sessions."""
 import importlib.util
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,14 +129,14 @@ def test_no_signing_secret_reaches_an_agent_or_follow_on_session(tmp_path, monke
     # the dry-run replay line must unset every name the live session drops, or a replay from the runner's shell leaks it
     mod.dry_run_invocation({"task_id": "T1", "attempt": 1}, AGENT, tmp_path, tmp_path / ".swarm", args)
     text = capsys.readouterr().err
-    replay = text.split()
-    assert replay[:2] == ["dry-run", "T1"] and "env" in replay
-    unset = {replay[i + 1] for i, tok in enumerate(replay[:-1]) if tok == "-u"}
-    assert [n for n in SECRETS if n not in unset] == []
-    # strict: every occurrence of a secret name must be an `-u` operand, not just the first one
-    assert [i for i, tok in enumerate(replay) if tok in SECRETS and (i == 0 or replay[i - 1] != "-u")] == []
-    # no assignment form (`NAME=value`, also inside a quoted or flag token) for any secret name
-    assert [tok for tok in replay for n in SECRETS if f"{n}=" in tok] == []
+    # matched on the raw output, not on whitespace tokens: the line's layout may change, the unsets may not
+    for n in SECRETS:
+        name = rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])"
+        mentions = len(re.findall(name, text))
+        unsets = len(re.findall(rf"(?:-u\s*|--unset[=\s]\s*)['\"]?{name}", text))
+        # every secret name is unset, and each of its mentions is an unset operand, never a bare or assigned name
+        assert unsets >= 1 and mentions == unsets, (n, text)
+        assert re.search(rf"{name}['\"]?\s*=", text) is None, (n, text)
     # no secret value in any form, *_FILE key-file paths included
     assert [n for n in SECRETS if f"<leak:{n}>" in text] == []
 
