@@ -39,7 +39,7 @@ TIMEOUT_360_OK = {"muse-review.yml"}
 # ci.yml test job measured ~185min pytest on omega pool (59% at 109min under old 120 bound, 7712df61); capped at 300.
 TIMEOUT_300_OK = {("ci.yml", "test")}
 HOST_STEPS_EXEMPT = {"muse-review.yml"}
-REQUIRED_CI_JOBS = ["test", "coverage", "checks", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
+REQUIRED_CI_JOBS = ["test", "pytest", "coverage", "checks", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
 BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
 SCRIPT_REF = re.compile(r"(?<![\w./-])scripts/[\w./-]*\w")
 

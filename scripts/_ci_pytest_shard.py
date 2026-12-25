@@ -13,7 +13,7 @@ import pytest
 
 def parse_shard(spec: str) -> tuple[int, int]:
     index, _, total = spec.partition("/")
-    if not (index.isdigit() and total.isdigit() and 1 <= int(index) <= int(total)):
+    if not (spec.isascii() and index.isdigit() and total.isdigit() and 1 <= int(index) <= int(total)):
         raise pytest.UsageError(f"--shard wants I/N with 1 <= I <= N, got {spec!r}")
     return int(index), int(total)
 

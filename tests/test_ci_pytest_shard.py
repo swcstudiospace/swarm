@@ -31,6 +31,6 @@ def test_the_shards_cover_every_test_once_and_keep_files_whole(tmp_path: Path) -
 
 def test_a_malformed_shard_is_refused(tmp_path: Path) -> None:
     (tmp_path / "test_one.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
-    for spec in ("0/4", "5/4", "1", "a/b"):
+    for spec in ("0/4", "5/4", "1", "a/b", "\u00b2/4"):
         done = _run(tmp_path, "--shard", spec)
         assert done.returncode == 4, f"{spec}: {done.stdout}{done.stderr}"
