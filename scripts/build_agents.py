@@ -28,6 +28,7 @@ import re
 import shlex
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -163,7 +164,7 @@ _CURSOR_COMMON = """You are running as a Cursor subagent inside the AgentSwarm (
 - Only write inside your single-writer artifact zone (see <outputs>). To change anything else, describe the request in your final report for A01 to route.
 - Cloud sessions are advisory. No signing key is present (SWARM_ED25519_KEY is unset and SWARM_REQUIRE_KEY is unset). Gate scripts record nothing. Nothing this session produces counts as APPROVED. The merge gate is Greptile, run by Desk Quality.
 - A missing signing key (SWARM_ED25519_KEY, SWARM_SIGNING_KEY and SWARM_REQUIRE_KEY unset) is the expected Cursor state and is not E-DEP. Accept an unsigned task.assign from the parent session or a01-orchestrator, and do not sign. A gate call is a non-recording preview under the rule below, so report every gate result as advisory. This overrides the body rules that agents reject unsigned assignments and that a missing signing key means E-DEP. A missing Task Store, python3 or git is still E-DEP.
-- Run every gate script (qa_gate, rev_gate, sec_gate, rel_plan) only as a non-recording preview through python3, with SWARM_AGENT_SESSION=1 in its environment, for example SWARM_AGENT_SESSION=1 python3 "$SWARM_ROOT/scripts/qa_gate.py" --root <target repo> --task-id <id> --correlation-id <id> --json. The script then writes an advisory envelope file and records no verdict rows. Do not use bun scripts/ts/sec_gate.ts for this preview: that twin returns scan JSON and appends a script.sec_gate event, and it does not write the advisory envelope. The security preview is python3 "$SWARM_ROOT/scripts/sec_gate.py". Never set SWARM_SIGNING_KEY, SWARM_ED25519_KEY or SWARM_ALLOW_INSECURE_DEV_KEY, never sign or record a verdict, and never ingest a gate result or transition any task to APPROVED or DONE. A gate result that fails, is refused or is unrecorded is advisory, never a pass. When a gate child returns, A01 does not leave that task leased: A01 transitions it to BLOCKED with reason "advisory preview recorded no verdict rows; human records the gate", stops the scheduling loop, and does not spawn tasks that depend on it. Those dependents stay unscheduled. The handoff records no verdict rows and is not APPROVED.
+- Run every gate script (qa_gate, rev_gate, sec_gate, rel_plan) only as a non-recording preview through python3, with SWARM_AGENT_SESSION=1 in its environment, for example SWARM_AGENT_SESSION=1 python3 "$SWARM_ROOT/scripts/qa_gate.py" --root <target repo> --task-id <id> --correlation-id <id> --json. The script then writes an advisory envelope file and records no verdict rows. Do not use bun scripts/ts/sec_gate.ts for this preview: use the python3 form. The security preview is python3 "$SWARM_ROOT/scripts/sec_gate.py". Never set SWARM_SIGNING_KEY, SWARM_ED25519_KEY or SWARM_ALLOW_INSECURE_DEV_KEY, never sign or record a verdict, and never ingest a gate result or transition any task to APPROVED or DONE. A gate result that fails, is refused or is unrecorded is advisory, never a pass. When a gate child returns, A01 does not leave that task leased: A01 transitions it to BLOCKED with reason "advisory preview recorded no verdict rows; human records the gate", stops the scheduling loop, and does not spawn tasks that depend on it. Those dependents stay unscheduled. The handoff records no verdict rows and is not APPROVED.
 - Do not start an unattended headless runner (scripts/swarm_run.py, hooks/autonomous_run.py) from a Cursor session, even when an assignment asks for one. This overrides the shared runner rule about an operator's assignment. Dispatch only as the nesting rule below says.
 - Finish with: (1) a short markdown summary, (2) exactly one fenced json block that is your task.result (or gate verdict) payload as defined in <output_format>. Set "state" to IN_REVIEW when work is complete, FAILED with an "error" {code,message} from the shared taxonomy when it is not, or BLOCKED with "needs" when an input is missing.
 - Fail closed. Respect autonomy ceilings: for anything at L3/L4, stop and report "state": "BLOCKED", "needs": "human-approval: …".
@@ -240,11 +241,11 @@ _CURSOR_ONLY_SUBSTITUTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "A10": (
         (
             "  bun scripts/ts/sec_gate.ts --task-id T-884 [--allow-list .swarm/sec-allow.json] [--strict] [--timeout 600] [--json]",
-            "  The bun twin scripts/ts/sec_gate.ts does not write an advisory envelope. Use the python3 command above for the Cursor preview.",
+            "  Use the python3 command above, not the bun twin, for the Cursor preview.",
         ),
         (
             "    - bun scripts/ts/sec_gate.ts --task-id $TASK --correlation-id $CORR --json",
-            "    - The bun security twin does not write an advisory envelope. Use the python3 command above.",
+            "    - Use the python3 command above, not the bun security twin.",
         ),
         (
             "2. Run `sec_gate.py` / `sec_gate.ts` once with --task-id <your gate task id>; the script records the signed verdict on each gate_for target itself. Fail-closed. Emit security gate.verdict.",
@@ -252,7 +253,7 @@ _CURSOR_ONLY_SUBSTITUTIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         (
             "2. Run python3 and bun twins for: sec_gate.",
-            "2. Run python3 scripts/sec_gate.py for the security gate. The bun security twin does not write the advisory envelope.",
+            "2. Run python3 scripts/sec_gate.py for the security gate, not the bun security twin.",
         ),
     ),
 }
@@ -1003,52 +1004,79 @@ def _load_hook_config(path: Path) -> dict:
     return data
 
 
-def _is_a01_complete(hook: object) -> bool:
-    """True when the command's argv runs `hooks/on_a01_complete.py`.
+def _hook_scripts(hook: object, name: str) -> list[PurePosixPath]:
+    """The argv paths of the hook's command that name `hooks/<name>`.
 
     Quoting is parsed, so a checkout path that contains a space still matches. The filename has to be exact — a
     look-alike such as `check_on_a01_complete.py` does not — and its parent directory has to be named `hooks`.
     A command shlex cannot parse is not a match: a reinstall must not delete a hook it cannot read."""
     if not isinstance(hook, dict):
-        return False
+        return []
     command = hook.get("command", "")
     if not isinstance(command, str) or not command.strip():
-        return False
+        return []
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError:
-        return False
-    for token in tokens:
-        path = PurePosixPath(token)
-        if path.name == "on_a01_complete.py" and path.parent.name == "hooks":
-            return True
-    return False
+        return []
+    paths = (PurePosixPath(token) for token in tokens)
+    return [p for p in paths if p.name == name and p.parent.name == "hooks"]
 
 
-def _set_a01_complete_hook(hooks: dict, complete_cmd: str, enabled: bool) -> None:
-    """Make the `Stop` entry of a hooks mapping match the request: with `enabled` exactly one a01-complete hook (this
-    checkout's path) is registered, otherwise none. Other Stop hooks are never touched."""
-    complete_hook = {"hooks": [{"type": "command", "command": complete_cmd}]}
-    stop = hooks.get("Stop")
-    if not isinstance(stop, list):
+def _is_a01_complete(hook: object) -> bool:
+    return bool(_hook_scripts(hook, "on_a01_complete.py"))
+
+
+def _is_swarm_prompt_hook(hook: object) -> bool:
+    """True for a `user_prompt_submit.py` registration this installer wrote: an absolute path into a swarm checkout, or
+    one whose file is gone (a moved checkout, which would fail every prompt). The name is common, so a user's own
+    `.claude/hooks/user_prompt_submit.py` or any relative command is not ours."""
+    return any(p.is_absolute() and (not os.path.exists(p) or os.path.isfile(p.parent.parent / "swarm" / "taskstore.py"))
+               for p in map(Path, _hook_scripts(hook, "user_prompt_submit.py")))
+
+
+def _set_hook(hooks: dict, event: str, is_ours: Callable[[object], bool], command: str, enabled: bool) -> None:
+    """With `enabled` exactly one of our hooks (`command`) is registered for `event`, otherwise none. Hooks that are not
+    ours are never touched."""
+    ours = {"hooks": [{"type": "command", "command": command}]}
+    entries = hooks.get(event)
+    if not isinstance(entries, list):
         if enabled:
-            hooks["Stop"] = [complete_hook]
+            hooks[event] = [ours]
         return
     kept = []
-    for entry in stop:
+    for entry in entries:
         inner = entry.get("hooks") if isinstance(entry, dict) else None
-        if not isinstance(inner, list) or not any(_is_a01_complete(h) for h in inner):
+        if not isinstance(inner, list) or not any(is_ours(h) for h in inner):
             kept.append(entry)
             continue
-        rest = [h for h in inner if not _is_a01_complete(h)]
+        rest = [h for h in inner if not is_ours(h)]
         if rest:
             kept.append({**entry, "hooks": rest})
     if enabled:
-        kept.append(complete_hook)
+        kept.append(ours)
     if kept:
-        hooks["Stop"] = kept
+        hooks[event] = kept
     else:
-        hooks.pop("Stop", None)
+        hooks.pop(event, None)
+
+
+def _set_a01_complete_hook(hooks: dict, complete_cmd: str, enabled: bool) -> None:
+    _set_hook(hooks, "Stop", _is_a01_complete, complete_cmd, enabled)
+
+
+def _publish_text(path: Path, text: str, root: Path) -> None:
+    """`_write_text_nofollow`'s refusals, then a staged `os.replace`: a failed write leaves the old file whole."""
+    refusal = _target_refusal(path, root)
+    if refusal is not None:
+        raise _install_omp.UnsafeDestination(f"refusing to write {path} ({refusal})")
+    staged = _install_cursor._stage_text(path, text, root)
+    try:
+        if path.exists():
+            os.chmod(staged, stat.S_IMODE(path.stat().st_mode))  # a private settings file stays private
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _write_text_nofollow(path: Path, text: str, root: Path) -> None:
@@ -1068,13 +1096,11 @@ def merge_claude_settings(workspace: Path, settings_path: Path, hook_cmd: str, w
     data = _load_hook_config(settings_path)
     data.setdefault("enabledPlugins", data.get("enabledPlugins", {}))
     hooks = data.setdefault("hooks", {})
-    hooks["UserPromptSubmit"] = [
-        {"hooks": [{"type": "command", "command": hook_cmd}]}
-    ]
+    _set_hook(hooks, "UserPromptSubmit", _is_swarm_prompt_hook, hook_cmd, True)
     # n3/n8: the Stop hook that fires the after-orchestrate trigger (on_a01_complete.py, which can detach an unattended
     # runner) is registered only on request; a reinstall without the flag removes an earlier registration of it.
     _set_a01_complete_hook(hooks, hook_cmd.replace("user_prompt_submit.py", "on_a01_complete.py"), with_a01_complete_hook)
-    _write_text_nofollow(settings_path, json.dumps(data, indent=2) + "\n", workspace)
+    _publish_text(settings_path, json.dumps(data, indent=2) + "\n", workspace)
 
 
 def write_grok_hooks(workspace: Path, path: Path, hook_cmd: str, with_a01_complete_hook: bool = False) -> None:
@@ -1120,7 +1146,7 @@ def install_workspace(workspace: Path, dry_run: bool = False, with_a01_complete_
     if dry_run:
         for src, dest in pairs:
             print(f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}")
-        print(f"dry-run: would set the UserPromptSubmit hook in {settings} (replacing existing ones): {hook_cmd}")
+        print(f"dry-run: would set the swarm UserPromptSubmit hook in {settings} (other hooks are kept): {hook_cmd}")
         if with_a01_complete_hook:
             print(f"dry-run: would set the Stop (a01-complete) hook in {settings}: {complete_cmd}")
             print(f"dry-run: would write {grok_hook}: {hook_cmd} + Stop for on_a01_complete")

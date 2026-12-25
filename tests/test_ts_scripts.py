@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -72,3 +73,26 @@ def test_ts_twin_without_git_on_path(tmp_path):
     assert "Executable not found" not in r.stderr, r.stderr[-800:]
     assert r.returncode in (0, 1), f"rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
     assert json.loads(r.stdout)["status"] in ("ok", "fail")
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+@pytest.mark.parametrize("stem, files, args", [
+    ("code_checks", {"test_seeded.py": "def test_seeded():\n    assert False\n"}, []),
+    ("ux_tokens", {}, ["--fg", "#ffffff", "--bg", "#ffffff"]),
+    ("fe_a11y_check", {"page.html": '<html lang="en"><body><input type="text"></body></html>\n'}, []),
+    ("sec_gate", {"app.py": "import pickle\n\ndef load(blob):\n    return pickle.loads(blob)\n"}, []),
+])
+def test_ts_twin_fails_a_seeded_defect_like_python(tmp_path, stem, files, args):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name, text in files.items():
+        (repo / name).write_text(text, encoding="utf-8")
+    env = {**os.environ, "SWARM_DIR": str(tmp_path / ".swarm"), "PYTHONDONTWRITEBYTECODE": "1",
+           "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
+    argv = ["--root", str(repo), "--json", *args]
+    runs = [subprocess.run([*cmd, *argv], cwd=repo, capture_output=True, text=True, env=env)
+            for cmd in ([sys.executable, str(ROOT / "scripts" / f"{stem}.py")],
+                        [BUN, str(ROOT / "scripts" / "ts" / f"{stem}.ts")])]
+    py, ts = [(r.returncode, json.loads(r.stdout)["status"]) for r in runs]
+    assert py == (1, "fail"), runs[0].stdout
+    assert ts == py, runs[1].stdout
