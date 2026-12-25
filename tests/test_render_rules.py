@@ -283,6 +283,8 @@ def test_install_keeps_foreign_prompt_hooks_and_registers_ours_once(tree, ws, ho
         assert r.returncode == 0, r.stdout + r.stderr
     commands = [h["command"] for e in _claude(ws)["hooks"]["UserPromptSubmit"] for h in e["hooks"]]
     assert commands == [*foreign, f"python3 {tree / 'hooks' / 'user_prompt_submit.py'}"]
+    for command in foreign:
+        assert f"review it: {command!r}" in r.stderr
     assert settings.stat().st_mode & 0o777 == 0o600
     assert [p.name for p in settings.parent.glob(".settings.json.*")] == []
 

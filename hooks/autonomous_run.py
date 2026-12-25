@@ -41,12 +41,13 @@ def classify(prompt: str) -> bool:
     except Exception:
         return False
 
-_HOTFIX = re.compile(r"\bhot-?fix(es)?\b|\bCVE-\d{4}-\d+\b|\bproduction (incident|outage)\b"
-                     r"|\b(fix|patch|remediate)\b[^.\n]*\bCVEs?\b", re.I)
+_HOTFIX = re.compile(r"\bhot-?fix(es|ed|ing)?\b|\bCVE-\d{4}-\d+\b|\bproduction[ -](incident|outage)s?\b"
+                     r"|\b(fix|patch|remediat)(e|es|ed|ing)?\b[^.\n]*\bCVEs?\b|\bCVEs?[ -](fix|patch|remediation)(es|ed)?\b", re.I)
 # "dependency injection" and "dependency graph" are design words, not maintenance.
-_DEPENDENCY = re.compile(r"\b(bump|upgrade|update)\b[^.\n]*\b(dependenc(y|ies)(?![ -](injection|graph|inversion))|deps)\b"
-                         r"|\bdependency (bump|upgrade|update)s?\b"
-                         r"|\b(bump|upgrade) [\w@/.-]+( from \S+)? to v?\d+\.\d+", re.I)
+_BUMP = r"(bump(s|ed|ing)?|upgrad(e|es|ed|ing)|updat(e|es|ed|ing)|patch(es|ed|ing)?)"
+_DEPENDENCY = re.compile(rf"\b{_BUMP}\b[^.\n]*\b(dependenc(y|ies)(?![ -](injection|graph|inversion))|deps)\b"
+                         r"|\bdependency[ -](bump|upgrade|update|patch)(s|es)?\b"
+                         r"|\b(bump|upgrad)(e|s|es|ed|ing)? [\w@/.-]+( from \S+)? to v?\d+\.\d+", re.I)
 
 
 def pattern_for(brief: str) -> str:

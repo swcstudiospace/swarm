@@ -1097,6 +1097,13 @@ def merge_claude_settings(workspace: Path, settings_path: Path, hook_cmd: str, w
     data.setdefault("enabledPlugins", data.get("enabledPlugins", {}))
     hooks = data.setdefault("hooks", {})
     _set_hook(hooks, "UserPromptSubmit", _is_swarm_prompt_hook, hook_cmd, True)
+    # a kept hook runs on every prompt and may have come with a cloned repository, so name each one for review
+    for entry in hooks["UserPromptSubmit"][:-1]:
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        for hook in inner if isinstance(inner, list) else [entry]:
+            command = hook.get("command") if isinstance(hook, dict) else hook
+            print(f"notice: kept a UserPromptSubmit hook in {settings_path} that is not the swarm's; "
+                  f"it runs on every prompt, so review it: {command!r}", file=sys.stderr)
     # n3/n8: the Stop hook that fires the after-orchestrate trigger (on_a01_complete.py, which can detach an unattended
     # runner) is registered only on request; a reinstall without the flag removes an earlier registration of it.
     _set_a01_complete_hook(hooks, hook_cmd.replace("user_prompt_submit.py", "on_a01_complete.py"), with_a01_complete_hook)

@@ -88,6 +88,13 @@ def _autonomous_run():
     ("upgrade all npm dependencies", "dependency"),
     ("open a dependency update for the api", "dependency"),
     ("bump lodash to 4.17.21", "dependency"),
+    ("CVE fix needed", "hotfix"),
+    ("fixing the CVE in the parser", "hotfix"),
+    ("production-incident: checkout is down", "hotfix"),
+    ("patch dependencies", "dependency"),
+    ("we need the updated dependencies", "dependency"),
+    ("dependency-bump for the api", "dependency"),
+    ("upgrading lodash to 4.17.21", "dependency"),
 ])
 def test_pattern_for_matches_words_not_substrings(brief, pattern):
     assert _autonomous_run().pattern_for(brief) == pattern
