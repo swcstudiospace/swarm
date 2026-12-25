@@ -54,11 +54,19 @@ def load_toml(path):
         return tomllib.load(f)
 
 
+_metadata = json.loads(cargo("metadata", "--format-version", "1"))
+# Only these manifests have been validated by cargo.
+MEMBER_DIRS = {
+    os.path.dirname(p["manifest_path"])
+    for p in _metadata["packages"]
+    if p["id"] in set(_metadata["workspace_members"])
+}
+
 # Proc-macro crates in the resolved graph: rules_rust requires these in
 # proc_macro_deps, not deps.
 PROC_MACROS = {
     p["name"]
-    for p in json.loads(cargo("metadata", "--format-version", "1"))["packages"]
+    for p in _metadata["packages"]
     if any("proc-macro" in t["kind"] for t in p["targets"])
 }
 
@@ -73,15 +81,16 @@ for d in sorted(glob.glob("crates/*")):
     if not os.path.isdir(d):
         continue
     base = os.path.basename(d)
-    try:
+    if os.path.realpath(d) in MEMBER_DIRS:
         manifest = load_toml(os.path.join(d, "Cargo.toml"))
         name_of[manifest["package"]["name"]] = base
-    except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
-        if base not in EXCLUDED:
-            print(f"WARN: skipping {d}: unusable Cargo.toml: {e!r}", file=sys.stderr)
-            continue
-        # An excluded crate needs no manifest to get its comment-only BUILD file.
+    elif base in EXCLUDED:
+        # Comment-only BUILD file: the non-member manifest is never read.
         manifest = {"package": {"name": base}}
+    else:
+        # A stray manifest is unvalidated text that must not reach a BUILD file.
+        print(f"WARN: skipping {d}: not a workspace member", file=sys.stderr)
+        continue
     manifests[base] = manifest
 
 # package name -> features cargo's resolver activates for a normal build of the
@@ -144,7 +153,13 @@ for d, m in sorted(manifests.items()):
         print(f"{name}: EXCLUDED")
         continue
 
-    edition = str(pkg.get("edition", "2021"))
+    def package_field(key, default):
+        value = pkg.get(key, default)
+        if isinstance(value, dict):  # `key.workspace = true`
+            value = root.get("workspace", {}).get("package", {}).get(key, default)
+        return value
+
+    edition = package_field("edition", "2021")
     lib = m.get("lib", {})
     crate_type = lib.get("crate-type")
     proc_macro = lib.get("proc-macro", False)
@@ -158,11 +173,14 @@ for d, m in sorted(manifests.items()):
         b != name and p != "src/main.rs" for b, p in bins
     ):
         bins.append((name, "src/main.rs"))
-    # Cargo auto-discovers src/bin/*.rs as binaries.
-    for bf in sorted(glob.glob(os.path.join("crates", d, "src", "bin", "*.rs"))):
-        bname = os.path.splitext(os.path.basename(bf))[0]
-        if all(bname != b[0] for b in bins):
-            bins.append((bname, f"src/bin/{os.path.basename(bf)}"))
+    # Cargo auto-discovers src/bin/*.rs and src/bin/*/main.rs as binaries.
+    bin_dir = os.path.join("crates", d, "src", "bin")
+    for bf in sorted(glob.glob(os.path.join(bin_dir, "*.rs")) + glob.glob(os.path.join(bin_dir, "*", "main.rs"))):
+        bpath = os.path.relpath(bf, os.path.join("crates", d))
+        parts = bpath.split(os.sep)
+        bname = parts[2] if len(parts) == 4 else os.path.splitext(parts[2])[0]
+        if all(bname != b and bpath != p for b, p in bins):
+            bins.append((bname, bpath))
 
     has_build_rs_pre = os.path.exists(os.path.join("crates", d, "build.rs"))
 
@@ -205,9 +223,7 @@ for d, m in sorted(manifests.items()):
     # CARGO_MANIFEST_DIR is the workspace-relative package path: at test
     # runtime the working directory is the runfiles root, so relative reads
     # (CARGO_MANIFEST_DIR/../../tests/...) resolve the same way as in cargo.
-    pkg_version = pkg.get("version", "0.1.0")
-    if isinstance(pkg_version, dict):
-        pkg_version = root.get("workspace", {}).get("package", {}).get("version", "0.1.0")
+    pkg_version = package_field("version", "0.1.0")
     rustc_env_lines = [
         "    rustc_env = {",
         f'        "CARGO_MANIFEST_DIR": "crates/{d}",',

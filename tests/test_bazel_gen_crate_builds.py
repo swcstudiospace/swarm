@@ -32,6 +32,9 @@ def test_features_and_proc_macros_follow_cargo_resolution(tmp_path: Path) -> Non
 resolver = "2"
 members = ["crates/app", "crates/util", "crates/derive"]
 
+[workspace.package]
+edition = "2021"
+
 [workspace.dependencies]
 util = { path = "crates/util" }
 derive = { path = "crates/derive" }
@@ -45,13 +48,14 @@ derive = { path = "crates/derive" }
     ):
         crate = tmp_path / "crates" / name
         _write(crate / "Cargo.toml",
-               f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{extra}')
+               f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition.workspace = true\n{extra}')
         _write(crate / "src" / "lib.rs", "")
-    # A stray directory whose manifest names no package is skipped, not fatal.
-    _write(tmp_path / "crates/stray/Cargo.toml", "[features]\n")
-    # An excluded crate still gets its comment-only BUILD file when its manifest is unusable.
+    # A stray manifest is not validated by cargo, so none of it may reach a BUILD file.
+    _write(tmp_path / "crates/stray/Cargo.toml", '[package]\nname = \'x")\'\n')
+    _write(tmp_path / "crates/stray/src/lib.rs", "")
+    # An excluded non-member still gets its comment-only BUILD file, whatever its manifest says.
     _write(tmp_path / "crates/gsd-cli/Cargo.toml", "[features]\n")
-    for path in ("src/main.rs", "src/tool.rs", "tests/suite/main.rs"):
+    for path in ("src/main.rs", "src/tool.rs", "src/bin/dirbin/main.rs", "tests/suite/main.rs"):
         _write(tmp_path / "crates/app" / path, "fn main() {}\n")
     with (tmp_path / "crates/app/Cargo.toml").open("a") as manifest:
         manifest.write('[[bin]]\nname = "tool"\npath = "src/tool.rs"\n')
@@ -66,7 +70,10 @@ derive = { path = "crates/derive" }
     app = (tmp_path / "crates/app/BUILD.bazel").read_text()
     assert 'proc_macro_deps = [\n        "//crates/derive:derive",' in app
     rules = {block.split('"')[1]: block for block in app.split("\nrust_")[1:]}
-    assert {"app", "app_bin", "tool", "app_itest_suite"} <= rules.keys()
+    assert {"app", "app_bin", "tool", "dirbin", "app_itest_suite"} <= rules.keys()
+    assert 'crate_root = "src/bin/dirbin/main.rs"' in rules["dirbin"]
+    assert 'edition = "2021",' in rules["app"]
+    assert not (tmp_path / "crates/stray/BUILD.bazel").exists()
     assert all("compile_data = " in rules[name] for name in ("app_bin", "tool"))
     assert 'crate_root = "tests/suite/main.rs"' in rules["app_itest_suite"]
     assert (tmp_path / "crates/gsd-cli/BUILD.bazel").read_text().startswith("# gsd-cli: no Bazel targets")
