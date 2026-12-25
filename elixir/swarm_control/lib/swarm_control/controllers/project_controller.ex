@@ -158,7 +158,10 @@ defmodule SwarmControl.ProjectController do
   `{"answer","approver","issued_at","item_id"}` JSON, with `issued_at` inside
   the control-mutation freshness window. A missing, stale or wrong proof is
   `E-POLICY` (403) and nothing is written: the helper signs the ledger record
-  with the server key, so it must never run for an unproven name.
+  with the server key, so it must never run for an unproven name. A proof is
+  single-use: it is consumed in the control-mutation replay store before the
+  write, so presenting it again is `E-POLICY` (a retry signs a fresh
+  `issued_at`); an unavailable replay store is `E-DEP` (503).
 
   The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
   (run from the swarm root): the python store is the single writer and the
@@ -177,38 +180,51 @@ defmodule SwarmControl.ProjectController do
         "item_id" => item_id
       }
 
-      proven? =
-        ControlMutation.approver_proof?(
-          approver,
-          body["approver_proof"],
-          entry,
-          ~w(answer approver issued_at item_id)
-        ) and match?({:ok, _}, ControlMutation.verify_freshness(entry))
+      proof =
+        with true <-
+               ControlMutation.approver_proof?(
+                 approver,
+                 body["approver_proof"],
+                 entry,
+                 ~w(answer approver issued_at item_id)
+               ),
+             {:ok, issued_at} <- ControlMutation.verify_freshness(entry) do
+          {:ok, String.trim(body["approver_proof"]), issued_at}
+        end
 
-      case {hitl_store_path(), swarm_root()} do
-        {store, root} when is_binary(store) and is_binary(root) and proven? ->
-          args = [
-            "-m",
-            "swarm.hitl_queue_answer",
-            "--store",
-            store,
-            "--item-id",
-            item_id,
-            "--answer",
-            answer,
-            "--approver",
-            approver
-          ]
+      case {hitl_store_path(), swarm_root(), proof} do
+        {store, root, {:ok, sig, issued_at}} when is_binary(store) and is_binary(root) ->
+          case ControlMutation.consume(sig, issued_at) do
+            :ok ->
+              args = [
+                "-m",
+                "swarm.hitl_queue_answer",
+                "--store",
+                store,
+                "--item-id",
+                item_id,
+                "--answer",
+                answer,
+                "--approver",
+                approver
+              ]
 
-          args =
-            case hitl_ledger_path() do
-              nil -> args
-              path -> args ++ ["--json", path]
-            end
+              args =
+                case hitl_ledger_path() do
+                  nil -> args
+                  path -> args ++ ["--json", path]
+                end
 
-          run_hitl_answer(conn, root, args)
+              run_hitl_answer(conn, root, args)
 
-        {store, root} when is_binary(store) and is_binary(root) ->
+            {:error, "replayed"} ->
+              error(conn, "E-POLICY: approver_proof already used; sign a fresh issued_at")
+
+            {:error, reason} ->
+              error(conn, "E-DEP: HITL answer replay store unavailable: #{reason}")
+          end
+
+        {store, root, _unproven} when is_binary(store) and is_binary(root) ->
           error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver, or stale issued_at")
 
         _other ->

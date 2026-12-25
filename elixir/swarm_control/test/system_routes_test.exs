@@ -195,7 +195,8 @@ defmodule SwarmControl.SystemRoutesTest do
 
       refute File.exists?(store)
 
-      answered = post_json(authed_conn(), url, hitl_body("alice", "alice-approver-key-0123456789"))
+      signed = hitl_body("alice", "alice-approver-key-0123456789")
+      answered = post_json(authed_conn(), url, signed)
 
       body = json_response(answered, 200)
       assert body["item_id"] == "HITL-01"
@@ -205,6 +206,9 @@ defmodule SwarmControl.SystemRoutesTest do
 
       queue = json_response(get(authed_conn(), "/api/hitl/queue"), 200)
       assert queue["open_blocking"] == 0
+
+      # A captured proof is single-use: replaying it is refused even inside the freshness window.
+      assert json_response(post_json(authed_conn(), url, signed), 403)["error"] =~ "already used"
 
       duplicate =
         post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", hitl_body("alice", "alice-approver-key-0123456789"))

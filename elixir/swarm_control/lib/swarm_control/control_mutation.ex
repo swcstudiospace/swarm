@@ -820,7 +820,13 @@ defmodule SwarmControl.ControlMutation do
     end
   end
 
-  defp consume(sig, issued_at) do
+  @doc """
+  Records `sig` in the single-use store until `issued_at` (unix microseconds)
+  leaves the freshness window: `:ok` on first use, `{:error, "replayed"}` on
+  reuse, `{:error, "replay-store-unavailable"}` when the store cannot persist.
+  """
+  @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
+  def consume(sig, issued_at) do
     case SwarmControl.ControlMutationSeen.consume(sig, issued_at + @max_age_seconds * 1_000_000) do
       :ok -> :ok
       {:error, reason} -> {:error, reason}
