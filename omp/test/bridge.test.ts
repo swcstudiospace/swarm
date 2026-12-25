@@ -413,6 +413,37 @@ os._exit(0)
   expect(settled).toMatchObject({ res: { exitCode: 0, json: { status: "ok", n: 7 } } });
 });
 
+/** A script that leaves a `sleep` holding its pipes, in the child's group or its own session, then runs `tail`. */
+const holder = (session: boolean, tail: string) => `import json, os, subprocess, sys, time
+out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--pids="))
+gc = subprocess.Popen(["sleep", "60"], start_new_session=${session ? "True" : "False"})
+open(out + ".tmp", "w").write(json.dumps({"child": os.getpid(), "grandchild": gc.pid}))
+os.replace(out + ".tmp", out)
+${tail}
+`;
+
+test.each([["same group", false], ["its own session", true]])(
+  "settle: an exit 1 verdict settles while a grandchild in %s holds the pipes",
+  async (_where, session) => {
+    const { cwd, root } = setup();
+    const file = join(root, "pids.json");
+    writeFileSync(join(root, "scripts", "fx_hold_fail.py"), holder(session, `print('{"status": "fail"}')\nsys.stdout.flush()\nos._exit(1)`));
+    const p = runScript({ script: "fx_hold_fail", args: [`--pids=${file}`], cwd, timeoutMs: 30_000 });
+    await pidsFrom(file);
+    expect(await p).toMatchObject({ exitCode: 1, json: { status: "fail" } });
+  },
+  10_000,
+);
+
+test("settle: a timed-out run rejects E-TIMEOUT while an escaped grandchild still holds the pipes", async () => {
+  const { cwd, root } = setup();
+  const file = join(root, "pids.json");
+  writeFileSync(join(root, "scripts", "fx_hold_sleep.py"), holder(true, "time.sleep(60)"));
+  const outcome = rejection(runScript({ script: "fx_hold_sleep", args: [`--pids=${file}`], cwd, timeoutMs: 1_000 }));
+  await pidsFrom(file);
+  expect((await outcome).code).toBe("E-TIMEOUT");
+}, 10_000);
+
 // ── TS-12 / TS-13 / TS-15 / TS-20 ──────────────────────────────────────────
 
 test.each([

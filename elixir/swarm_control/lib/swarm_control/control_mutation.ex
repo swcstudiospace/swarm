@@ -515,6 +515,7 @@ end
 defmodule SwarmControl.ControlMutation do
   @moduledoc """
   Server-side verification of signed control mutations (pause/stop/circuit-reset).
+  The router runs this plug, with `action:`, on exactly the mutation routes.
 
   Fail-closed: a request to a mutation route must carry the HMAC-signed
   entry (`action`, `target`, `approver`, `issued_at`, `key_id`, `sig`)
@@ -526,8 +527,7 @@ defmodule SwarmControl.ControlMutation do
   the file-backed consumed-signature store (`ControlMutationSeen`):
   a consumed signature is rejected as replayed, surviving restarts on
   the same filesystem and across replicas sharing the store path.
-  A missing/weak key refuses every mutation route. Non-mutation routes
-  pass through.
+  A missing/weak key refuses every mutation route.
   """
 
   @behaviour Plug
@@ -537,6 +537,7 @@ defmodule SwarmControl.ControlMutation do
   @max_age_seconds 300
   @clock_skew_seconds 60
   @signed_fields ["action", "target", "approver", "issued_at"]
+  @canonical_fields ["action", "approver", "issued_at", "key_id", "target"]
   @allowed_fields @signed_fields ++ ["key_id", "sig", "approver_proof"]
   @weak_keys ["dev-insecure-key", "test", "secret", "password", "changeme",
               "test-signing-key", "insecure", "default", "example",
@@ -555,26 +556,30 @@ defmodule SwarmControl.ControlMutation do
   def init(opts), do: opts
 
   @impl true
-  def call(conn, _opts) do
-    case mutation_route(conn) do
-      nil -> conn
-      {project, expected_action} -> verify(conn, project, expected_action)
-    end
-  end
-
   # F-70: no release_consumed/1. A signature consumed by this plug is
   # never released on controller failure; retry needs a fresh entry.
-
-  defp mutation_route(%{method: "POST", request_path: path}) do
-    case String.split(path, "/", trim: true) do
-      ["api", "projects", project, "pause"] -> {URI.decode(project), "pause"}
-      ["api", "projects", project, "stop"] -> {URI.decode(project), "stop"}
-      ["api", "projects", project, "circuit", "reset"] -> {URI.decode(project), "circuit-reset"}
-      _other -> nil
-    end
+  def call(conn, opts) do
+    verify(conn, conn.path_params["project"], Keyword.fetch!(opts, :action))
   end
 
-  defp mutation_route(_conn), do: nil
+  @doc """
+  Whether `proof` is the HMAC, under `approver`'s own registered key, of the
+  canonical JSON of `entry` (string keys and values). Unknown approvers and
+  malformed proofs are false.
+  """
+  @spec approver_proof?(String.t(), term(), %{String.t() => String.t()}) :: boolean()
+  def approver_proof?(approver, proof, entry) do
+    with key when is_binary(key) <- approver_key(String.trim(approver)),
+         true <- is_binary(proof) and Regex.match?(~r/\A[0-9a-f]{64}\z/, String.trim(proof)) do
+      expected =
+        :crypto.mac(:hmac, :sha256, key, canonical_bytes(entry, Enum.sort(Map.keys(entry))))
+        |> Base.encode16(case: :lower)
+
+      Plug.Crypto.secure_compare(String.trim(proof), expected)
+    else
+      _other -> false
+    end
+  end
 
   defp verify(conn, project, expected_action) do
     with {:ok, key} <- mutation_key(),
@@ -692,22 +697,12 @@ defmodule SwarmControl.ControlMutation do
   # config map, or env SWARM_CONTROL_MUTATION_APPROVER_KEYS="name:key,...").
   # A holder of only SWARM_CONTROL_MUTATION_KEY cannot mint it for a victim.
   defp check_approver(body) do
-    approver = if is_binary(body["approver"]), do: String.trim(body["approver"]), else: ""
-    proof = if is_binary(body["approver_proof"]), do: String.trim(body["approver_proof"]), else: ""
+    approver = String.trim(body["approver"])
 
-    case approver_key(approver) do
-      nil ->
-        {:error, "missing-approver-key"}
-
-      key ->
-        expected =
-          :crypto.mac(:hmac, :sha256, key, canonical_bytes(body))
-          |> Base.encode16(case: :lower)
-
-        if Regex.match?(~r/\A[0-9a-f]{64}\z/, proof) and
-             Plug.Crypto.secure_compare(proof, expected),
-           do: :ok,
-           else: {:error, "bad-approver-proof"}
+    cond do
+      approver_key(approver) == nil -> {:error, "missing-approver-key"}
+      approver_proof?(approver, body["approver_proof"], Map.take(body, @canonical_fields)) -> :ok
+      true -> {:error, "bad-approver-proof"}
     end
   end
 
@@ -752,7 +747,7 @@ defmodule SwarmControl.ControlMutation do
   end
 
   defp expected_sig(body, key) do
-    :crypto.mac(:hmac, :sha256, key, canonical_bytes(body))
+    :crypto.mac(:hmac, :sha256, key, canonical_bytes(body, @canonical_fields))
     |> Base.encode16(case: :lower)
   end
 
@@ -771,9 +766,7 @@ defmodule SwarmControl.ControlMutation do
   # preserved) and control escapes are normalised to \u00XX lowercase
   # (\b/\f included), matching the Python guard's explicit trim set and
   # escape mirroring exactly.
-  defp canonical_bytes(body) do
-    fields = ["action", "approver", "issued_at", "key_id", "target"]
-
+  defp canonical_bytes(body, fields) do
     inner =
       Enum.map_join(fields, ",", fn field ->
         Jason.encode!(field) <> ":" <> canonical_string(body[field])

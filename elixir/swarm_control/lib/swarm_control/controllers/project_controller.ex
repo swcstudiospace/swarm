@@ -11,6 +11,7 @@ defmodule SwarmControl.ProjectController do
 
   import Plug.Conn, only: [put_resp_header: 3, put_status: 2]
 
+  alias SwarmControl.ControlMutation
   alias SwarmControl.ProjectSupervisor
   alias SwarmControl.Projects
 
@@ -152,19 +153,27 @@ defmodule SwarmControl.ProjectController do
   @doc """
   Answers one HITL queue item through the append-only ledger client.
 
+  The caller authenticates as the approver with `approver_proof`: the HMAC,
+  under that approver's own key, of the canonical
+  `{"answer","approver","item_id"}` JSON. A missing or wrong proof is
+  `E-POLICY` (403) and nothing is written: the helper signs the ledger record
+  with the server key, so it must never run for an unproven name.
+
   The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
   (run from the swarm root): the python store is the single writer and the
-  approver-authorization authority, so this action only forwards the item id,
-  answer and approver and maps the helper's typed reply. Unconfigured store
-  path or swarm root fails closed with `E-DEP` (503) before any append.
+  approver allowlist authority. Unconfigured store path or swarm root fails
+  closed with `E-DEP` (503) before any append.
   """
   @spec hitl_answer_queue_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def hitl_answer_queue_item(conn, %{"item_id" => item_id}) do
     with {:ok, body} <- body(conn),
          {:ok, answer} <- required_string(body, "answer"),
          {:ok, approver} <- required_string(body, "approver") do
+      entry = %{"answer" => answer, "approver" => approver, "item_id" => item_id}
+      proven? = ControlMutation.approver_proof?(approver, body["approver_proof"], entry)
+
       case {hitl_store_path(), swarm_root()} do
-        {store, root} when is_binary(store) and is_binary(root) ->
+        {store, root} when is_binary(store) and is_binary(root) and proven? ->
           args = [
             "-m",
             "swarm.hitl_queue_answer",
@@ -185,6 +194,9 @@ defmodule SwarmControl.ProjectController do
             end
 
           run_hitl_answer(conn, root, args)
+
+        {store, root} when is_binary(store) and is_binary(root) ->
+          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver")
 
         _other ->
           error(
@@ -385,7 +397,8 @@ defmodule SwarmControl.ProjectController do
   def open_thread(conn, _params) do
     project = path_param(conn, "project")
 
-    with {:ok, body} <- body(conn),
+    with :ok <- accepting_work(project),
+         {:ok, body} <- body(conn),
          {:ok, id} <- required_string(body, "id"),
          {:ok, subagent_type} <- required_string(body, "subagent_type") do
       case Projects.open_thread(project, id, subagent_type) do
@@ -393,6 +406,7 @@ defmodule SwarmControl.ProjectController do
         {:error, message} -> error(conn, message)
       end
     else
+      {:halted, state} -> halted(conn, state)
       {:error, message} -> bad_request(conn, message)
     end
   end
@@ -413,7 +427,8 @@ defmodule SwarmControl.ProjectController do
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
 
-    with {:ok, body} <- body(conn),
+    with :ok <- accepting_work(project),
+         {:ok, body} <- body(conn),
          {:ok, msg_id} <- required_string(body, "msg_id"),
          {:ok, session_id} <- required_string(body, "session_id"),
          {:ok, payload} <- required_binary(body, "payload") do
@@ -434,8 +449,22 @@ defmodule SwarmControl.ProjectController do
           error(conn, message)
       end
     else
+      {:halted, state} -> halted(conn, state)
       {:error, message} -> bad_request(conn, message)
     end
+  end
+
+  # The native pool has no pause or stop, so work is refused here. A project
+  # without a runtime is not lifecycle-managed and is accepted.
+  defp accepting_work(project) do
+    case ProjectSupervisor.status(project) do
+      {:ok, %{state: state}} when state != "running" -> {:halted, state}
+      _other -> :ok
+    end
+  end
+
+  defp halted(conn, state) do
+    conn |> put_status(:conflict) |> json(%{"error" => "project is " <> state})
   end
 
   @doc """

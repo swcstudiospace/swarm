@@ -9,6 +9,8 @@ suite pins the shape it consumes (no second writer is added by U11).
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -59,3 +61,31 @@ def test_read_events_round_trips_the_streamed_records(tmp_path):
     assert [r["payload"]["seq"] for r in records] == [1, 2]
     assert [(r["payload"]["from"], r["payload"]["to"]) for r in records] == [
         ("CREATED", "VALIDATED"), ("VALIDATED", "PLANNED")]
+
+
+def test_seq_continues_across_processes_writing_one_ledger(tmp_path):
+    """Each script run is a new process; a restarted count would fall behind the channel cursor and be dropped."""
+    state_dir = str(tmp_path)
+    emit = (
+        "import sys; from swarm import loop_contract as lc; "
+        "lc.emit_transition(table='swarm.taskstore', entity_kind='task', entity_id=sys.argv[2], "
+        "frm='CREATED', to='VALIDATED', state_dir=sys.argv[1])"
+    )
+    for name in ("A", "B", "C"):
+        subprocess.run([sys.executable, "-c", emit, state_dir, name],
+                       cwd=Path(__file__).resolve().parents[1], check=True)
+    _emit_two(state_dir)
+
+    seqs = [r["payload"]["seq"] for r in read_events(event_type="loop.transition", state_dir=state_dir)]
+    assert seqs == [1, 2, 3, 4, 5]
+
+
+def test_a_missing_counter_is_seeded_from_the_ledger(tmp_path):
+    state_dir = str(tmp_path)
+    _emit_two(state_dir)
+    Path(state_dir, "events.jsonl.seq").unlink()
+
+    ev = loop_contract.emit_transition(
+        table="swarm.taskstore", entity_kind="task", entity_id="U",
+        frm="CREATED", to="VALIDATED", state_dir=state_dir)
+    assert ev is not None and ev["seq"] == 3

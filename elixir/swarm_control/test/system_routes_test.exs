@@ -138,6 +138,13 @@ defmodule SwarmControl.SystemRoutesTest do
     end
   end
 
+  # HMAC under the approver's own key over the canonical {answer, approver, item_id} entry.
+  defp hitl_body(approver, key, answer \\ "yes") do
+    canonical = ~s({"answer":"#{answer}","approver":"#{approver}","item_id":"HITL-01"})
+    proof = :crypto.mac(:hmac, :sha256, key, canonical) |> Base.encode16(case: :lower)
+    %{"answer" => answer, "approver" => approver, "approver_proof" => proof}
+  end
+
   test "POST /api/hitl/queue/:item_id/answer records through the ledger client" do
     stamp = System.unique_integer([:positive])
     path = Path.join(System.tmp_dir!(), "hitl_answer_#{stamp}.json")
@@ -166,13 +173,28 @@ defmodule SwarmControl.SystemRoutesTest do
     Application.put_env(:swarm_control, :swarm_root, Path.expand("../../..", __DIR__))
     System.put_env("SWARM_HITL_LEDGER_KEY", "elixir-hitl-test-key-7c3e9a1f")
     System.put_env("SWARM_HITL_APPROVERS", "alice")
+    previous_keys = Application.get_env(:swarm_control, :control_mutation_approver_keys)
+
+    Application.put_env(:swarm_control, :control_mutation_approver_keys, %{
+      "alice" => "alice-approver-key-0123456789",
+      "mallory" => "mallory-approver-key-0123456789"
+    })
 
     try do
-      answered =
-        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
-          "answer" => "yes",
-          "approver" => "alice"
-        })
+      url = "/api/hitl/queue/HITL-01/answer"
+
+      # An allowlisted name alone, or a proof made with another key or for another answer, records nothing.
+      for body <- [
+            %{"answer" => "yes", "approver" => "alice"},
+            hitl_body("alice", "mallory-approver-key-0123456789"),
+            %{hitl_body("alice", "alice-approver-key-0123456789", "no") | "answer" => "yes"}
+          ] do
+        assert json_response(post_json(authed_conn(), url, body), 403)["error"] =~ "E-POLICY"
+      end
+
+      refute File.exists?(store)
+
+      answered = post_json(authed_conn(), url, hitl_body("alice", "alice-approver-key-0123456789"))
 
       body = json_response(answered, 200)
       assert body["item_id"] == "HITL-01"
@@ -184,20 +206,14 @@ defmodule SwarmControl.SystemRoutesTest do
       assert queue["open_blocking"] == 0
 
       duplicate =
-        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
-          "answer" => "yes",
-          "approver" => "alice"
-        })
+        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", hitl_body("alice", "alice-approver-key-0123456789"))
 
       dup = json_response(duplicate, 200)
       assert dup["already_recorded"] == true
       assert dup["seq"] == body["seq"]
 
       refused =
-        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
-          "answer" => "yes",
-          "approver" => "mallory"
-        })
+        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", hitl_body("mallory", "mallory-approver-key-0123456789"))
 
       assert json_response(refused, 403)["error"] =~ "E-POLICY"
       assert File.read!(store <> ".refusals.jsonl") =~ "mallory"
@@ -207,6 +223,7 @@ defmodule SwarmControl.SystemRoutesTest do
       Application.put_env(:swarm_control, :swarm_root, nil)
       System.delete_env("SWARM_HITL_LEDGER_KEY")
       System.delete_env("SWARM_HITL_APPROVERS")
+      Application.put_env(:swarm_control, :control_mutation_approver_keys, previous_keys)
       File.rm(path)
       File.rm(store)
       File.rm(store <> ".head")
