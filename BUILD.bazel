@@ -1,0 +1,17 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+load("@rules_python//python:defs.bzl", "py_test")
+
+# Bazel smoke tests for the baseline. Real targets live next to their sources.
+sh_test(
+    name = "bazel_smoke",
+    srcs = ["bazel/smoke_test.sh"],
+    size = "small",
+)
+
+py_test(
+    name = "python_smoke",
+    srcs = ["bazel/python_smoke.py"],
+    main = "bazel/python_smoke.py",
+    python_version = "3.13",
+)

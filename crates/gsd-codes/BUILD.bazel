@@ -1,0 +1,17 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "gsd_codes",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "gsd_codes",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+)
+
+# Covers the crate's #[cfg(test)] unit tests. tests/errors_parity.rs reads
+# swarm/errors.py by a path relative to the crate, which the Bazel sandbox does
+# not provide, so it runs under `cargo test` instead.
+rust_test(
+    name = "gsd_codes_unit_test",
+    crate = ":gsd_codes",
+)
