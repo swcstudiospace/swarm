@@ -514,6 +514,28 @@ def test_watchdog_interrupts_hanging_threaded_block_promptly():
     assert outcome == ["budget"] and h.time.monotonic() - started < 2
 
 
+def test_an_abandoned_generation_thread_never_closes_a_later_window():
+    release, abandoned = h.threading.Event(), []
+
+    def hang(rng):
+        abandoned.append(h.threading.current_thread())
+        release.wait(5)
+        return [1]
+
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", hang, lambda c: False, count=1, max_seconds=0.05)
+    before = h._elapsed["loop_guard"]
+
+    def next_call(rng):
+        release.set()
+        abandoned[0].join(5)  # it unwinds while this call's window is open
+        h.time.sleep(0.2)
+        return [1]
+
+    h.run_seeded("loop_guard", next_call, lambda c: False, count=1)
+    assert h._elapsed["loop_guard"] - before >= 0.2
+
+
 def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeypatch):
     # F-47: first breach raises; later calls do not re-raise it.
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.3))
