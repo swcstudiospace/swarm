@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "1c782551078a72511fdcec41e5c13450251b70a8b4040f53b6f9234ba46b144a",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "1c782551078a72511fdcec41e5c13450251b70a8b4040f53b6f9234ba46b144a",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 261,
+    "headSha": "dd04bcf74e38f92c78e1338ff7f3572b7572b8ea",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,36 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 261,
+        "headSha": "dd04bcf74e38f92c78e1338ff7f3572b7572b8ea",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hook_trigger.py",
+          "lineStart": 32,
+          "side": "RIGHT"
+        },
+        "title": "The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but the adjacent comment says SIGNING_ENV_STRIPPED mirrors the names scripts/swarm_ru",
+        "body": "The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but the adjacent comment says SIGNING_ENV_STRIPPED mirrors the names scripts/swarm_run.py strips (AGENT_SESSION_STRIPPED). That list is not updated in this diff, so the two lists may now disagree.\n\nChain: 1) A session launched by scripts/swarm_run.py inherits its environment. 2) If AGENT_SESSION_STRIPPED in swarm_run.py was not extended, SWARM_PHOENIX_TOKEN and the *_KEY_FILE variants are still passed to the agent session. 3) A model-driven session that can read its environment (for example via a tool call) can read the Phoenix API token or a path to a control key file. 4) It can then use those credentials against the observability or control plane. This depends on swarm_run.py not stripping the new names, which this diff does not show either way.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal: the diff's own comment ties SIGNING_ENV_STRIPPED to swarm_run.py's strip list, and only one of the two lists is changed.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "3 parts across 3 files"
       },
       {
         "stage": "ember",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via claude-api claude-haiku-5-5"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798196778176,
+    "signature": "c22e4cec1311a6d31552ad515974ed4db136607906935d8b6c6dfe59aeb3262e"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +229,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,9 +239,14 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hook_trigger.py|security|The diff extends CONTROL_SECRET_ENV in swarm/hook_trigger.py with the *_FILE key variants and SWARM_PHOENIX_TOKEN, but t"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "scripts/swarm_run.py|correctness|New signature _fail_attempt(..., started: float, ...) is internal but call sites in _execute_one pass `started` captured",
+      "scripts/swarm_run.py|correctness|_fail_attempt identity check only compares notes_json['running']==started. Float timestamps are process-local clocks; tw",
+      "swarm/hook_trigger.py|security|CONTROL_SECRET_ENV expansion adds SWARM_PHOENIX_TOKEN and *_KEY_FILE variants for HITL/CONTROL/BINDING/GRAPH keys, but t",
+      "tests/test_runner_fencing.py|test-quality|Parametrized peer_moves=[()] 'same-attempt-rework' case calls peer.set_notes(running=123.0) but never transitions state,"
     ]
   },
   "perLens": [
@@ -244,9 +273,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-261-dd04bcf74e38",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

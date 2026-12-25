@@ -30,7 +30,8 @@ from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for sub
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
 # HITL and control-plane signing keys (and their file forms) and the Phoenix API token: only the controller uses them,
-# so no session scripts/swarm_run.py or a follow-on starts gets one.
+# so no session gets one. scripts/swarm_run.py imports this tuple and strips it next to AGENT_SESSION_STRIPPED from the
+# agent session env and its replay `env -u` list; _follow_on_env strips it here.
 CONTROL_SECRET_ENV = (
     "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
     "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",

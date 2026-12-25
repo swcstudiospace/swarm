@@ -69,6 +69,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -2125,23 +2126,24 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
             leases.settle(task["task_id"])
 
 
-def _fail_attempt(store: TaskStore, tid: str, attempt: int, started: float, reason: str) -> str:
-    """FAIL the row only while it is still this dispatch's (same attempt and running mark: a peer's rework keeps the
-    attempt); a row that moved on keeps its state, which is returned."""
+def _fail_attempt(store: TaskStore, tid: str, attempt: int, token: str, reason: str) -> str:
+    """FAIL the row only while it is still this dispatch's: same attempt and same random dispatch token (a peer's
+    rework keeps the attempt but writes its own token). A row that moved on keeps its state, which is returned."""
     with store.transaction():
         row = store.get(tid)
-        ours = row["attempt"] == attempt and row["notes_json"].get("running") == started
+        ours = row["attempt"] == attempt and row["notes_json"].get("running_token") == token
         if ours and S.FAILED in LEGAL_TRANSITIONS[S(row["state"])]:
             store.transition(tid, S.FAILED, reason=reason)
             return S.FAILED.value
         return str(row["state"])
 
 
-def _clear_running(store: TaskStore, tid: str, started: float) -> None:
-    """Clear the running mark only while it is the one this dispatch set, never a peer's."""
+def _clear_running(store: TaskStore, tid: str, attempt: int, token: str) -> None:
+    """Clear the running mark only while it is the one this dispatch set (same attempt and token), never a peer's."""
     with store.transaction():
-        if store.get(tid)["notes_json"].get("running") == started:
-            store.set_notes(tid, running=None, running_deadline=None)
+        row = store.get(tid)
+        if row["attempt"] == attempt and row["notes_json"].get("running_token") == token:
+            store.set_notes(tid, running=None, running_deadline=None, running_token=None)
 
 
 def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
@@ -2182,7 +2184,10 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     # (T-06-26) and recover_stranded fails it so the retry ladder can pick it up.
     # A gate task spends one task_timeout in the session and a second in run_gate_script. Its deadline covers both,
     # plus the grace. Every other task is one timeout plus the grace.
+    # `running` is a wall-clock reading for deadlines only; the dispatch's identity is `running_token`, random per
+    # dispatch and bound here, before every exit that fails or unmarks the row.
     started = time.time()
+    token = secrets.token_hex(16)
     timeouts = 2 if task["notes_json"].get("gate") else 1
     with store.transaction():
         row = store.get(tid)
@@ -2196,11 +2201,12 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             tid,
             running=started,
             running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
+            running_token=token,
             dry_run=bool(args.dry_run),
             retry_after=None,
         )
         attempt = store.get(tid)["attempt"]
-    task["claimed"] = (attempt, started)  # what Scheduler._internal_failure may fail
+    task["claimed"] = (attempt, token)  # what Scheduler._internal_failure may fail
     # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
     # against a digest-verified dispatch ticket, and its tools are released (claim state
     # ticketed -> tools-released) here, at claim time, before any session spawns. A ticket
@@ -2214,8 +2220,8 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             _wd.release_tools(store, store.get(tid))
         except SwarmError as e:
             ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
-            outcome = _fail_attempt(store, tid, attempt, started, str(e)[:500])
-            _clear_running(store, tid, started)
+            outcome = _fail_attempt(store, tid, attempt, token, str(e)[:500])
+            _clear_running(store, tid, attempt, token)
             return tid, agent["id"], outcome
     _poll_child = None
     if _sandbox_binding is not None:
@@ -2371,7 +2377,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         write_evidence(sdir, tid, task["attempt"], e.text or "")
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": e.meta})
         store.set_notes(tid, meta=e.meta)
-        outcome = _fail_attempt(store, tid, attempt, started, "E-TIMEOUT: task_timeout exceeded")
+        outcome = _fail_attempt(store, tid, attempt, token, "E-TIMEOUT: task_timeout exceeded")
     except LeaseStopped as e:
         # LEASE-06: the substrate says another session (or nobody) holds the node, or the task moved on elsewhere, so
         # this result is never applied, whether the stop came during the session, the gate script or before the write
@@ -2384,15 +2390,15 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         if state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
             outcome = state
         else:
-            outcome = _fail_attempt(store, tid, attempt, started, e.reason[:500])
+            outcome = _fail_attempt(store, tid, attempt, token, e.reason[:500])
     except subprocess.TimeoutExpired:
-        outcome = _fail_attempt(store, tid, attempt, started, "E-TIMEOUT: task_timeout exceeded")
+        outcome = _fail_attempt(store, tid, attempt, token, "E-TIMEOUT: task_timeout exceeded")
     except SwarmError as e:
-        outcome = _fail_attempt(store, tid, attempt, started, str(e)[:500])
+        outcome = _fail_attempt(store, tid, attempt, token, str(e)[:500])
     finally:
         if leases is not None:
             leases.watch(tid, None)
-        _clear_running(store, tid, started)
+        _clear_running(store, tid, attempt, token)
     # X2 hindsight write-back: the ONE unit-close call site. Builds + offers the lane lesson
     # fail-open — memory down, a skipped offer and any error only record notes["hindsight"].
     try:
@@ -2484,7 +2490,7 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
                     continue
                 running, deadline = expired
                 store.transition(tid, S.FAILED, reason="E-TIMEOUT: stranded, the runner left it IN_PROGRESS past its deadline")
-                store.set_notes(tid, running=None, running_deadline=None)
+                store.set_notes(tid, running=None, running_deadline=None, running_token=None)
         except SwarmError:
             continue
         if emit is not None:
@@ -3504,7 +3510,8 @@ class Scheduler:
                 row = store.get(tid)
                 state = row["state"]
                 attempt, mark = task.get("claimed") or (task["attempt"], None)
-                if row["attempt"] != attempt or row["notes_json"].get("running") not in (None, mark):
+                notes = row["notes_json"]
+                if row["attempt"] != attempt or (notes.get("running") is not None and notes.get("running_token") != mark):
                     outcome = state  # a peer's claim or a newer attempt: not this worker's to fail or unmark
                 else:
                     if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
@@ -3514,7 +3521,7 @@ class Scheduler:
                         store.transition(tid, S.FAILED, reason=reason)
                     else:
                         outcome = state  # the row moved on in another process: its state stands
-                    store.set_notes(tid, running=None, running_deadline=None)
+                    store.set_notes(tid, running=None, running_deadline=None, running_token=None)
         except Exception:  # noqa: BLE001 - the store itself is the fault: the failure is reported, not recorded
             _LOG.warning("task %s failure could not be recorded", tid, exc_info=True)
         finally:

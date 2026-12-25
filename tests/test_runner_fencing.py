@@ -58,17 +58,25 @@ def test_a_claim_lost_to_a_peer_is_skipped_and_leaves_its_task_alone(tmp_path):
     assert (row["state"], row["notes_json"]["running"]) == ("IN_PROGRESS", 123.0)
 
 
-@pytest.mark.parametrize("peer_moves", [(S.FAILED, S.RETRY, S.CLAIMED, S.IN_PROGRESS), ()], ids=["new-attempt", "same-attempt-rework"])
-def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_path, monkeypatch, peer_moves):
+NEW_ATTEMPT = (S.FAILED, S.RETRY, S.CLAIMED, S.IN_PROGRESS)
+
+
+@pytest.mark.parametrize(("peer_moves", "same_mark"), [(NEW_ATTEMPT, False), ((), False), (NEW_ATTEMPT, True)],
+                         ids=["new-attempt", "same-attempt-rework", "new-attempt-same-mark"])
+def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_path, monkeypatch, peer_moves, same_mark):
     mod = _runner()
     store = _planned(tmp_path / "tasks.db")
     store.set_notes("T1", workbook_ref={"digest": "d"})
 
+    peer_mark = {"running": 123.0, "running_token": "peer"}
+
     def peer_takes_over_then_refuse(*_a, **_k):
         peer = TaskStore(store.path)
+        if same_mark:  # the peer's mark equals this dispatch's own, so only the attempt fences
+            peer_mark.update({k: peer.get("T1")["notes_json"][k] for k in peer_mark})
         for state in peer_moves:
             peer.transition("T1", state)
-        peer.set_notes("T1", running=123.0, running_deadline=456.0)
+        peer.set_notes("T1", running_deadline=456.0, **peer_mark)
         raise SwarmError(ErrorCode.E_POLICY, "no ticket")
 
     monkeypatch.setattr(workbook_dispatch, "issue_ticket", peer_takes_over_then_refuse)
@@ -77,7 +85,7 @@ def test_a_refused_workbook_dispatch_leaves_a_peers_dispatch_and_mark_alone(tmp_
 
     assert mod.execute_one(store.path, store.get("T1"), AGENT, args, ctx, tmp_path) == ("T1", "A05", "IN_PROGRESS")
     notes = store.get("T1")["notes_json"]
-    assert (notes["running"], notes["running_deadline"]) == (123.0, 456.0)
+    assert {k: notes[k] for k in ("running", "running_token", "running_deadline")} == {**peer_mark, "running_deadline": 456.0}
 
 
 @pytest.mark.parametrize("outputs", [[], [{"kind": "code.patch", "uri": "file://x"}]], ids=["result", "failing-intake"])
