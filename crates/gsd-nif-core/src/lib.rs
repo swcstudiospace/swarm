@@ -7,7 +7,8 @@
 //! - input size and depth caps ([`check_id`], [`check_payload_len`], [`parse_bounded_json`]),
 //! - tagged `catch_unwind` wrapping returning `Result<T, String>` ([`tagged`]),
 //! - the NIF wire contract version payload ([`version_payload`]),
-//! - project-name validation ([`validate_project_name`]).
+//! - project-name validation ([`validate_project_name`]),
+//! - typed wire types ([`typed`]: the `version/0` schema and [`NifError`]).
 //!
 //! There is no global mutable state; every function is deterministic except for panic payloads
 //! observed by [`tagged`].
@@ -15,6 +16,10 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde_json::{json, Value};
+
+pub mod typed;
+
+pub use typed::{NifError, VersionPayload};
 
 /// Wire contract version reported by the NIF `version/0` and checked at Elixir boot.
 pub const NIF_API_VERSION: &str = "swarm.nif.v1";

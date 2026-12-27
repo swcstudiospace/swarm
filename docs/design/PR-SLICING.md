@@ -30,7 +30,7 @@ Greptile review: SKIP requested. Do NOT merge, push, or auto-merge — open draf
 - `docs/**` (`acceptance.md`, `adr/`, `architecture/`, `data/`, `design/`, `requirements/`) — FROZEN per ticket, triage only.
 
 ### Untracked — env, not code (NOT in any slice, never commit as code)
-- `uv.lock`, `rust/Cargo.lock` — environment lockfiles. Keep local / gitignore; do not bundle into code PRs.
+- `uv.lock` — environment lockfile. Keep local / gitignore; do not bundle into code PRs.
 
 ## Slices (file-disjoint, merge order 1 → 2 → 3)
 
@@ -50,4 +50,4 @@ CI: `bun test` (or `node --test web/tool-creator-t6dc4.test.mjs` per file header
 `web/tool-creator-t6dc4.test.mjs` header: `node --test web/tool-creator-t6dc4.test.mjs`.
 
 ## Out of scope / left dirty
-`web/src/*.mjs` (4 modified), `docs/**` (untracked), `.claude/swarm-state.json` (stray — `git checkout --` it or leave), `uv.lock` + `rust/Cargo.lock` (env). `omp/src/*` untouched — no changes observed.
+`web/src/*.mjs` (4 modified), `docs/**` (untracked), `.claude/swarm-state.json` (stray — `git checkout --` it or leave), `uv.lock` (env). `omp/src/*` untouched — no changes observed.

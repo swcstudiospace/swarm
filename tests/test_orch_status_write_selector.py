@@ -9,7 +9,6 @@ import importlib.util
 import io
 import json
 import os
-import random
 import resource
 import shutil
 import sqlite3
@@ -24,6 +23,7 @@ from typing import Any
 
 import pytest
 from conftest import ROOT
+from seeded_harness import seeded_rng
 
 from swarm import script_base, substrate_lease, substrate_tee, telemetry
 from swarm.taskstore import TaskStore
@@ -316,7 +316,7 @@ OTHER_PIECES = [["--transition", "T-1"], ["--transition=T-1", "DONE"], ["--trans
 def _corpus(count: int) -> list[list[str]]:
     """A seeded sample of argv around the served grammar: a `--json --transition T S` core, valid pieces in any order and number
     (so repeats occur), optional unserved pieces, and token-level damage (a token dropped, repeated or swapped for another)."""
-    rng = random.Random(1405)
+    rng = seeded_rng("orch_status_write_selector", cases=count)
     corpus = []
     for _ in range(count):
         pieces = [["--json"], ["--transition", "T-1", "DONE"], *rng.choices(SERVED_PIECES, k=rng.randint(0, 4)),

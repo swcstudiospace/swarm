@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .atomic_file import write_text_atomic
 from .paths import swarm_dir
 from .runlog import emit
-from .state_store import claude_state_dir, get_swarm_state_store
+from .state_store import claude_state_dir, derive_swarm_state, get_swarm_state_store
 from .lifecycle import TRANSITIONS, RunState, from_task_state
 
 if TYPE_CHECKING:
@@ -60,39 +60,31 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     States are counted from the Task Store rows only; a Task Store that cannot be read is ERROR, never derived from events.
     """
     store = get_swarm_state_store(root=root)
-    done = 0
-    total = 0
-    active = 0
-    try:
-        from .taskstore import TaskStore
-        ts = TaskStore(root=root)
-        tasks = ts.list(correlation_id=corr) if corr else ts.list()
-    except Exception:  # noqa: BLE001 - an unreadable Task Store is ERROR; the state is never derived from events
-        state = "ERROR"
-    else:
-        total = len(tasks)
-        done = sum(1 for t in tasks if t.get("state") in ("DONE", "APPROVED"))
-        failures = sum(1 for t in tasks if t.get("state") in ("FAILED", "ESCALATED"))
-        active = sum(1 for t in tasks if t.get("state") in ("PENDING", "RUNNING", "IN_PROGRESS"))
-        if total == 0:
-            state = "EMPTY"
-        elif done == total:
-            state = "COMPLETED"
-        elif failures > 0:
-            state = "PARTIAL_FAILURE" if done > 0 else "ERROR"
-        else:
-            state = "IN_PROGRESS"
-
-    progress = {"done": done, "total": total, "active": active}
+    # Derivation lives in state_store.derive_swarm_state (U36): single source
+    # for the TaskStore-rows -> state+progress mapping.
+    derived = derive_swarm_state(root, corr=corr)
+    state = derived["swarm_state"]
+    progress = derived["progress"]
+    done, total, active = progress["done"], progress["total"], progress["active"]
     # support consolidated metrics
     consolidated = {"done": done, "total": total, "active": active, "completion": (done / total * 100) if total else 0}
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
-    try:
-        data = store.update(state, corr=corr, progress=progress, extra=extra)
-    except Exception:
-        data = {"swarm_state": state, "progress": progress}
+    # No-scope (corr=None/'') is fail-closed EMPTY (F-72): it must not
+    # persist to the single fossil, where it would clobber a real
+    # correlation's projection (legacy get() would then return it and
+    # derived get() would treat it as no-scope). Return the view only.
+    if corr is None or corr == "":
+        data = {**extra, "version": "1.0", "correlation_id": corr,
+                "swarm_state": state,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "progress": progress}
+    else:
+        try:
+            data = store.update(state, corr=corr, progress=progress, extra=extra)
+        except Exception:
+            data = {"swarm_state": state, "progress": progress}
     # gsd append extended
     try:
         store.append_gsd_line(f"{corr or 'no-corr'} {state} {done}/{total}", root=root, state=state)
@@ -114,7 +106,8 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
 def update_from_events(corr: str | None = None, *, root: str | Path | None = None, slice_id: str | None = None, subagent_id: str | None = None) -> dict[str, Any]:
     """Update from events, wired to support slice, sub ID for gsd OMP visibility."""
     data = build_swarm_state(corr=corr, root=root, slice_id=slice_id)
-    write_claude_state(data, root=root)
+    if corr:  # no-scope views are not persisted to the single fossil (F-72)
+        write_claude_state(data, root=root)
     # emit gsd for OMP
     if subagent_id or slice_id:
         emit_gsd_omp("updated", subagent_id=subagent_id, task_id=None, corr=corr, root=root, task_slice=slice_id, state=data.get("swarm_state"))

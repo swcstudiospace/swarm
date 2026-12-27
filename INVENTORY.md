@@ -1,5 +1,7 @@
 # Inventory — agent-swarm (Wave1 n1)
 
+> **Superseded in part (U23):** the `rust/` standalone crate and `python/orchestrator/` rows below described the then-live layout; both trees were deleted in U23 (HITL-02). Replacement surface: `crates/` + `swarm/graph_planner.py` + `swarm/errors.py`. Snapshot rows kept as the dated record.
+
 Source: read-only inventory of repo `agent-swarm`, branch `swarm/T74c2-be`
 (source: `git branch --show-current`). Every fact cites its source path;
 anything not directly observed is marked `UNVERIFIED`. No code was changed

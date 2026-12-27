@@ -23,6 +23,7 @@ EXPECTED_NAMES = frozenset(
         "Governor", "ChatPool", "ChatTicket", "CircuitBreakerRegistry",
         "GraphReport", "error_from_py", "graph_api_version", "graph_schedule", "graph_submit", "graph_validate", "registry_lookup",
         "be_api_version", "be_route_norm", "be_openapi_path_params", "be_route_collision",
+        "native_api_version",
     }
 )
 STUB_PATH = Path(__file__).resolve().parents[2] / "swarm" / "_native.pyi"

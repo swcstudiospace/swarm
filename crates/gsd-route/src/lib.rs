@@ -16,7 +16,7 @@ pub mod pydumps;
 pub mod pyline;
 pub mod transition_plan;
 
-pub use orch_status_wire::{decode_reply_wire, orch_status_invoke, orch_status_reply};
+pub use orch_status_wire::{decode_reply_wire, decode_request, encode_reply_wire, encode_request, orch_status_invoke, orch_status_reply, HistoryRequest, OrchStatusMode, OrchStatusRequest, VerdictEntry};
 
 /// Ordered columns of one Task Store row, typed as SQLite stored them (Python `dict(row)`).
 pub type Fields = Vec<(String, Json)>;

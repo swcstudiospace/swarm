@@ -24,7 +24,13 @@ defmodule SwarmControl.Auth do
     end
   end
 
-  defp expected_token do
+  @doc """
+  The configured bearer token, or `nil` when unset. Fail-closed
+  callers (the plug above, the channel socket) must refuse every
+  request when this is unset/empty.
+  """
+  @spec expected_token() :: String.t() | nil
+  def expected_token do
     System.get_env("SWARM_PHOENIX_TOKEN") || Application.get_env(:swarm_control, :api_token)
   end
 

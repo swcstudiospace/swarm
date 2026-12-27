@@ -1,10 +1,9 @@
 """U6 graph authority conformance: Rust canonical export and Python planner mirror agree; drift is caught."""
 from __future__ import annotations
 
-import random
-
 import pytest
 
+from seeded_harness import seeded_rng
 from swarm import graph_mirror
 from swarm.graph_planner import CycleError, DuplicateNodeError, GraphError, UnknownDependencyError
 
@@ -68,7 +67,7 @@ def test_invalid_graphs_refuse_with_matching_classes() -> None:
 
 @requires_native
 def test_generated_graphs_agree_and_drift_detector_catches_a_swapped_order() -> None:
-    rng = random.Random(2064)
+    rng = seeded_rng("graph_authority_mirror", cases=60)
     for _ in range(60):
         count = rng.randint(2, 8)
         nodes = [f"n{i}" for i in range(count)]

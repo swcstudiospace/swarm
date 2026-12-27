@@ -49,7 +49,9 @@ closed: every `/api` request answers 401, so the control plane never runs unauth
 | `POST` | `/api/projects/:project/threads` | `{"id","subagent_type"}` | `201 {"id"}` | `409` when the thread exists |
 | `DELETE` | `/api/projects/:project/threads/:thread` | — | `200 {"deleted":true}` | Removes/cancels the thread |
 | `POST` | `/api/projects/:project/threads/:thread/messages` | `{"msg_id","session_id","payload"}` | `202 {"msg_id","thread_id","outcome"}` | `payload` is a string |
-| `GET` | `/api/projects/:project/threads/:thread/messages/:msg_id/result` | — | `200 {"payload"}`, `{"failed"}`, `{"cancelled":true}`, or `202 {"pending":true}` | `404` for an unknown ticket |
+| `GET` | `/api/projects/:project/threads/:thread/messages/:msg_id/result` | — | `200 {"payload"}`, `{"failed"}`, `{"cancelled":true}`, or `202 {"pending":true}` | `404` for an unknown ticket. Deprecated polling endpoint (HITL-11): kept, counted by `GET /api/polling-hits`, answers `Deprecation: true` |
+| `GET` | `/api/polling-hits` | — | `200 {"endpoint":"get_result","route":"...","hits":n,"deprecated":true,"removal_rule":"..."}` | HITL-11 removal proof for the deprecated polling endpoint; `hits:0` over the deprecation window (or HITL confirmation) is the removal precondition |
+| WS | `/socket` topic `loop:transitions` | join `%{"last_seq":n,"token":"..."}` (connect param) | pushes `loop.transition {"seq":n,"record":{...}}`; join reply `{"last_seq":n}` | Streams `loop.transition` runlog events with reconnect cursor `last_seq` (absent = replay all retained); rotation gaps push `loop.transition.gap` first; invalid cursor rejects the join. Same bearer token as `/api` (connect param `"token"`, fail-closed) |
 | `GET` | `/api/projects/:project/circuit` | — | `200` circuit snapshot | Per-project breaker |
 | `POST` | `/api/projects/:project/circuit/reset` | — | `200 {"reset":true}` | Closes the breaker |
 | `POST` | `/api/projects` | `{"name":"..."}` | `201 {"name","state","transitions"}` | Creates and starts a supervised project runtime; `400` invalid name, `409` already exists |
@@ -61,6 +63,7 @@ closed: every `/api` request answers 401, so the control plane never runs unauth
 | `GET` | `/api/version` | — | `200 {"api":"swarm.nif.v1","crate":"<version>"}` | Native handshake payload (auth required) |
 | `GET` | `/api/projects/:project/workpool` | — | `200 {"name","runtime_state","transitions","breaker":{...}}` | Runtime state plus native breaker summary (`state`, `live_tickets`, ...); `404` unknown project |
 | `GET` | `/api/hitl/queue` | — | `200 {"configured":bool,"open_blocking":n,"items":[...]}` | OPEN blocking items from the HITL ledger JSON; missing file -> `configured:false`; malformed -> `503 E-CONTRACT` |
+| `POST` | `/api/hitl/queue/:item_id/answer` | `{"answer":"...","approver":"..."}` | `200 {"item_id","answer","approver","idempotency_key","seq","prev_hash","hash","already_recorded"}` | Records the answer through the append-only HITL ledger client (`python3 -m swarm.hitl_queue_answer`; idempotency key `queue-answer:<item_id>`, identical retry returns the winner with `already_recorded:true`); unauthorized approver -> `403 E-POLICY` (refusal audited beside the store), unconfigured store/root -> `503 E-DEP` |
 
 Error bodies are `{"error":"E-...: message"}`. Native wire codes map to HTTP statuses: `E-INPUT`
 400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429, `E-CIRCUIT` 503 (with `Retry-After` and
@@ -127,6 +130,9 @@ show zero libpython/Python symbols.
 | `SWARM_PHOENIX_PORT` | Elixir `config/config.exs` | Loopback listener port, default `4041`. |
 | `SWARM_PHOENIX_REQUIRE_TOKEN` | Elixir `SwarmControl.Boot` | `1`/`true`/`yes` makes boot fail closed unless an API token is configured (`:token_required`). |
 | `SWARM_HITL_DECISIONS_JSON` | Elixir `GET /api/hitl/queue` | Path to the HITL ledger JSON; overridden by `config :swarm_control, :hitl_ledger_path`. Missing file reports `configured:false`. |
+| `SWARM_HITL_LEDGER_STORE` | Elixir `POST /api/hitl/queue/:item_id/answer` | Path to the append-only HITL ledger store (`.jsonl`) the answer helper writes; overridden by `config :swarm_control, :hitl_ledger_store_path`. Unset -> `503 E-DEP`. |
+| `SWARM_ROOT` | Elixir `POST /api/hitl/queue/:item_id/answer` | Swarm checkout the python answer helper runs from; overridden by `config :swarm_control, :swarm_root`. Unset -> `503 E-DEP`. The helper also needs `SWARM_HITL_LEDGER_KEY`/`SWARM_SIGNING_KEY` and `SWARM_HITL_APPROVERS` in the process env (store fail-closed / allowlist). |
+| `SWARM_LOOP_EVENTS_PATH` | Elixir `loop:transitions` channel + tailer | Path to the runlog `events.jsonl` the channel replays/tails (`loop.transition` records); overridden by `config :swarm_control, :loop_events_path`, else `<SWARM_ROOT>/.swarm/events.jsonl`. Unset -> no replay/live events (channel joins live-only). |
 | `SWARM_CIRCUIT_FAILURE_THRESHOLD` | Native tuning (deployment) | Names `config :swarm_control, :swarm, failure_threshold`: consecutive failures before a project's circuit opens (native default `5`). |
 | `SWARM_CIRCUIT_COOLDOWN_MS` | Native tuning (deployment) | Names `config :swarm_control, :swarm, cooldown_ms`: open-circuit cooldown before a half-open trial (native default `30000` ms). |
 | `GSD_SERVER_TOKEN` | `gsd-server` standalone | Required bearer token; the standalone server refuses to start without it. The NIF path does not read it. |

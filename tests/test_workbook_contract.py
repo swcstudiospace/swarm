@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -39,10 +40,16 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
         if context.get("state") not in spec["states"]:
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {context.get('state')} does not require evidence"}
-        if context.get("evidence"):
-            return {"guard": name, "verdict": "pass", "reason": "evidence present"}
+        ev = context.get("evidence") or {}
+        try:
+            ok = (isinstance(ev, dict) and ev.get("path") and ev.get("verifier_digest")
+                  and hashlib.sha256(Path(str(ev["path"])).read_bytes()).hexdigest() == ev["verifier_digest"])
+        except OSError:
+            ok = False
+        if ok:
+            return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
         return {"guard": name, "verdict": "fail",
-                "reason": f"state {context.get('state')} requires evidence"}
+                "reason": f"state {context.get('state')} requires digest-attested or existing-file evidence"}
     if rule == "sequential-order":
         if context.get("state") not in spec["pass_states"]:
             return {"guard": name, "verdict": "pass",
@@ -64,10 +71,17 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
     raise AssertionError(f"corpus names a rule the reference layer cannot read: {rule}")
 
 
+_ENT = "d" * 8 + ":s1"
+def _attested() -> dict:
+    return loop_contract._mint_evidence_attestation(_ENT, Path(__file__), attempt=0)
+
+
 CORPUS = [
     ("workbook.evidence-required", {"state": "check-passed", "evidence": None}, "fail"),
-    ("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"}, "pass"),
-    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": "ATTESTED", "entity_id": _ENT, "attempt": 0}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "fail"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "fail"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "ATTESTED", "entity_id": _ENT, "attempt": 0}, "pass"),
     ("workbook.evidence-required", {"state": "started", "evidence": None}, "pass"),
     ("workbook.evidence-required", {"state": "check-failed", "evidence": None}, "pass"),
     ("workbook.sequential-order", {"state": "check-passed", "prior_states": []}, "pass"),
@@ -84,6 +98,8 @@ CORPUS = [
 def test_guard_verdicts_are_byte_identical_across_layers():
     guards_doc = loop_contract.load_registry()["guards"]
     for name, context, expected in CORPUS:
+        if context.get("evidence") == "ATTESTED":
+            context = {**context, "evidence": _attested()}
         mine = loop_contract.evaluate_guard(name, context)
         theirs = reference_evaluate(guards_doc, name, context)
         assert mine["verdict"] == expected, (name, context, mine)
@@ -146,7 +162,7 @@ def test_cited_guard_is_enforced_when_the_step_is_recorded():
         validate_workbook_steps(bogus, {}, digest="d" * 8)
     assert "unknown guard" in str(ei.value)
 
-    ok = [{"step_id": "s1", "state": "check-passed", "evidence": "proof",
+    ok = [{"step_id": "s1", "state": "check-passed", "evidence": _attested(),
            "guards": ["workbook.evidence-required", "workbook.sequential-order"]}]
     merged = validate_workbook_steps(ok, {}, digest="d" * 8)
     assert merged["d" * 8 + ":s1"]["guards"] == [

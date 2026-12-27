@@ -9,7 +9,7 @@ The Graph Engineering module shall decompose a large assignment into subtasks wi
 ## Assumptions
 
 - Python remains the default engine on every route. Evidence: `docs/rust-core.md` section 3 and root `Cargo.toml` pins.
-- Concurrency cap is 30 threads or workers per session. Evidence: `docs/inventory.md` "Concurrency cap ≤ 30" and `rust/src/lib.rs` `MAX_WORKERS = 30`.
+- Concurrency cap is 30 threads or workers per session. Evidence: `docs/inventory.md` "Concurrency cap ≤ 30" and `crates/concurrency/src/execution.rs` `MAX_WORKERS = 30` (repointed in U23 from the deleted standalone `rust/` crate).
 - The 394-entry inventory, 25 shared entries, 18 native symbols and 376 gaps are authoritative counts. Evidence: `docs/adr/0006-graph-engineering-pyo3-binding-waves-for-the-394-tool-invent.md` and `docs/inventory.md` section "swarm._native exports: 18".
 - No 31st agent is introduced. Evidence: `docs/inventory.md` "Out of scope".
 

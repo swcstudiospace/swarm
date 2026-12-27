@@ -11,10 +11,11 @@ import builtins
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -67,6 +68,123 @@ SATISFIED_STATES = {S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value}
 # A gate task in one of these states had its result accepted by apply_result (never refused, FAILED or BLOCKED).
 ACCEPTED_ISSUER_STATES = frozenset({S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value})
 DEFAULT_MAX_ATTEMPTS = 3
+
+#: U9 (SPE-51670): RETRY-bound edges budgeted as transition metadata.
+#: Entering RETRY is the retry request; the re-dispatch exits
+#: RETRY->{PLANNED,CLAIMED} are not budget edges (CLAIMED-from-RETRY already
+#: enforces the task's attempt cap in `transition`). Order is pinned.
+RETRY_EDGES: tuple[tuple[TaskState, TaskState], ...] = (
+    (TaskState.CLAIMED, TaskState.RETRY),
+    (TaskState.IN_PROGRESS, TaskState.RETRY),
+    (TaskState.FAILED, TaskState.RETRY),
+)
+#: Exhaustion target: the outcome the rework-cap path in `transition` already
+#: uses. FAILED is unreachable from RETRY and TIMED_OUT names a deadline.
+RETRY_EXHAUSTION_STATE = TaskState.ESCALATED
+RETRY_EXHAUSTION_REASON = "retry budget exhausted"
+#: Backoff defaults mirror swarm/retry.py (DEFAULT_BASE_S/DEFAULT_CAP_S,
+#: jitter default 0.25 in `backoff_s`) — the same (base, cap, jitter) shape
+#: as native `sched_backoff_s`. Values are mirrored, not imported, to keep
+#: this module's lazy-import cost unchanged; `retry_backoff_s` delegates.
+DEFAULT_RETRY_BACKOFF: dict[str, float] = {"base_s": 0.1, "cap_s": 5.0, "jitter": 0.25}
+_RETRY_BUDGET_FIELDS = frozenset({"max_attempts", "base_s", "cap_s", "jitter"})
+
+
+def _canonical_retry_edge(edge: object) -> tuple[TaskState, TaskState]:
+    try:
+        pair: tuple[Any, ...] = tuple(edge)  # type: ignore[arg-type]
+        frm_raw: Any = pair[0]
+        to_raw: Any = pair[1]
+        frm, to = TaskState(frm_raw), TaskState(to_raw)
+    except Exception:  # noqa: BLE001 - any malformed edge config refuses as E_CONTRACT
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry edge must be a (from_state, to_state) pair, got {edge!r}") from None
+    if (frm, to) not in RETRY_EDGES:
+        known = [f"{f.value}->{t.value}" for f, t in RETRY_EDGES]
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown retry edge {frm.value}->{to.value}; known: {known}")
+    return frm, to
+
+
+def _validate_retry_budget(partial: Mapping[str, Any], *, edge: tuple[TaskState, TaskState]) -> dict[str, Any]:
+    """Validate one budget field-set (partial overrides allowed); loud on
+    unknown fields or invalid values, mirroring `swarm.retry.backoff_s`."""
+    if not isinstance(partial, Mapping):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {edge[0].value}->{edge[1].value} must be a mapping, got {type(partial).__name__}")
+    bad = [k for k in partial if k not in _RETRY_BUDGET_FIELDS]
+    if bad:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown retry budget field(s) {bad} for {edge[0].value}->{edge[1].value}; "
+                         f"known: {sorted(_RETRY_BUDGET_FIELDS)}")
+    out: dict[str, Any] = {}
+    for field, value in partial.items():
+        if field == "max_attempts":
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget max_attempts for {edge[0].value}->{edge[1].value} "
+                                 f"must be a positive int, got {value!r}")
+            out[field] = value
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} "
+                                 f"must be a finite number, got {value!r}")
+            num = float(value)
+            if not math.isfinite(num) or (field == "jitter" and not 0.0 <= num <= 1.0) or (field != "jitter" and num <= 0):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} is out of range, got {value!r}")
+            out[field] = num
+    return out
+
+
+def retry_budget_for(edge: object, *, task_max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+                     overrides: Mapping[object, Any] | None = None) -> dict[str, Any]:
+    """Resolved retry budget for a known RETRY edge: defaults (task
+    ``max_attempts``, swarm.retry backoff primitives) merged with a validated
+    per-edge override. Unknown edges/config refuse loudly (E_CONTRACT)."""
+    canonical = _canonical_retry_edge(edge)
+    if isinstance(task_max_attempts, bool) or not isinstance(task_max_attempts, int) or task_max_attempts <= 0:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"task max_attempts must be a positive int, got {task_max_attempts!r}")
+    budget: dict[str, Any] = {"max_attempts": task_max_attempts, **DEFAULT_RETRY_BACKOFF}
+    if overrides is None:
+        return budget
+    if not isinstance(overrides, Mapping):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget overrides must be a mapping edge -> budget, got {type(overrides).__name__}")
+    for key, partial in overrides.items():
+        key_edge = _canonical_retry_edge(key)  # every configured edge must be known, loud even if unused here
+        if not isinstance(partial, Mapping):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {key_edge[0].value}->{key_edge[1].value} must be a mapping, got {type(partial).__name__}")
+        validated = _validate_retry_budget(partial, edge=key_edge)
+        if key_edge == canonical:
+            budget.update(validated)
+    return budget
+
+
+def retry_backoff_s(budget: Mapping[str, Any], attempt: int, *, rng: Any = None, edge: object = None) -> float:
+    """Delay before retry `attempt` under a resolved budget, delegated to
+    `swarm.retry.backoff_s` (the Python surface `sched_backoff_s` mirrors).
+    Metadata only — computing a delay never sleeps. `budget` must be a
+    complete resolved budget (all of max_attempts/base_s/cap_s/jitter, as
+    from `retry_budget_for`); `attempt` must be a positive int (1-based,
+    per `swarm.retry.backoff_s`). Passing `edge` pins validation errors to
+    that known RETRY edge and refuses unknown edges loudly."""
+    import random as _random
+
+    from .retry import backoff_s
+
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"retry attempt must be a positive int, got {attempt!r}")
+    canonical = _canonical_retry_edge(edge) if edge is not None else RETRY_EDGES[0]
+    resolved = _validate_retry_budget(budget, edge=canonical)
+    missing = [f for f in ("max_attempts", "base_s", "cap_s", "jitter") if f not in resolved]
+    if missing:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {canonical[0].value}->{canonical[1].value} is missing field(s) {missing}; "
+                         f"use retry_budget_for for that edge")
+    return backoff_s(attempt, base=resolved["base_s"], cap=resolved["cap_s"],
+                     jitter=resolved["jitter"], rng=rng if rng is not None else _random)
 GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"], "high": ["review", "quality", "security", "release"]}
 
 _LOG = logging.getLogger(__name__)
@@ -82,9 +200,13 @@ CREATE TABLE IF NOT EXISTS tasks (
   depends_on TEXT DEFAULT '[]', assigned_to TEXT, notes TEXT,
   created_at REAL, updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_order ON tasks(dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_order ON tasks(correlation_id, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_order ON tasks(state, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_state_order ON tasks(correlation_id, state, dag_depth, created_at, task_id);
 CREATE TABLE IF NOT EXISTS transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, from_state TEXT, to_state TEXT,
-  actor TEXT, reason TEXT, ts REAL
+  actor TEXT, reason TEXT, ts REAL, table_version TEXT
 );
 CREATE TABLE IF NOT EXISTS verdicts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, gate TEXT, verdict TEXT,
@@ -214,7 +336,7 @@ CREATE TABLE IF NOT EXISTS workpools (
 );
 CREATE TABLE IF NOT EXISTS workpool_transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, pool_id TEXT, from_state TEXT, to_state TEXT,
-  event TEXT, actor TEXT, reason TEXT, ts REAL
+  event TEXT, actor TEXT, reason TEXT, ts REAL, table_version TEXT
 );
 
 """
@@ -250,6 +372,124 @@ _TASK_COLUMNS = frozenset(
     }
 )
 _APPLY_EXTRA_COLUMNS = frozenset({"rework_loops", "notes", "attempt"})
+
+#: U3 (HITL-07): persisted transition-audit table -> FSM table whose
+#: registry version stamps each row's ``(to_state, table_version)`` pair.
+#: Closed allowlist — table names reach DDL strings, never caller data.
+TRANSITION_TABLES: dict[str, str] = {
+    "transitions": "swarm.taskstore",
+    "workpool_transitions": "swarm.workpool",
+}
+
+
+def _transition_table_version(table: str) -> str:
+    """Current registry version for a transition-audit table (lazy
+    import, as loop_contract emission elsewhere in this module)."""
+    if table not in TRANSITION_TABLES:
+        raise SwarmError(ErrorCode.E_INPUT, f"unknown transition table {table!r}; known: {sorted(TRANSITION_TABLES)}")
+    from . import loop_contract
+
+    return str(loop_contract.TABLE_VERSIONS[TRANSITION_TABLES[table]])
+
+
+def _transition_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if table not in TRANSITION_TABLES:
+        raise SwarmError(ErrorCode.E_INPUT, f"unknown transition table {table!r}; known: {sorted(TRANSITION_TABLES)}")
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def snapshot_transitions(conn: sqlite3.Connection, table: str = "transitions") -> list[dict[str, Any]]:
+    """Every row of a transition-audit table as dicts, oldest first —
+    the fixture snapshot the U3 parity/rollback proofs diff against."""
+    _transition_columns(conn, table)  # allowlist check before the name reaches SQL
+    cur = conn.execute(f"SELECT * FROM {table} ORDER BY id")
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def forward_transition_stamps(conn: sqlite3.Connection, table: str = "transitions") -> dict[str, Any]:
+    """U3 forward migration (additive only, HITL-07): add the
+    ``table_version`` column iff absent, then backfill only unstamped
+    (NULL) rows to the current registry version. Existing rows are
+    never rewritten beyond filling their NULL stamp; a second run is a
+    no-op (``added_column=False``, ``stamped_rows=0``). The caller owns
+    the transaction/commit."""
+    version = _transition_table_version(table)
+    added = False
+    if "table_version" not in _transition_columns(conn, table):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN table_version TEXT")
+            added = True
+        except sqlite3.OperationalError as e:  # concurrent opener added it first
+            if "duplicate column" not in str(e):
+                raise
+    # Partial index over just the unstamped rows, created once (after the
+    # column exists): the probe below then answers from the index in
+    # O(number of NULL rows) instead of scanning every row to confirm
+    # there are none, so a fully stamped store costs O(1) per open no
+    # matter how large the audit table grows. The existence check keeps
+    # steady-state opens free of any DDL/write statement.
+    index_name = f"idx_{table}_table_version_null"
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+    ).fetchone() is None:
+        try:
+            conn.execute(
+                f"CREATE INDEX {index_name} ON {table}(table_version) WHERE table_version IS NULL"
+            )
+        except sqlite3.OperationalError as e:  # concurrent opener created it first
+            if "already exists" not in str(e):
+                raise
+    # Only write when there is work: a just-added column leaves every row
+    # NULL, otherwise a cheap existence probe decides. Skipping the UPDATE
+    # on a fully stamped table avoids taking a write lock on every open
+    # (read-heavy/concurrent opens of an existing store need none).
+    stamped_rows = 0
+    if added or conn.execute(f"SELECT 1 FROM {table} WHERE table_version IS NULL LIMIT 1").fetchone():
+        cur = conn.execute(f"UPDATE {table} SET table_version=? WHERE table_version IS NULL", (version,))
+        stamped_rows = cur.rowcount
+    return {"table": table, "added_column": added, "stamped_rows": stamped_rows, "table_version": version}
+
+
+def rollback_transition_stamps(conn: sqlite3.Connection, table: str = "transitions") -> dict[str, Any]:
+    """U3 rollback: drop the ``table_version`` column iff present,
+    restoring the pre-migration column set and byte-identical original
+    rows (values of every surviving column untouched). No-op when the
+    column is already absent. The caller owns the transaction/commit."""
+    has_column = "table_version" in _transition_columns(conn, table)
+    if has_column:
+        # The unstamped-rows partial index references the column, so it
+        # must go first (SQLite refuses to drop an indexed column).
+        conn.execute(f"DROP INDEX IF EXISTS idx_{table}_table_version_null")
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN table_version")
+    rows = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    return {"table": table, "dropped_column": has_column, "rows": int(rows)}
+
+
+def transition_stamp_parity(before: list[dict[str, Any]], after: list[dict[str, Any]],
+                            stamp_fields: tuple[str, ...] = ("table_version",)) -> dict[str, Any]:
+    """U3 parity report: diff two transition-row snapshots field-wise.
+    ``parity_ok`` iff row counts and ids match and every differing
+    field is a stamp field — i.e. the migration changed stamps only."""
+    diffs: list[dict[str, Any]] = []
+    after_by_id = {r.get("id"): r for r in after}
+    for b in before:
+        a = after_by_id.get(b.get("id"))
+        if a is None:
+            diffs.append({"id": b.get("id"), "field": "__row__", "before": b, "after": None})
+            continue
+        for field in sorted(set(b) | set(a)):
+            if b.get(field) != a.get(field):
+                diffs.append({"id": b.get("id"), "field": field, "before": b.get(field), "after": a.get(field)})
+    for a in after:
+        if a.get("id") not in {r.get("id") for r in before}:
+            diffs.append({"id": a.get("id"), "field": "__row__", "before": None, "after": a})
+    return {
+        "rows_before": len(before),
+        "rows_after": len(after),
+        "field_diffs": diffs,
+        "parity_ok": len(before) == len(after) and all(d["field"] in stamp_fields for d in diffs),
+    }
 
 
 # A task row as read from SQLite. JSON columns hold per-column types, so their values stay Any.
@@ -331,7 +571,19 @@ def transition_guards(to_state: TaskState) -> list[str]:
 
 
 class TaskStore:
-    def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False):
+    def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False,
+                 retry_budgets: Mapping[object, Any] | None = None):
+        # U9: validate per-edge retry budget overrides eagerly (loud on
+        # unknown edges/fields) and keep the canonicalised copies.
+        self._retry_budgets: dict[tuple[TaskState, TaskState], dict[str, Any]] = {}
+        if retry_budgets is not None:
+            if not isinstance(retry_budgets, Mapping):
+                raise SwarmError(ErrorCode.E_CONTRACT, f"retry_budgets must be a mapping edge -> budget, got {type(retry_budgets).__name__}")
+            for _edge, _partial in retry_budgets.items():
+                _canonical = _canonical_retry_edge(_edge)
+                if not isinstance(_partial, Mapping):
+                    raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {_canonical[0].value}->{_canonical[1].value} must be a mapping, got {type(_partial).__name__}")
+                self._retry_budgets[_canonical] = _validate_retry_budget(_partial, edge=_canonical)
         self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
         if read_only:  # a read route: an existing store, opened without creating anything; no schema, no migration
             self.path = Path(path) if path else swarm_dir(root) / "tasks.db"
@@ -352,6 +604,7 @@ class TaskStore:
         self.conn.executescript(_SCHEMA)
         self._migrate_verdicts()
         self._migrate_parity_coverage()
+        self._migrate_transition_stamps()
 
     def close(self) -> None:
         self.conn.close()
@@ -428,6 +681,25 @@ class TaskStore:
             )
             self.conn.execute("DROP TABLE parity_coverage")
             self.conn.execute("ALTER TABLE parity_coverage_new RENAME TO parity_coverage")
+
+    def _migrate_transition_stamps(self) -> None:
+        """U3: idempotent additive forward migration on open — stamp
+        column + NULL backfill for both transition-audit tables (see
+        :func:`forward_transition_stamps`)."""
+        changed = False
+        for table in TRANSITION_TABLES:
+            # A missing partial index means forward-transition-stamps
+            # creates one (a write): commit only when something actually
+            # changed, so a fully stamped reopen issues no COMMIT/write
+            # transaction on every open.
+            had_index = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (f"idx_{table}_table_version_null",),
+            ).fetchone()
+            report = forward_transition_stamps(self.conn, table)
+            changed = changed or had_index is None or bool(report["added_column"]) or bool(report["stamped_rows"])
+        if changed:
+            self._commit()
 
     def _commit(self) -> None:
         """Commit unless inside transaction(); the outermost transaction() commits."""
@@ -524,8 +796,22 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown task {task_id}")
         return self._row(row)
 
-    def list(self, *, correlation_id: str | None = None, state: str | None = None) -> builtins.list[TaskRow]:
-        q, args = "SELECT * FROM tasks", []
+    def list(self, *, correlation_id: str | None = None, state: str | None = None,
+             limit: int | None = None, offset: int = 0) -> builtins.list[TaskRow]:
+        # SQLite treats LIMIT 0 as empty and negative LIMIT as unlimited; guard the
+        # public contract instead of silently accepting either.
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise SwarmError(ErrorCode.E_INPUT, f"limit must be a positive integer or None, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset must be a non-negative integer, got {offset!r}")
+        # SQLite binds int64 only: reject larger values typed instead of
+        # letting the driver raise OverflowError on bind.
+        if limit is not None and limit > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"limit is out of range, got {limit!r}")  # F-33: task_read caps API pages; direct callers keep large limits
+        if offset > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset is out of range, got {offset!r}")
+        q = "SELECT * FROM tasks"
+        args: list[Any] = []
         conds = []
         if correlation_id:
             conds.append("correlation_id=?")
@@ -535,8 +821,27 @@ class TaskStore:
             args.append(state)
         if conds:
             q += " WHERE " + " AND ".join(conds)
-        q += " ORDER BY dag_depth, created_at"
+        q += " ORDER BY dag_depth, created_at, task_id"
+        if limit is not None:
+            q += " LIMIT ? OFFSET ?"
+            args += [limit, offset]
+        elif offset:
+            q += " LIMIT -1 OFFSET ?"
+            args.append(offset)
         return [self._row(r) for r in self.conn.execute(q, args)]
+
+    def count(self, *, correlation_id: str | None = None, state: str | None = None) -> int:
+        q, args = "SELECT COUNT(*) FROM tasks", []
+        conds = []
+        if correlation_id:
+            conds.append("correlation_id=?")
+            args.append(correlation_id)
+        if state:
+            conds.append("state=?")
+            args.append(state)
+        if conds:
+            q += " WHERE " + " AND ".join(conds)
+        return int(self.conn.execute(q, args).fetchone()[0])
 
     # ---- workpools (SWU-1) ------------------------------------------------
     def create_workpool(self, pool_id: str, correlation_id: str, *, graph_id: str | None = None,
@@ -645,10 +950,11 @@ class TaskStore:
     def _log_workpool(self, pool_id: str, from_state: PoolState | None, to_state: PoolState,
                       event: PoolEvent | None, actor: str, reason: str) -> None:
         self.conn.execute(
-            "INSERT INTO workpool_transitions (pool_id, from_state, to_state, event, actor, reason, ts)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO workpool_transitions (pool_id, from_state, to_state, event, actor, reason, ts, table_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (pool_id, from_state.value if from_state else None, to_state.value,
-             event.value if event else None, actor, reason, time.time()),
+             event.value if event else None, actor, reason, time.time(),
+             _transition_table_version("workpool_transitions")),
         )
 
     @staticmethod
@@ -1373,6 +1679,13 @@ class TaskStore:
     # ---- state machine (A01 only) ----------------------------------------
     def transition(self, task_id: str, to_state: TaskState | str, *, actor: str = "A01", reason: str = "") -> TaskRow:
         to_state = TaskState(to_state)
+        # Caller reasons must not forge the exhaustion audit rows that
+        # retry_metrics keys on; only transition()'s internal budget
+        # path writes those reasons.
+        if reason == RETRY_EXHAUSTION_REASON or reason.startswith(f"{RETRY_EXHAUSTION_REASON} for "):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "reason is reserved for retry-budget exhaustion audit rows",
+                             task_id=task_id)
         # WR-02: read, legality/cap checks and every write run under one BEGIN IMMEDIATE write lock, so
         # concurrent callers serialize and a state change never commits without its audit row.
         with self.transaction():
@@ -1388,6 +1701,25 @@ class TaskStore:
                     ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
                 ) from None
             extra = {}
+            # U9: RETRY-edge budget, counted per (task, edge) from the existing
+            # U3-stamped transition rows (no new store). Exhaustion escalates
+            # via RETRY in one audited transaction, like the rework cap below.
+            retry_exhausted = False
+            retry_budget: dict[str, Any] | None = None
+            retry_used = 0
+            if (from_state, to_state) in RETRY_EDGES:
+                retry_budget = retry_budget_for(
+                    (from_state, to_state),
+                    task_max_attempts=int(task["max_attempts"]) if task["max_attempts"] is not None else DEFAULT_MAX_ATTEMPTS,
+                    overrides=getattr(self, "_retry_budgets", None) or None,
+                )
+                edge_used = self._retry_edge_count(task_id, from_state)
+                explicit = (getattr(self, "_retry_budgets", None) or {}).get((from_state, to_state)) or {}
+                # Default budgets are the task's total budget across edges in
+                # the current progress window; an explicit per-edge
+                # max_attempts override is honoured per-edge as configured.
+                retry_used = edge_used if "max_attempts" in explicit else self._retry_total_count(task_id)
+                retry_exhausted = retry_used + 1 > int(retry_budget["max_attempts"])
             if to_state is S.CHANGES_REQUESTED:
                 loops = task["rework_loops"] + 1
                 notes = task["notes_json"]
@@ -1436,10 +1768,85 @@ class TaskStore:
                     raise SwarmError(
                         ErrorCode.E_POLICY, f"fail-closed: {task_id} has unaccepted gates {sorted(unaccepted)}", task_id=task_id
                     )
-            self._apply(task_id, from_state, to_state, actor, reason,
-                        correlation_id=task["correlation_id"], **extra)
+            if retry_exhausted:
+                assert retry_budget is not None
+                if not _fsm_allowed(LEGAL_TRANSITIONS, S.RETRY, RETRY_EXHAUSTION_STATE):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"illegal transition {S.RETRY.value} → {RETRY_EXHAUSTION_STATE.value} for {task_id}: "
+                                     f"retry exhaustion target is not a legal edge", task_id=task_id)
+                self._apply(task_id, from_state, S.RETRY, actor,
+                            f"{RETRY_EXHAUSTION_REASON} for {from_state.value}->RETRY "
+                            f"({retry_used}/{retry_budget['max_attempts']}); {reason}",
+                            correlation_id=task["correlation_id"])
+                self._apply(task_id, S.RETRY, RETRY_EXHAUSTION_STATE, actor, RETRY_EXHAUSTION_REASON,
+                            correlation_id=task["correlation_id"])
+            else:
+                self._apply(task_id, from_state, to_state, actor, reason,
+                            correlation_id=task["correlation_id"], **extra)
         self._notify_committed()
         return self.get(task_id)
+
+    def _retry_cutoff_id(self, task_id: str) -> int:
+        """Last audit row in which the task made progress (IN_REVIEW/APPROVED/DONE); retry attempts before it are stale."""
+        placeholders = ",".join("?" * len(SATISFIED_STATES))
+        row = self.conn.execute(
+            f"SELECT COALESCE(MAX(id),0) FROM transitions WHERE task_id=? AND to_state IN ({placeholders})",
+            (task_id, *sorted(SATISFIED_STATES)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_edge_count(self, task_id: str, from_state: TaskState) -> int:
+        """Prior attempts on one (task, RETRY edge) in the current progress window."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND from_state=? AND to_state=? AND id>?",
+            (task_id, from_state.value, S.RETRY.value, self._retry_cutoff_id(task_id)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_total_count(self, task_id: str) -> int:
+        """All RETRY attempts in the current progress window, across edges."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND to_state=? AND id>?",
+            (task_id, S.RETRY.value, self._retry_cutoff_id(task_id)),
+        ).fetchone()
+        return int(row[0])
+
+    def retry_metrics(self, task_id: str | None = None) -> dict[str, Any]:
+        """Per-attempt retry counters snapshot, derived on read from the
+        U3-stamped transition rows: attempts per known RETRY edge (zero-
+        initialised) plus budget exhaustions. Store-wide, or one task."""
+        counts = {f"{frm.value}->{to.value}": 0 for frm, to in RETRY_EDGES}
+        clauses, args = ["to_state=?"], [S.RETRY.value]
+        if task_id is not None:
+            clauses.append("task_id=?")
+            args.append(task_id)
+        for frm, n in self.conn.execute(
+            f"SELECT from_state, COUNT(*) FROM transitions WHERE {' AND '.join(clauses)} GROUP BY from_state", args
+        ):
+            key = f"{frm}->{S.RETRY.value}"
+            if key in counts:
+                counts[key] = int(n)
+        # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
+        # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
+        # The exact reason alone is caller-suppliable on a manual RETRY->ESCALATED
+        # transition, so also require the budget path's immediately preceding row:
+        # the ->RETRY audit row whose reason carries the structured
+        # "<reason> for <FROM>->RETRY (<used>/<max>); ..." discriminator that
+        # transition() writes in the same transaction before escalating.
+        _prefix = f"{RETRY_EXHAUSTION_REASON} for "
+        xclauses = ["t.from_state=?", "t.to_state=?", "t.reason=?",
+                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id="
+                    "(SELECT MAX(p2.id) FROM transitions p2 WHERE p2.task_id=t.task_id AND p2.id<t.id) "
+                    "AND p.task_id=t.task_id AND p.to_state=? AND substr(p.reason,1,?)=?)"]
+        xargs: list[Any] = [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON,
+                            S.RETRY.value, len(_prefix), _prefix]
+        if task_id is not None:
+            xclauses.append("t.task_id=?")
+            xargs.append(task_id)
+        exhausted = int(self.conn.execute(
+            f"SELECT COUNT(*) FROM transitions t WHERE {' AND '.join(xclauses)}", xargs
+        ).fetchone()[0])
+        return {"attempts_by_edge": counts, "exhausted": exhausted}
 
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
@@ -1487,8 +1894,10 @@ class TaskStore:
 
     def _log(self, task_id: str, from_state: TaskState | None, to_state: TaskState, actor: str, reason: str) -> None:
         self.conn.execute(
-            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
-            (task_id, from_state.value if from_state else None, to_state.value, actor, reason, time.time()),
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts, table_version)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (task_id, from_state.value if from_state else None, to_state.value, actor, reason,
+             time.time(), _transition_table_version("transitions")),
         )
 
     def history(self, task_id: str) -> builtins.list[TaskRow]:

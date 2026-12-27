@@ -361,6 +361,21 @@ impl PyAimdLimiter {
     }
 }
 
+/// Module version handshake (U26): `swarm._native_loader.load_native` refuses
+/// any extension whose `native_api_version()` is not this value. This is the
+/// whole-module version — distinct from the `graph/1` and `be/1` family
+/// versions, which may bump independently.
+pub const NATIVE_API_VERSION: &str = "native/1";
+
+/// Python: `native_api_version() -> str`
+/// Rust: `fn native_api_version() -> &'static str`
+/// Types: no arguments, returns `"native/1"`. Error map: none (infallible).
+/// Ownership: a fresh `&'static str` copy. GIL: held, trivial work.
+#[pyfunction(name = "native_api_version")]
+fn native_api_version() -> &'static str {
+    NATIVE_API_VERSION
+}
+
 /// The `swarm._native` module.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -383,6 +398,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<chat::PyChatPool>()?;
     m.add_class::<chat::PyChatTicket>()?;
     m.add_class::<circuit::PyCircuitBreakerRegistry>()?;
+    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;
     pyo3_module::register(m)?;
     pyo3_be_routes::register(m)?;
     Ok(())

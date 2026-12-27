@@ -14,6 +14,7 @@ import pytest
 
 from conftest import ROOT, _BASE_ENV_ALLOW, _scrubbed_base_env, pytest_configure, run_script
 
+from swarm._native_loader import NATIVE_API_VERSION
 from swarm.errors import ErrorCode, SwarmError
 from swarm.taskstore import TaskStore
 
@@ -203,6 +204,7 @@ def _store_state(swarm, corr):
 def _native_surface(monkeypatch, *, run=True, fence=True):
     """A stand-in swarm._native with the names the runner checks. A call to its run_scheduler is recorded, never run."""
     module = ModuleType("swarm._native")
+    module.native_api_version = lambda: NATIVE_API_VERSION
     calls = []
     if run:
         module.run_scheduler = lambda *args, **kwargs: calls.append((args, kwargs))

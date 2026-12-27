@@ -6,19 +6,26 @@ lesson contents are ever loaded or stored.
 
 Substrate note: the swarm calls exactly ``graph_bind`` / ``frontier`` /
 ``health``, ``memory_search``, ``POST /memory`` and ``POST /brief``. There
-is NO prior-graph list / history / similarity surface, so this module reads
-only the local archive (``.swarm/plans/*.json``). The missing surface is
-named by :data:`MISSING_SUBSTRATE_SURFACE` and cited by every none-found
-result instead of being invented.
+is NO live prior-graph list / history / similarity surface, so the local
+archive (``.swarm/plans/*.json``) remains the default source. The missing
+surface is named by :data:`MISSING_SUBSTRATE_SURFACE` and cited by every
+none-found result instead of being invented. The typed client seam at the
+bottom of this module (U27, DECISION-D04/D10) defines the list/history/
+similarity shapes against the existing :class:`GraphShape`; only a
+:class:`DeferredPriorGraphTransport` (typed ``E-DEP``) and an in-memory
+:class:`FixturePriorGraphTransport` implement it here — no live wire.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Protocol
+
+from .errors import ErrorCode, SwarmError
 
 # The Substrate surface X3 needs but that does not exist (verified gap, PLAN
 # Discuss). Named here so empty-archive / no-candidate results can cite the
@@ -247,3 +254,323 @@ def find_template(
         score=best_score,
         detail={"size_band": band_of(best.size), "requested_band": (lo, hi)},
     )
+
+
+# ---------------------------------------------------------------------------
+# U27 typed prior-graph client seam (DECISION-D04/D10, UNKNOWN-02).
+#
+# The external Substrate repo is not in this workspace, so the live
+# migration/query/retention surface cannot be built here. This seam pins the
+# request/response shapes (mirroring find_template / GraphShape, no parallel
+# invention) plus two transports: a deferred one that fails closed with a
+# typed E-DEP, and an in-memory fixture one for consumers/tests. No live
+# network calls are made from this module.
+
+
+class PriorGraphError(SwarmError):
+    """Base for typed prior-graph seam errors (always carries a swarm code)."""
+
+
+class PriorGraphDeferredError(PriorGraphError):
+    """The live Substrate prior-graph transport is deferred (DECISION-D10)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_DEP, message)
+
+
+class PriorGraphRecordError(PriorGraphError):
+    """A prior-graph record is malformed (strict fixture/wire shape violated)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_CONTRACT, message)
+
+
+class PriorGraphInputError(PriorGraphError):
+    """A prior-graph request is invalid (empty source, bad limit, ...)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_INPUT, message)
+
+
+def _deferred_message(operation: str) -> str:
+    return (
+        f"Substrate prior-graph {operation} is deferred (DECISION-D04/D10, "
+        "UNKNOWN-02: external Substrate repo not in workspace): fall back to "
+        "the local archive via read_archive/find_template, or inject "
+        "FixturePriorGraphTransport for tests"
+    )
+
+
+_PRIOR_RECORD_KEYS = frozenset({"source", "size", "archetypes", "wave_sizes", "depth", "outcome"})
+
+
+def shape_to_record(shape: GraphShape) -> dict[str, Any]:
+    """Serialise a GraphShape to the strict prior-graph record dict."""
+    return {
+        "source": shape.source,
+        "size": shape.size,
+        "archetypes": dict(shape.archetypes),
+        "wave_sizes": list(shape.wave_sizes),
+        "depth": shape.depth,
+        "outcome": dict(shape.outcome),
+    }
+
+
+def _nonneg_int(value: Any, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PriorGraphRecordError(f"prior-graph record: {what} must be a non-negative int, got {value!r}")
+    return value
+
+
+def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
+    """Strictly project one prior-graph record dict to its GraphShape.
+
+    Unlike read_archive's fail-open local scan, a malformed fixture/wire
+    record is refused loudly (PriorGraphRecordError / E-CONTRACT): unknown
+    or text-bearing fields are rejected -- shapes only, never contents.
+    """
+    if not isinstance(record, Mapping):
+        raise PriorGraphRecordError(f"prior-graph record must be a mapping, got {type(record).__name__}")
+    keys = set(record.keys())
+    if keys != _PRIOR_RECORD_KEYS:
+        raise PriorGraphRecordError(
+            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys)}"
+        )
+    source = record["source"]
+    if not isinstance(source, str) or not source.strip():
+        raise PriorGraphRecordError("prior-graph record: source must be a non-empty string")
+    size = _nonneg_int(record["size"], "size")
+    depth = _nonneg_int(record["depth"], "depth")
+    archetypes_raw = record["archetypes"]
+    if not isinstance(archetypes_raw, Mapping):
+        raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping")
+    archetypes: dict[str, int] = {}
+    for key, value in archetypes_raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise PriorGraphRecordError(f"prior-graph record: archetype key must be a non-empty string, got {key!r}")
+        archetypes[key] = _nonneg_int(value, f"archetypes[{key!r}]")
+    wave_raw = record["wave_sizes"]
+    if not isinstance(wave_raw, (list, tuple)):
+        raise PriorGraphRecordError("prior-graph record: wave_sizes must be a list of ints")
+    wave_sizes = tuple(_nonneg_int(v, "wave_sizes[]") for v in wave_raw)
+    outcome_raw = record["outcome"]
+    if not isinstance(outcome_raw, Mapping) or not all(isinstance(k, str) for k in outcome_raw):
+        raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys")
+    if set(outcome_raw) == {"status"} and outcome_raw["status"] == "unknown":
+        outcome: dict[str, Any] = {"status": "unknown"}
+    elif all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        for v in outcome_raw.values()
+    ):
+        outcome = dict(outcome_raw)
+    else:
+        raise PriorGraphRecordError(
+            'prior-graph record: outcome must be {"status": "unknown"} or numeric counters'
+        )
+    return GraphShape(
+        source=source,
+        size=size,
+        archetypes=tuple(sorted(archetypes.items())),
+        wave_sizes=wave_sizes,
+        depth=depth,
+        outcome=outcome,
+    )
+
+
+@dataclass(frozen=True)
+class PriorGraphListRequest:
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
+class PriorGraphHistoryRequest:
+    source: str
+
+
+@dataclass(frozen=True)
+class PriorGraphSimilarityRequest:
+    archetype_mix: Any
+    size_band: Any
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
+class PriorGraphListResponse:
+    shapes: tuple[GraphShape, ...] = ()
+
+
+@dataclass(frozen=True)
+class PriorGraphHistoryResponse:
+    source: str
+    shapes: tuple[GraphShape, ...] = ()
+
+
+@dataclass(frozen=True)
+class PriorGraphSimilarity:
+    shape: GraphShape
+    score: float
+
+
+@dataclass(frozen=True)
+class PriorGraphSimilarityResponse:
+    ranked: tuple[PriorGraphSimilarity, ...] = ()
+
+
+def _check_limit(limit: int | None, operation: str) -> None:
+    if limit is None:
+        return
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise PriorGraphInputError(f"{operation}: limit must be a positive int or None, got {limit!r}")
+
+
+class PriorGraphTransport(Protocol):
+    """Interface for the future Substrate prior-graph transport (DECISION-D10).
+
+    No implementation in this repo performs a live external call.
+    """
+
+    def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
+        ...
+
+    def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
+        ...
+
+    def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
+        ...
+
+
+class DeferredPriorGraphTransport:
+    """PriorGraphTransport placeholder: deferred per DECISION-D04/D10, no network."""
+
+    def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
+        raise PriorGraphDeferredError(_deferred_message("list"))
+
+    def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
+        raise PriorGraphDeferredError(_deferred_message("history"))
+
+    def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
+        raise PriorGraphDeferredError(_deferred_message("similarity"))
+
+
+class FixturePriorGraphTransport:
+    """In-memory PriorGraphTransport over strict prior-graph records.
+
+    Records are GraphShape instances or record dicts (see shape_to_record);
+    each is validated at construction and malformed records are refused
+    loudly. List/history preserve insertion order; similarity ranks by
+    (score, source) using find_template's scoring, so selection is
+    deterministic regardless of store order.
+    """
+
+    def __init__(self, records: Iterable[GraphShape | Mapping[str, Any]] = ()) -> None:
+        shapes: list[GraphShape] = []
+        for record in records:
+            if isinstance(record, GraphShape):
+                shapes.append(record_to_shape(shape_to_record(record)))
+            else:
+                shapes.append(record_to_shape(record))
+        self._shapes: tuple[GraphShape, ...] = tuple(shapes)
+
+    def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
+        _check_limit(request.limit, "list_priors")
+        shapes = self._shapes if request.limit is None else self._shapes[: request.limit]
+        return PriorGraphListResponse(shapes=shapes)
+
+    def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
+        if not isinstance(request.source, str) or not request.source.strip():
+            raise PriorGraphInputError("history: source must be a non-empty string")
+        return PriorGraphHistoryResponse(
+            source=request.source,
+            shapes=tuple(s for s in self._shapes if s.source == request.source),
+        )
+
+    def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
+        _check_limit(request.limit, "similarity")
+        mix = _normalize_mix(request.archetype_mix)
+        lo, hi = _band_range(request.size_band)
+        ranked = sorted(
+            (PriorGraphSimilarity(shape=s, score=_score(mix, lo, hi, s)) for s in self._shapes),
+            key=lambda hit: (hit.score, hit.shape.source),
+        )
+        if request.limit is not None:
+            ranked = ranked[: request.limit]
+        return PriorGraphSimilarityResponse(ranked=tuple(ranked))
+
+
+class PriorGraphClient:
+    """Typed consumer facade over a PriorGraphTransport.
+
+    Re-validates transport responses so a broken transport fails loudly
+    (E-CONTRACT) instead of leaking malformed shapes downstream.
+    """
+
+    def __init__(self, transport: PriorGraphTransport) -> None:
+        self.transport = transport
+
+    @staticmethod
+    def _checked_shapes(shapes: Any, operation: str) -> tuple[GraphShape, ...]:
+        checked = tuple(shapes)
+        for shape in checked:
+            if not isinstance(shape, GraphShape):
+                raise PriorGraphRecordError(
+                    f"{operation}: transport returned non-GraphShape {type(shape).__name__}"
+                )
+        return checked
+
+    def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
+        response = self.transport.list_priors(request)
+        return PriorGraphListResponse(shapes=self._checked_shapes(response.shapes, "list_priors"))
+
+    def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
+        response = self.transport.history(request)
+        return PriorGraphHistoryResponse(
+            source=response.source,
+            shapes=self._checked_shapes(response.shapes, "history"),
+        )
+
+    def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
+        response = self.transport.similarity(request)
+        ranked = tuple(response.ranked)
+        for hit in ranked:
+            if not isinstance(hit, PriorGraphSimilarity) or not isinstance(hit.shape, GraphShape):
+                raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit")
+            if (
+                isinstance(hit.score, bool)
+                or not isinstance(hit.score, (int, float))
+                or not math.isfinite(float(hit.score))
+            ):
+                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {hit.score!r}")
+        return PriorGraphSimilarityResponse(ranked=ranked)
+
+    def find_nearest(
+        self,
+        archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...],
+        size_band: str | tuple[int, int] | int,
+    ) -> TemplateResult:
+        """Nearest prior graph via the transport, as the existing TemplateResult.
+
+        Empty store -> the same none-found result as find_template (cites
+        MISSING_SUBSTRATE_SURFACE). Deferred transport -> typed E-DEP.
+        """
+        response = self.similarity(PriorGraphSimilarityRequest(archetype_mix, size_band, limit=1))
+        if not response.ranked:
+            return TemplateResult(
+                found=False,
+                detail={
+                    "reason": "none-found",
+                    "dependency": MISSING_SUBSTRATE_SURFACE,
+                    "hint": "prior-graph transport holds no shapes; no Substrate list surface to fall back to",
+                },
+            )
+        best = response.ranked[0]
+        lo, hi = _band_range(size_band)
+        return TemplateResult(
+            found=True,
+            shape=best.shape,
+            score=float(best.score),
+            detail={
+                "size_band": band_of(best.shape.size),
+                "requested_band": (lo, hi),
+                "prior_source": best.shape.source,
+            },
+        )

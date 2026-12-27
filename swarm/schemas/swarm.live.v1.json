@@ -160,6 +160,12 @@
           "state": {
             "enum": [
               "waiting",
+              "waiting_dependency",
+              "waiting_input",
+              "waiting_realm",
+              "waiting_foreign",
+              "waiting_bus",
+              "waiting_plane",
               "queued",
               "starting",
               "running",

@@ -15,6 +15,12 @@ defmodule SwarmControl.Boot do
           | :version_mismatch
           | :token_required
 
+  @typedoc """
+  Decoded `version/0` handshake payload (wire schema `swarm.nif.v1`): the `api` contract
+  version and the native crate version, normalized to atom keys by `decode_version/1`.
+  """
+  @type version_payload :: %{api: String.t(), crate: String.t()}
+
   @doc "Validates boot configuration; injectable options make the checks unit-testable."
   @spec validate(keyword()) :: :ok | {:error, error_reason()}
   def validate(opts \\ []) do
@@ -67,22 +73,35 @@ defmodule SwarmControl.Boot do
   end
 
   @doc """
-  Validates a native version handshake payload (`api` equals `swarm.nif.v1` and
-  `crate` is non-empty).
+  Decodes a native version handshake payload into the typed `version_payload` schema:
+  `api` equals `swarm.nif.v1` and `crate` is a non-empty binary. String and atom keys are
+  both accepted; anything else is a `:version_mismatch`.
   """
-  @spec validate_version(term()) :: :ok | {:error, :version_mismatch}
-  def validate_version(payload) when is_map(payload) do
+  @spec decode_version(term()) :: {:ok, version_payload()} | {:error, :version_mismatch}
+  def decode_version(payload) when is_map(payload) do
     api = Map.get(payload, "api") || Map.get(payload, :api)
     crate = Map.get(payload, "crate") || Map.get(payload, :crate)
 
     if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
-      :ok
+      {:ok, %{api: api, crate: crate}}
     else
       {:error, :version_mismatch}
     end
   end
 
-  def validate_version(_payload), do: {:error, :version_mismatch}
+  def decode_version(_payload), do: {:error, :version_mismatch}
+
+  @doc """
+  Validates a native version handshake payload (`api` equals `swarm.nif.v1` and
+  `crate` is non-empty).
+  """
+  @spec validate_version(term()) :: :ok | {:error, :version_mismatch}
+  def validate_version(payload) do
+    case decode_version(payload) do
+      {:ok, _decoded} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
   defp fetch_version(opts) do
     case Keyword.fetch(opts, :version_payload) do

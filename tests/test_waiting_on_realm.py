@@ -245,10 +245,12 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("handing_off", "deadline_exceeded", None): "timed_out"}
     for (state, event, kind), target in intact.items():
         assert next_state(state, event, wait_kind=kind).value == target
-    assert len(TRANSITIONS) == len(intact) + 4  # pre-existing rows + realm/foreign/bus/plane resolution (X8, SW-9)
-    assert [s.value for s in RunState] == ["waiting", "queued", "starting", "running", "handing_off", "completed",
-                                           "failed", "cancelled", "timed_out"]
+    assert len(TRANSITIONS) == 56  # pre-existing rows + U1 wait-kind edges (entries, direct+kind resolutions, kind exits)
+    assert [s.value for s in RunState] == ["waiting", "waiting_dependency", "waiting_input", "waiting_realm",
+                                           "waiting_foreign", "waiting_bus", "waiting_plane", "queued", "starting",
+                                           "running", "handing_off", "completed", "failed", "cancelled", "timed_out"]
     assert sorted(e.value for e in RunEvent) == sorted(
         ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received", "realm_resolved",
              "foreign_resolved", "bus_resolved", "plane_resolved",
+         "await_dependency", "await_realm", "await_foreign", "await_bus", "await_plane",
          "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel", "deadline_exceeded"])

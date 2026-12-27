@@ -4,6 +4,13 @@ from swarm.errors import SwarmError
 from swarm.phase_state_store import PhaseStateStore, parse_frontmatter, serialize_state_md
 
 
+@pytest.fixture(autouse=True)
+def _owner_authority(monkeypatch):
+    _key = "test-owner-signing-key-0123456789abcdef"
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _key)
+
+
 @pytest.fixture
 def store(tmp_path):
     return PhaseStateStore(tmp_path / "tasks.db")
@@ -45,8 +52,12 @@ def test_illegal_transition_is_e_contract(store):
 
 
 def test_conflict_user_ruling_required_to_leave_hold(store, digest):
-    store.put_phase_state({"phase_id": "14.4", "stage": "blocked_hold", "verdict": "gaps_found",
-                           "correlation_id": "c1", "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    # F4 fence: raw put cannot seed a verdict-state row or plant holds;
+    # enter the hold through transition_phase instead.
+    store.put_phase_state({"phase_id": "14.4", "stage": "undiscussed", "verdict": "not_run",
+                           "correlation_id": "c1"})
+    store.transition_phase("14.4", "blocked_hold", correlation_id="c1",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
     with pytest.raises(SwarmError):
         store.transition_phase("14.4", "verification", correlation_id="c1")
     got = store.transition_phase("14.4", "verification", correlation_id="c1", ruling_ref="ruling-1")

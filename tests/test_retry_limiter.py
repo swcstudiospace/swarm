@@ -5,6 +5,7 @@ import random
 
 import pytest
 
+from seeded_harness import seeded_rng
 from swarm.clock import FakeClock
 from swarm.errors import ErrorCode
 from swarm.limiter import AimdLimiter, detect_rate_limit
@@ -17,7 +18,7 @@ def test_backoff_without_jitter_doubles_then_caps():
 
 
 def test_backoff_seeded_jitter_within_bounds_and_monotone_nominal():
-    rng = random.Random(1234)
+    rng = seeded_rng("retry_limiter", cases=550)
     base, cap, jitter = 2.0, 60.0, 0.25
     prev_nominal = 0.0
     for attempt in range(1, 12):
