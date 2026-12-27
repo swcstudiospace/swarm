@@ -753,6 +753,8 @@ mod killed {
     use std::process::Child;
     use std::sync::mpsc;
 
+    use gsd_envelope::Declined;
+    use gsd_taskwriter::approval::ApprovalKeys;
     use gsd_taskwriter::fault::PausePoint;
 
     use super::*;
@@ -770,6 +772,21 @@ mod killed {
         out.flush().expect("flush");
     }
 
+    /// The production key source with the call's own clock: `EnvApprovalSource` stamps the wall clock, and the stored rows
+    /// of the child must equal those of the in-process oracle at `NOW`.
+    #[derive(Debug)]
+    struct EnvKeysAtNow;
+
+    impl ApprovalSource for EnvKeysAtNow {
+        fn keys(&self) -> Result<ApprovalKeys, Declined> {
+            EnvApprovalSource.keys()
+        }
+
+        fn clock(&self, requested_now: f64) -> f64 {
+            requested_now
+        }
+    }
+
     /// The child: runs the claim-and-approve ingest and either parks before the fourth op or announces after the commit.
     async fn child_main(scenario: &str, db: &Path) {
         std::thread::spawn(|| {
@@ -777,11 +794,10 @@ mod killed {
             std::process::exit(99);
         });
         let store = Arc::new(writer(db).await);
-        let source = EnvApprovalSource;
         match scenario {
             "committed" => {
                 store
-                    .ingest(&heartbeat(), NOW, &source)
+                    .ingest(&heartbeat(), NOW, &EnvKeysAtNow)
                     .await
                     .expect("the child's ingest commits");
                 announce();

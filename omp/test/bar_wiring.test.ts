@@ -180,6 +180,8 @@ function harness(
         now: () => clock.mono,
         wallNow: options.wallNow ?? (() => FIXED_WALL),
         timers,
+        // a failed probe that settles at once: no real `realm` CLI is spawned, and the first frame already has the segment
+        realmRun: () => undefined,
         stderr: (text) => void stderr.push(text),
         swarmDir: dir === undefined ? () => join(tmpDir("swarm-nolive-"), "none") : () => dir,
       },
