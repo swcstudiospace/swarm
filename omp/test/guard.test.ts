@@ -2060,9 +2060,67 @@ describe("HOOK-03 shell twin and D-08", () => {
     ["apply_patch body mentioning .swarm", { input: "*** Begin Patch\n*** Update File: docs/x.md\n@@\n-a\n+see .swarm/tasks.db\n*** End Patch\n" }],
     ["ast_edit on src", { path: "xd://ast_edit", content: JSON.stringify({ ops: [], paths: ["src"] }) }],
     ["ast_edit with unparsable content", { path: "xd://ast_edit", content: "{not json" }],
-    ["input that is not a string", { input: 42 }],
   ])("D-08: edit %s passes inside", (_shape, input) => {
     expect(guardToolCall(call("edit", input), facts(B05))).toBeUndefined();
+  });
+
+  const WRITE_BLOCK = { block: true, reason: "BLOCKED needs: human-approval (protected_path: protected-path-write)" };
+  const RT = "/nonexistent-guard-runtime";
+
+  test.each<[string, unknown]>([
+    ["sloppy open .swarm", { input: "@@:open .swarm/x\n@@:find\na\n@@:rep\nb\n" }],
+    ["sloppy quoted open", { input: '@@:open "~/.omp/y"\n@@:find\na\n@@:rep\nb\n' }],
+    ["sloppy second file", { input: "@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n@@:open .omp/config.yml\n@@:find\na\n@@:rep\nb\n" }],
+    ["sloppy runtime guard", { input: `@@:open ${RT}/omp/src/guard.ts\n@@:find\na\n@@:rep\nb\n` }],
+    ["patch rename into .omp", { path: "src/a.ts", edits: [{ op: "update", rename: ".omp/config.yml", diff: "@@\n-a\n+b\n" }] }],
+    ["sloppy MV-free @ spelling", { input: "@@:open @~/.omp/y\n@@:find\na\n@@:rep\nb\n" }],
+  ])("D-08: edit %s blocks", (_shape, input) => {
+    expect(guardToolCall(call("edit", input), facts(B05, { runtimeRoots: [RT] }))).toEqual(WRITE_BLOCK);
+  });
+
+  test.each<[string, unknown]>([
+    ["no target", { input: "PUT 1.=1:\n+x\n" }],
+    ["magic mode", { input: "# .swarm/x\nreplace it\n[src/app.ts]\n" }],
+    ["non-string input", { input: 42 }],
+    ["sloppy open without a path", { input: "@@:open \n@@:find\na\n" }],
+  ])("D-08: edit with %s is unparseable and blocks inside, passes in main", (_shape, input) => {
+    expect(guardToolCall(call("edit", input), facts(B05))).toEqual({
+      block: true, reason: "BLOCKED needs: human-approval (protected_path: edit-unparseable)",
+    });
+    expect(guardToolCall(call("edit", input), facts(undefined))).toBeUndefined();
+  });
+
+  test("D-08: a sloppy edit of a source file passes", () => {
+    const input = { input: "@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n" };
+    expect(guardToolCall(call("edit", input), facts(B05, { runtimeRoots: [RT] }))).toBeUndefined();
+  });
+
+  const SPELLINGS: [string, (p: string) => string][] = [
+    ["[p]", (p) => `[${p}]`], ["[p#TAG]", (p) => `[${p}#ABCD]`], ["@p", (p) => `@${p}`], [":p", (p) => `:${p}`], ["file://", (p) => `file://${p}`],
+  ];
+  const SPELLED = [`${CWD}/.swarm/verdicts/T1.json`, `${HOME}/.omp/agent/config.yml`, `${RT}/omp/src/guard.ts`, "~/.omp/agent/config.yml"];
+  test.each(SPELLED.flatMap((path) => SPELLINGS.filter(([n]) => !(n === "file://" && path.startsWith("~"))).flatMap(([, f]) => [["write", f(path)], ["edit", f(path)]])))(
+    "D-08: %s %s is normalized and blocks",
+    (tool, path) => {
+      expect(guardToolCall(call(tool, { path, content: "x" }), facts(B05, { runtimeRoots: [RT] }))).toEqual(WRITE_BLOCK);
+    },
+  );
+
+  const SIGNER = `${HOME}/.config/agent-swarm/signing-key.hex`;
+  test.each([SIGNER, "~/.config/agent-swarm/signing-key.hex"].flatMap((path) =>
+    SPELLINGS.filter(([n]) => n !== "file://" || !path.startsWith("~")).flatMap(([, f]) => ["write", "edit", "read", "grep"].map((tool) => [tool, f(path)])),
+  ))("D-08: %s %s of the signer key blocks", (tool, path) => {
+    // omp unwraps a `[path]` header for write and edit only
+    if (path.startsWith("[") && (tool === "read" || tool === "grep")) return;
+    expect(guardToolCall(call(tool, { path, content: "x" }), facts(B05))?.block).toBe(true);
+  });
+
+  test.each(["[xd://run_code]", "@xd://debug"])("D-08: write %s is still the raw-code device", (path) => {
+    expect(guardToolCall(call("write", { path, content: "x" }), facts(B05))?.block).toBe(true);
+  });
+
+  test.each(["@my-file.txt", "[src/app.ts]", "file:///tmp/x.txt"])("D-08: write %s passes", (path) => {
+    expect(guardToolCall(call("write", { path, content: "x" }), facts(B05))).toBeUndefined();
   });
 
   test.each(["src/app.ts", "docs/omp.md", ".swarmish/x", `${CWD}/a.omp`])("D-08: write %s passes", (path) => {

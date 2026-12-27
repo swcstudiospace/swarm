@@ -308,6 +308,55 @@ pub fn pair(s: &[char], pos: usize) -> Option<Pair> {
     None
 }
 
+/// A `["name"] =` match of [`subscript`] (`_SUBSCRIPT_RE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subscript {
+    /// Start of group 2, the name.
+    pub name_start: usize,
+    /// End of the name.
+    pub name_end: usize,
+    /// End of the match: where the value starts.
+    pub end: usize,
+}
+
+/// Python `_SUBSCRIPT_RE.search(s, pos)`:
+/// `\[[ \t]{0,8}(["'])([^"'\\\n]{1,80})\1[ \t]{0,8}\][ \t]{0,8}=(?![=>])[ \t]{0,8}`.
+///
+/// Every part is followed by a character outside its own class, so nothing backtracks, and each scan from a `[` is bounded by
+/// the caps.
+pub fn subscript(s: &[char], pos: usize) -> Option<Subscript> {
+    // `[ \t]{0,8}` followed by `want`: the index after `want`.
+    let token = |i: usize, want: char| {
+        let k = i + run_len(s, i, 8, is_blank);
+        (at(s, k) == Some(want)).then_some(k + 1)
+    };
+    (pos..s.len()).find_map(|i| {
+        if at(s, i) != Some('[') {
+            return None;
+        }
+        let open = i + 1 + run_len(s, i + 1, 8, is_blank);
+        let q = at(s, open).filter(|&c| c == '"' || c == '\'')?;
+        let name_start = open + 1;
+        let name_len = run_len(s, name_start, 81, is_pair_name_char);
+        if !(1..=80).contains(&name_len) {
+            return None;
+        }
+        let name_end = name_start + name_len;
+        if at(s, name_end) != Some(q) {
+            return None;
+        }
+        let eq = token(token(name_end + 1, ']')?, '=')?;
+        if matches!(at(s, eq), Some('=' | '>')) {
+            return None;
+        }
+        Some(Subscript {
+            name_start,
+            name_end,
+            end: eq + run_len(s, eq, 8, is_blank),
+        })
+    })
+}
+
 /// Python `_ESC_PAIR_RE.search(s, pos)`:
 /// `(?<!\\)(?P<bs>\\{1,31})"(?P<name>[^"'\\\n]{1,80})(?P=bs)"[ \t]{0,8}:[ \t]{0,8}(?=(?P=bs)")`.
 ///

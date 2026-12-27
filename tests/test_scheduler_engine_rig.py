@@ -290,6 +290,25 @@ def test_rust_refuses_an_unsupported_approval_option_before_any_claim(tmp_path, 
     assert leases == [] and native_calls == [] and _store_state(swarm, corr) == before
 
 
+@pytest.mark.parametrize("name,value", [("SWARM_SCHEDULER_DELEGATE", "gsd-server"), ("SWARM_HOST_ADMISSION", "1")])
+def test_rust_refuses_a_gate_it_does_not_implement_before_any_claim(tmp_path, scheduler_engine_env, name, value):
+    work, swarm, _env, corr = _planned(tmp_path)
+    scheduler_engine_env.setenv("SWARM_DIR", str(swarm))
+    scheduler_engine_env.setenv("GSD_ENGINE", "rust")
+    scheduler_engine_env.setenv(name, value)
+    native_calls = _native_surface(scheduler_engine_env)  # complete, so the refusal is what stops the run
+    mod = _runner()
+    # a reachable, accepting control plane: only the engine refusal may stop the run
+    delegate = SimpleNamespace(check_ready=lambda: None)
+    scheduler_engine_env.setattr(mod.scheduler_delegate, "from_env", lambda: delegate if name == "SWARM_SCHEDULER_DELEGATE" else None)
+    leases = _lease_calls(scheduler_engine_env, mod)
+    before = _store_state(swarm, corr)
+    with pytest.raises(SwarmError) as err:
+        mod.run(_args(work), _ctx(work, corr))
+    assert err.value.code is ErrorCode.E_POLICY
+    assert leases == [] and native_calls == [] and _store_state(swarm, corr) == before
+
+
 @pytest.mark.parametrize("option,code", [(option, code) for _, option, code in _UNSUPPORTED],
                          ids=[name for name, _, _ in _UNSUPPORTED])
 def test_the_python_engine_keeps_its_approval_refusal_codes(tmp_path, scheduler_engine_env, option, code):

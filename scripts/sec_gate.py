@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -33,13 +34,15 @@ from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".vue", ".svelte"}
 IAC_EXTS = {".tf", ".yaml", ".yml"}
+# Source and config files are scanned whatever their encoding (the rules are ASCII); other files that are not UTF-8 are binary.
+TEXT_EXTS = CODE_EXTS | IAC_EXTS | {".json", ".toml", ".ini", ".cfg", ".conf", ".env", ".properties", ".xml", ".sh"}
 SECRET_RULES = [(n, re.compile(p)) for n, p in (
     ("aws-access-key", r"\bAKIA[0-9A-Z]{16}\b"), ("github-token", r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"),
     ("slack-token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}"), ("stripe-live-key", r"\bsk_live_[0-9a-zA-Z]{24,}"),
     ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"), ("private-key", r"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY( BLOCK)?-----"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-    ("aws-secret-key", r"(?i)aws_secret_access_key\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})"),
-    ("generic-credential", r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]"))]
+    ("aws-secret-key", r"(?i)aws_secret_access_key['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})"),
+    ("generic-credential", r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]"))]
 PLACEHOLDER_RE = re.compile(r"(?i)example|placeholder|xxx|changeme|dummy|redacted|<[^>]*>|\$\{|\{\{|your[_-]|\.\.\.|…|\*{3}|sample|fake")
 SAST_RULES = [(n, re.compile(p), exts, sev) for n, p, exts, sev in (
     ("py.eval-exec", r"\b(eval|exec)\(\s*[^'\")\s]", {".py"}, "major"),
@@ -130,7 +133,7 @@ def _path_in_scopes(path: Path, scopes: list[Path]) -> bool:
 
 
 def _iter_scoped(root: Path, scopes: list[Path]):
-    """Files the whole-tree walk would yield under scopes, plus an explicit file the walk skips."""
+    """The explicit files among scopes, and the files a walk rooted at each scope directory yields."""
     seen: set[Path] = set()
     for scope in scopes:
         candidates = [scope] if scope.is_file() else iter_files(scope)
@@ -158,9 +161,9 @@ def scan_files(root: Path, self_path: Path, scopes: list[Path] | None = None) ->
     for p in files:
         if p.resolve() == self_path:
             continue
-        if _binary_prefix(p):
-            continue
         rel, ext = p.relative_to(root).as_posix(), p.suffix
+        if ext not in TEXT_EXTS and not p.name.startswith(".env") and _binary_prefix(p):
+            continue
         size = p.stat().st_size
         if size > MAX_SCAN_BYTES:
             # An in-scope text file over the cap is not read: it is one major scan-incomplete finding (AGENTS.md doctrine).
@@ -170,8 +173,11 @@ def scan_files(root: Path, self_path: Path, scopes: list[Path] | None = None) ->
                                          location=rel))
             continue
         try:
-            text = p.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            findings.append(make_finding(fid("secrets", "scan-incomplete", rel), "major", "secrets",
+                                         f"scan-incomplete: scan incomplete, status is fail until every in-scope input is analysed: {rel} could not be read",
+                                         evidence=f"{type(exc).__name__}; not analysed", location=rel))
             continue
         for no, line in enumerate(text.splitlines(), 1):
             loc = f"{rel}:{no}"
@@ -211,6 +217,73 @@ def _audit_env() -> dict[str, str]:
             if key in BINARY_ENV_NAMES or key == "XDG_CONFIG_HOME" or key.startswith("LC_")}
 
 
+def _declares_dependencies(pyproject: Path) -> bool:
+    """False for a pyproject.toml that only configures tools. One that cannot be read or parsed is left to pip-audit to refuse."""
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return "project" in data or "poetry" in data.get("tool", {})
+
+
+def _audit_commands(name: str, root: Path, cmd: list[str]) -> list[list[str]]:
+    """A bare `pip-audit` audits its own Python environment, so it is pointed at the repository's manifests."""
+    if name != "pip-audit":
+        return [cmd]
+    requirements = sorted(p.name for p in root.glob("requirements*.txt"))
+    commands = [cmd + [arg for req in requirements for arg in ("-r", req)]] if requirements else []
+    pyproject = root / "pyproject.toml"
+    if pyproject.exists() and _declares_dependencies(pyproject):
+        commands.append(cmd + ["."])
+    return commands
+
+
+def _govulncheck_counts(out: str) -> tuple[int, int]:
+    """(called, uncalled) distinct vulnerabilities in `govulncheck -json`, a stream of indented objects. A finding whose
+    first trace frame names a function is called. ValueError on output that is not such a stream."""
+    decoder = json.JSONDecoder()
+    seen, called, at = set(), set(), 0
+    while at < len(out):
+        if out[at].isspace():
+            at += 1
+            continue
+        message, at = decoder.raw_decode(out, at)
+        finding = message.get("finding") if isinstance(message, dict) else None
+        if not isinstance(finding, dict):
+            continue
+        osv, trace = str(finding.get("osv")), finding.get("trace")
+        seen.add(osv)
+        if isinstance(trace, list) and trace and isinstance(trace[0], dict) and trace[0].get("function"):
+            called.add(osv)
+    return len(called), len(seen - called)
+
+
+def _audit_counts(name: str, out: str) -> tuple[int, int, int, int]:
+    """(critical, high, other, known-exploited) of one audit tool run."""
+    crit, high, other, kev = 0, 0, 0, 0
+    if name == "govulncheck":
+        try:
+            high, other = _govulncheck_counts(out)
+        except ValueError:
+            high = 1  # the audit did not complete: fail closed
+        return crit, high, other, kev
+    try:
+        data = json.loads(out) if out.strip().startswith(("{", "[")) else None
+    except json.JSONDecodeError:
+        data = None
+    if name == "npm-audit" and data:
+        v = data.get("metadata", {}).get("vulnerabilities", {})
+        crit, high, other = v.get("critical", 0), v.get("high", 0), v.get("moderate", 0) + v.get("low", 0)
+    elif name == "pip-audit" and data:
+        for d in (data.get("dependencies", data) if isinstance(data, dict) else data):
+            for vuln in d.get("vulns", []):
+                high += 1
+                kev += int("kev" in json.dumps(vuln).lower() or "exploited" in json.dumps(vuln).lower())
+    elif name == "cargo-audit" and data:
+        crit = data.get("vulnerabilities", {}).get("count", 0)
+    return crit, high, other, kev
+
+
 def dep_audit(root: Path, timeout: int, scopes: list[Path] | None = None) -> tuple[list[dict], dict]:
     findings, runs = [], {}
     for name, globs, binary, cmd in AUDITS:
@@ -219,37 +292,28 @@ def dep_audit(root: Path, timeout: int, scopes: list[Path] | None = None) -> tup
                 continue
         elif not any(_path_in_scopes(p, scopes) for g in globs for p in root.glob(g)):
             continue
+        commands = _audit_commands(name, root, cmd)
+        if not commands:
+            continue
         if not which(binary):
             runs[name] = "skipped:tool-missing"
             continue
-        try:
-            proc = sh(cmd, cwd=root, timeout=timeout, env=_audit_env())
-        except Exception as e:  # noqa: BLE001 - timeout etc. ⇒ fail-closed advisory
-            runs[name] = "fail"
-            findings.append(make_finding(fid("deps", name, "run"), "major", "deps", f"{name} did not complete: {e}"))
-            continue
-        crit, high, other, kev, out = 0, 0, 0, 0, proc.stdout
-        try:
-            data = json.loads(out) if out.strip().startswith(("{", "[")) else None
-        except json.JSONDecodeError:
-            data = None
-        if name == "npm-audit" and data:
-            v = data.get("metadata", {}).get("vulnerabilities", {})
-            crit, high, other = v.get("critical", 0), v.get("high", 0), v.get("moderate", 0) + v.get("low", 0)
-        elif name == "pip-audit" and data:
-            for d in (data.get("dependencies", data) if isinstance(data, dict) else data):
-                for vuln in d.get("vulns", []):
-                    high += 1
-                    kev += int("kev" in json.dumps(vuln).lower() or "exploited" in json.dumps(vuln).lower())
-        elif name == "cargo-audit" and data:
-            crit = data.get("vulnerabilities", {}).get("count", 0)
-        elif name == "govulncheck":
-            high = sum(1 for ln in out.splitlines() if '"finding"' in ln and '"trace"' in ln)
-        if proc.returncode != 0 and not (crit or high or other):
-            # P4-01/P4-02: a non-zero exit that counts no vulnerability did not complete the audit (npm's {"error": ...}
-            # JSON, a govulncheck load failure with no finding lines): fail closed, as an unparseable run does.
-            high = 1
-        runs[name] = "pass" if not (crit or high or other) else "fail"
+        crit, high, other, kev, out, incomplete = 0, 0, 0, 0, "", False
+        for argv in commands:
+            try:
+                proc = sh(argv, cwd=root, timeout=timeout, env=_audit_env())
+            except Exception as e:  # noqa: BLE001 - timeout etc. ⇒ fail-closed advisory
+                incomplete = True
+                findings.append(make_finding(fid("deps", name, "run"), "major", "deps", f"{name} did not complete: {e}"))
+                continue
+            counts = _audit_counts(name, proc.stdout)
+            if proc.returncode != 0 and not any(counts[:3]):
+                # P4-01/P4-02: a non-zero exit that counts no vulnerability did not complete the audit (npm's {"error": ...}
+                # JSON, a govulncheck load failure with no finding): fail closed, as an unparseable run does.
+                counts = (0, 1, 0, 0)
+            crit, high, other, kev = (total + n for total, n in zip((crit, high, other, kev), counts))
+            out += proc.stdout
+        runs[name] = "fail" if incomplete or crit or high or other else "pass"
         if kev or crit:
             findings.append(make_finding(fid("deps", name, "critical"), "blocker" if kev else "critical", "deps",
                                          f"{name}: {crit} critical{' / KEV-listed' if kev else ''} vulnerabilities", evidence=out[-600:]))

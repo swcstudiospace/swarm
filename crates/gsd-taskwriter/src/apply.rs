@@ -300,6 +300,11 @@ impl TaskStoreWriter {
             .begin()
             .await
             .map_err(|error| ApplyError::store(&error, task_id))?;
+        // The decision's clock is read under the write lock, not before the wait for it.
+        let now = self
+            .approval
+            .as_deref()
+            .map_or(now, |source| source.decision_clock(now));
         let approval = self.approval.as_deref().zip(keys.as_ref());
         match decide_and_apply(&mut tx, request, now, decider, approval, verifier).await {
             Ok(applied) => {

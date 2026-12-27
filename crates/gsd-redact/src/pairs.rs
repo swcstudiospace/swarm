@@ -6,7 +6,7 @@
 //! a `&mut Vec<(usize, usize)>` in the order Python calls `add`, and takes the reader of the same text as its last argument.
 
 use crate::keys::{credential_pair, is_sensitive_key};
-use crate::patterns::{esc_pair, pair};
+use crate::patterns::{esc_pair, name_bare, pair, subscript};
 use crate::reader::Reader;
 use crate::tokens::header_prefix_search;
 
@@ -49,6 +49,22 @@ pub fn pair_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) 
     }
 }
 
+/// `_subscript_spans`: the value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value.
+pub fn subscript_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) {
+    let mut pos = 0;
+    while let Some(m) = subscript(s, pos) {
+        pos = m.end;
+        if !is_sensitive_key(&s[m.name_start..m.name_end]) {
+            continue;
+        }
+        let end = rd.read(m.end, name_bare).0;
+        if end > m.end {
+            spans.push((m.end, end));
+            pos = end;
+        }
+    }
+}
+
 /// `_header_end` (redact.py:1068): the end of the header value that begins at `value_start` (the first non-blank, non-quote character).
 ///
 /// That is the end of its line, or the quote that closes the quote it sits in (`-H "Cookie: a=b"`), whichever comes first. A quote inside
@@ -64,7 +80,7 @@ pub fn header_end(rd: &Reader<'_>, value_start: usize) -> usize {
 }
 
 /// `_header_spans` (redact.py:1077): the value of every `Cookie:` / `Set-Cookie:` / `Authorization:` / `Proxy-Authorization:` header
-/// except a `Bearer` / `Basic` scheme (those belong to the token detectors), from its first character to [`header_end`].
+/// from its first character (after a `Bearer` / `Basic` scheme, which stays visible) to [`header_end`].
 ///
 /// Searching resumes at the end of each value, so a value is never scanned twice.
 pub fn header_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) {
@@ -190,14 +206,17 @@ mod tests {
                 ("Authorization: token abc", &[(15, 24)]),
                 ("Authorization: Digest user=\"x\", nonce=\"y\"", &[(15, 41)]),
                 ("Proxy-Authorization: Negotiate abc", &[(21, 34)]),
-                ("Authorization: Bearer abcdef", &[]),
-                ("Authorization: bearer abcdef", &[]),
+                ("Authorization: Bearer abcdef", &[(22, 28)]),
+                ("Authorization: bearer abcdef", &[(22, 28)]),
+                ("Authorization: BEARER 12|ab%", &[(22, 28)]),
+                ("Authorization: Bearer \"abc\"", &[(23, 26)]),
+                ("\"Authorization: Bearer \" + t", &[]),
                 ("Authorization: Bearerx abc", &[(15, 26)]),
                 ("Authorization: Bearer", &[]),
-                ("Authorization: Basic dXNlcjpwYXNz", &[]),
+                ("Authorization: Basic dXNlcjpwYXNz", &[(21, 33)]),
                 ("Authorization: Basic", &[]),
                 ("Authorization: BasicAuth abc", &[(15, 28)]),
-                ("Authorization:  \t Basic x", &[]),
+                ("Authorization:  \t Basic x", &[(24, 25)]),
                 ("Authorization: Basics x", &[(15, 23)]),
                 ("Authorization: \"quoted\"", &[]),
                 ("Authorization: 'quoted'", &[]),
@@ -225,7 +244,7 @@ mod tests {
                 ),
                 (
                     "curl -H \"Authorization: Bearer abc\" -H \"Cookie: sid=1\"",
-                    &[(48, 53)],
+                    &[(31, 34), (48, 53)],
                 ),
                 ("-H \"Cookie: a=\\\"b c\\\"; d=e\"", &[(12, 26)]),
                 ("Cookie: a=\"b c\"; d=e\nnext", &[(8, 20)]),

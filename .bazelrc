@@ -1,5 +1,6 @@
 # Bazel configuration. Standard and rationale: docs/bazel.md.
 
+# Bzlmod is the only module system; WORKSPACE files are not used.
 # A stale or missing MODULE.bazel.lock fails the command instead of rewriting it.
 common --lockfile_mode=error
 
@@ -10,3 +11,6 @@ test --test_output=errors
 # CI profile: no interactive UI and stable, greppable output.
 build:ci --curses=no --color=no
 test:ci --curses=no --color=no
+
+# Personal flags (remote cache, extra flags) go in ~/.bazelrc, which Bazel reads for every workspace.
+# This file imports no other file. Bazel also reads tools/bazel.rc, so review this file and that one like code.

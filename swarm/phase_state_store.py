@@ -1010,7 +1010,22 @@ class PhaseStateStore:
         # Emit the in-tx outbox event; a failure leaves it pending for the
         # next (validated) redelivery instead of losing it permanently.
         self._flush_pending(phase_id)
-        return self.get_phase_state(phase_id) if outcome is not None else outcome
+        result = self.get_phase_state(phase_id) if outcome is not None else outcome
+        if outcome is not current:  # a redelivery changed nothing, so there is nothing to mirror
+            self._mirror_transition(current, result, evidence_digest=evidence_digest, ruling_ref=ruling_ref)
+        return result
+
+    def _mirror_transition(self, before: dict[str, Any], after: dict[str, Any], *,
+                           evidence_digest: str | None = None, ruling_ref: str | None = None) -> None:
+        """Wave 4 continuum mirror of one committed phase transition (additive, fail-soft, off unless enabled):
+        dual-write it onto the continuum ledger and flow."""
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_phase_transition(
+                self, before, after, evidence_digest=evidence_digest, ruling_ref=ruling_ref)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
 
     def _check_redelivery(self, current: dict[str, Any], fields: dict[str, Any],
                           evidence_digest: str | None, ruling_ref: str | None,
@@ -1187,7 +1202,9 @@ class PhaseStateStore:
         finally:
             conn.close()
         self._flush_pending(phase_id)
-        return self.get_phase_state(phase_id)
+        result = self.get_phase_state(phase_id)
+        self._mirror_transition(current, result, ruling_ref=ruling_ref)
+        return result
 
     def list_phase_states(self) -> list[dict[str, Any]]:
         conn = self._conn()

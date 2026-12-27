@@ -36,6 +36,7 @@ module never creates an import cycle.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -50,9 +51,14 @@ import json
 import logging
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Callable, Iterator, Protocol, cast
 
 from .errors import ErrorCode, SwarmError
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
@@ -642,16 +648,68 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
 # F1 transition-event envelope
 # ---------------------------------------------------------------------------
 
-_SEQ_LOCK = threading.Lock()
+_SEQ_LOCK = threading.RLock()
 _SEQ_BY_LEDGER: dict[str, "itertools.count[int]"] = {}
+_SEQ_HELD: dict[str, int] = {}  # ledger key -> the locked counter fd this process holds
+
+
+@contextlib.contextmanager
+def _ledger_lock(ledger_key: str) -> Iterator[int | None]:
+    """Hold one run-log ledger's ``events.jsonl.seq`` counter under an exclusive flock, so that sequence allocation and
+    the append it numbers are one step across processes. Yields None for a ledger with no counter file (a replacement
+    sink, or a state directory that does not exist or cannot be written)."""
+    prefix, _, path = ledger_key.partition(":")
+    if prefix != "runlog" or path == "default":
+        yield None
+        return
+    with _SEQ_LOCK:
+        if ledger_key in _SEQ_HELD:
+            yield _SEQ_HELD[ledger_key]
+            return
+        try:
+            fd = os.open(f"{path}.seq", os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError:
+            yield None
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            _SEQ_HELD[ledger_key] = fd
+            yield fd
+        finally:
+            _SEQ_HELD.pop(ledger_key, None)
+            os.close(fd)
+
+
+def _max_ledger_seq(log_file: Path) -> int:
+    """The highest transition seq already in the ledger and its archives (0 for none)."""
+    from .runlog import _iter_event_lines
+
+    best = 0
+    for line in _iter_event_lines(log_file):
+        if '"loop.transition"' not in line:
+            continue
+        try:
+            seq = json.loads(line)["payload"]["seq"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(seq, int):
+            best = max(best, seq)
+    return best
 
 
 def _next_seq(ledger_key: str) -> int:
     """The next sequence number for one ledger. The sequence belongs to
-    the ledger the event lands in, not to the process: two processes
-    (or two in-process legs over copies of one store) writing the same
-    logical ledger position produce the same seq, and one process
-    serving two ledgers keeps two honest sequences."""
+    the ledger the event lands in, not to the process: every script run
+    continues the count kept beside a run log, copies of one store at the
+    same position produce the same seq, and one process serving two
+    ledgers keeps two honest sequences."""
+    with _ledger_lock(ledger_key) as fd:
+        if fd is not None:
+            raw = os.pread(fd, 32, 0).strip()
+            last = int(raw) if raw.isdigit() else _max_ledger_seq(Path(ledger_key.partition(":")[2]))
+            os.pwrite(fd, b"%d" % (last + 1), 0)
+            return last + 1
     with _SEQ_LOCK:
         counter = _SEQ_BY_LEDGER.get(ledger_key)
         if counter is None:
@@ -694,14 +752,14 @@ def dropped_events() -> int:
 
 
 def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
-                  state_dir: str | Path | None = None) -> None:
+                  state_dir: str | Path | None = None, tee: bool = True) -> dict[str, Any] | None:
     try:
         from .runlog import emit as runlog_emit
     except ImportError:
-        return
-    runlog_emit("loop.transition", event, source="swarm.loop_contract",
-                correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None,
-                root=root, state_dir=state_dir)
+        return None
+    return runlog_emit("loop.transition", event, source="swarm.loop_contract",
+                       correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None,
+                       root=root, state_dir=state_dir, tee=tee)
 
 
 _APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
@@ -1582,39 +1640,62 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     sink owns its destination and ignores them."""
     global _dropped
     ledger_key = _ledger_key(root, state_dir)
-    try:
-        ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
-                                    frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, guards=guards, phase_id=phase_id,
-                                    ledger_key=ledger_key, gate_ref=gate_ref,
-                                    evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
-    except Exception as exc:  # noqa: BLE001
-        _dropped += 1
-        if guards or table in ("swarm.lifecycle", "swarm.workbook"):
-            # Fail-closed for guarded transitions: a build failure must
-            # not be silently dropped while the caller proceeds as if
-            # the transition were audited (see Telemetry._apply).
+    default_sink = _sink is None or _sink is _default_sink
+    if default_sink:
+        # The counter lives beside the run log, so its directory must exist before the first allocation.
+        try:
+            if state_dir is not None:
+                Path(state_dir).mkdir(parents=True, exist_ok=True)
+            else:
+                from .paths import swarm_dir
+
+                swarm_dir(root, create=True)
+        except OSError:
+            pass  # the sink below fails and counts the drop
+    record: dict[str, Any] | None = None
+    # Held from allocation to append: a later seq written first would make a cursor reader drop the earlier one.
+    with _ledger_lock(ledger_key):
+        try:
+            ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
+                                        frm=frm, to=to, event=event, graph_id=graph_id,
+                                        correlation_id=correlation_id, guards=guards, phase_id=phase_id,
+                                        ledger_key=ledger_key, gate_ref=gate_ref,
+                                        evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
+        except Exception as exc:  # noqa: BLE001
+            _dropped += 1
+            if guards or table in ("swarm.lifecycle", "swarm.workbook"):
+                # Fail-closed for guarded transitions: a build failure must
+                # not be silently dropped while the caller proceeds as if
+                # the transition were audited (see Telemetry._apply).
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"loop transition event build failed for {table}: {exc}", table=table) from exc
+            return None  # unguarded: fail-open (legacy contract), counted above.
+        try:
+            validate_event(ev)
+        except SwarmError:
+            _dropped += 1
+            raise  # fail-closed: the specific contract/guard error surfaces
+        except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
+            _dropped += 1
             raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"loop transition event build failed for {table}: {exc}", table=table) from exc
-        return None  # unguarded: fail-open (legacy contract), counted above.
-    try:
-        validate_event(ev)
-    except SwarmError:
-        _dropped += 1
-        raise  # fail-closed: the specific contract/guard error surfaces
-    except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
-        _dropped += 1
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-    if not apply_transition_event(ev, ledger_key=ledger_key):
-        return ev  # replayed record: already effective, sink not re-fired
-    try:
-        if _sink is None:
-            _default_sink(ev, root=root, state_dir=state_dir)
-        else:
-            _sink(ev)
-    except Exception:  # noqa: BLE001 - fail-open by contract
-        _dropped += 1
+                             f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+        if not apply_transition_event(ev, ledger_key=ledger_key):
+            return ev  # replayed record: already effective, sink not re-fired
+        try:
+            if default_sink:
+                record = _default_sink(ev, root=root, state_dir=state_dir, tee=False)
+            else:
+                assert _sink is not None
+                _sink(ev)
+        except Exception:  # noqa: BLE001 - fail-open by contract
+            _dropped += 1
+    if record is not None:  # outside the lock: the tee is a network call
+        try:
+            from .substrate_tee import tee
+
+            tee(record, root)
+        except Exception:  # noqa: BLE001 - the local log is the source of truth
+            pass
     return ev
 
 

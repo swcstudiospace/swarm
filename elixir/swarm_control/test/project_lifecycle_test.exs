@@ -53,6 +53,53 @@ defmodule SwarmControl.ProjectLifecycleTest do
   defp signed_post(conn, path, action, project),
     do: post_json(conn, path, signed_body(action, project))
 
+  test "percent-encoded mutation routes still require a signature" do
+    post_json(authed_conn(), "/api/projects", %{"name" => "proj-enc"})
+
+    for path <- [
+          "/api/projects/proj-enc/%73top",
+          "/api/projects/proj-enc/%70ause",
+          "/api/projects/proj-enc/circuit/%72eset",
+          "/%61pi/projects/proj-enc/stop"
+        ] do
+      conn = post_json(authed_conn(), path, %{})
+      assert conn.status == 403, "#{path} answered #{conn.status}"
+    end
+
+    status = json_response(get(authed_conn(), "/api/projects/proj-enc/status"), 200)
+    assert status["state"] == "running"
+    assert status["transitions"] == 0
+  end
+
+  test "paused and stopped projects refuse new threads and messages" do
+    name = "proj-halt"
+    post_json(authed_conn(), "/api/projects", %{"name" => name})
+    on_exit(fn -> SwarmControl.Projects.remove_project(name) end)
+    threads = "/api/projects/#{name}/threads"
+    opened = post_json(authed_conn(), threads, %{"id" => "t1", "subagent_type" => "a01-orchestrator"})
+    assert json_response(opened, 201)
+
+    submit = fn msg ->
+      post_json(authed_conn(), "#{threads}/t1/messages", %{
+        "msg_id" => msg,
+        "session_id" => "s1",
+        "payload" => "hi"
+      })
+    end
+
+    assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/pause", "pause", name), 200)
+    assert json_response(submit.("m1"), 409) == %{"error" => "project is paused"}
+
+    assert json_response(post(authed_conn(), "/api/projects/#{name}/resume"), 200)
+    assert json_response(submit.("m2"), 202)
+
+    assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/stop", "stop", name), 200)
+    assert json_response(submit.("m3"), 409) == %{"error" => "project is stopped"}
+
+    refused = post_json(authed_conn(), threads, %{"id" => "t2", "subagent_type" => "a01-orchestrator"})
+    assert json_response(refused, 409) == %{"error" => "project is stopped"}
+  end
+
   test "POST /api/projects requires auth and validates the project name" do
     unauth = post_json(build_conn(), "/api/projects", %{"name" => "proj-auth"})
     assert json_response(unauth, 401) == %{"error" => "unauthorized"}

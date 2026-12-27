@@ -585,6 +585,8 @@ class TaskStore:
                     raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {_canonical[0].value}->{_canonical[1].value} must be a mapping, got {type(_partial).__name__}")
                 self._retry_budgets[_canonical] = _validate_retry_budget(_partial, edge=_canonical)
         self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
+        # Transitions made inside an enclosing transaction(), mirrored once it commits and dropped if it rolls back.
+        self._pending_mirrors: builtins.list[tuple[TaskRow, TaskRow, str]] = []
         if read_only:  # a read route: an existing store, opened without creating anything; no schema, no migration
             self.path = Path(path) if path else swarm_dir(root) / "tasks.db"
             self.conn = connect_readonly(self.path)
@@ -711,6 +713,7 @@ class TaskStore:
     def transaction(self) -> Iterator[TaskStore]:
         """All-or-nothing block: BEGIN IMMEDIATE (write lock) on outermost entry,
         commit on success, rollback on exception. Nested entries join the outer one."""
+        mirrors: builtins.list[tuple[TaskRow, TaskRow, str]] = []
         with self._tx_lock:
             if self._tx_depth == 0:
                 if self.conn.in_transaction:
@@ -726,6 +729,7 @@ class TaskStore:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
                     self._live_dirty = False  # rolled back: nothing to publish
+                    self._pending_mirrors.clear()
                     self.conn.rollback()
                 raise
             self._tx_depth -= 1
@@ -734,11 +738,16 @@ class TaskStore:
                     self.conn.commit()
                 except BaseException:
                     self._live_dirty = False  # not committed: nothing to publish
+                    self._pending_mirrors.clear()
                     self.conn.rollback()
                     raise
                 if self._live_dirty:  # after the write lock is released
                     self._live_dirty = False
                     self._notify_committed()
+                mirrors, self._pending_mirrors = self._pending_mirrors, []
+        # Outside the thread lock: a mirror runs subprocesses and must not stall other writers.
+        for before, after, reason in mirrors:
+            self._mirror_transition(before, after, reason)
 
     # ---- CRUD -------------------------------------------------------------
     def create(
@@ -1784,7 +1793,23 @@ class TaskStore:
                 self._apply(task_id, from_state, to_state, actor, reason,
                             correlation_id=task["correlation_id"], **extra)
         self._notify_committed()
-        return self.get(task_id)
+        after = self.get(task_id)
+        with self._tx_lock:
+            if self._tx_depth:  # inside an enclosing transaction(): not committed yet
+                self._pending_mirrors.append((task, after, reason))
+                return after
+        self._mirror_transition(task, after, reason)
+        return after
+
+    def _mirror_transition(self, before: TaskRow, after: TaskRow, reason: str) -> None:
+        """Wave 4 continuum mirror of one committed transition (additive, fail-soft, off unless enabled):
+        dual-write it onto the continuum ledger and flow. `before` is the row read under the write lock."""
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_task_transition(before, after, reason=reason, store=self)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
 
     def _retry_cutoff_id(self, task_id: str) -> int:
         """Last audit row in which the task made progress (IN_REVIEW/APPROVED/DONE); retry attempts before it are stale."""

@@ -19,7 +19,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::cls::is_alnum;
 use crate::keys::{is_sensitive_key, name_hit};
-use crate::patterns::{eol_search, esc_pair, flag_sep, name_sep, pair};
+use crate::patterns::{eol_search, esc_pair, flag_sep, name_sep, pair, subscript};
 
 /// Role of a mark: a quote that is plain text (prose such as `it's`, or a quote inside a comment that no value covers).
 pub const CONTENT: u8 = 0;
@@ -228,6 +228,16 @@ pub fn value_starts(line: &[char]) -> Vec<(usize, bool)> {
     }
     at = 0;
     while let Some(m) = pair(line, at) {
+        at = m.end;
+        if line
+            .get(m.name_start..m.name_end)
+            .is_some_and(is_sensitive_key)
+        {
+            out.push((m.end, true));
+        }
+    }
+    at = 0;
+    while let Some(m) = subscript(line, at) {
         at = m.end;
         if line
             .get(m.name_start..m.name_end)

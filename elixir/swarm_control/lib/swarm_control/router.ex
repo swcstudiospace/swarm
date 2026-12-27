@@ -19,10 +19,23 @@ defmodule SwarmControl.Router do
       json_decoder: Jason
 
     plug SwarmControl.Auth
-    # NativeGuard first: a degraded-native 503 must refuse before the
-    # control-mutation plug consumes the single-use signature.
     plug SwarmControl.NativeGuard
-    plug SwarmControl.ControlMutation
+  end
+
+  # The router alone decides which requests are signed mutations: it matches
+  # decoded path segments, so no spelling of a route can skip its signature.
+  # Listed after :api, so a degraded-native 503 refuses before the
+  # control-mutation plug consumes the single-use signature.
+  pipeline :signed_pause do
+    plug SwarmControl.ControlMutation, action: "pause"
+  end
+
+  pipeline :signed_stop do
+    plug SwarmControl.ControlMutation, action: "stop"
+  end
+
+  pipeline :signed_circuit_reset do
+    plug SwarmControl.ControlMutation, action: "circuit-reset"
   end
 
   scope "/", SwarmControl do
@@ -46,9 +59,7 @@ defmodule SwarmControl.Router do
     get "/project-runtimes", ProjectController, :list_runtimes
     delete "/projects/:project", ProjectController, :delete_project
     get "/projects/:project/status", ProjectController, :project_status
-    post "/projects/:project/pause", ProjectController, :pause_project
     post "/projects/:project/resume", ProjectController, :resume_project
-    post "/projects/:project/stop", ProjectController, :stop_project
     post "/projects/:project/threads", ProjectController, :open_thread
     delete "/projects/:project/threads/:thread", ProjectController, :delete_thread
 
@@ -64,6 +75,23 @@ defmodule SwarmControl.Router do
     get "/projects/:project/polling-hits", ProjectController, :polling_hits
 
     get "/projects/:project/circuit", ProjectController, :circuit_status
+  end
+
+  scope "/api", SwarmControl do
+    pipe_through [:api, :signed_pause]
+
+    post "/projects/:project/pause", ProjectController, :pause_project
+  end
+
+  scope "/api", SwarmControl do
+    pipe_through [:api, :signed_stop]
+
+    post "/projects/:project/stop", ProjectController, :stop_project
+  end
+
+  scope "/api", SwarmControl do
+    pipe_through [:api, :signed_circuit_reset]
+
     post "/projects/:project/circuit/reset", ProjectController, :circuit_reset
   end
 end

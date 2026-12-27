@@ -2,7 +2,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 exports_files([
-    "bazel/python_smoke_test.py",
+    "bazel/python_smoke.py",
     "bazel/smoke_test.sh",
     "Cargo.toml",
     "Cargo.lock",
@@ -17,8 +17,8 @@ sh_test(
 
 py_test(
     name = "python_smoke",
-    srcs = ["bazel/python_smoke_test.py"],
-    main = "bazel/python_smoke_test.py",
+    srcs = ["bazel/python_smoke.py"],
+    main = "bazel/python_smoke.py",
     python_version = "3.13",
 )
 

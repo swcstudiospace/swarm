@@ -9,7 +9,33 @@ a partial one. No fsync: these files are projections that are rebuilt, so durabi
 from __future__ import annotations
 import os
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+try:  # POSIX advisory locks
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX: dir_lock is a no-op
+    fcntl = None  # type: ignore[assignment]  # fcntl is absent off POSIX
+
+
+@contextmanager
+def dir_lock(directory: Path, *, shared: bool = False) -> Iterator[None]:
+    """`flock` on `directory` itself (no sidecar file), excluding threads and processes alike. A missing directory
+    holds nothing to protect, so the block then runs unlocked."""
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except FileNotFoundError:
+            pass
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def write_text_atomic(path: Path, text: str, *, encoding: str = "utf-8") -> None:

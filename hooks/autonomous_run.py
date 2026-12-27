@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -40,11 +41,18 @@ def classify(prompt: str) -> bool:
     except Exception:
         return False
 
+_HOTFIX = re.compile(r"\bhot-?fix(es)?\b|\bCVE-\d{4}-\d+\b|\bproduction (incident|outage)\b"
+                     r"|\b(fix|patch|remediate)\b[^.\n]*\bCVEs?\b", re.I)
+# "dependency injection" and "dependency graph" are design words, not maintenance.
+_DEPENDENCY = re.compile(r"\b(bump|upgrade|update)\b[^.\n]*\b(dependenc(y|ies)(?![ -](injection|graph|inversion))|deps)\b"
+                         r"|\bdependency (bump|upgrade|update)s?\b"
+                         r"|\b(bump|upgrade) [\w@/.-]+( from \S+)? to v?\d+\.\d+", re.I)
+
+
 def pattern_for(brief: str) -> str:
-    low = brief.lower()
-    if "hotfix" in low or "cve" in low or "incident" in low:
+    if _HOTFIX.search(brief):
         return "hotfix"
-    if "dependenc" in low or "bump" in low:
+    if _DEPENDENCY.search(brief):
         return "dependency"
     return "feature"
 

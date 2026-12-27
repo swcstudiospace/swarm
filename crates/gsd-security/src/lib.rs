@@ -381,7 +381,8 @@ impl Redactor {
     /// Replaces every PII match with its rule's replacement text.
     ///
     /// Matches of all rules are found in the original input. Where matches overlap,
-    /// the one that starts first wins; at the same start, the longer one. Each
+    /// they become one redaction with the replacement of the one that starts first
+    /// (at the same start, the longer one), covering all of them. Each
     /// redaction's `start` and `end` are byte offsets into `input`. Empty matches
     /// are not redacted.
     pub fn redact(&self, input: &str) -> RedactionResult {
@@ -414,6 +415,12 @@ impl Redactor {
             if candidate.start >= covered_until {
                 covered_until = candidate.end;
                 kept.push(candidate);
+            } else if candidate.end > covered_until {
+                // a partial overlap: its tail is just as secret
+                covered_until = candidate.end;
+                if let Some(last) = kept.last_mut() {
+                    last.end = candidate.end;
+                }
             }
         }
 
@@ -750,6 +757,24 @@ mod tests {
         let end = second.end as usize;
         assert_eq!(start, 3, "offset must index the original input");
         assert_eq!(&input[start..end], "b2");
+        Ok(())
+    }
+
+    #[test]
+    fn partially_overlapping_matches_leave_no_tail() -> SecurityResult<()> {
+        let rule = |pattern: &str| PiiRule {
+            pattern: pattern.to_string(),
+            replacement: format!("<{pattern}>"),
+            description: pattern.to_string(),
+        };
+        let result = Redactor::new(vec![rule("abc"), rule("cdef")])?.redact("abcdef");
+
+        assert_eq!(result.output, "<abc>");
+        assert_eq!(result.redactions.len(), 1);
+        assert_eq!(
+            (result.redactions[0].start, result.redactions[0].end),
+            (0, 6)
+        );
         Ok(())
     }
 

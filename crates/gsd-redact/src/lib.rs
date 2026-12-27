@@ -138,6 +138,7 @@ fn spans_of(s: &[char]) -> Result<Vec<(usize, usize)>, TextTooLong> {
     tokens::jwt_spans(s, &mut spans);
     tokens::vendor_token_spans(s, &mut spans);
     pairs::pair_spans(s, &mut spans, &rd);
+    pairs::subscript_spans(s, &mut spans, &rd);
     Ok(merge_spans(spans))
 }
 
@@ -307,7 +308,7 @@ mod tests {
                 "abcdefghijklmnop1234567890",
                 " token=abcdef123456",
             ],
-            &[(22, 48), (55, 67)],
+            &[(22, 67)],
         ),
         (
             "astral before secret",
@@ -383,7 +384,7 @@ mod tests {
                 "abcdefghijklmnop1234567890",
                 " token=abcdef123456",
             ],
-            "Authorization: Bearer [REDACTED] token=[REDACTED]",
+            "Authorization: Bearer [REDACTED]",
         ),
         (
             "astral before secret",

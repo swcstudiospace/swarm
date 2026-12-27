@@ -29,6 +29,12 @@ from .observability import emit_hook_fired
 from .subagent_lifecycle import SubagentLifecycleManager, get_manager  # for subagent lifecycle on trigger spawn (unique ID + ts log; prior init/trigger integration)
 # Non-empty values mean this process is a cloud agent and must not detach a runner.
 CLOUD_AGENT_MARKERS = ("CURSOR_AGENT", "CURSOR_CLOUD_AGENT", "CLOUD_AGENT")
+# HITL and control-plane signing keys: only the controller signs with them, so no session scripts/swarm_run.py or a
+# follow-on starts gets one.
+CONTROL_SECRET_ENV = (
+    "SWARM_HITL_LEDGER_KEY", "SWARM_CONTROL_MUTATION_KEY", "SWARM_BINDING_RECEIPT_KEY", "SWARM_GRAPH_FINDING_KEY",
+    "SWARM_WAIT_KIND_KEY", "SWARM_WAIT_KIND_KEY_FILE",
+)
 # Same names scripts/swarm_run.py strips (AGENT_SESSION_STRIPPED). Follow-on model sessions get no signing material and no dev-key opt-in.
 SIGNING_ENV_STRIPPED = (
     "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY", "SWARM_ALLOW_INSECURE_DEV_KEY",
@@ -42,7 +48,7 @@ def _follow_on_env() -> dict[str, str]:
 
     The session runs with the controller identity (SWARM_AGENT=a01-orchestrator), so the swarm guard applies to it.
     """
-    env = {k: v for k, v in os.environ.items() if k not in SIGNING_ENV_STRIPPED}
+    env = {k: v for k, v in os.environ.items() if k not in SIGNING_ENV_STRIPPED and k not in CONTROL_SECRET_ENV}
     env["SWARM_AGENT"] = "a01-orchestrator"
     env["SWARM_CHILD"] = "0"
     env["AIO_SWARM_AFTER_ORCH"] = "1"

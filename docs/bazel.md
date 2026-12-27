@@ -18,13 +18,30 @@ standard for how it is wired here, mirroring `docs/bazel.md` in Core
   build instead of silently re-resolving. After changing `MODULE.bazel` or
   `Cargo.toml` / `Cargo.lock`, run `bazelisk mod deps --lockfile_mode=update`
   (it overrides the `.bazelrc` setting) and commit the result.
-- `.bazelrc` also provides `--config=ci` (remote-free CI settings: no remote
-  cache, test output on failure, `TEST_TMPDIR` under the sandbox).
+  CI checks that the lockfile is committed and never rewrites it.
+- `.bazelrc` also provides `--config=ci` (no interactive UI, no color).
+
+## Run locally
+
+Install Bazelisk (`brew install bazelisk`, or the `@bazel/bazelisk` npm
+package). Personal flags, such as a remote cache, go in `~/.bazelrc`, which
+Bazel reads for every workspace; do not add a `user.bazelrc` to the repository
+root. The committed configuration (`.bazelrc`, `tools/bazel.rc`,
+`MODULE.bazel` and the `BUILD.bazel` files) is code: a change to any of them
+changes local and CI builds, so it gets the same review as any other change.
+
+## CI
+
+`.github/workflows/bazel.yml` checks out with `persist-credentials: false`,
+sets up Bazel with a pinned `bazel-contrib/setup-bazel` (only pushes to `main`
+write its caches), checks that `MODULE.bazel.lock` is committed, then runs
+`bazel build //... --config=ci` and `bazel test //... --config=ci`. Actions are
+pinned to full commit SHAs, as the organisation's pin policy requires.
 
 ## Layout
 
 - `MODULE.bazel` — module `swarm`. Rulesets: `platforms`, `rules_shell`
-  (smoke tests), `rules_python` (hermetic Python 3.13 toolchain + the
+  (smoke tests), `rules_cc` (the host C toolchain), `rules_python` (hermetic Python 3.13 toolchain + the
   source-only Python target), and `rules_rust` with `crate_universe`:
   third-party crates are spliced from the committed `Cargo.lock`
   (`crate.from_cargo(name = "crates", ...)`), so Bazel and cargo resolve the

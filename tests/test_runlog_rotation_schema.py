@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -69,6 +70,27 @@ def test_rotation_by_age_is_lossless_and_readers_follow_archives(swarm_dir: Path
     digest = runlog.digest_events(swarm_dir)
     assert digest["records"] == 2
     assert digest["engine"] == {"one": 1, "two": 1}
+
+
+def test_a_record_emitted_during_rotation_is_not_lost(swarm_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SwarmAuditCore-4: an append that lands between the gzip copy and the unlink must not be deleted with the file."""
+    runlog = _imports()[0]
+    monkeypatch.setenv("SWARM_EVENTS_MAX_BYTES", "1")
+    runlog.emit("engine.seed", {"n": 0}, source="t", correlation_id="c", tee=False)
+    copy = runlog.shutil.copyfileobj
+    peer = threading.Thread(target=runlog.emit, args=("engine.n", {"n": 2}),
+                            kwargs={"source": "t", "correlation_id": "c", "tee": False})
+
+    def copy_then_let_a_peer_emit(src, dst) -> None:
+        copy(src, dst)
+        monkeypatch.setenv("SWARM_EVENTS_MAX_BYTES", str(10**9))  # the peer only appends
+        peer.start()
+        peer.join(timeout=0.5)  # with the lock it is still waiting here; without it, it has appended
+
+    monkeypatch.setattr(runlog.shutil, "copyfileobj", copy_then_let_a_peer_emit)
+    runlog.emit("engine.n", {"n": 1}, source="t", correlation_id="c", tee=False)
+    peer.join()
+    assert sorted(e["payload"]["n"] for e in runlog.read_events()) == [0, 1, 2]
 
 
 def test_archive_retention_cap_keeps_newest_and_readers_do_not_error(

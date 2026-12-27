@@ -157,12 +157,16 @@ _BEARER_RE = re.compile(r"(?<![A-Za-z0-9])([Bb]earer\s{1,16})[A-Za-z0-9._~+/=-]{
 # `Authorization: Basic <base64>` (and Proxy-Authorization); a bare "basic <word>" in prose is not touched.
 _BASIC_RE = re.compile(r"(?<![A-Za-z0-9])((?:Proxy-)?Authorization[ \t]{0,3}[:=][ \t]{0,3}[\"']?Basic[ \t]{1,16})[A-Za-z0-9+/_-]{4,}={0,2}",
                        re.IGNORECASE | re.ASCII)
-# Any other `Cookie:` / `Set-Cookie:` / `Authorization:` header (`Authorization: Token x`, `Cookie: sid=x; theme=dark`): the rest of
-# the line is the credential (Bearer/Basic keep their scheme visible, see above). The regex matches the lead only; `_header_end`
+# Any `Cookie:` / `Set-Cookie:` / `Authorization:` header (`Authorization: Token x`, `Cookie: sid=x; theme=dark`): the rest of
+# the line is the credential, whatever its shape (a `Bearer` / `Basic` scheme stays visible and the value starts after it, inside
+# the quote that opens a quoted token). The regex matches the lead only; `_header_end`
 # asks the lexer for the TRUE end of the value (line end, or the quote that encloses the header): never a length cap,
 # a cap would leave the tail of a long session token readable.
-_HEADER_RE = re.compile(r"(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:(?![ \t]*(?:Bearer|Basic)\b)[ \t]*)(?=[^\s\"'])",
+_HEADER_RE = re.compile(r"(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:[ \t]*"
+                        r"(?:(?:Bearer|Basic)\b[ \t]+(?:[\"'](?=[A-Za-z0-9_~/-]))?|(?!(?:Bearer|Basic)\b)))(?=[^\s\"'])",
                         re.IGNORECASE | re.ASCII)
+# `os.environ["NAME"] = value`, `config['NAME']=value`: the name sits inside a subscript, out of reach of `_NAME_SEP_RE`.
+_SUBSCRIPT_RE = re.compile(r"""\[[ \t]{0,8}(["'])([^"'\\\n]{1,80})\1[ \t]{0,8}\][ \t]{0,8}=(?![=>])[ \t]{0,8}""")
 # scheme://user:password@host: the user cannot contain ':' (so the split is unambiguous), the password runs to the LAST
 # '@' before the first '/' or whitespace (`postgres://u:p@ss@host/db`). Neither part is length-capped: a scan stops at the next
 # '/' (every `://` ends the previous scan), so the scans of different schemes never overlap.
@@ -266,7 +270,7 @@ _BLANK_RE = re.compile(r"[ \t]")
 def _value_starts(line: str) -> list[tuple[int, bool]]:
     """(offset, ends at `;`/`&` too) for every value of a SENSITIVE name in `line` (one comment, from its `#`), ascending. The offset is the end
     of `NAME<sep>` (`=` is tested loosely, `:` strictly, as in `_scan`; a `//` after `NAME:` is a URL scheme, not a value), of a
-    `"NAME": ` / `\\"NAME\\": ` pair (as in `_pair_spans`), or of `--flag<blank>` (strict). A NAME or pair value stops at `;` and `&` too
+    `"NAME": ` / `\\"NAME\\": ` pair (as in `_pair_spans`), of a `["NAME"] =` subscript, or of `--flag<blank>` (strict). A NAME or pair value stops at `;` and `&` too
     (`_NAME_BARE_RE`); a flag value does not (`_FLAG_BARE_RE`)."""
     out: list[tuple[int, bool]] = []
     for m in _NAME_SEP_RE.finditer(line):
@@ -280,6 +284,9 @@ def _value_starts(line: str) -> list[tuple[int, bool]]:
             out.append((m.end(), False))
     for m in _PAIR_RE.finditer(line):
         if is_sensitive_key(m.group("name")):
+            out.append((m.end(), True))
+    for m in _SUBSCRIPT_RE.finditer(line):
+        if is_sensitive_key(m.group(2)):
             out.append((m.end(), True))
     for m in _ESC_PAIR_RE.finditer(line):
         if len(m.group("bs")) % 2 == 1 and is_sensitive_key(m.group("name")):
@@ -660,8 +667,9 @@ class _Reader:
 
     def enclosing_end(self, p: int) -> int:
         """Where the quote that encloses s[p] ends (before its closing quote), or -1 when none does or it never closes. A closing quote right
-        after `=` is not taken for the close of the enclosing quote (`Cookie: a=1; session="x"`: it opens a cookie value): the next enclosing
-        quote out is tried (at most 4 levels, then -1: the caller reads to the end of the line)."""
+        after `=` with a character right behind it is not taken for the close of the enclosing quote (`Cookie: a=1; session="x"`: it opens a
+        cookie value; `'... Basic dXNlcg==' url` closes, a blank or the end of the text follows): the next enclosing quote out is tried (at
+        most 4 levels, then -1: the caller reads to the end of the line)."""
         lex, s = self.lex, self.s
         m = bisect_left(lex.pos, p) - 1
         o = lex.top[m] if m >= 0 else -1
@@ -670,7 +678,7 @@ class _Reader:
                 return -1
             t = lex.link[o]
             end = lex.pos[t] - lex.lvl[t]
-            if end == 0 or s[end - 1] != "=":
+            if end == 0 or s[end - 1] != "=" or s[lex.pos[t] + 1:lex.pos[t] + 2] in ("", " ", "\t"):
                 return end
             o = lex.par[o]
         return -1
@@ -1066,6 +1074,18 @@ def _pair_spans(s: str, add: _Add, rd: _Reader) -> None:
             pos = end
 
 
+def _subscript_spans(s: str, add: _Add, rd: _Reader) -> None:
+    """The value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value."""
+    pos = 0
+    while (m := _SUBSCRIPT_RE.search(s, pos)) is not None:
+        pos = m.end()
+        if is_sensitive_key(m.group(2)):
+            end = rd.read(pos, _NAME_BARE_RE)[0]
+            if end > pos:
+                add((pos, end))
+                pos = end
+
+
 def _header_end(rd: _Reader, value_start: int) -> int:
     """End of the header value that begins at `value_start` (the first non-blank, non-quote character): the end of its line, or the quote
     that closes the quote it sits in (`-H "Cookie: a=b"`), whichever comes first. A quote inside the value (`a="b c"; d=e`, a stray
@@ -1105,6 +1125,7 @@ def _spans(s: str) -> list[tuple[int, int]]:
         for m in rx.finditer(s):
             add((m.start(), m.end()))
     _pair_spans(s, add, rd)
+    _subscript_spans(s, add, rd)
     return spans
 
 

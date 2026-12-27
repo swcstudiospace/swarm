@@ -2385,6 +2385,13 @@ fn creation_ops(
     prefix: &str,
     now: f64,
 ) -> Planned<Vec<NewTask>> {
+    // Python stores `notes.required_workbooks` from this block, and the ingest read-proof gate keys on it.
+    if prepared
+        .brief
+        .contains("Required workbooks - read these before anything else:")
+    {
+        return not_started("a required-workbooks block is read by Python");
+    }
     let mut depth: HashMap<&str, i64> = HashMap::new();
     let mut created: Vec<NewTask> = Vec::with_capacity(prepared.rows.len());
     let excerpt: String = prepared.brief.chars().take(BRIEF_EXCERPT_CHARS).collect();
@@ -4516,5 +4523,19 @@ mod tests {
         assert!(
             matches!(member_of(&dry.reply, "tasks"), Json::Arr(tasks) if matches!(&tasks[0], Json::Obj(f) if obj_get(f, "task_id") == Some(&jstr("Tc0ff-req"))))
         );
+    }
+
+    #[test]
+    fn a_brief_with_required_workbooks_is_left_to_python() {
+        let mut case = case_named("pattern-feature-medium");
+        case.request.brief_file = None;
+        case.request.brief_text = Some(
+            "Build it.\n\nRequired workbooks - read these before anything else:\n- Rules: /srv/rules.md\n"
+                .to_string(),
+        );
+        assert!(matches!(
+            derive_plan(&case.facts, &case.request, case.now),
+            Err(PlanError::NotStarted(_))
+        ));
     }
 }

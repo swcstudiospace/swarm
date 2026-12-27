@@ -8,7 +8,9 @@ Logging paths spec lives in swarm.paths.logging_paths().
 
 The canonical log is ``<swarm_dir>/events.jsonl``. It rotates to a sibling gzip archive named
 ``events-YYYYMMDD-HHMMSS-<seq>.jsonl.gz`` when it exceeds ``SWARM_EVENTS_MAX_BYTES`` (default 67108864) or is older
-than ``SWARM_EVENTS_ROTATE_AGE_S`` (positive int seconds, default 604800). After each rotation, archives are pruned to
+than ``SWARM_EVENTS_ROTATE_AGE_S`` (positive int seconds, default 604800).
+Rotation holds an exclusive lock on the state directory and appends hold it shared, so concurrent emitters rotate once
+and no record lands in a file that is being compressed. After each rotation archives are pruned to
 at most ``SWARM_EVENTS_MAX_ARCHIVES`` files (positive int, default 20) and to ``SWARM_EVENTS_RETENTION_DAYS`` days
 (positive number, default 30); invalid or non-positive values fall back to the defaults. Readers scan archives in
 chronological name order before the fresh ``events.jsonl``.
@@ -27,6 +29,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from .atomic_file import dir_lock
 from .paths import append_text, swarm_dir
 from .redact import redact
 
@@ -330,7 +333,7 @@ def _rotate_events_file(log_file: Path) -> None:
         if not dest.exists():
             break
         seq += 1
-    tmp = log_file.with_name(f".{dest.name}.tmp-{os.getpid()}")
+    tmp = log_file.with_name(f".{dest.name}.tmp-{uuid.uuid4().hex}")
     try:
         with log_file.open("rb") as src, gzip.open(tmp, "wb") as dst:
             shutil.copyfileobj(src, dst)
@@ -344,16 +347,23 @@ def _rotate_events_file(log_file: Path) -> None:
     log_file.unlink()
 
 
+def _rotation_due(log_file: Path) -> bool:
+    stat = log_file.stat()
+    if stat.st_size > _events_max_bytes():
+        return True
+    return stat.st_size > 0 and (time.time() - stat.st_mtime) >= _events_rotate_age_s()
+
+
 def _maybe_rotate(log_file: Path) -> None:
     """Fail-open rotation by SWARM_EVENTS_MAX_BYTES or SWARM_EVENTS_ROTATE_AGE_S, then prune archives by
     SWARM_EVENTS_MAX_ARCHIVES and SWARM_EVENTS_RETENTION_DAYS (invalid/non-positive values fall back to defaults)."""
     try:
-        stat = log_file.stat()
-        by_size = stat.st_size > _events_max_bytes()
-        by_age = stat.st_size > 0 and (time.time() - stat.st_mtime) >= _events_rotate_age_s()
-        if by_size or by_age:
-            _rotate_events_file(log_file)
-            _cleanup_archives(log_file)
+        if not _rotation_due(log_file):
+            return
+        with dir_lock(log_file.parent):
+            if _rotation_due(log_file):  # a peer may have rotated while this one waited
+                _rotate_events_file(log_file)
+                _cleanup_archives(log_file)
     except Exception:  # noqa: BLE001 - rotation must never lose or block the record being emitted
         pass
 
@@ -437,7 +447,8 @@ def emit(event_type: str, payload: Mapping[str, object], *, source: str, correla
     else:
         log_file = _log_file(root, create=True)
     _maybe_rotate(log_file)
-    append_text(log_file, json.dumps(record, ensure_ascii=False) + "\n")
+    with dir_lock(log_file.parent, shared=True):
+        append_text(log_file, json.dumps(record, ensure_ascii=False) + "\n")
     if not tee:
         return record
     try:  # substrate tee (ADR 0001 S1): after the local write, fail-open, a no-op without SUBSTRATE_URL

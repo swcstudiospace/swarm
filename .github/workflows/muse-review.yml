@@ -225,23 +225,33 @@ jobs:
       # actions/install-qwen-cli, actions/install-omp-cli and actions/qwen-auth
       # for org workflows that check out ./.org-ci. Nothing these steps write
       # lands in the workspace, so the exclude list above needs no additions.
+      # Both fallback CLIs run in a job that holds write grants, so each is
+      # pinned by version AND artifact hash, like Muse: nothing is executed
+      # before its bytes match. Bump version and hash together.
       - name: Install Qwen CLI
         env:
           QWEN_VERSION: "0.28.6"
+          QWEN_SHA512: "f20537496559b27ed89c3565bdd0efdea3dbd1b0d4c5d59fab77963cb0cf35282a8204db338795b5c91c01dc452a1fc99992948acefa9bb62e5909d4bcfd5cc3"
         run: |
           set -euo pipefail
-          npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
+          tarball="$RUNNER_TEMP/qwen-code.tgz"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$tarball" "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-${QWEN_VERSION}.tgz"
+          echo "${QWEN_SHA512}  ${tarball}" | sha512sum -c -
+          npm install -g --ignore-scripts "$tarball"
           qwen --version
 
-      # Pinned binary install: the installer verifies the sha256 against
-      # the release signed manifest for v19.4.11 before installing.
       - name: Install Omp CLI
+        env:
+          OMP_VERSION: "v19.4.11"
+          OMP_SHA256: "677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7"
         run: |
           set -euo pipefail
-          curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          omp --version
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/omp-download" "https://github.com/can1357/oh-my-pi/releases/download/${OMP_VERSION}/omp-linux-x64"
+          echo "${OMP_SHA256}  ${RUNNER_TEMP}/omp-download" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/omp-download" "$RUNNER_TEMP/bin/omp"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/omp" --version
 
       # Subscription auth for the headless CLI is its credentials FILE: the
       # muse CLI reads ~/.config/muse/auth.json and does not read
@@ -309,6 +319,22 @@ jobs:
               path.chmod(0o600)
           PY
           echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."
+
+      # The driver grades `git diff origin/<base>...<head>`, which is empty once
+      # the head is in the base: every review leg then fails with "empty diff"
+      # and no score. Name that case here. Checked after the installs, so a pull
+      # request merged while the job was setting up is caught too.
+      - name: Require an open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)"
+          if [ "$state" != "OPEN" ]; then
+            echo "::error::PR #$PR_NUMBER is $state, so it was not reviewed. Merge only after this check passes."
+            exit 1
+          fi
 
       # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
       # cwd = this repository's root): review, fix loop to 5/5 with pushes to

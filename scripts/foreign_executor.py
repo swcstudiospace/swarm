@@ -61,11 +61,14 @@ def _execute(surface: OutboxSurface, envelope: dict, args) -> bool:
     beater.start()
     try:
         proc = subprocess.run([str(c) for c in command], cwd=str(args.workdir),
-                              capture_output=True, text=True, timeout=args.command_timeout)
+                              capture_output=True, text=True, errors="replace", timeout=args.command_timeout)
         output = (proc.stdout or "") + (proc.stderr or "")
         exit_code: int | None = proc.returncode
     except subprocess.TimeoutExpired:
         output = f"command timed out after {args.command_timeout}s"
+        exit_code = None
+    except OSError as exc:  # a missing or unrunnable binary is this dispatch's failure, not the worker's
+        output = f"command could not start: {exc}"
         exit_code = None
     finally:
         stop.set()
@@ -107,7 +110,7 @@ def run(args, ctx) -> dict[str, Any]:
                 continue
             if args.target is not None and executor.get("target") not in (None, args.target):
                 continue
-            if surface.status(dispatch_id, now=_now()) != "offered":
+            if surface.status(dispatch_id, now=_now()) not in ("offered", "expired"):
                 continue
             if _execute(surface, envelope, args):
                 served += 1

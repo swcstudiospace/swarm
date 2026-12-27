@@ -38,6 +38,9 @@ class Cell:
     missing: bool = False
     replay: bool = False
     signed: bool = False
+    state: str | None = None  # the reported state; None keeps the runner's choice by name
+    kind: str = "code.backend"
+    notes: dict[str, Any] | None = None
 
 CELLS = (
     Cell("heartbeat", True, {"H-1": "IN_PROGRESS"}),
@@ -49,15 +52,19 @@ CELLS = (
     Cell("dedup", True, {"H-1": "IN_PROGRESS"}, ("task.result.deduplicated",), replay=True),
     Cell("missing-file", False, {"H-1": "IN_PROGRESS"}, missing=True),
     Cell("dry-run", False, {"H-1": "IN_PROGRESS"}, dry_run=True),
+    # gates only Python makes: the binary hands these back
+    Cell("code-patch-intake", False, {"H-1": "CHANGES_REQUESTED"}, state="IN_REVIEW", kind="code.patch"),
+    Cell("workbook-no-proof", False, {"H-1": "IN_PROGRESS"}, ("task.result.rejected",), "E-CONTRACT", state="IN_REVIEW",
+         notes={"gates": [], "required_workbooks": [str(REPO / "CLAUDE.md")]}),
 )
 
 
-def output(tid: str) -> dict[str, str]:
-    return {"kind": "code.backend", "uri": f"file://{tid}", "version": "1", "digest": ""}
+def output(tid: str, kind: str) -> dict[str, str]:
+    return {"kind": kind, "uri": f"file://{tid}", "version": "1", "digest": ""}
 
 
-def result_body(tid: str, state: str) -> dict[str, Any]:
-    return {"task_id": tid, "state": state, "outputs": [output(tid)]}
+def result_body(tid: str, state: str, kind: str = "code.backend") -> dict[str, Any]:
+    return {"task_id": tid, "state": state, "outputs": [output(tid, kind)]}
 
 
 def _drive(store: Any, tid: str, upto: str, notes: dict[str, Any]) -> None:
@@ -85,7 +92,7 @@ def seed(root: Path, cell: Cell) -> None:
         _drive(store, "H-1", "IN_PROGRESS", {"gates": []})
         _drive(store, "H-2", "IN_REVIEW", {"gates": []})
     else:
-        _drive(store, "H-1", "IN_PROGRESS", {"gates": []})
+        _drive(store, "H-1", "IN_PROGRESS", cell.notes or {"gates": []})
     store.conn.close()
     if cell.replay:
         path = root / "result.json"

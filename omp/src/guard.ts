@@ -8,6 +8,7 @@
  * Reason strings are read by the A01 dispatcher (D-07) and operators: keep them and the rule ids stable.
  */
 import { posix } from "node:path";
+import { fileURLToPath } from "node:url";
 import { GATE_AGENTS } from "./context.ts";
 import type { ToolCallEvent, ToolCallResult } from "./omp-api.ts";
 
@@ -198,7 +199,7 @@ export function guardProtectedDevices(event: ToolCallEvent, facts: GuardFacts): 
   }
   if (event.toolName === "write" && typeof event.input === "object" && event.input !== null) {
     const { path, file_path } = event.input as { path?: unknown; file_path?: unknown };
-    const devices = [path, file_path].filter((p): p is string => typeof p === "string").map((p) => p.trim());
+    const devices = [path, file_path].filter((p): p is string => typeof p === "string").map((p) => ompPath(p.trim(), true).trim());
     if (devices.some((p) => RAW_CODE_DEVICE.test(p))) return { block: true, reason: reason("eval", "xd-device") };
     const mcp = devices.find((p) => MCP_DEVICE.test(p) && !ownSubstrateTool(p, facts));
     if (mcp !== undefined) return { block: true, reason: reason("mcp", mcp) };
@@ -215,6 +216,13 @@ export function guardProtectedDevices(event: ToolCallEvent, facts: GuardFacts): 
 export function guardWriteEdit(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
   if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
   const targets = editTargets(event.input);
+  // An edit whose payload names no file the guard can read still acts on one (`magic` mode's `# path` sections, a
+  // dialect this guard does not know): refused, never passed on with its targets dropped.
+  if (event.toolName === "edit") {
+    const { input } = event;
+    const magic = typeof input === "object" && input !== null && "input" in input && typeof input.input === "string" && MAGIC_PAYLOAD.test(input.input);
+    if (targets.length === 0 || magic) return { block: true, reason: reason("protected_path", "edit-unparseable") };
+  }
   // signer material is the controller's: a write or edit that overwrites a source (or a file in its directory) is refused
   if (targets.some((p) => isProtectedPath(p, facts) || signerMutated(p, facts, facts.cwd))) {
     return { block: true, reason: reason("protected_path", "protected-path-write") };
@@ -306,24 +314,70 @@ const APPLY_PATCH_FILE = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\
 /** omp's `xd://ast_edit` device, any case, optional query or subpath (like RAW_CODE_DEVICE). */
 const AST_EDIT_DEVICE = /^xd:\/\/ast_edit(?:[/?#]|$)/i;
 
+/** omp's `sloppy` (default) file header, at column zero; the path may be a JSON string. */
+const SLOPPY_OPEN = /^@@:open[ \t]+(\S.*?)\s*$/gm;
+/** omp's `magic` edit mode opens with a `# path` section header, which this guard cannot tell from prose. */
+const MAGIC_PAYLOAD = /^\s*# /;
+
+/**
+ * The path omp's tools act on for a spelled one (write.ts `unwrapHashlineHeaderPath`, path-utils.ts `expandPath`):
+ * a `[path]` / `[path#TAG]` wrapper (write and edit only), a `:` or `@` prefix before a path shape, unicode spaces,
+ * `file://` URLs and `~user`-less `~name` (which omp joins onto home).
+ */
+function ompPath(path: string, unwrap: boolean): string {
+  let p = path;
+  if (unwrap) {
+    const header = /^\[(?:([^]+)#[0-9A-Fa-f]{4}|([^#]+))\]$/.exec(p.trimEnd());
+    if (header !== null) p = header[1] ?? header[2];
+  }
+  p = p.replace(/^:(?=[/\\~]|\.\.?[/\\])/, "").replace(/^@(?=\/|~|[a-z][\w+.-]*:\/\/)/i, "")
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (/^file:\/\//i.test(p)) {
+    try {
+      p = fileURLToPath(p);
+    } catch {
+      // omp keeps an unconvertible URL as written
+    }
+  }
+  return p.replace(/^~(?=[^/\\])/, "~/");
+}
+
 /**
  * Every file a write/edit call names, over omp's parameter shapes: `path`/`file_path` (write, edit replace/patch),
- * the hashline / apply_patch / sloppy `{input}` text (section headers, `MV`, `*** Update File:` …), and the
- * `xd://ast_edit` device (a write whose `path` or `file_path` is the device and whose content is JSON with `paths`).
+ * `edits[].rename` (patch), the hashline / apply_patch / sloppy `{input}` text (section headers, `MV`, `@@:open`,
+ * `*** Update File:` …), and the `xd://ast_edit` device (a write whose `path` or `file_path` is the device and whose
+ * content is JSON with `paths`). A spelling omp rewrites is listed both as written and as omp resolves it.
  */
 export function editTargets(input: unknown): string[] {
   if (typeof input !== "object" || input === null) return [];
-  const { path, file_path, input: text, content } = input as { path?: unknown; file_path?: unknown; input?: unknown; content?: unknown };
+  const { path, file_path, input: text, content, edits } = input as { path?: unknown; file_path?: unknown; input?: unknown; content?: unknown; edits?: unknown };
   const out: string[] = [];
   const add = (p: unknown) => {
-    if (typeof p === "string" && p.trim() !== "") out.push(p.replace(/^(['"])(.*)\1$/, "$2").trim());
+    if (typeof p !== "string" || p.trim() === "") return;
+    const written = p.replace(/^(['"])(.*)\1$/, "$2").trim();
+    const resolved = ompPath(written, true).trim();
+    out.push(written);
+    if (resolved !== written) out.push(resolved);
   };
   add(path);
   add(file_path);
+  if (Array.isArray(edits)) for (const e of edits) if (typeof e === "object" && e !== null && "rename" in e) add(e.rename);
   if (typeof text === "string") {
     for (const re of [HASHLINE_HEADER, HASHLINE_MOVE, APPLY_PATCH_FILE]) for (const m of text.matchAll(re)) add(m[1]);
+    for (const m of text.matchAll(SLOPPY_OPEN)) {
+      let target = m[1];
+      if (target.startsWith('"')) {
+        try {
+          target = String(JSON.parse(target.replace(/\s+all$/i, "")));
+        } catch {
+          // judged as written
+        }
+      }
+      add(target);
+      add(target.replace(/\s+all$/i, ""));
+    }
   }
-  const astEdit = [path, file_path].some((p) => typeof p === "string" && AST_EDIT_DEVICE.test(p.trim()));
+  const astEdit = [path, file_path].some((p) => typeof p === "string" && AST_EDIT_DEVICE.test(ompPath(p.trim(), true)));
   if (astEdit && typeof content === "string") {
     let args: unknown;
     try {
@@ -349,7 +403,7 @@ export function editTargets(input: unknown): string[] {
 function astEditUnjudgeable(input: unknown): boolean {
   if (typeof input !== "object" || input === null) return false;
   const { path, file_path, content } = input as { path?: unknown; file_path?: unknown; content?: unknown };
-  if (![path, file_path].some((p) => typeof p === "string" && AST_EDIT_DEVICE.test(p.trim()))) return false;
+  if (![path, file_path].some((p) => typeof p === "string" && AST_EDIT_DEVICE.test(ompPath(p.trim(), true)))) return false;
   let args: { paths?: unknown } | null | undefined;
   try {
     args = typeof content === "string" ? JSON.parse(content) : undefined;
@@ -1463,6 +1517,7 @@ function signerToolRead(event: ToolCallEvent, facts: GuardFacts): boolean {
   const targets = [path, file_path].filter((p): p is string => typeof p === "string" && p.trim() !== "");
   if (event.toolName === "grep" && targets.length === 0) targets.push(".");
   return targets.some((target) => (event.toolName === "grep" ? target.split(";") : [target])
+    .flatMap((p) => [p, ompPath(p.trim(), false)])
     .some((p) => signerReadTarget(p, facts, facts.cwd, event.toolName === "grep", true) ||
       (p !== p.trim() && signerReadTarget(p.trim(), facts, facts.cwd, event.toolName === "grep", true)) ||
       (event.toolName === "grep" && GLOB_CHAR.test(p) && !p.includes("/") &&

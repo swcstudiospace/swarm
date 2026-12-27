@@ -31,6 +31,7 @@ from swarm.results import parse_result, validate_result, apply_result, reconcile
 from swarm.observability import emit_inline_transition  # noqa: E402
 from swarm import substrate_lease  # noqa: E402
 from swarm import engine_select  # noqa: E402
+from swarm import tool_usage  # noqa: E402
 
 
 def ingest(store: TaskStore, path: Path, ctx, *, approve: bool = True) -> dict:
@@ -727,7 +728,14 @@ def parse_ingest_argv(argv: list[str]) -> IngestCall | None:
 
     `--ingest PATH` and `--json` are required. `--advisory`, `--root`/`--repo`, `--task-id` and `--correlation-id` are optional,
     each at most once. A value in its own element that starts with `-`, a repeated value flag, `--dry-run`, `--transition`,
-    `--history`, `--reason` and anything else are outside the grammar, matching `parse_ingest_args`."""
+    `--history`, `--reason` and anything else are outside the grammar, matching `parse_ingest_args`.
+
+    While the tool-use gate is not `off` there is no call to serve: the binary does not make that check."""
+    try:
+        if tool_usage.gate_mode() != "off":
+            return None
+    except ValueError:
+        return None  # Python answers, and raises on the unknown mode
     values: dict[str, str] = {}
     json_seen = advisory = False
     index = 0

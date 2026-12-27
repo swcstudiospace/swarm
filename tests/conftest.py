@@ -74,6 +74,15 @@ def _repo_state_mirrors_are_untouched(monkeypatch, tmp_path):
     monkeypatch.setenv("SWARM_CLAUDE_STATE_DIR", str(tmp_path / "claude-state"))
 
 
+@pytest.fixture(autouse=True)
+def _store_capability_map_starts_unknown():
+    """swarm.store_capabilities keeps a process-wide map that failed calls mark down. Without a reset, one test's
+    outage changes what a later test in the same process plans, so results depend on which files share a CI shard."""
+    caps = sys.modules.get("swarm.store_capabilities")
+    if caps is not None:
+        caps.reset()
+
+
 @pytest.fixture()
 def swarm_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))

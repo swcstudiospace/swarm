@@ -312,6 +312,17 @@ pub fn decide_transition(
     now: f64,
 ) -> Result<TransitionPlan, TransitionError> {
     let task_id = request.task_id.as_str();
+    // The retry budget is counted from the audit rows, which the facts do not hold, and Python alone writes its reserved
+    // exhaustion reason: both are Python's to answer.
+    if request
+        .reason
+        .strip_prefix("retry budget exhausted")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" for "))
+    {
+        return Err(TransitionError::not_started(
+            "the reason is reserved for retry-budget exhaustion rows",
+        ));
+    }
     let target_known = STATES.contains(&request.to.as_str());
     if !request.manual && !target_known {
         return Err(TransitionError::not_started("not a task state name"));
@@ -353,6 +364,12 @@ pub fn decide_transition(
             ErrorCode::Contract,
             &format!("illegal transition {from} → {} for {task_id}", request.to),
             Some(task_id),
+        ));
+    }
+
+    if request.to == "RETRY" {
+        return Err(TransitionError::not_started(
+            "the retry budget of a RETRY is counted by Python",
         ));
     }
 
@@ -790,5 +807,38 @@ mod tests {
         request.task_id = "T-someone-else".to_string();
         let err = decide_transition(&facts, &request, now).expect_err("mismatch");
         assert_eq!(err.write_state, WriteState::NotStarted);
+    }
+
+    #[test]
+    fn the_retry_budget_and_its_reserved_reason_are_left_to_python() {
+        let row: Fields = [
+            ("task_id", jstr("T-1")),
+            ("state", jstr("FAILED")),
+            ("rework_loops", Json::Int(0)),
+            ("attempt", Json::Int(1)),
+            ("max_attempts", Json::Int(1)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+        let facts = Facts {
+            task: Some(row),
+            approval: None,
+        };
+        let request = |to: &str, reason: &str| Request {
+            task_id: "T-1".to_string(),
+            to: to.to_string(),
+            actor: "A01".to_string(),
+            reason: reason.to_string(),
+            manual: true,
+        };
+        for (to, reason) in [
+            ("RETRY", "again"),
+            ("CANCELLED", "retry budget exhausted"),
+            ("CANCELLED", "retry budget exhausted for FAILED"),
+        ] {
+            let error = decide_transition(&facts, &request(to, reason), 1.0).expect_err(reason);
+            assert_eq!(error.write_state, WriteState::NotStarted, "{to} {reason}");
+        }
     }
 }

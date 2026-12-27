@@ -245,6 +245,8 @@ def lane_section(notes: dict[str, Any]) -> str:
             "You are one replica of your agent. Other replicas are running other blast radii at the same time, "
             "each in its own worktree. Stay inside this radius and this branch. Do not review this branch and "
             "do not merge it. The join merges every lane, then one Greptile review covers the merged branch.\n"
+            "Commit your work on this branch before you report IN_REVIEW. The join refuses a lane worktree with "
+            "uncommitted changes.\n"
         )
     if role == "join":
         branches = "\n".join(f"- {branch}" for branch in notes.get("merge_branches") or [])
@@ -318,9 +320,14 @@ def prepare_slice_worktree(repo: Path, dest: Path, branch: str, *,
 
 
 def merge_branches(repo: Path, branches: list[str]) -> None:
-    """Merge each slice branch into `repo`. A conflict aborts the merge and leaves the checkout clean."""
+    """Merge each slice branch into `repo`. A conflict aborts the merge and leaves the checkout clean.
+
+    A merge that was already unfinished is the user's: it is refused untouched, never aborted."""
     if not branches:
         raise SwarmError(ErrorCode.E_CONTRACT, "join has no slice branches")
+    if _git(repo, "rev-parse", "--quiet", "--verify", "MERGE_HEAD").returncode == 0:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"{repo} has an unfinished merge; conclude or abort it before the join")
     for branch in branches:
         if not branch or branch.startswith("-") or ".." in branch.split("/"):
             raise SwarmError(ErrorCode.E_CONTRACT, f"refusing to merge {branch!r}")
@@ -332,9 +339,28 @@ def merge_branches(repo: Path, branches: list[str]) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"cannot merge {branch}: {detail[-400:]}")
 
 
+def _require_committed(repo: Path, branches: list[str]) -> None:
+    """Refuse when a lane worktree holds uncommitted work: merging its branch would succeed and leave that work out."""
+    listed = _git(repo, "worktree", "list", "--porcelain")
+    if listed.returncode != 0:
+        raise SwarmError(ErrorCode.E_DEP, f"cannot list the lane worktrees: {listed.stderr.strip()[-400:]}")
+    lanes = {f"branch refs/heads/{branch}": branch for branch in branches}
+    path = ""
+    for line in listed.stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line.removeprefix("worktree ")
+        elif line in lanes and Path(path).is_dir():
+            status = _git(Path(path), "status", "--porcelain", "--untracked-files=normal")
+            if status.returncode != 0 or status.stdout.strip():
+                detail = (status.stdout or status.stderr).strip()
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"lane {lanes[line]} has uncommitted work in {path}: {detail[:400]}")
+
+
 def join_result_text(repo: Path, task: dict[str, Any]) -> str:
     """Merge the lane branches, then the same IN_REVIEW payload a finished implementer returns."""
     branches = list(task["notes_json"].get("merge_branches") or [])
+    _require_committed(repo, branches)
     merge_branches(repo, branches)
     payload = {"task_id": task["task_id"], "state": "IN_REVIEW",
                "outputs": [{"kind": task["capability"], "uri": f"git://{task['task_id']}", "version": "1", "digest": ""}],

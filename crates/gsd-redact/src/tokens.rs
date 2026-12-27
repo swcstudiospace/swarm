@@ -403,7 +403,7 @@ pub struct HeaderPrefix {
     pub value_start: usize,
 }
 
-/// The `_HEADER_RE` match at `s[i]`: `(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:(?![ \t]*(?:Bearer|Basic)\b)[ \t]*)(?=[^\s"'])`.
+/// The `_HEADER_RE` match at `s[i]`: `(?<![A-Za-z0-9_-])((?:Set-|Proxy-)?(?:Cookie|Authorization)[ \t]*:[ \t]*(?:(?:Bearer|Basic)\b[ \t]+(?:["'](?=[A-Za-z0-9_~/-]))?|(?!(?:Bearer|Basic)\b)))(?=[^\s"'])`.
 fn header_at(s: &[char], i: usize) -> Option<usize> {
     if !matches!(s.get(i)?.to_ascii_lowercase(), 's' | 'p' | 'c' | 'a') || prev_is(s, i, is_b64url)
     {
@@ -427,20 +427,31 @@ fn header_at(s: &[char], i: usize) -> Option<usize> {
     if s.get(p) != Some(&':') {
         return None;
     }
-    // the same blank run serves the negative lookahead and the `[ \t]*` that follows the colon
-    let value = run_end(s, p + 1, is_blank);
-    if (lit_at_ci(s, value, "bearer") && word_end(s, value + 6))
-        || (lit_at_ci(s, value, "basic") && word_end(s, value + 5))
-    {
-        return None;
+    let mut value = run_end(s, p + 1, is_blank);
+    let scheme = [("bearer", 6), ("basic", 5)]
+        .into_iter()
+        .find(|&(word, len)| lit_at_ci(s, value, word) && word_end(s, value + len));
+    if let Some((_, len)) = scheme {
+        // the scheme stays visible: the value starts after its blanks, inside the quote that opens a quoted token
+        let after = value + len;
+        value = run_end(s, after, is_blank);
+        if value == after {
+            return None;
+        }
+        if matches!(s.get(value), Some('"' | '\''))
+            && s.get(value + 1)
+                .is_some_and(|&c| is_alnum(c) || matches!(c, '_' | '~' | '/' | '-'))
+        {
+            value += 1;
+        }
     }
     // `(?=[^\s"'])`: a blank cannot satisfy it either, so fewer blanks never help
     let next = *s.get(value)?;
     (!is_space(next) && next != '"' && next != '\'').then_some(value)
 }
 
-/// `_HEADER_RE.search(s, pos)` (`redact.py:159`): the leftmost `Cookie:` / `Set-Cookie:` / `Authorization:` / `Proxy-Authorization:` lead at or after `pos` whose value is not a
-/// `Bearer` / `Basic` scheme and starts with a character that is neither whitespace nor a quote. The lookbehind still sees the characters before `pos`.
+/// `_HEADER_RE.search(s, pos)` (`redact.py:159`): the leftmost `Cookie:` / `Set-Cookie:` / `Authorization:` / `Proxy-Authorization:` lead at or after `pos` whose value (after any
+/// `Bearer` / `Basic` scheme) starts with a character that is neither whitespace nor a quote. The lookbehind still sees the characters before `pos`.
 pub fn header_prefix_search(s: &[char], pos: usize) -> Option<HeaderPrefix> {
     (pos..s.len()).find_map(|start| {
         header_at(s, start).map(|value_start| HeaderPrefix { start, value_start })
@@ -918,11 +929,11 @@ mod tests {
         ("Set-Authorization: x", 0, Some((0, 19))),
         ("Set-Proxy-Cookie: x", 0, None),
         ("Proxy-Set-Cookie: x", 0, None),
-        ("Authorization: Bearer x", 0, None),
-        ("Authorization: Basic x", 0, None),
-        ("Authorization:Bearer x", 0, None),
-        ("Authorization:   bearer x", 0, None),
-        ("AUTHORIZATION: BASIC x", 0, None),
+        ("Authorization: Bearer x", 0, Some((0, 22))),
+        ("Authorization: Basic x", 0, Some((0, 21))),
+        ("Authorization:Bearer x", 0, Some((0, 21))),
+        ("Authorization:   bearer x", 0, Some((0, 24))),
+        ("AUTHORIZATION: BASIC x", 0, Some((0, 21))),
         ("Authorization: Bearer", 0, None),
         ("Authorization: Basic", 0, None),
         ("Authorization: Bearer,", 0, None),
@@ -936,7 +947,7 @@ mod tests {
         ("Authorization: Basic\u{212a}", 0, None),
         ("Authorization: Bear", 0, Some((0, 15))),
         ("Authorization: Bas", 0, Some((0, 15))),
-        ("Cookie: Bearer a; x=y", 0, None),
+        ("Cookie: Bearer a; x=y", 0, Some((0, 15))),
         ("Cookie: Basic", 0, None),
         ("Cookie: Basically fine", 0, Some((0, 8))),
         ("Cookie: Bearers x", 0, Some((0, 8))),

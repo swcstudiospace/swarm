@@ -28,7 +28,7 @@ _JWT = re.compile(
 # generic_secret_assignment is "<identifier containing a secret word> [:=] <8+ char value>". It is decided per
 # maximal identifier run: a run is followed by the assignment, and only then is the keyword looked up inside it.
 _ASSIGNMENT = re.compile(
-    r"(?<![a-z0-9_-])([a-z0-9_-]+)(?=\s*[:=]\s*[\"']?[^\s\"'*<>{}$=]{8,})",
+    r"(?<![a-z0-9_-])([a-z0-9_-]+)(?=[\"']?\s*[:=]\s*[\"']?[^\s\"'*<>{}$=]{8,})",
     re.IGNORECASE,
 )
 _SECRET_WORD = re.compile(r"password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token", re.IGNORECASE)
