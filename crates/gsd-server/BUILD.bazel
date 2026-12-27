@@ -1,0 +1,324 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-server",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_binary(
+    name = "gsd-server_bin",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/main.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_binary(
+    name = "soak_two_projects",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/bin/soak_two_projects.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-server_test",
+    crate = ":gsd-server",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_concurrency",
+    srcs = ["tests/concurrency.rs"],
+    crate_root = "tests/concurrency.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_isolation",
+    srcs = ["tests/isolation.rs"],
+    crate_root = "tests/isolation.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_projects",
+    srcs = ["tests/projects.rs"],
+    crate_root = "tests/projects.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_readiness_and_transitions",
+    srcs = ["tests/readiness_and_transitions.rs"],
+    crate_root = "tests/readiness_and_transitions.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_server_routes",
+    srcs = ["tests/server_routes.rs"],
+    crate_root = "tests/server_routes.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_soak_two_projects",
+    srcs = ["tests/soak_two_projects.rs"],
+    crate_root = "tests/soak_two_projects.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    env = {
+        "CARGO_BIN_EXE_soak_two_projects": "$(execpath :soak_two_projects)",
+    },
+    data = [
+        ":soak_two_projects",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-server_itest_swarm_surface",
+    srcs = ["tests/swarm_surface.rs"],
+    crate_root = "tests/swarm_surface.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-server",
+        "CARGO_PKG_NAME": "gsd-server",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-server",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+        "@crates//:tower",
+        "@crates//:tracing",
+    ],
+    visibility = ["//visibility:private"],
+)

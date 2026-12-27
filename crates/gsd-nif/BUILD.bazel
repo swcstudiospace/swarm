@@ -1,0 +1,5 @@
+# gsd_nif: no Bazel targets at introduction.
+#
+# Excluded from Bazel at introduction: the Elixir-facing NIF crate (rustler). No BEAM toolchain is
+# modelled in Bazel in this programme; the cargo/mix build keeps covering it. Its pure-Rust core,
+# gsd-nif-core, is a normal target.
