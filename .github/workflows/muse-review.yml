@@ -358,16 +358,15 @@ jobs:
           # can land before the secrets do.
           MUSE_BOT_APP_ID: ${{ secrets.MUSE_BOT_APP_ID }}
           MUSE_BOT_PRIVATE_KEY: ${{ secrets.MUSE_BOT_PRIVATE_KEY }}
-          # Three-bot review hierarchy (swcstudiospace/.github
-          # docs/three-bot-review.md): any transport failure falls through,
-          # sticky per run. QWEN_AUTH_JSON is consumed by its own install step
-          # above.
+          # Review hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter. A
+          # failed leg falls through to the next, and the winning leg is tried
+          # first for the rest of the run. Claude and DeepSeek call their APIs,
+          # Qwen reads the credentials its own step installs above, OpenRouter
+          # runs through omp, and a leg with no credentials is skipped. It
+          # covers the review only: the ai-security stage stays on Muse.
           ULTRATHINK_REVIEW_HIERARCHY: "on"
           ULTRATHINK_OPENROUTER_MODEL: ${{ vars.ULTRATHINK_OPENROUTER_MODEL || 'meta/muse-ember-1.1:free' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Five-bot hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter. Claude
-          # and DeepSeek call their APIs; a leg whose secret is absent skips cleanly,
-          # so this lands safely before the org secrets are granted to a repo.
           ULTRATHINK_CLAUDE_REVIEW_MODEL: ${{ vars.ULTRATHINK_CLAUDE_REVIEW_MODEL || 'claude-haiku-5-5' }}
           ULTRATHINK_DEEPSEEK_REVIEW_MODEL: ${{ vars.ULTRATHINK_DEEPSEEK_REVIEW_MODEL || 'deepseek-v4-flash-vision-exp' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
