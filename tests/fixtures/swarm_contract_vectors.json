@@ -1,0 +1,252 @@
+{
+  "schema": "swarm.contract_vectors.v1",
+  "description": "Single canonical golden-vector file for the swarm.nif.v1 / orch_status_invoke v1 wire contracts (U17). Consumed by crates/gsd-nif-core/tests/contract_vectors.rs, crates/gsd-route/tests/contract_vectors.rs, tests/test_contract_vectors.py, and elixir/swarm_control/test/boot_test.exs. Editing any one pinned value must fail the consuming test that asserts it.",
+  "version_payload": {
+    "cases": [
+      {
+        "id": "version.valid",
+        "input": {"api": "swarm.nif.v1", "crate": "0.1.0"},
+        "expect": {"result": "ok", "api": "swarm.nif.v1", "crate": "0.1.0"},
+        "elixir": {"result": "ok"}
+      },
+      {
+        "id": "version.extra_key",
+        "input": {"api": "swarm.nif.v1", "crate": "0.1.0", "extra": true},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "unknown key in version payload: extra"},
+        "elixir": {"result": "ok", "note": "Boot.decode_version/1 reads only api/crate and ignores unknown keys; the strict Rust/python contract rejects them."}
+      },
+      {
+        "id": "version.missing_api",
+        "input": {"crate": "0.1.0"},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "missing api in version payload"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.missing_crate",
+        "input": {"api": "swarm.nif.v1"},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "missing crate in version payload"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.wrong_api",
+        "input": {"api": "swarm.nif.v2", "crate": "0.1.0"},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "unexpected api version: swarm.nif.v2"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.empty_crate",
+        "input": {"api": "swarm.nif.v1", "crate": ""},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "crate version must not be empty"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.blank_crate",
+        "input": {"api": "swarm.nif.v1", "crate": "   "},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "crate version must not be empty"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.non_string_api",
+        "input": {"api": 1, "crate": "0.1.0"},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "api must be a string"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.non_string_crate",
+        "input": {"api": "swarm.nif.v1", "crate": 2},
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "crate must be a string"},
+        "elixir": {"result": "error"}
+      },
+      {
+        "id": "version.not_object",
+        "input": [],
+        "expect": {"result": "error", "code": "E-INPUT", "message_contains": "must be a JSON object"},
+        "elixir": {"result": "error"}
+      }
+    ]
+  },
+  "typed_errors": [
+    {"id": "error.internal", "wire": "E-INTERNAL: panic in native call", "code": "E-INTERNAL", "message": "panic in native call"},
+    {"id": "error.input", "wire": "E-INPUT: invalid project name", "code": "E-INPUT", "message": "invalid project name"},
+    {"id": "error.policy", "wire": "E-POLICY: cross-project access denied (caller identity does not include requested project)", "code": "E-POLICY", "message": "cross-project access denied (caller identity does not include requested project)"},
+    {"id": "error.notfound", "wire": "E-NOTFOUND: unknown project", "code": "E-NOTFOUND", "message": "unknown project"},
+    {"id": "error.other_unrecognized", "wire": "E-WOBBLE: unrecognized", "code": null, "message": "E-WOBBLE: unrecognized"},
+    {"id": "error.other_bare", "wire": "bare message without a code", "code": null, "message": "bare message without a code"},
+    {"id": "error.other_no_space", "wire": "E-INPUT:no space after the colon", "code": null, "message": "E-INPUT:no space after the colon"}
+  ],
+  "orch_status_invoke": {
+    "schema": "schemas/orch_status_invoke.v1.json",
+    "requests_valid": [
+      {
+        "id": "orch_status.valid_list",
+        "input": {
+          "mode": "list",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": "C1",
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 3,
+          "tasks": [
+            {"task_id": "T-A", "state": "IN_REVIEW", "agent_id": "A05", "dag_depth": 1, "attempt": 0, "rework_loops": 0, "risk_class": "low", "depends_on": "[]", "notes": "{}", "outputs": "[]"}
+          ],
+          "verdicts": [
+            {"task_id": "T-A", "rows": [{"task_id": "T-A", "gate": "review", "verdict": "pass", "findings": "[]", "envelope_json": null, "ts": 2.0}]}
+          ],
+          "history": null,
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "expect": {"mode": "list", "agent": "A01", "correlation": "C1", "events": 3}
+      },
+      {
+        "id": "orch_status.valid_history",
+        "input": {
+          "mode": "history",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": null,
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 0,
+          "tasks": [],
+          "verdicts": [
+            {"task_id": "T-A", "rows": [{"task_id": "T-A", "gate": "review", "verdict": "pass", "findings": "[]", "envelope_json": null, "ts": 2.0}]}
+          ],
+          "history": {
+            "task_id": "T-A",
+            "task": {"task_id": "T-A", "state": "DONE"},
+            "transitions": [{"to_state": "CREATED", "from_state": null}]
+          },
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "expect": {"mode": "history", "agent": "A01", "correlation": null, "events": 0}
+      }
+    ],
+    "requests_invalid": [
+      {
+        "id": "orch_status.missing_agent",
+        "input": {
+          "mode": "list",
+          "script": "orch_status",
+          "correlation": "C1",
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 3,
+          "tasks": [],
+          "verdicts": [],
+          "history": null,
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "error": "E-INPUT: request field agent is missing or has the wrong type"
+      },
+      {
+        "id": "orch_status.unknown_mode",
+        "input": {
+          "mode": "bogus",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": "C1",
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 3,
+          "tasks": [],
+          "verdicts": [],
+          "history": null,
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "error": "E-INPUT: request field mode must be \"list\" or \"history\""
+      },
+      {
+        "id": "orch_status.duplicate_verdict",
+        "input": {
+          "mode": "list",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": "C1",
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 3,
+          "tasks": [],
+          "verdicts": [
+            {"task_id": "T-A", "rows": []},
+            {"task_id": "T-A", "rows": []}
+          ],
+          "history": null,
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "error": "E-INPUT: request field verdicts has a duplicate task entry"
+      },
+      {
+        "id": "orch_status.events_bool",
+        "input": {
+          "mode": "list",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": "C1",
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": true,
+          "tasks": [],
+          "verdicts": [],
+          "history": null,
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "error": "E-INPUT: request field events is missing or has the wrong type"
+      },
+      {
+        "id": "orch_status.history_task_wrong_type",
+        "input": {
+          "mode": "history",
+          "agent": "A01",
+          "script": "orch_status",
+          "correlation": null,
+          "db_path": "/x/tasks.db",
+          "swarm_dir": "/x",
+          "events": 0,
+          "tasks": [],
+          "verdicts": [],
+          "history": {"task_id": "T-A", "task": "T-A", "transitions": []},
+          "now_wall": 0.0,
+          "event_walls": {}
+        },
+        "error": "E-INPUT: request field history.task is missing or has the wrong type"
+      }
+    ],
+    "reply_wire_valid": [
+      {
+        "id": "reply.valid",
+        "input": {"exit_code": 0, "stdout": "{\"status\": \"ok\"}\n"},
+        "expect": {"exit_code": 0, "stdout": "{\"status\": \"ok\"}\n"}
+      }
+    ],
+    "reply_wire_invalid": [
+      {
+        "id": "reply.extra_key",
+        "input": {"exit_code": 0, "stdout": "x", "extra": 1},
+        "error": "E-CONTRACT: reply must hold exactly exit_code and stdout"
+      },
+      {
+        "id": "reply.exit_code_string",
+        "input": {"exit_code": "0", "stdout": "x"},
+        "error": "E-CONTRACT: reply exit_code must be an integer"
+      }
+    ],
+    "errors": [
+      {
+        "id": "error_shape.input",
+        "input": {
+          "code": "E-INPUT",
+          "message": "E-INPUT: request field agent is missing or has the wrong type",
+          "details": {},
+          "handling": "Nack + task.status FAILED; notify artifact producer"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,120 @@
+"""U27: typed Substrate prior-graph seam — fixture transport end-to-end,
+deferred transport E-DEP, malformed fixture records refused loudly."""
+
+import pytest
+
+from swarm.errors import ErrorCode
+from swarm.graph_library import (
+    MISSING_SUBSTRATE_SURFACE,
+    DeferredPriorGraphTransport,
+    FixturePriorGraphTransport,
+    PriorGraphClient,
+    PriorGraphDeferredError,
+    PriorGraphHistoryRequest,
+    PriorGraphInputError,
+    PriorGraphListRequest,
+    PriorGraphRecordError,
+    PriorGraphSimilarityRequest,
+    shape_of,
+    shape_to_record,
+)
+
+
+def _shape(source, caps, outcome=None):
+    tasks = [
+        {"capability": cap, "agent_id": "A00", "dag_depth": i}
+        for i, cap in enumerate(caps)
+    ]
+    record = {"correlation_id": source, "tasks": tasks}
+    if outcome is not None:
+        record["outcome"] = outcome
+    return shape_of(record, source)
+
+
+def _fixture():
+    structural = _shape("structural", ["req.spec", "req.spec", "design.blueprint"] + ["code.backend"] * 3)
+    textual = _shape("textual", ["req.spec"] + ["docs.bundle"] * 5)
+    return FixturePriorGraphTransport([shape_to_record(textual), shape_to_record(structural)])
+
+
+def test_nearest_prior_graph_selected_deterministically():
+    client = PriorGraphClient(_fixture())
+    result = client.find_nearest({"req": 2, "design": 1, "code": 3}, "m")
+    assert result.found is True
+    assert result.shape is not None and result.shape.source == "structural"
+    # Order-independent: reversed store order selects the same graph.
+    reversed_client = PriorGraphClient(
+        FixturePriorGraphTransport([shape_to_record(_shape("textual", ["req.spec"] + ["docs.bundle"] * 5)),
+                                    shape_to_record(_shape("structural", ["req.spec", "req.spec", "design.blueprint"] + ["code.backend"] * 3))])
+    )
+    again = reversed_client.find_nearest({"req": 2, "design": 1, "code": 3}, "m")
+    assert again.shape is not None and again.shape.source == "structural"
+    assert again.score == result.score
+
+
+def test_similarity_ranking_orders_by_score_then_source():
+    transport = _fixture()
+    response = transport.similarity(PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m"))
+    assert [hit.shape.source for hit in response.ranked] == ["structural", "textual"]
+    assert response.ranked[0].score <= response.ranked[1].score
+
+
+def test_list_and_history_against_fixture():
+    transport = _fixture()
+    listed = transport.list_priors(PriorGraphListRequest(limit=1))
+    assert [s.source for s in listed.shapes] == ["textual"]  # insertion order
+    history = transport.history(PriorGraphHistoryRequest("structural"))
+    assert [s.source for s in history.shapes] == ["structural"]
+    assert transport.history(PriorGraphHistoryRequest("absent")).shapes == ()
+
+
+def test_empty_fixture_none_found_names_missing_surface():
+    result = PriorGraphClient(FixturePriorGraphTransport([])).find_nearest({"req": 1}, "s")
+    assert result.found is False
+    assert result.detail["dependency"] == MISSING_SUBSTRATE_SURFACE
+
+
+def test_deferred_transport_raises_typed_e_dep():
+    transport = DeferredPriorGraphTransport()
+    for call in (
+        lambda: transport.list_priors(PriorGraphListRequest()),
+        lambda: transport.history(PriorGraphHistoryRequest("x")),
+        lambda: transport.similarity(PriorGraphSimilarityRequest({"req": 1}, "s")),
+        lambda: PriorGraphClient(transport).find_nearest({"req": 1}, "s"),
+    ):
+        with pytest.raises(PriorGraphDeferredError) as excinfo:
+            call()
+        assert excinfo.value.code == ErrorCode.E_DEP
+        assert "DECISION-D04/D10" in str(excinfo.value)
+        assert "UNKNOWN-02" in str(excinfo.value)
+
+
+def test_malformed_fixture_records_refused_loudly():
+    bad_records = [
+        {"source": "", "size": 1, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {"status": "unknown"}},
+        {"source": "x", "size": True, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {}},
+        {"source": "x", "size": -1, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {}},
+        {"source": "x", "size": 1, "archetypes": {"req": -1}, "wave_sizes": [], "depth": 0, "outcome": {}},
+        {"source": "x", "size": 1, "archetypes": {"req": True}, "wave_sizes": [], "depth": 0, "outcome": {}},
+        {"source": "x", "size": 1, "archetypes": {}, "wave_sizes": ["a"], "depth": 0, "outcome": {}},
+        {"source": "x", "size": 1, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {"passed": "many"}},
+        {"source": "x", "size": 1, "archetypes": {}, "wave_sizes": [], "depth": 0},  # missing outcome
+        {"source": "x", "size": 1, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {}, "brief": "leak"},
+        "not-a-record",
+        42,
+    ]
+    for record in bad_records:
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            FixturePriorGraphTransport([record])
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_invalid_requests_are_typed_e_input():
+    transport = _fixture()
+    with pytest.raises(PriorGraphInputError) as excinfo:
+        transport.history(PriorGraphHistoryRequest(""))
+    assert excinfo.value.code == ErrorCode.E_INPUT
+    with pytest.raises(PriorGraphInputError):
+        transport.list_priors(PriorGraphListRequest(limit=0))
+    with pytest.raises(PriorGraphInputError):
+        transport.similarity(PriorGraphSimilarityRequest({"req": 1}, "s", limit=-1))

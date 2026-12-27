@@ -1,0 +1,131 @@
+"""U38: fixed-seed budget CI + shrinker + exact seed replay (tests/seeded_harness.py).
+
+Negative controls are planted here: a predicate that fails on a generated case
+must be replayed exactly from its recorded seed and shrunk to the minimal
+reproducer, and a planted budget breach must raise the typed BudgetExceeded.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+import seeded_harness as h
+
+ROOT = Path(__file__).resolve().parent.parent
+
+PINNED_BUDGETS = {
+    "fsm_conformance": (7300, 30),
+    "graph_authority_mirror": (60, 30),
+    "loop_guard": (300, 30),
+    "retry_limiter": (550, 30),
+    "claims_engine": (2400, 60),
+    "orch_status_write_selector": (4000, 60),
+}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_seed():
+    h.reset_seed_cache()
+    h.check_windows()
+    yield
+    h.reset_seed_cache()
+    h.check_windows()
+
+
+def _ints(rng: h.random.Random, count: int = 200) -> list[int]:
+    return [rng.randint(0, 9) for _ in range(count)]
+
+
+def test_seed_resolution_default_env_random_and_invalid(monkeypatch):
+    monkeypatch.delenv(h.SEED_ENV, raising=False)
+    assert h.resolved_base_seed() == h.DEFAULT_SEED
+    h.reset_seed_cache()
+    monkeypatch.setenv(h.SEED_ENV, "12345")
+    assert h.resolved_base_seed() == 12345
+    h.reset_seed_cache()
+    monkeypatch.setenv(h.SEED_ENV, "random")
+    drawn = h.resolved_base_seed()
+    assert 0 <= drawn < 2**31
+    assert h.resolved_base_seed() == drawn  # stable within the process: replayable
+    for bad in ("abc", "-1", "12.5", "", str(2**63)):
+        h.reset_seed_cache()
+        monkeypatch.setenv(h.SEED_ENV, bad)
+        with pytest.raises(h.SeedError):
+            h.resolved_base_seed()
+
+
+def test_seed_for_is_deterministic_suite_specific_and_base_sensitive():
+    assert h.seed_for("loop_guard", base=20261222) == h.seed_for("loop_guard", base=20261222)
+    assert h.seed_for("loop_guard", base=20261222) != h.seed_for("retry_limiter", base=20261222)
+    assert h.seed_for("loop_guard", base=1) != h.seed_for("loop_guard", base=2)
+
+
+def test_exact_replay_same_seed_identical_sequence_across_fresh_rngs():
+    a = h.seeded_rng("loop_guard")
+    b = h.seeded_rng("loop_guard")
+    assert [a.random() for _ in range(50)] == [b.random() for _ in range(50)]
+    seed = h.seed_for("loop_guard")
+    first = h.replay(seed, _ints)
+    assert h.replay(seed, _ints) == first
+    assert h.replay(seed + 1, _ints) != first
+
+
+def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
+    # Negative control: the case at index 5 of the seeded sequence is planted
+    # as the failure. Replay must reproduce it exactly; the shrinker must
+    # reduce the sequence to that single case; the printed REPLAY line must
+    # carry the exact seed and minimal case.
+    seed = h.seed_for("planted_failure")
+    sequence = h.replay(seed, _ints)
+    target = sequence[5]
+    with pytest.raises(h.SeededFailure) as caught:
+        h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed)
+    failure = caught.value
+    assert failure.seed == seed
+    assert failure.minimal == [target]
+    assert h.replay(failure.seed, _ints)[5] == target
+    assert f"SWARM_TEST_SEED={h.resolved_base_seed()}" in failure.replay_line
+    assert f"seed={seed}" in failure.replay_line
+    assert str([target]) in failure.replay_line
+
+
+def test_shrinker_keeps_every_needed_case_and_rejects_non_failing_input():
+    noisy = [9, 3, 1, 5, 9, 3, 0, 5, 9]
+    minimal = h.shrink(noisy, lambda seq: 3 in seq and 5 in seq)
+    assert minimal == [3, 5]
+    with pytest.raises(h.SeededHarnessError):
+        h.shrink([1, 2], lambda seq: 7 in seq)
+
+
+def test_budget_breach_is_a_typed_loud_failure():
+    budget = h.SUITE_BUDGETS["loop_guard"]
+    with pytest.raises(h.BudgetExceeded):
+        h.seeded_rng("loop_guard", cases=budget.max_cases + 1)
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", _ints, lambda c: False, count=budget.max_cases + 1)
+    # Planted time breach: a negative time budget is exceeded by construction.
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", _ints, lambda c: False, count=10, max_seconds=-1.0)
+    # Planted shrink-evaluation breach.
+    with pytest.raises(h.BudgetExceeded):
+        h.shrink(list(range(100)), lambda seq: bool(seq), max_evals=3)
+
+
+def test_budgets_are_pinned_to_the_surveyed_suite_sizes():
+    assert {name: (b.max_cases, b.max_seconds) for name, b in h.SUITE_BUDGETS.items()} == PINNED_BUDGETS
+    # Every budget is bounded: no suite may declare an unbounded (None/inf) budget.
+    for budget in h.SUITE_BUDGETS.values():
+        assert budget.max_cases > 0 and budget.max_seconds > 0
+
+
+def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    match = re.search(r'SWARM_TEST_SEED:\s*"(\d+)"', ci)
+    assert match is not None, "CI test job must pin SWARM_TEST_SEED"
+    assert int(match.group(1)) == h.DEFAULT_SEED
+    # CONFLICT-04: branch protection is 404, so this is the interim proxy,
+    # never claimed as armed required-check membership.
+    assert "interim proxy" in ci and "CONFLICT-04" in ci

@@ -1,0 +1,2617 @@
+{
+  "cases": [
+    {
+      "exports": [
+        "wire_codes"
+      ],
+      "id": "wire_codes-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              "E-INPUT",
+              "E-TIMEOUT",
+              "E-DEP",
+              "E-CAPACITY",
+              "E-CONTRACT",
+              "E-POLICY",
+              "E-INTERNAL"
+            ]
+          },
+          "op": "call",
+          "target": "module.wire_codes"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "wire_codes"
+      ],
+      "id": "wire_codes-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.wire_codes"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "code_from_wire"
+      ],
+      "id": "code_from_wire-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "E-INPUT"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "E-INPUT"
+          },
+          "op": "call",
+          "target": "module.code_from_wire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "code_from_wire"
+      ],
+      "id": "code_from_wire-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            "bogus"
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "unknown error code"
+          },
+          "op": "call",
+          "target": "module.code_from_wire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "retry_policy"
+      ],
+      "id": "retry_policy-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "base_delay_ms": 100,
+              "max_attempts": 3,
+              "max_delay_ms": 5000,
+              "retryable_error_codes": [
+                "E-TIMEOUT",
+                "E-DEP",
+                "E-CAPACITY",
+                "E-CONTRACT"
+              ]
+            }
+          },
+          "op": "call",
+          "target": "module.retry_policy"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "retry_policy"
+      ],
+      "id": "retry_policy-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.retry_policy"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "orch_status_invoke"
+      ],
+      "id": "orch_status_invoke-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$bytes": "7b226d6f6465223a20226c697374222c20226167656e74223a202261222c2022736372697074223a202273222c2022636f7272656c6174696f6e223a206e756c6c2c202264625f70617468223a20222f746d702f7532302e6462222c2022737761726d5f646972223a20222f746d70222c20226576656e7473223a20302c20227461736b73223a205b5d2c20227665726469637473223a205b5d2c2022686973746f7279223a206e756c6c7d"
+            }
+          ],
+          "bind": "reply",
+          "expect": {
+            "outcome": "value_type",
+            "type": "bytes"
+          },
+          "op": "call",
+          "target": "module.orch_status_invoke"
+        },
+        {
+          "args": [
+            {
+              "$ref": "reply"
+            }
+          ],
+          "expect": {
+            "outcome": "decoded_reply_ok"
+          },
+          "op": "call",
+          "target": "module.decode_reply_wire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "orch_status_invoke"
+      ],
+      "id": "orch_status_invoke-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$bytes": "6e6f74206a736f6e"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.orch_status_invoke"
+        },
+        {
+          "args": [
+            {
+              "$bytes": "ff"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.orch_status_invoke"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "decode_reply_wire"
+      ],
+      "id": "decode_reply_wire-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$bytes": "7b22657869745f636f6465223a20302c20227374646f7574223a20227b7d5c6e227d"
+            }
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "exit_code": 0,
+              "stdout": "{}\n"
+            }
+          },
+          "op": "call",
+          "target": "module.decode_reply_wire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "decode_reply_wire"
+      ],
+      "id": "decode_reply_wire-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$bytes": "7b7d"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-CONTRACT:"
+          },
+          "op": "call",
+          "target": "module.decode_reply_wire"
+        },
+        {
+          "args": [
+            {
+              "$bytes": "ff"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-CONTRACT:"
+          },
+          "op": "call",
+          "target": "module.decode_reply_wire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "redact_spans"
+      ],
+      "id": "redact_spans-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "token=abcdefghijklmnop end"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              [
+                6,
+                22
+              ]
+            ]
+          },
+          "op": "call",
+          "target": "module.redact_spans"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "redact_spans"
+      ],
+      "id": "redact_spans-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            "\ud800"
+          ],
+          "expect": {
+            "error_type": "UnicodeEncodeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.redact_spans"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_order_ready"
+      ],
+      "id": "sched_order_ready-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              {
+                "$tuple": [
+                  "P1",
+                  0,
+                  2.0
+                ]
+              },
+              {
+                "$tuple": [
+                  "P0",
+                  1,
+                  1.0
+                ]
+              },
+              {
+                "$tuple": [
+                  null,
+                  0,
+                  0.5
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              1,
+              0,
+              2
+            ]
+          },
+          "op": "call",
+          "target": "module.sched_order_ready"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_order_ready"
+      ],
+      "id": "sched_order_ready-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            [
+              {
+                "$tuple": [
+                  "P1",
+                  0
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "expected tuple of length 3"
+          },
+          "op": "call",
+          "target": "module.sched_order_ready"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_normalize_claim"
+      ],
+      "id": "sched_normalize_claim-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "./a//b"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "a/b"
+          },
+          "op": "call",
+          "target": "module.sched_normalize_claim"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_normalize_claim"
+      ],
+      "id": "sched_normalize_claim-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            "/etc/x"
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.sched_normalize_claim"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_claims_overlap"
+      ],
+      "id": "sched_claims_overlap-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "a/*",
+            "a/b"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "module.sched_claims_overlap"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_claims_overlap"
+      ],
+      "id": "sched_claims_overlap-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            "",
+            "a"
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.sched_claims_overlap"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_backoff_s"
+      ],
+      "id": "sched_backoff_s-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            3,
+            1.0,
+            100.0,
+            0.25,
+            0.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": 4.0
+          },
+          "op": "call",
+          "target": "module.sched_backoff_s"
+        },
+        {
+          "args": [
+            3,
+            1.0,
+            100.0,
+            0.25,
+            -1.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": 3.0
+          },
+          "op": "call",
+          "target": "module.sched_backoff_s"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_backoff_s"
+      ],
+      "id": "sched_backoff_s-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1,
+            1.0,
+            10.0,
+            2.0,
+            0.0
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.sched_backoff_s"
+        },
+        {
+          "args": [
+            1,
+            -1.0,
+            10.0,
+            0.5,
+            0.0
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.sched_backoff_s"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_drain_plan"
+      ],
+      "id": "sched_drain_plan-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            10.0,
+            100.0,
+            5.0,
+            2.0,
+            1.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              10.0,
+              2.0
+            ]
+          },
+          "op": "call",
+          "target": "module.sched_drain_plan"
+        },
+        {
+          "args": [
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              0.0,
+              0.5
+            ]
+          },
+          "op": "call",
+          "target": "module.sched_drain_plan"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "sched_drain_plan"
+      ],
+      "id": "sched_drain_plan-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$float": "nan"
+            },
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.sched_drain_plan"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "run_scheduler"
+      ],
+      "id": "run_scheduler-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "abandoned": [],
+              "closed": true,
+              "dispatched": 1,
+              "effective_parallel": 2,
+              "extension_down": false,
+              "rounds": 1,
+              "stopped": "closed",
+              "waiting": []
+            }
+          },
+          "fence_bind": "fence",
+          "op": "call_scheduler",
+          "options": {
+            "backoff_base_s": 0.001,
+            "backoff_cap_s": 0.01,
+            "barrier": false,
+            "budget": 8,
+            "cancel_grace_s": 0.0,
+            "cooldown_s": 0.0,
+            "fail_streak": 0,
+            "internal_failure_limit": 2,
+            "kill_grace_s": 0.0,
+            "kill_settle_s": 0.01,
+            "max_concurrent": 2,
+            "max_rounds": 4,
+            "once": true,
+            "retry_cap_s": 1.0,
+            "shutdown_budget_s": 0.1,
+            "wait_tick_s": 0.001
+          }
+        },
+        {
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "fence_ref": "fence",
+          "op": "call_scheduler",
+          "options": {
+            "backoff_base_s": 0.001,
+            "backoff_cap_s": 0.01,
+            "barrier": false,
+            "budget": 8,
+            "cancel_grace_s": 0.0,
+            "cooldown_s": 0.0,
+            "fail_streak": 0,
+            "internal_failure_limit": 2,
+            "kill_grace_s": 0.0,
+            "kill_settle_s": 0.01,
+            "max_concurrent": 2,
+            "max_rounds": 4,
+            "once": true,
+            "retry_cap_s": 1.0,
+            "shutdown_budget_s": 0.1,
+            "wait_tick_s": 0.001
+          }
+        }
+      ]
+    },
+    {
+      "exports": [
+        "run_scheduler"
+      ],
+      "id": "run_scheduler-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.run_scheduler"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "NativeCleanupFence"
+      ],
+      "id": "NativeCleanupFence-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "abandoned": [],
+              "closed": true,
+              "dispatched": 1,
+              "effective_parallel": 2,
+              "extension_down": false,
+              "rounds": 1,
+              "stopped": "closed",
+              "waiting": []
+            }
+          },
+          "fence_bind": "fence",
+          "op": "call_scheduler",
+          "options": {
+            "backoff_base_s": 0.001,
+            "backoff_cap_s": 0.01,
+            "barrier": false,
+            "budget": 8,
+            "cancel_grace_s": 0.0,
+            "cooldown_s": 0.0,
+            "fail_streak": 0,
+            "internal_failure_limit": 2,
+            "kill_grace_s": 0.0,
+            "kill_settle_s": 0.01,
+            "max_concurrent": 2,
+            "max_rounds": 4,
+            "once": true,
+            "retry_cap_s": 1.0,
+            "shutdown_budget_s": 0.1,
+            "wait_tick_s": 0.001
+          }
+        },
+        {
+          "args": [
+            0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "fence.wait"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "NativeCleanupFence"
+      ],
+      "id": "NativeCleanupFence-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "fence",
+          "class": "NativeCleanupFence",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "NativeCleanupFence"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            0
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "fence.wait"
+        },
+        {
+          "args": [
+            {
+              "$float": "nan"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "fence.wait"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ClaimTable"
+      ],
+      "id": "ClaimTable-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "ct",
+          "class": "ClaimTable",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "ClaimTable"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "A",
+            [
+              {
+                "$tuple": [
+                  "a/b",
+                  "exclusive"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              true,
+              []
+            ]
+          },
+          "op": "call",
+          "target": "ct.acquire"
+        },
+        {
+          "args": [
+            "B",
+            [
+              {
+                "$tuple": [
+                  "a/b",
+                  "shared"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              false,
+              [
+                [
+                  "A",
+                  "a/b",
+                  "a/b"
+                ]
+              ]
+            ]
+          },
+          "op": "call",
+          "target": "ct.acquire"
+        },
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "A": [
+                [
+                  "a/b",
+                  "exclusive"
+                ]
+              ]
+            }
+          },
+          "op": "call",
+          "target": "ct.held"
+        },
+        {
+          "args": [
+            "A"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": 1
+          },
+          "op": "call",
+          "target": "ct.release"
+        },
+        {
+          "args": [
+            "A"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": 0
+          },
+          "op": "call",
+          "target": "ct.release"
+        },
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": {}
+          },
+          "op": "call",
+          "target": "ct.held"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ClaimTable"
+      ],
+      "id": "ClaimTable-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "ct",
+          "class": "ClaimTable",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "ClaimTable"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "A",
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "weird"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "ct.acquire"
+        },
+        {
+          "args": [
+            "A",
+            [
+              {
+                "$tuple": [
+                  "",
+                  "exclusive"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "ct.acquire"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "AimdLimiter"
+      ],
+      "id": "AimdLimiter-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            4,
+            1,
+            1.0,
+            10.0,
+            2
+          ],
+          "bind": "lim",
+          "class": "AimdLimiter",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "AimdLimiter"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": 4
+          },
+          "op": "call",
+          "target": "lim.current"
+        },
+        {
+          "args": [
+            0.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": false
+          },
+          "op": "call",
+          "target": "lim.on_success"
+        },
+        {
+          "args": [
+            0.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "lim.on_rate_limit"
+        },
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": 2
+          },
+          "op": "call",
+          "target": "lim.current"
+        },
+        {
+          "args": [
+            0.0,
+            0.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "lim.on_burst_hit"
+        },
+        {
+          "args": [
+            0.0,
+            0.0
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": false
+          },
+          "op": "call",
+          "target": "lim.on_burst_hit"
+        },
+        {
+          "args": [
+            1.0,
+            "t1"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": false
+          },
+          "op": "call",
+          "target": "lim.on_failure"
+        },
+        {
+          "args": [
+            2.0,
+            "t2"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "lim.on_failure"
+        },
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": 1
+          },
+          "op": "call",
+          "target": "lim.current"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "AimdLimiter"
+      ],
+      "id": "AimdLimiter-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            0,
+            5,
+            1.0,
+            1.0,
+            0
+          ],
+          "class": "AimdLimiter",
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            4,
+            1,
+            1.0,
+            10.0,
+            0
+          ],
+          "bind": "lim",
+          "class": "AimdLimiter",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "AimdLimiter"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            {
+              "$float": "nan"
+            }
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "lim.on_success"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "Governor"
+      ],
+      "id": "Governor-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "gov",
+          "class": "Governor",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "Governor"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "s1",
+            "th1",
+            10,
+            100,
+            1,
+            0.5
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "cost_usd_granted": 0.5,
+              "granted": true,
+              "tokens_granted": 10,
+              "tool_calls_granted": 1,
+              "wall_time_ms_granted": 100
+            }
+          },
+          "op": "call",
+          "target": "gov.reserve_budget"
+        },
+        {
+          "args": [
+            "s1"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "cost_usd_remaining": 9.5,
+              "cost_usd_used": 0.5,
+              "tokens_remaining": 99990,
+              "tokens_used": 10,
+              "tool_calls_remaining": 999,
+              "tool_calls_used": 1,
+              "wall_time_ms_remaining": 3599900,
+              "wall_time_ms_used": 100
+            }
+          },
+          "op": "call",
+          "target": "gov.budget_snapshot"
+        },
+        {
+          "args": [
+            "s1",
+            "th1",
+            5,
+            50,
+            0,
+            0.25
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "gov.release_budget"
+        },
+        {
+          "args": [
+            "s1"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "cost_usd_remaining": 9.75,
+              "cost_usd_used": 0.25,
+              "tokens_remaining": 99995,
+              "tokens_used": 5,
+              "tool_calls_remaining": 999,
+              "tool_calls_used": 1,
+              "wall_time_ms_remaining": 3599950,
+              "wall_time_ms_used": 50
+            }
+          },
+          "op": "call",
+          "target": "gov.budget_snapshot"
+        },
+        {
+          "args": [
+            "s1",
+            "th1",
+            -1,
+            100,
+            1,
+            0.5
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "cost_usd_granted": 0.0,
+              "granted": false,
+              "tokens_granted": 0,
+              "tool_calls_granted": 0,
+              "wall_time_ms_granted": 0
+            }
+          },
+          "op": "call",
+          "target": "gov.reserve_budget"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "Governor"
+      ],
+      "id": "Governor-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "gov",
+          "class": "Governor",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "Governor"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "s1"
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "gov.budget_snapshot"
+        },
+        {
+          "args": [
+            "s1",
+            "th1",
+            -1,
+            100,
+            1,
+            0.5
+          ],
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "gov.reserve_budget_checked"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ChatPool"
+      ],
+      "id": "ChatPool-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "gov",
+          "class": "Governor",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "Governor"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            {
+              "$ref": "gov"
+            }
+          ],
+          "bind": "pool",
+          "class": "ChatPool",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "ChatPool"
+            }
+          },
+          "kwargs": {
+            "dedupe_window": 8,
+            "drop_grace_ms": 200,
+            "max_threads": 2,
+            "per_thread_queue": 4,
+            "warm_pool_size": 1,
+            "workers": 1
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "th",
+            "a05-backend"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "pool.open_thread"
+        },
+        {
+          "args": [
+            "th",
+            "m1",
+            "s1",
+            {
+              "$bytes": "6869"
+            }
+          ],
+          "bind": "ticket",
+          "expect": {
+            "outcome": "value",
+            "value": [
+              "enqueued",
+              0,
+              {
+                "$object": "ChatTicket"
+              }
+            ]
+          },
+          "extract": 2,
+          "op": "call",
+          "target": "pool.submit"
+        },
+        {
+          "args": [
+            2000
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "code": null,
+              "payload": {
+                "$bytes": "6869"
+              },
+              "status": "ok"
+            }
+          },
+          "op": "call",
+          "target": "ticket.wait"
+        },
+        {
+          "args": [
+            "th",
+            "m1",
+            "s1",
+            {
+              "$bytes": "686932"
+            }
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              "already_accepted",
+              0,
+              null
+            ]
+          },
+          "op": "call",
+          "target": "pool.submit"
+        },
+        {
+          "args": [
+            "th"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "removed": [],
+              "signalled": []
+            }
+          },
+          "op": "call",
+          "target": "pool.cancel_thread"
+        },
+        {
+          "args": [
+            "th"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "pool.close_thread"
+        },
+        {
+          "args": [
+            200
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "abandoned": [],
+              "cancelled": [],
+              "dropped": [],
+              "flushed": []
+            }
+          },
+          "op": "call",
+          "target": "pool.shutdown"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ChatPool"
+      ],
+      "id": "ChatPool-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "gov",
+          "class": "Governor",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "Governor"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            {
+              "$ref": "gov"
+            }
+          ],
+          "class": "ChatPool",
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "kwargs": {
+            "workers": 0
+          },
+          "op": "construct"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ChatTicket"
+      ],
+      "id": "ChatTicket-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "bind": "gov",
+          "class": "Governor",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "Governor"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            {
+              "$ref": "gov"
+            }
+          ],
+          "bind": "pool",
+          "class": "ChatPool",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "ChatPool"
+            }
+          },
+          "kwargs": {
+            "dedupe_window": 8,
+            "drop_grace_ms": 200,
+            "max_threads": 2,
+            "per_thread_queue": 4,
+            "warm_pool_size": 1,
+            "workers": 1
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "th",
+            "a05-backend"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "pool.open_thread"
+        },
+        {
+          "args": [
+            "th",
+            "m1",
+            "s1",
+            {
+              "$bytes": "6869"
+            }
+          ],
+          "bind": "ticket",
+          "expect": {
+            "outcome": "value",
+            "value": [
+              "enqueued",
+              0,
+              {
+                "$object": "ChatTicket"
+              }
+            ]
+          },
+          "extract": 2,
+          "op": "call",
+          "target": "pool.submit"
+        },
+        {
+          "args": [
+            2000
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "code": null,
+              "payload": {
+                "$bytes": "6869"
+              },
+              "status": "ok"
+            }
+          },
+          "op": "call",
+          "target": "ticket.wait"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "ChatTicket"
+      ],
+      "id": "ChatTicket-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "class": "ChatTicket",
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error",
+            "prefix": "cannot create"
+          },
+          "op": "construct"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "GraphReport"
+      ],
+      "id": "GraphReport-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              "b",
+              "a"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$graph_report": {
+                "api_version": "graph/1",
+                "edge_count": 1,
+                "legacy_fallback": true,
+                "node_count": 2,
+                "order": [
+                  "b",
+                  "a"
+                ],
+                "submission_id": "graph/1:8067af95bac472bc"
+              }
+            }
+          },
+          "op": "call",
+          "target": "module.graph_validate"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "GraphReport"
+      ],
+      "id": "GraphReport-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [],
+          "class": "GraphReport",
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error",
+            "prefix": "cannot create"
+          },
+          "op": "construct"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_api_version"
+      ],
+      "id": "graph_api_version-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": "graph/1"
+          },
+          "op": "call",
+          "target": "module.graph_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_api_version"
+      ],
+      "id": "graph_api_version-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.graph_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_validate"
+      ],
+      "id": "graph_validate-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              "b",
+              "a"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$graph_report": {
+                "api_version": "graph/1",
+                "edge_count": 1,
+                "legacy_fallback": true,
+                "node_count": 2,
+                "order": [
+                  "b",
+                  "a"
+                ],
+                "submission_id": "graph/1:8067af95bac472bc"
+              }
+            }
+          },
+          "op": "call",
+          "target": "module.graph_validate"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_validate"
+      ],
+      "id": "graph_validate-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            [
+              "a",
+              "b"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              },
+              {
+                "$tuple": [
+                  "b",
+                  "a"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "NativeContractError",
+            "outcome": "error",
+            "prefix": "E-CONTRACT:"
+          },
+          "op": "call",
+          "target": "module.graph_validate"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_schedule"
+      ],
+      "id": "graph_schedule-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              "b",
+              "a"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": [
+              "b",
+              "a"
+            ]
+          },
+          "op": "call",
+          "target": "module.graph_schedule"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_schedule"
+      ],
+      "id": "graph_schedule-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            [
+              "a",
+              "b"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              },
+              {
+                "$tuple": [
+                  "b",
+                  "a"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "NativeContractError",
+            "outcome": "error",
+            "prefix": "E-CONTRACT:"
+          },
+          "op": "call",
+          "target": "module.graph_schedule"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_submit"
+      ],
+      "id": "graph_submit-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              "b",
+              "a"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "b"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "graph/1:8067af95bac472bc"
+          },
+          "op": "call",
+          "target": "module.graph_submit"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "graph_submit"
+      ],
+      "id": "graph_submit-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            [
+              "a"
+            ],
+            [
+              {
+                "$tuple": [
+                  "a",
+                  "zzz"
+                ]
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "NativeInputError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.graph_submit"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "registry_lookup"
+      ],
+      "id": "registry_lookup-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "graph"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "graph/1"
+          },
+          "op": "call",
+          "target": "module.registry_lookup"
+        },
+        {
+          "args": [
+            "nope"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "module.registry_lookup"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "registry_lookup"
+      ],
+      "id": "registry_lookup-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.registry_lookup"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "error_from_py"
+      ],
+      "id": "error_from_py-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            {
+              "$exc": [
+                "ValueError",
+                "x"
+              ]
+            }
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "E-INPUT: error_from_py failed: x"
+          },
+          "op": "call",
+          "target": "module.error_from_py"
+        },
+        {
+          "args": [
+            {
+              "$exc": [
+                "RuntimeError",
+                "x"
+              ]
+            }
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "E-CONTRACT: error_from_py failed: unclassified exception RuntimeError: x"
+          },
+          "op": "call",
+          "target": "module.error_from_py"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "error_from_py"
+      ],
+      "id": "error_from_py-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "NativeInputError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.error_from_py"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_api_version"
+      ],
+      "id": "be_api_version-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": "be/1"
+          },
+          "op": "call",
+          "target": "module.be_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_api_version"
+      ],
+      "id": "be_api_version-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.be_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_route_norm"
+      ],
+      "id": "be_route_norm-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "/users/{id}/?q=1"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "/users/{}"
+          },
+          "op": "call",
+          "target": "module.be_route_norm"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_route_norm"
+      ],
+      "id": "be_route_norm-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.be_route_norm"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_openapi_path_params"
+      ],
+      "id": "be_openapi_path_params-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            "/users/{id}/posts/{postId}"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "duplicates": [],
+              "param_count": 2,
+              "params": [
+                "id",
+                "postId"
+              ]
+            }
+          },
+          "op": "call",
+          "target": "module.be_openapi_path_params"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_openapi_path_params"
+      ],
+      "id": "be_openapi_path_params-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            "{"
+          ],
+          "expect": {
+            "error_type": "NativeInputError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.be_openapi_path_params"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_route_collision"
+      ],
+      "id": "be_route_collision-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            [
+              {
+                "method": "GET",
+                "path": "/a/{id}"
+              },
+              {
+                "method": "GET",
+                "path": "/a/{name}"
+              }
+            ]
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "collision_count": 1,
+              "collisions": [
+                "GET /a/{} <- /a/{id}, /a/{name}"
+              ],
+              "routes_checked": 2
+            }
+          },
+          "op": "call",
+          "target": "module.be_route_collision"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "be_route_collision"
+      ],
+      "id": "be_route_collision-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            [
+              {
+                "x": 1
+              }
+            ]
+          ],
+          "expect": {
+            "error_type": "NativeInputError",
+            "outcome": "error",
+            "prefix": "E-INPUT:"
+          },
+          "op": "call",
+          "target": "module.be_route_collision"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "native_api_version"
+      ],
+      "id": "native_api_version-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [],
+          "expect": {
+            "outcome": "value",
+            "value": "native/1"
+          },
+          "op": "call",
+          "target": "module.native_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "native_api_version"
+      ],
+      "id": "native_api_version-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "module.native_api_version"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "CircuitBreakerRegistry"
+      ],
+      "id": "CircuitBreakerRegistry-valid-1",
+      "kind": "valid",
+      "steps": [
+        {
+          "args": [
+            2,
+            1000
+          ],
+          "bind": "cb",
+          "class": "CircuitBreakerRegistry",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "CircuitBreakerRegistry"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": true
+          },
+          "op": "call",
+          "target": "cb.allow"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "closed"
+          },
+          "op": "call",
+          "target": "cb.state"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "cb.record_failure"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "cb.record_failure"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "open"
+          },
+          "op": "call",
+          "target": "cb.state"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": false
+          },
+          "op": "call",
+          "target": "cb.allow"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "max": 1000,
+            "min": 0,
+            "outcome": "value_type",
+            "type": "int"
+          },
+          "op": "call",
+          "target": "cb.retry_after_ms"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value_subset",
+            "value": {
+              "consecutive_failures": 0,
+              "failures_total": 2,
+              "key": "k",
+              "rejections_total": 1,
+              "state": "open",
+              "successes_total": 0
+            }
+          },
+          "op": "call",
+          "target": "cb.snapshot"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "cb.record_success"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": "closed"
+          },
+          "op": "call",
+          "target": "cb.state"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": null
+          },
+          "op": "call",
+          "target": "cb.reset"
+        },
+        {
+          "args": [
+            "k"
+          ],
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "consecutive_failures": 0,
+              "failures_total": 0,
+              "key": "k",
+              "rejections_total": 0,
+              "remaining_cooldown_ms": 0,
+              "state": "closed",
+              "successes_total": 0
+            }
+          },
+          "op": "call",
+          "target": "cb.snapshot"
+        }
+      ]
+    },
+    {
+      "exports": [
+        "CircuitBreakerRegistry"
+      ],
+      "id": "CircuitBreakerRegistry-invalid-2",
+      "kind": "invalid",
+      "steps": [
+        {
+          "args": [
+            0,
+            1000
+          ],
+          "class": "CircuitBreakerRegistry",
+          "expect": {
+            "error_type": "ValueError",
+            "outcome": "error",
+            "prefix": "E-INPUT: failure_threshold must be >= 1"
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            2,
+            1000
+          ],
+          "bind": "cb",
+          "class": "CircuitBreakerRegistry",
+          "expect": {
+            "outcome": "value",
+            "value": {
+              "$object": "CircuitBreakerRegistry"
+            }
+          },
+          "op": "construct"
+        },
+        {
+          "args": [
+            1
+          ],
+          "expect": {
+            "error_type": "TypeError",
+            "outcome": "error"
+          },
+          "op": "call",
+          "target": "cb.snapshot"
+        }
+      ]
+    }
+  ],
+  "coverage": {
+    "covered": [
+      "AimdLimiter",
+      "ChatPool",
+      "ChatTicket",
+      "CircuitBreakerRegistry",
+      "ClaimTable",
+      "Governor",
+      "GraphReport",
+      "NativeCleanupFence",
+      "be_api_version",
+      "be_openapi_path_params",
+      "be_route_collision",
+      "be_route_norm",
+      "code_from_wire",
+      "decode_reply_wire",
+      "error_from_py",
+      "graph_api_version",
+      "graph_schedule",
+      "graph_submit",
+      "graph_validate",
+      "native_api_version",
+      "orch_status_invoke",
+      "redact_spans",
+      "registry_lookup",
+      "retry_policy",
+      "run_scheduler",
+      "sched_backoff_s",
+      "sched_claims_overlap",
+      "sched_drain_plan",
+      "sched_normalize_claim",
+      "sched_order_ready",
+      "wire_codes"
+    ],
+    "gaps": [],
+    "partial": [
+      {
+        "name": "NativeCleanupFence",
+        "reason": "wait() valid only through a completed run_scheduler; fresh-fence rejection is the invalid leg"
+      },
+      {
+        "name": "run_scheduler",
+        "reason": "valid leg is the minimal-ports fixture; the full callback/option matrix remains tests/parity/test_scheduler_binding.py"
+      }
+    ]
+  },
+  "exports": [
+    "wire_codes",
+    "code_from_wire",
+    "retry_policy",
+    "orch_status_invoke",
+    "decode_reply_wire",
+    "redact_spans",
+    "sched_order_ready",
+    "sched_normalize_claim",
+    "sched_claims_overlap",
+    "sched_backoff_s",
+    "sched_drain_plan",
+    "run_scheduler",
+    "NativeCleanupFence",
+    "ClaimTable",
+    "AimdLimiter",
+    "Governor",
+    "ChatPool",
+    "ChatTicket",
+    "GraphReport",
+    "graph_api_version",
+    "graph_validate",
+    "graph_schedule",
+    "graph_submit",
+    "registry_lookup",
+    "error_from_py",
+    "be_api_version",
+    "be_route_norm",
+    "be_openapi_path_params",
+    "be_route_collision",
+    "native_api_version",
+    "CircuitBreakerRegistry"
+  ],
+  "schema": "native-oracle-vectors/1"
+}
