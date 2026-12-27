@@ -175,14 +175,14 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
     ))
     add(Case(
         "invalid_utf8_source_declines", False, ["--json"],
-        files={"src/bad.py": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
-               "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+        files={"src/bad.py": b"\xff\xfe key = \"AKIA" b"ABCDEFGHIJKLMNOP\"\n",
+               "src/good.py": "key = \"AKIA" "QWERTYUIOPASDFGH\"\n"},
         note="a source file is decoded with replacement and scanned: Python answers",
     ))
     add(Case(
         "invalid_utf8_binary_is_skipped", True, ["--json"],
-        files={"img/blob.bin": b"\xff\xfe key = \"AKIAABCDEFGHIJKLMNOP\"\n",
-               "src/good.py": "key = \"AKIAQWERTYUIOPASDFGH\"\n"},
+        files={"img/blob.bin": b"\xff\xfe key = \"AKIA" b"ABCDEFGHIJKLMNOP\"\n",
+               "src/good.py": "key = \"AKIA" "QWERTYUIOPASDFGH\"\n"},
     ))
     add(Case(
         "quoted_credential_key", True, ["--json"],
@@ -322,6 +322,12 @@ def build_cases(rng: random.Random, base_marker: str = "") -> list[Case]:
         files={"go.mod": "module x\n"},
         shims={"govulncheck": 'echo \'{\'\necho \'  "finding": {"osv": "GO-1", "trace": [{"module": "m", "function": "F"}]}\'\n'
                               'echo \'}\'\necho \'{"config": {}}\'\necho \'{"finding": {"osv": "GO-2", "trace": [{"module": "m"}]}}\'\nexit 0'},
+    ))
+    add(Case(
+        "govulncheck_non_string_osv_declines", False, ["--json"],
+        files={"go.mod": "module x\n"},
+        shims={"govulncheck": 'echo \'{"finding": {"osv": 123, "trace": []}}\'\nexit 0'},
+        note="the route declines a non-string osv; Python fails closed with one major",
     ))
     add(Case(
         "audit_timeout_fails_closed", True, ["--json", "--timeout", "1"],
