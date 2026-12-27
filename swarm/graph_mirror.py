@@ -1,10 +1,13 @@
 """Thin verified Python mirror of the canonical Rust graph authority (U6).
 
 Authority: ``crates/gsd-sched-core/src/graph/simple.rs`` (exported through
-``swarm._native.graph_validate`` / ``graph_schedule``). Python endpoints that need a graph order
-delegate here; the existing ``swarm.graph_planner`` planner is the checked Python mirror and the
-drift tests in ``tests/test_graph_equivalence.py`` prove both agree on validity, error classes and
-topological order properties.
+``swarm._native.graph_validate`` / ``graph_schedule``). Since U24 the seam is
+inverted: the planner's compute path delegates to ``graph_schedule`` (single
+compute authority) and Python only verifies the result structurally
+(:func:`check_order`). :func:`python_graph_order` therefore rides that same
+native compute through the planner — it is no longer an independent Python
+ordering — and the drift tests in ``tests/test_graph_authority_mirror.py``
+prove validity, error classes and topological order properties on both paths.
 """
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ def native_graph_order(nodes: Sequence[str], edges: Sequence[tuple[str, str]], *
 
 
 def python_graph_order(nodes: Sequence[str], edges: Sequence[tuple[str, str]]) -> list[str]:
-    """Compute the checked Python mirror order from ``swarm.graph_planner`` waves."""
+    """Return the planner order: native compute via ``plan_graph``, structurally verified there."""
     from .graph_planner import DuplicateNodeError, UnknownDependencyError, plan_graph
 
     deps: dict[str, list[str]] = {}
