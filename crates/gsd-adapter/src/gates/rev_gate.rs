@@ -837,7 +837,9 @@ fn whole(path: &Path) -> Result<Change, SeamError> {
         // invalid sequence in the capped prefix proves that (NUL in the prefix is NUL in the file); without a NUL
         // in the prefix Python may still find one past the cap, or none, so it must answer. An incomplete sequence
         // at the capped end (`error_len` None) is text the cap cut: oversized text is scan-incomplete, as below.
-        Err(error) if !is_code && bytes.contains(&0) && (!over_cap || error.error_len().is_some()) => {
+        Err(error)
+            if !is_code && bytes.contains(&0) && (!over_cap || error.error_len().is_some()) =>
+        {
             return Ok(Change {
                 binary: true,
                 ..Change::default()
@@ -1967,7 +1969,10 @@ mod tests {
         // Genuinely undecodable over the cap but no NUL in the capped prefix: Python `whole()` may find a NUL past
         // the cap (binary) or none (scanned text), so the route declines instead of guessing binary.
         fs::write(&path, vec![0xFF_u8; 2_100_000]).expect("write big.txt");
-        assert!(whole(&path).is_err(), "over-cap undecodable text without NUL must decline to Python");
+        assert!(
+            whole(&path).is_err(),
+            "over-cap undecodable text without NUL must decline to Python"
+        );
     }
 
     #[test]
