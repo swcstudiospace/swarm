@@ -1873,68 +1873,6 @@ class TaskStore:
         ).fetchone()[0])
         return {"attempts_by_edge": counts, "exhausted": exhausted}
 
-    def _retry_cutoff_id(self, task_id: str) -> int:
-        """Last audit row in which the task made progress (IN_REVIEW/APPROVED/DONE); retry attempts before it are stale."""
-        placeholders = ",".join("?" * len(SATISFIED_STATES))
-        row = self.conn.execute(
-            f"SELECT COALESCE(MAX(id),0) FROM transitions WHERE task_id=? AND to_state IN ({placeholders})",
-            (task_id, *sorted(SATISFIED_STATES)),
-        ).fetchone()
-        return int(row[0])
-
-    def _retry_edge_count(self, task_id: str, from_state: TaskState) -> int:
-        """Prior attempts on one (task, RETRY edge) in the current progress window."""
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND from_state=? AND to_state=? AND id>?",
-            (task_id, from_state.value, S.RETRY.value, self._retry_cutoff_id(task_id)),
-        ).fetchone()
-        return int(row[0])
-
-    def _retry_total_count(self, task_id: str) -> int:
-        """All RETRY attempts in the current progress window, across edges."""
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND to_state=? AND id>?",
-            (task_id, S.RETRY.value, self._retry_cutoff_id(task_id)),
-        ).fetchone()
-        return int(row[0])
-
-    def retry_metrics(self, task_id: str | None = None) -> dict[str, Any]:
-        """Per-attempt retry counters snapshot, derived on read from the
-        U3-stamped transition rows: attempts per known RETRY edge (zero-
-        initialised) plus budget exhaustions. Store-wide, or one task."""
-        counts = {f"{frm.value}->{to.value}": 0 for frm, to in RETRY_EDGES}
-        clauses, args = ["to_state=?"], [S.RETRY.value]
-        if task_id is not None:
-            clauses.append("task_id=?")
-            args.append(task_id)
-        for frm, n in self.conn.execute(
-            f"SELECT from_state, COUNT(*) FROM transitions WHERE {' AND '.join(clauses)} GROUP BY from_state", args
-        ):
-            key = f"{frm}->{S.RETRY.value}"
-            if key in counts:
-                counts[key] = int(n)
-        # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
-        # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
-        # The exact reason alone is caller-suppliable on a manual RETRY->ESCALATED
-        # transition, so also require the budget path's immediately preceding row:
-        # the ->RETRY audit row whose reason carries the structured
-        # "<reason> for <FROM>->RETRY (<used>/<max>); ..." discriminator that
-        # transition() writes in the same transaction before escalating.
-        _prefix = f"{RETRY_EXHAUSTION_REASON} for "
-        xclauses = ["t.from_state=?", "t.to_state=?", "t.reason=?",
-                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id="
-                    "(SELECT MAX(p2.id) FROM transitions p2 WHERE p2.task_id=t.task_id AND p2.id<t.id) "
-                    "AND p.task_id=t.task_id AND p.to_state=? AND substr(p.reason,1,?)=?)"]
-        xargs: list[Any] = [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON,
-                            S.RETRY.value, len(_prefix), _prefix]
-        if task_id is not None:
-            xclauses.append("t.task_id=?")
-            xargs.append(task_id)
-        exhausted = int(self.conn.execute(
-            f"SELECT COUNT(*) FROM transitions t WHERE {' AND '.join(xclauses)}", xargs
-        ).fetchone()[0])
-        return {"attempts_by_edge": counts, "exhausted": exhausted}
-
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
         committed) and never raises; it runs after the write lock is released.
