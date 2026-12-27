@@ -1,0 +1,151 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//:ws_tests_fixtures",
+        "//:ws_tests_omp_contract",
+    ],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-sdk",
+        "CARGO_PKG_NAME": "gsd-sdk",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        "@crates//:nix",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-sdk_test",
+    crate = ":gsd-sdk",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-sdk",
+        "CARGO_PKG_NAME": "gsd-sdk",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    data = [
+        "//:omp_src_tree",
+    ],
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        "@crates//:nix",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-sdk_itest_omp_contract_coverage",
+    srcs = ["tests/omp_contract_coverage.rs"],
+    crate_root = "tests/omp_contract_coverage.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//:ws_tests_fixtures",
+        "//:ws_tests_omp_contract",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-sdk",
+        "CARGO_PKG_NAME": "gsd-sdk",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:omp_src_tree",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-sdk",
+        "@crates//:nix",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-sdk_itest_omp_source_parity",
+    srcs = ["tests/omp_source_parity.rs"],
+    crate_root = "tests/omp_source_parity.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//:ws_tests_fixtures",
+        "//:ws_tests_omp_contract",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-sdk",
+        "CARGO_PKG_NAME": "gsd-sdk",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:omp_src_tree",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-sdk",
+        "@crates//:nix",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-sdk_itest_tool_input_allocation",
+    srcs = ["tests/tool_input_allocation.rs"],
+    crate_root = "tests/tool_input_allocation.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//:ws_tests_fixtures",
+        "//:ws_tests_omp_contract",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-sdk",
+        "CARGO_PKG_NAME": "gsd-sdk",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    data = [
+        "//:omp_src_tree",
+    ],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-sdk",
+        "@crates//:nix",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)

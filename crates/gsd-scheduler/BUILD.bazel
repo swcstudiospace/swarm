@@ -1,0 +1,114 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-scheduler",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-scheduler",
+        "CARGO_PKG_NAME": "gsd-scheduler",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-nexus:gsd-nexus",
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:petgraph",
+        "@crates//:serde",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-scheduler_test",
+    crate = ":gsd-scheduler",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-scheduler",
+        "CARGO_PKG_NAME": "gsd-scheduler",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-nexus:gsd-nexus",
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:petgraph",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-scheduler_itest_chaos_soak",
+    srcs = ["tests/chaos_soak.rs"],
+    crate_root = "tests/chaos_soak.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-scheduler",
+        "CARGO_PKG_NAME": "gsd-scheduler",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "//crates/gsd-governor:gsd-governor",
+        "//crates/gsd-nexus:gsd-nexus",
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-pool:gsd-pool",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-sched-core:gsd-sched-core",
+        ":gsd-scheduler",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:petgraph",
+        "@crates//:proptest",
+        "@crates//:serde",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:private"],
+)

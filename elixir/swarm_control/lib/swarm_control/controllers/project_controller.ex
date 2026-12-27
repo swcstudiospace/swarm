@@ -155,9 +155,15 @@ defmodule SwarmControl.ProjectController do
 
   The caller authenticates as the approver with `approver_proof`: the HMAC,
   under that approver's own key, of the canonical
-  `{"answer","approver","item_id"}` JSON. A missing or wrong proof is
+  `{"answer","approver","issued_at","item_id"}` JSON, with `issued_at` inside
+  the control-mutation freshness window. A missing, stale or wrong proof is
   `E-POLICY` (403) and nothing is written: the helper signs the ledger record
-  with the server key, so it must never run for an unproven name.
+  with the server key, so it must never run for an unproven name. A proof is
+  single-use: it is consumed in the control-mutation replay store before the
+  write, so presenting it again is `E-POLICY` (a retry signs a fresh
+  `issued_at`); an unavailable replay store is `E-DEP` (503). A write that
+  fails after the proof was consumed still burns it: the error names the
+  consumed proof, and the retry signs a fresh `issued_at`.
 
   The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
   (run from the swarm root): the python store is the single writer and the
@@ -169,34 +175,59 @@ defmodule SwarmControl.ProjectController do
     with {:ok, body} <- body(conn),
          {:ok, answer} <- required_string(body, "answer"),
          {:ok, approver} <- required_string(body, "approver") do
-      entry = %{"answer" => answer, "approver" => approver, "item_id" => item_id}
-      proven? = ControlMutation.approver_proof?(approver, body["approver_proof"], entry)
+      entry = %{
+        "answer" => answer,
+        "approver" => approver,
+        "issued_at" => body["issued_at"],
+        "item_id" => item_id
+      }
 
-      case {hitl_store_path(), swarm_root()} do
-        {store, root} when is_binary(store) and is_binary(root) and proven? ->
-          args = [
-            "-m",
-            "swarm.hitl_queue_answer",
-            "--store",
-            store,
-            "--item-id",
-            item_id,
-            "--answer",
-            answer,
-            "--approver",
-            approver
-          ]
+      proof =
+        with true <-
+               ControlMutation.approver_proof?(
+                 approver,
+                 body["approver_proof"],
+                 entry,
+                 ~w(answer approver issued_at item_id)
+               ),
+             {:ok, issued_at} <- ControlMutation.verify_freshness(entry) do
+          {:ok, String.trim(body["approver_proof"]), issued_at}
+        end
 
-          args =
-            case hitl_ledger_path() do
-              nil -> args
-              path -> args ++ ["--json", path]
-            end
+      case {hitl_store_path(), swarm_root(), proof} do
+        {store, root, {:ok, sig, issued_at}} when is_binary(store) and is_binary(root) ->
+          case ControlMutation.consume(sig, issued_at) do
+            :ok ->
+              args = [
+                "-m",
+                "swarm.hitl_queue_answer",
+                "--store",
+                store,
+                "--item-id",
+                item_id,
+                "--answer",
+                answer,
+                "--approver",
+                approver
+              ]
 
-          run_hitl_answer(conn, root, args)
+              args =
+                case hitl_ledger_path() do
+                  nil -> args
+                  path -> args ++ ["--json", path]
+                end
 
-        {store, root} when is_binary(store) and is_binary(root) ->
-          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver")
+              run_hitl_answer(conn, root, args)
+
+            {:error, "replayed"} ->
+              error(conn, "E-POLICY: approver_proof already used; sign a fresh issued_at")
+
+            {:error, reason} ->
+              error(conn, "E-DEP: HITL answer replay store unavailable: #{reason}")
+          end
+
+        {store, root, _unproven} when is_binary(store) and is_binary(root) ->
+          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver, or stale issued_at")
 
         _other ->
           error(
@@ -293,25 +324,28 @@ defmodule SwarmControl.ProjectController do
       error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
+  # the approver proof is consumed before the helper runs, so every failure here burns it
+  @proof_burned "; approver_proof consumed, sign a fresh issued_at to retry"
+
   defp run_hitl_answer(conn, root, args) do
     case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
       {output, _exit_status} ->
         case Jason.decode(String.trim(output)) do
           {:ok, %{"error" => message}} when is_binary(message) ->
-            error(conn, message)
+            error(conn, message <> @proof_burned)
 
           {:ok, %{"item_id" => _item_id, "seq" => seq} = decision} when is_integer(seq) ->
             json(conn, decision)
 
           _other ->
-            error(conn, "E-DEP: malformed HITL answer response")
+            error(conn, "E-DEP: malformed HITL answer response" <> @proof_burned)
         end
     end
   rescue
-    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
+    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}" <> @proof_burned)
   catch
     kind, reason ->
-      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}" <> @proof_burned)
   end
 
   defp task_store_path do

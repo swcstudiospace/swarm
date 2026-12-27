@@ -94,6 +94,14 @@ fn legal_transition(from: &str, to: &str) -> bool {
 /// `RETRY_EXHAUSTION_REASON` of `swarm/taskstore.py`: retry metrics key on audit rows carrying it, so no caller may write it.
 const RETRY_EXHAUSTION_REASON: &str = "retry budget exhausted";
 
+/// Whether `err` is `SQLITE_BUSY`, including its extended codes.
+fn is_busy(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .and_then(|code| code.parse::<u32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
+}
+
 /// Configuration for the swarm surface, env-first (`SWARM_*` convention).
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
@@ -450,11 +458,22 @@ impl SwarmSurface {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .map_err(|e| format!("cannot open task store: {e}"))?;
+        // The switch to WAL on a new store can report SQLITE_BUSY at once, without
+        // the busy handler, while another opener holds the file: retry it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let pool = loop {
+            match SqlitePoolOptions::new()
+                .max_connections(4)
+                .connect_with(options.clone())
+                .await
+            {
+                Ok(pool) => break pool,
+                Err(e) if is_busy(&e) && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(format!("cannot open task store: {e}")),
+            }
+        };
         for stmt in STORE_SCHEMA.split(';') {
             let stmt = stmt.trim();
             if !stmt.is_empty() {
@@ -1236,6 +1255,50 @@ mod tests {
         assert_eq!(err.code, "E_DRAINING");
         assert_eq!(surface.in_flight(), 0);
         assert_eq!(surface.wait_drained().await, 0);
+    }
+
+    #[tokio::test]
+    async fn open_waits_out_another_opener_of_a_new_store() {
+        use sqlx::Connection;
+
+        let dir = std::env::temp_dir().join(format!("gsd-swarm-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let agents_path = dir.join("agents.json");
+        std::fs::write(
+            &agents_path,
+            r#"{"agents":[{"id":"A01","capabilities":["plan.schedule"]}]}"#,
+        )
+        .expect("agents manifest");
+        let store_path = dir.join("tasks.db");
+        // A write lock on the store before it is in WAL mode: the mode switch is refused at once.
+        let options = SqliteConnectOptions::new()
+            .filename(&store_path)
+            .create_if_missing(true);
+        let mut holder = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .expect("holder connects");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .expect("write lock");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sqlx::query("ROLLBACK")
+                .execute(&mut holder)
+                .await
+                .expect("release");
+        });
+        SwarmSurface::open(SwarmConfig {
+            store_path,
+            agents_path,
+            max_in_flight: 4,
+            drain_grace: Duration::from_millis(200),
+        })
+        .await
+        .expect("surface opens once the lock is released");
+        release.await.expect("holder task");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

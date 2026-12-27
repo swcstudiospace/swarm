@@ -1,4 +1,4 @@
-"""Signed pause/stop/circuit-reset control entries: sign, verify, refuse (U40).
+"""Signed pause/resume/stop/circuit-reset control entries: sign, verify, refuse (U40).
 
 Mirrors the U10 ``graph_finding_guard`` pattern (canonical JSON + HMAC-SHA256
 + ``key_id`` fingerprint, dedicated env key, fail-closed weak/missing key)
@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 CONTROL_MUTATION_KEY_ENV = "SWARM_CONTROL_MUTATION_KEY"
-CONTROL_MUTATION_ACTIONS = frozenset({"pause", "stop", "circuit-reset"})
+CONTROL_MUTATION_ACTIONS = frozenset({"pause", "resume", "stop", "circuit-reset"})
 _MIN_KEY_LEN = 16
 _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
@@ -231,7 +231,7 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
     if not action:
         raise refuse("missing-action", "'action' must be a non-empty string")
     if action not in CONTROL_MUTATION_ACTIONS:
-        raise refuse("unknown-action", f"action {action!r} is not pause/stop/circuit-reset")
+        raise refuse("unknown-action", f"action {action!r} is not pause/resume/stop/circuit-reset")
     if not target:
         raise refuse("missing-target", "'target' must be a non-empty string")
     if not _canonical_str(mutation, "approver"):

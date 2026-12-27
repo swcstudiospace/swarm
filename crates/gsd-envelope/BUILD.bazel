@@ -1,0 +1,136 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-envelope",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-envelope",
+        "CARGO_PKG_NAME": "gsd-envelope",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-route:gsd-route",
+        "@crates//:ed25519-dalek",
+        "@crates//:hmac",
+        "@crates//:sha2",
+        "@crates//:subtle",
+        "@crates//:zeroize",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-envelope_test",
+    crate = ":gsd-envelope",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-envelope",
+        "CARGO_PKG_NAME": "gsd-envelope",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-route:gsd-route",
+        "@crates//:ed25519-dalek",
+        "@crates//:hex",
+        "@crates//:hmac",
+        "@crates//:sha2",
+        "@crates//:subtle",
+        "@crates//:zeroize",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-envelope_itest_key_error_canary",
+    srcs = ["tests/key_error_canary.rs"],
+    crate_root = "tests/key_error_canary.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-envelope",
+        "CARGO_PKG_NAME": "gsd-envelope",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-envelope",
+        "@crates//:ed25519-dalek",
+        "@crates//:hex",
+        "@crates//:hmac",
+        "@crates//:sha2",
+        "@crates//:subtle",
+        "@crates//:zeroize",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-envelope_itest_python_sign_parity",
+    srcs = ["tests/python_sign_parity.rs"],
+    crate_root = "tests/python_sign_parity.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-envelope",
+        "CARGO_PKG_NAME": "gsd-envelope",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-envelope",
+        "@crates//:ed25519-dalek",
+        "@crates//:hex",
+        "@crates//:hmac",
+        "@crates//:sha2",
+        "@crates//:subtle",
+        "@crates//:zeroize",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-envelope_itest_vectors",
+    srcs = ["tests/vectors.rs"],
+    crate_root = "tests/vectors.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-envelope",
+        "CARGO_PKG_NAME": "gsd-envelope",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-envelope",
+        "@crates//:ed25519-dalek",
+        "@crates//:hex",
+        "@crates//:hmac",
+        "@crates//:sha2",
+        "@crates//:subtle",
+        "@crates//:zeroize",
+    ],
+    visibility = ["//visibility:private"],
+)

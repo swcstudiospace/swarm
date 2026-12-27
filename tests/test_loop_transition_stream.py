@@ -21,9 +21,10 @@ from swarm.runlog import read_events
 
 @pytest.fixture(autouse=True)
 def _default_sink():
+    previous = loop_contract._sink
     loop_contract.set_sink(None)
     yield
-    loop_contract.set_sink(None)
+    loop_contract.set_sink(previous)
 
 
 def _emit_two(state_dir: str) -> tuple[dict, dict]:
@@ -89,3 +90,28 @@ def test_a_missing_counter_is_seeded_from_the_ledger(tmp_path):
         table="swarm.taskstore", entity_kind="task", entity_id="U",
         frm="CREATED", to="VALIDATED", state_dir=state_dir)
     assert ev is not None and ev["seq"] == 3
+
+
+def _emit_one(state_dir: str, entity: str) -> dict:
+    ev = loop_contract.emit_transition(
+        table="swarm.taskstore", entity_kind="task", entity_id=entity,
+        frm="CREATED", to="VALIDATED", state_dir=state_dir)
+    assert ev is not None
+    return ev
+
+
+def test_an_unreadable_counter_is_replaced_whole(tmp_path):
+    counter = tmp_path / "events.jsonl.seq"
+    counter.write_text("garbage-longer-than-the-seq")
+    assert _emit_one(str(tmp_path), "U")["seq"] == 1
+    assert counter.read_text() == "1"
+
+
+def test_a_replacement_sink_creates_no_counter_file(tmp_path):
+    previous = loop_contract._sink
+    loop_contract.set_sink(lambda event: None)
+    try:
+        _emit_one(str(tmp_path), "S")
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        loop_contract.set_sink(previous)

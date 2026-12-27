@@ -429,8 +429,9 @@ test.each([["same group", false], ["its own session", true]])(
     const file = join(root, "pids.json");
     writeFileSync(join(root, "scripts", "fx_hold_fail.py"), holder(session, `print('{"status": "fail"}')\nsys.stdout.flush()\nos._exit(1)`));
     const p = runScript({ script: "fx_hold_fail", args: [`--pids=${file}`], cwd, timeoutMs: 30_000 });
-    await pidsFrom(file);
+    const pids = await pidsFrom(file);
     expect(await p).toMatchObject({ exitCode: 1, json: { status: "fail" } });
+    if (!session) await expectGroupDead(pids); // a descendant still in the child's group dies with the verdict
   },
   10_000,
 );

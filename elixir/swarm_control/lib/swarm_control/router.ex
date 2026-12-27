@@ -30,6 +30,10 @@ defmodule SwarmControl.Router do
     plug SwarmControl.ControlMutation, action: "pause"
   end
 
+  pipeline :signed_resume do
+    plug SwarmControl.ControlMutation, action: "resume"
+  end
+
   pipeline :signed_stop do
     plug SwarmControl.ControlMutation, action: "stop"
   end
@@ -59,7 +63,6 @@ defmodule SwarmControl.Router do
     get "/project-runtimes", ProjectController, :list_runtimes
     delete "/projects/:project", ProjectController, :delete_project
     get "/projects/:project/status", ProjectController, :project_status
-    post "/projects/:project/resume", ProjectController, :resume_project
     post "/projects/:project/threads", ProjectController, :open_thread
     delete "/projects/:project/threads/:thread", ProjectController, :delete_thread
 
@@ -81,6 +84,12 @@ defmodule SwarmControl.Router do
     pipe_through [:api, :signed_pause]
 
     post "/projects/:project/pause", ProjectController, :pause_project
+  end
+
+  scope "/api", SwarmControl do
+    pipe_through [:api, :signed_resume]
+
+    post "/projects/:project/resume", ProjectController, :resume_project
   end
 
   scope "/api", SwarmControl do

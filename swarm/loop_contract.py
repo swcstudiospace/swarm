@@ -708,7 +708,9 @@ def _next_seq(ledger_key: str) -> int:
         if fd is not None:
             raw = os.pread(fd, 32, 0).strip()
             last = int(raw) if raw.isdigit() else _max_ledger_seq(Path(ledger_key.partition(":")[2]))
-            os.pwrite(fd, b"%d" % (last + 1), 0)
+            digits = b"%d" % (last + 1)
+            os.pwrite(fd, digits, 0)
+            os.ftruncate(fd, len(digits))  # a longer unreadable value must not leave a tail
             return last + 1
     with _SEQ_LOCK:
         counter = _SEQ_BY_LEDGER.get(ledger_key)
