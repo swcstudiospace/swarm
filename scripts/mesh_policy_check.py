@@ -27,10 +27,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
 from swarm.tools import a23_tools  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.tools.a30_tools import _path_label as path_label  # noqa: E402  (one definition of "secret-shaped path", shared with A30)
 from swarm.tools.a30_tools import _secret_kind  # noqa: E402  (the strict rule an identifier is shown by)
+from swarm.continuum import kernel  # noqa: E402
+from typing import Any  # noqa: E402
+from itertools import islice, starmap, takewhile  # noqa: E402
 
 try:  # optional: only YAML-dependent checks need it
     import yaml as _YAML
@@ -88,7 +92,6 @@ def _walk(root: Path, start: Path, labels) -> tuple[list[Path], dict]:
     stats = {"symlinks_not_followed": 0, "unlistable_directories": 0, "truncated": False, "reasons": []}
     if start.is_file():
         return [start], stats
-    files: list[Path] = []
     visited = 0
 
     def unlistable_directory(error: OSError) -> None:
@@ -96,43 +99,56 @@ def _walk(root: Path, start: Path, labels) -> tuple[list[Path], dict]:
         reason = _dir_label(root, error.filename or str(start), next(labels))
         stats["reasons"].append(f"{reason} directory not listed: {type(error).__name__}")
 
-    for dirpath, dirnames, filenames in os.walk(start, followlinks=False, onerror=unlistable_directory):
-        kept: list[str] = []
-        for d in sorted(dirnames):
-            if d in SKIP_DIRS:
-                continue
-            child = Path(dirpath) / d
-            if child.is_symlink():
-                stats["symlinks_not_followed"] += 1
-                shown = path_label(_rel(root, child), next(labels))
-                stats["reasons"].append(f"{shown}/: symlinked directory not followed")
-                continue
-            kept.append(d)
-        dirnames[:] = kept
-        for name in sorted(filenames):
-            visited += 1
-            if visited > MAX_VISITED:
-                stats["truncated"] = True
-                stats["reasons"].append(f"directory entry limit of {MAX_VISITED} reached; the rest of the tree was not read")
-                return files, stats
-            if not name.lower().endswith(SUFFIXES):
-                continue
-            path = Path(dirpath) / name
-            if path.is_symlink():
-                stats["symlinks_not_followed"] += 1
-                shown = path_label(_rel(root, path), next(labels))
-                stats["reasons"].append(f"{shown}: symlinked file not read")
-                continue
-            if len(files) >= MAX_FILES:
-                stats["truncated"] = True
-                stats["reasons"].append(f"file limit of {MAX_FILES} reached; the rest of the tree was not read")
-                return files, stats
-            files.append(path)
+    def truncated(reason: str) -> None:
+        stats["truncated"] = True
+        stats["reasons"].append(reason)
+
+    def keep_dir(dirpath: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        child = Path(dirpath) / name
+        if child.is_symlink():
+            stats["symlinks_not_followed"] += 1
+            shown = path_label(_rel(root, child), next(labels))
+            stats["reasons"].append(f"{shown}/: symlinked directory not followed")
+            return False
+        return True
+
+    def within_visit_limit(_entry: tuple[str, str]) -> bool:
+        nonlocal visited
+        visited += 1
+        if visited <= MAX_VISITED:
+            return True
+        truncated(f"directory entry limit of {MAX_VISITED} reached; the rest of the tree was not read")
+        return False
+
+    def regular(dirpath: str, name: str) -> Path | None:
+        path = Path(dirpath) / name
+        if path.is_symlink():
+            stats["symlinks_not_followed"] += 1
+            shown = path_label(_rel(root, path), next(labels))
+            stats["reasons"].append(f"{shown}: symlinked file not read")
+            return None
+        return path
+
+    listed = takewhile(within_visit_limit, walk_files(start, unlistable_directory, keep_dir))
+    manifests = filter(None, starmap(regular, (entry for entry in listed if entry[1].lower().endswith(SUFFIXES))))
+    files = list(islice(manifests, MAX_FILES))
+    if next(manifests, None) is not None:
+        truncated(f"file limit of {MAX_FILES} reached; the rest of the tree was not read")
     return files, stats
 
 
 class _ExpansionLimit(Exception):
     """One parsed file expands to more list items than MAX_EXPANSIONS (aliases shared through many lists)."""
+
+
+def _charge(budget: list[int]) -> bool:
+    """Spend one list item of the expansion budget, raising _ExpansionLimit once it is gone."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise _ExpansionLimit()
+    return True
 
 
 def _expand(value, budget: list[int], ancestors: set[int] | None = None) -> list[dict]:
@@ -145,13 +161,7 @@ def _expand(value, budget: list[int], ancestors: set[int] | None = None) -> list
             return []
         ancestors.add(id(value))
         try:
-            out: list[dict] = []
-            for item in value:
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise _ExpansionLimit()
-                out.extend(_expand(item, budget, ancestors))
-            return out
+            return [doc for item in value if _charge(budget) for doc in _expand(item, budget, ancestors)]
         finally:
             ancestors.discard(id(value))
     if not isinstance(value, dict):
@@ -174,7 +184,9 @@ def _load(root: Path, files: list[Path], yaml_module, labels) -> tuple[list[tupl
     stats = {"too_large": 0, "binary": 0, "yaml_skipped": 0, "unparsable": 0, "parsed": 0, "reasons": []}
     docs: list[tuple[str, dict]] = []
     findings: list[dict] = []
-    for path in files:
+
+    def load_file(path: Path) -> bool | None:
+        """Append the documents of one file; True once the document limit ends the load."""
         rel = path_label(_rel(root, path), next(labels))
         try:
             # the type is checked on the open descriptor, not on the path: a FIFO swapped in after the walk is refused before a read.
@@ -185,33 +197,33 @@ def _load(root: Path, files: list[Path], yaml_module, labels) -> tuple[list[tupl
                 if not stat.S_ISREG(info.st_mode):  # named pipes, sockets and devices are never read: a read could block the scan
                     stats["unparsable"] += 1
                     stats["reasons"].append(f"{rel}: not a regular file, not opened")
-                    continue
+                    return None
                 if info.st_size > MAX_FILE_BYTES:
                     stats["too_large"] += 1
                     stats["reasons"].append(f"{rel}: larger than {MAX_FILE_BYTES} bytes")
-                    continue
+                    return None
                 raw = handle.read()
         except OSError:
             stats["unparsable"] += 1
             # a path that is not a regular file (directory, socket, missing) keeps its not-regular reason; any other failure is unreadable
             reason = "unreadable" if path.is_file() else "not a regular file, not opened"
             stats["reasons"].append(f"{rel}: {reason}")
-            continue
+            return None
         if b"\x00" in raw[:8192]:
             stats["binary"] += 1
             stats["reasons"].append(f"{rel}: binary")
-            continue
+            return None
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             stats["binary"] += 1
             stats["reasons"].append(f"{rel}: not UTF-8")
-            continue
+            return None
         is_json = path.suffix.lower() == ".json"
         if not is_json and yaml_module is None:
             stats["yaml_skipped"] += 1
             stats["reasons"].append(f"{rel}: YAML not read, PyYAML is not importable")
-            continue
+            return None
         try:
             parsed = [json.loads(text)] if is_json else list(yaml_module.safe_load_all(text))
         except Exception as exc:  # noqa: BLE001 - YAMLError and JSONDecodeError: report and go on
@@ -219,20 +231,23 @@ def _load(root: Path, files: list[Path], yaml_module, labels) -> tuple[list[tupl
             stats["reasons"].append(f"{rel}: not parsed ({type(exc).__name__})")
             findings.append({"id": "MESH-SCAN-UNPARSABLE", "severity": "info", "summary": f"{rel}: not parsed ({type(exc).__name__})",
                              "location": rel})
-            continue
+            return None
         try:
             expanded = _expand_file(parsed)
         except (_ExpansionLimit, RecursionError):  # too many list items, or nested deeper than the interpreter's stack: not analysed
             stats["unparsable"] += 1
             stats["reasons"].append(f"{rel}: list expansion exceeds {MAX_EXPANSIONS} items or its nesting; not analysed")
-            continue
+            return None
         stats["parsed"] += 1
-        for doc in expanded:
-            if len(docs) >= MAX_DOCUMENTS:
-                stats["truncated_documents"] = True
-                stats["reasons"].append(f"document limit of {MAX_DOCUMENTS} reached; the rest of the documents were not read")
-                return docs, stats, findings
-            docs.append((rel, doc))
+        room = MAX_DOCUMENTS - len(docs)
+        docs.extend((rel, doc) for doc in expanded[:room])
+        if len(expanded) <= room:
+            return None
+        stats["truncated_documents"] = True
+        stats["reasons"].append(f"document limit of {MAX_DOCUMENTS} reached; the rest of the documents were not read")
+        return True
+
+    kernel.first(load_file, files)
     return docs, stats, findings
 
 
@@ -294,10 +309,11 @@ def scan(root: Path, start: Path, *, yaml_module=_YAML, min_strict_pct: float = 
     by_kind: dict[str, list[dict]] = {}
     locations: dict[str, str] = {}
     workloads: list[dict] = []
-    for rel, doc in docs:
+
+    def index_document(rel: str, doc: dict[Any, Any]) -> None:
         kind = _kind(doc)
         if kind is None:
-            continue
+            return
         by_kind.setdefault(kind, []).append(doc)
         coords = _coords(doc)
         if coords:
@@ -309,6 +325,8 @@ def scan(root: Path, start: Path, *, yaml_module=_YAML, min_strict_pct: float = 
                 reasons.append(f"{rel}: {kind} {named}: {problem}; workload not analysed")
             else:
                 workloads.append(pod)
+
+    kernel.each_star(index_document, docs)
     namespaces = sorted({p["namespace"] for p in workloads} | {c[0] for k in ("NetworkPolicy", "AuthorizationPolicy", "PeerAuthentication")
                                                               for d in by_kind.get(k, []) if (c := _coords(d))}
                         | {c[1] for d in by_kind.get("Namespace", []) if (c := _coords(d))})
@@ -328,46 +346,47 @@ def scan(root: Path, start: Path, *, yaml_module=_YAML, min_strict_pct: float = 
                                 "namespaces": [{"name": d["metadata"]["name"], "labels": (d["metadata"].get("labels") or {})}
                                                for d in by_kind.get("Namespace", []) if _coords(d)]}),
     }
-    checks = []
-    for name, _kinds in CHECKS:
+
+    def located(finding: dict[str, Any]) -> dict[str, Any]:
+        item = dict(finding)
+        if item["id"] == "ROUTE-PARENT-MISSING":  # the Gateway may live outside the scanned files
+            item["severity"] = "minor"
+            item["summary"] += " (scanned files only)"
+        subject = item["summary"].split(": ", 1)[0]
+        if subject in locations:
+            item["location"] = locations[subject]
+        return item
+
+    def run_check(name: str) -> dict[str, Any]:
         applicable, handler, payload = plans[name]
         if not applicable:
-            checks.append({"check": name, "status": "skipped:tool-missing" if yaml_missing else "skipped:no-input", "findings": 0})
-            continue
+            return {"check": name, "status": "skipped:tool-missing" if yaml_missing else "skipped:no-input", "findings": 0}
         try:
             result = handler(payload)
         except Exception as exc:  # noqa: BLE001 - one malformed manifest must not hide the other checks
             findings.append({"id": "MESH-SCAN-ERROR", "severity": "minor", "summary": f"{name}: analysis failed ({type(exc).__name__})"})
             reasons.append(f"{name}: analysis failed ({type(exc).__name__}), check not evaluated")
-            checks.append({"check": name, "status": "error", "findings": 1})
-            continue
+            return {"check": name, "status": "error", "findings": 1}
         if result.get("state") != "SUCCESS":
             findings.append({"id": "MESH-SCAN-INVALID-INPUT", "severity": "minor",
                              "summary": f"{name}: input rejected at {result.get('field')}; the check was not evaluated"})
             reasons.append(f"{name}: input rejected at {result.get('field')}, check not evaluated")
-            checks.append({"check": name, "status": "error", "findings": 1})
-            continue
-        got = []
-        for item in result["findings"]:
-            item = dict(item)
-            if item["id"] == "ROUTE-PARENT-MISSING":  # the Gateway may live outside the scanned files
-                item["severity"] = "minor"
-                item["summary"] += " (scanned files only)"
-            subject = item["summary"].split(": ", 1)[0]
-            if subject in locations:
-                item["location"] = locations[subject]
-            got.append(item)
-        findings.extend(got)
-        checks.append({"check": name, "status": "ran", "findings": result["finding_count"]})
+            return {"check": name, "status": "error", "findings": 1}
+        findings.extend([located(item) for item in result["findings"]])
+        return {"check": name, "status": "ran", "findings": result["finding_count"]}
+
+    checks = [run_check(name) for name, _ in CHECKS]
     counts = {"files_scanned": len(files), "documents": len(docs), **{k: len(by_kind.get(k, [])) for k in
               ("NetworkPolicy", "AuthorizationPolicy", "PeerAuthentication", "Gateway", "HTTPRoute", "ReferenceGrant")},
               "workloads": len(workloads)}
     skipped = []
     if yaml_missing:
         skipped.append({"what": "yaml-manifests", "status": "skipped:tool-missing", "files": load_stats["yaml_skipped"]})
-    for key, what in (("too_large", "files-over-1MiB"), ("binary", "binary-files")):
-        if load_stats[key]:
-            skipped.append({"what": what, "status": "skipped:bounded", "files": load_stats[key]})
+    skipped.extend(
+        {"what": what, "status": "skipped:bounded", "files": load_stats[key]}
+        for key, what in (("too_large", "files-over-1MiB"), ("binary", "binary-files"))
+        if load_stats[key]
+    )
     if walk_stats["symlinks_not_followed"]:
         skipped.append({"what": "symlinks-not-followed", "status": "skipped:bounded", "files": walk_stats["symlinks_not_followed"]})
     if walk_stats["unlistable_directories"]:

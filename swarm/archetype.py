@@ -43,8 +43,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter, deque
+from itertools import repeat, starmap, takewhile
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 # ---------------------------------------------------------------------------
 # Vocabulary
@@ -118,8 +120,6 @@ def normalize_graph(raw: Any) -> tuple[list[dict[str, Any]], list[tuple[str, str
     ``(from_id, to_id)`` pairs from the top-level ``edges`` list or from
     per-node ``depends_on``/``next``.
     """
-    nodes: list[dict[str, Any]] = []
-    edges: list[tuple[str, str]] = []
     if isinstance(raw, Mapping):
         raw_nodes = raw.get("nodes", [])
         raw_edges = raw.get("edges", [])
@@ -127,34 +127,32 @@ def normalize_graph(raw: Any) -> tuple[list[dict[str, Any]], list[tuple[str, str
         raw_nodes, raw_edges = raw, []
     else:
         return [], []
-    if isinstance(raw_nodes, list):
-        for item in raw_nodes:
-            if isinstance(item, Mapping) and str(item.get("id", "")).strip():
-                nodes.append(dict(item))
-            elif isinstance(item, str) and item.strip():
-                nodes.append({"id": item.strip()})
+    nodes: list[dict[str, Any]] = [
+        dict(item) if isinstance(item, Mapping) else {"id": item.strip()}
+        for item in (raw_nodes if isinstance(raw_nodes, list) else ())
+        if (isinstance(item, Mapping) and str(item.get("id", "")).strip())
+        or (isinstance(item, str) and item.strip())
+    ]
     node_ids = {n["id"] for n in nodes}
-    if isinstance(raw_edges, list):
-        for edge in raw_edges:
-            if not isinstance(edge, Mapping):
-                continue
-            frm, to = edge.get("from", edge.get("source")), edge.get("to", edge.get("target"))
-            if (
-                isinstance(frm, str)
-                and isinstance(to, str)
-                and frm.strip()
-                and to.strip()
-                and frm.strip() in node_ids
-                and to.strip() in node_ids
-            ):
-                edges.append((frm.strip(), to.strip()))
-    for node in nodes:
-        for key in ("depends_on", "next", "successors"):
-            targets = node.get(key)
-            if isinstance(targets, list):
-                for to in targets:
-                    if isinstance(to, str) and to.strip() in node_ids:
-                        edges.append((node["id"], to.strip()))
+
+    def endpoints(edge: Any) -> tuple[str, str] | None:
+        if not isinstance(edge, Mapping):
+            return None
+        frm, to = edge.get("from", edge.get("source")), edge.get("to", edge.get("target"))
+        if not (isinstance(frm, str) and isinstance(to, str)):
+            return None
+        frm, to = frm.strip(), to.strip()
+        return (frm, to) if frm and to and frm in node_ids and to in node_ids else None
+
+    edges = [pair for edge in (raw_edges if isinstance(raw_edges, list) else ()) if (pair := endpoints(edge))]
+    edges.extend(
+        (node["id"], to.strip())
+        for node in nodes
+        for key in ("depends_on", "next", "successors")
+        if isinstance(targets := node.get(key), list)
+        for to in targets
+        if isinstance(to, str) and to.strip() in node_ids
+    )
     return nodes, edges
 
 
@@ -166,11 +164,10 @@ def _state_of(node: Mapping[str, Any]) -> str:
 def _is_bounded(node: Mapping[str, Any]) -> bool:
     if node.get("bounded") is True:
         return True
-    for key in BOUND_FIELDS:
-        value = node.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return True
-    return False
+    return any(
+        isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        for value in map(node.get, BOUND_FIELDS)
+    )
 
 
 def _decorated_waiting(node: Mapping[str, Any]) -> bool:
@@ -188,53 +185,61 @@ def _decorated_waiting(node: Mapping[str, Any]) -> bool:
 def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> list[list[str]]:
     """Cycle groups: SCCs of size > 1 plus self-loops, each sorted."""
     adjacency: dict[str, list[str]] = {n["id"]: [] for n in nodes}
-    for frm, to in edges:
+
+    def link(frm: str, to: str) -> None:
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
-    index_counter = 0
+
+    deque(starmap(link, edges), maxlen=0)
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
     on_stack: set[str] = set()
     cycles: list[list[str]] = []
+    #: DFS frames: (node, its unexplored neighbours, its position in ``stack``).
+    work: list[tuple[str, Iterator[str], int]] = []
 
-    for root in adjacency:
+    def enter(node: str) -> None:
+        index[node] = lowlink[node] = len(index)
+        work.append((node, iter(adjacency[node]), len(stack)))
+        stack.append(node)
+        on_stack.add(node)
+
+    def search_step() -> None:
+        node, neighbours, depth = work[-1]
+
+        def undiscovered(nxt: str) -> bool:
+            if nxt not in index:
+                return True
+            if nxt in on_stack:
+                lowlink[node] = min(lowlink[node], index[nxt])
+            return False
+
+        child = next(filter(undiscovered, neighbours), None)
+        if child is not None:
+            enter(child)
+            return
+        work.pop()
+        if work:
+            parent = work[-1][0]
+            lowlink[parent] = min(lowlink[parent], lowlink[node])
+        if lowlink[node] != index[node]:
+            return
+        scc = stack[depth:]
+        del stack[depth:]
+        on_stack.difference_update(scc)
+        if len(scc) > 1:
+            cycles.append(sorted(scc))
+        elif node in adjacency[node]:
+            cycles.append([node])
+
+    def explore(root: str) -> None:
         if root in index:
-            continue
-        work: list[tuple[str, int]] = [(root, 0)]
-        while work:
-            node, child_i = work[-1]
-            if child_i == 0:
-                index[node] = index_counter
-                lowlink[node] = index_counter
-                index_counter += 1
-                stack.append(node)
-                on_stack.add(node)
-            neighbours = adjacency[node]
-            if child_i < len(neighbours):
-                work[-1] = (node, child_i + 1)
-                nxt = neighbours[child_i]
-                if nxt not in index:
-                    work.append((nxt, 0))
-                elif nxt in on_stack:
-                    lowlink[node] = min(lowlink[node], index[nxt])
-            else:
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[node])
-                if lowlink[node] == index[node]:
-                    scc: list[str] = []
-                    while True:
-                        member = stack.pop()
-                        on_stack.discard(member)
-                        scc.append(member)
-                        if member == node:
-                            break
-                    if len(scc) > 1:
-                        cycles.append(sorted(scc))
-                    elif scc and scc[0] in adjacency[scc[0]]:
-                        cycles.append([scc[0]])
+            return
+        enter(root)
+        deque(starmap(search_step, takewhile(lambda _: work, repeat(()))), maxlen=0)
+
+    deque(map(explore, adjacency), maxlen=0)
     return cycles
 
 
@@ -246,49 +251,41 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
 def detect_unbounded_loop_backs(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> list[dict[str, Any]]:
     """Cycles (and uncapped rework counters) with no declared bound."""
     by_id = {n["id"]: n for n in nodes}
-    violations: list[dict[str, Any]] = []
-    for cycle in find_cycles(nodes, edges):
-        if any(_is_bounded(by_id[node_id]) for node_id in cycle):
-            continue
-        violations.append(
-            {
-                "kind": "unbounded-loop-back",
-                "nodes": cycle,
-                "message": f"cycle {cycle} declares no bound/counter (no {', '.join(BOUND_FIELDS)} > 0 or bounded flag)",
-            }
-        )
-    for node in nodes:
-        rework = node.get("rework_loops")
-        if (
-            isinstance(rework, (int, float))
-            and not isinstance(rework, bool)
-            and rework > 0
-            and not _is_bounded(node)
-        ):
-            violations.append(
-                {
-                    "kind": "unbounded-loop-back",
-                    "nodes": [node["id"]],
-                    "message": f"node {node['id']!r} has rework_loops={rework} with no declared bound/counter",
-                }
-            )
+    violations: list[dict[str, Any]] = [
+        {
+            "kind": "unbounded-loop-back",
+            "nodes": cycle,
+            "message": f"cycle {cycle} declares no bound/counter (no {', '.join(BOUND_FIELDS)} > 0 or bounded flag)",
+        }
+        for cycle in find_cycles(nodes, edges)
+        if not any(_is_bounded(by_id[node_id]) for node_id in cycle)
+    ]
+    violations.extend(
+        {
+            "kind": "unbounded-loop-back",
+            "nodes": [node["id"]],
+            "message": f"node {node['id']!r} has rework_loops={rework} with no declared bound/counter",
+        }
+        for node in nodes
+        if isinstance(rework := node.get("rework_loops"), (int, float))
+        and not isinstance(rework, bool)
+        and rework > 0
+        and not _is_bounded(node)
+    )
     return violations
 
 
 def detect_undecorated_waiting(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Waiting nodes lacking reason+attribution (waiting.py's evidence rule)."""
-    violations: list[dict[str, Any]] = []
-    for node in nodes:
-        state = _state_of(node)
-        if state in WAITING_STATES and not _decorated_waiting(node):
-            violations.append(
-                {
-                    "kind": "undecorated-waiting",
-                    "nodes": [node["id"]],
-                    "message": f"node {node['id']!r} is {state!r} without reason+attribution",
-                }
-            )
-    return violations
+    return [
+        {
+            "kind": "undecorated-waiting",
+            "nodes": [node["id"]],
+            "message": f"node {node['id']!r} is {state!r} without reason+attribution",
+        }
+        for node in nodes
+        if (state := _state_of(node)) in WAITING_STATES and not _decorated_waiting(node)
+    ]
 
 
 def check_gate(graph: Any) -> dict[str, Any]:
@@ -316,20 +313,18 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
+def _is_fail_value(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _FAIL_GATE_VALUES
+
+
 def _gate_failing(record: Mapping[str, Any]) -> bool:
-    verdict = record.get("gate_verdict", record.get("gate_status", record.get("outcome")))
-    if isinstance(verdict, str) and verdict.strip().lower() in _FAIL_GATE_VALUES:
+    if _is_fail_value(record.get("gate_verdict", record.get("gate_status", record.get("outcome")))):
         return True
     gates = record.get("gates")
-    if isinstance(gates, list):
-        for gate in gates:
-            if isinstance(gate, Mapping):
-                status = gate.get("verdict", gate.get("status"))
-                if isinstance(status, str) and status.strip().lower() in _FAIL_GATE_VALUES:
-                    return True
-            elif isinstance(gate, str) and gate.strip().lower() in _FAIL_GATE_VALUES:
-                return True
-    return False
+    return isinstance(gates, list) and any(
+        _is_fail_value(gate.get("verdict", gate.get("status")) if isinstance(gate, Mapping) else gate)
+        for gate in gates
+    )
 
 
 def classify_graph(record: Mapping[str, Any]) -> list[str]:
@@ -353,39 +348,29 @@ def classify_graph(record: Mapping[str, Any]) -> list[str]:
 
 def mine_corpus(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Count shapes over corpus records; unknown outcomes stay unknown."""
-    shape_counts = {shape: 0 for shape in SHAPES}
     by_archetype: dict[str, dict[str, int]] = {}
-    per_graph: list[dict[str, Any]] = []
-    sources: dict[str, int] = {}
-    n = 0
-    for record in records:
-        if not isinstance(record, Mapping):
-            continue
-        n += 1
+
+    def mine(record: Mapping[str, Any]) -> dict[str, Any]:
         shapes = classify_graph(record)
         arch = archetype_of(record)
-        source_key = str(record.get("source", "unknown"))
-        sources[source_key] = sources.get(source_key, 0) + 1
         row = by_archetype.setdefault(arch, {shape: 0 for shape in SHAPES})
         row["total"] = row.get("total", 0) + 1
-        for shape in shapes:
-            shape_counts[shape] += 1
-            row[shape] += 1
-        per_graph.append(
-            {
-                "graph_id": record.get("graph_id", record.get("correlation_id")),
-                "archetype": arch,
-                "source": str(record.get("source", "unknown")),
-                "shapes": shapes,
-                "outcome_known": bool(record.get("outcome_known", True)),
-            }
-        )
+        row.update({shape: row[shape] + 1 for shape in shapes})
+        return {
+            "graph_id": record.get("graph_id", record.get("correlation_id")),
+            "archetype": arch,
+            "source": str(record.get("source", "unknown")),
+            "shapes": shapes,
+            "outcome_known": bool(record.get("outcome_known", True)),
+        }
+
+    per_graph = [mine(record) for record in records if isinstance(record, Mapping)]
     return {
-        "total_graphs": n,
-        "shapes": shape_counts,
+        "total_graphs": len(per_graph),
+        "shapes": {shape: sum(shape in graph["shapes"] for graph in per_graph) for shape in SHAPES},
         "by_archetype": by_archetype,
         "per_graph": per_graph,
-        "sources": sources,
+        "sources": dict(Counter(graph["source"] for graph in per_graph)),
     }
 
 
@@ -402,19 +387,18 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         "|---|---|",
     ]
     shapes = report.get("shapes", {}) if isinstance(report.get("shapes"), Mapping) else {}
-    for shape in SHAPES:
-        lines.append(f"| {shape} | {shapes.get(shape, 0)} |")
+    lines.extend(f"| {shape} | {shapes.get(shape, 0)} |" for shape in SHAPES)
     lines += ["", "## By archetype (shape counts)", "", "| archetype | total | " + " | ".join(SHAPES) + " |", "|---|---|---|---|---|"]
     by_arch = report.get("by_archetype", {}) if isinstance(report.get("by_archetype"), Mapping) else {}
-    for arch in sorted(by_arch):
-        row = by_arch[arch]
-        lines.append(
-            f"| {arch} | {row.get('total', 0)} | " + " | ".join(str(row.get(shape, 0)) for shape in SHAPES) + " |"
-        )
+    lines.extend(
+        f"| {arch} | {(row := by_arch[arch]).get('total', 0)} | "
+        + " | ".join(str(row.get(shape, 0)) for shape in SHAPES)
+        + " |"
+        for arch in sorted(by_arch)
+    )
     lines += ["", "## Sources", ""]
     sources = report.get("sources", {}) if isinstance(report.get("sources"), Mapping) else {}
-    for source in sorted(sources):
-        lines.append(f"- {source}: {sources[source]}")
+    lines.extend(f"- {source}: {sources[source]}" for source in sorted(sources))
     lines.append("")
     return "\n".join(lines)
 
@@ -426,59 +410,56 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 
 def _phase_records(root: Path) -> list[dict[str, Any]]:
     """One record per ``.planning/phases/*/PLAN.md`` (outcome unknown)."""
-    records: list[dict[str, Any]] = []
     phases = root / ".planning" / "phases"
     if not phases.is_dir():
-        return records
-    for phase_dir in sorted(phases.iterdir()):
-        if not phase_dir.is_dir() or not (phase_dir / "PLAN.md").exists():
-            continue
-        records.append(
-            {
-                "graph_id": f"phase:{phase_dir.name}",
-                "archetype": phase_dir.name.split("-", 1)[-1] if "-" in phase_dir.name else phase_dir.name,
-                "source": "planning-phase",
-                "outcome_known": False,
-            }
-        )
-    return records
+        return []
+    return [
+        {
+            "graph_id": f"phase:{phase_dir.name}",
+            "archetype": phase_dir.name.split("-", 1)[-1] if "-" in phase_dir.name else phase_dir.name,
+            "source": "planning-phase",
+            "outcome_known": False,
+        }
+        for phase_dir in sorted(phases.iterdir())
+        if phase_dir.is_dir() and (phase_dir / "PLAN.md").exists()
+    ]
+
+
+def _plan_record(path: Path) -> dict[str, Any] | None:
+    """One plan file as a graph record; None when unreadable or without a ``tasks`` list."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("tasks"), list):
+        return None
+    tasks = [t for t in doc["tasks"] if isinstance(t, Mapping)]
+    nodes = [
+        {"id": str(t.get("task_id", f"t{i}")), "state": str(t.get("state", "")).lower(), "capability": t.get("capability")}
+        for i, t in enumerate(tasks)
+    ]
+    edges: list[dict[str, str]] = [
+        {"from": str(node["id"]), "to": dep}
+        for node, task in zip(nodes, tasks)
+        if isinstance(depends := task.get("depends_on"), list)
+        for dep in depends
+        if isinstance(dep, str)
+    ]
+    return {
+        "graph_id": doc.get("correlation_id", path.stem),
+        "nodes": nodes,
+        "edges": edges,
+        "source": "swarm-plan",
+        "outcome_known": False,
+    }
 
 
 def _plan_records(root: Path) -> list[dict[str, Any]]:
     """``.swarm/plans/*.json``: tasks -> nodes, depends_on -> edges."""
-    records: list[dict[str, Any]] = []
     plans = root / ".swarm" / "plans"
     if not plans.is_dir():
-        return records
-    for path in sorted(plans.glob("*.json")):
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, Mapping) or not isinstance(doc.get("tasks"), list):
-            continue
-        tasks = [t for t in doc["tasks"] if isinstance(t, Mapping)]
-        nodes = [
-            {"id": str(t.get("task_id", f"t{i}")), "state": str(t.get("state", "")).lower(), "capability": t.get("capability")}
-            for i, t in enumerate(tasks)
-        ]
-        edges: list[dict[str, str]] = []
-        for node, task in zip(nodes, tasks):
-            depends = task.get("depends_on")
-            if isinstance(depends, list):
-                for dep in depends:
-                    if isinstance(dep, str):
-                        edges.append({"from": str(node["id"]), "to": dep})
-        records.append(
-            {
-                "graph_id": doc.get("correlation_id", path.stem),
-                "nodes": nodes,
-                "edges": edges,
-                "source": "swarm-plan",
-                "outcome_known": False,
-            }
-        )
-    return records
+        return []
+    return [record for path in sorted(plans.glob("*.json")) if (record := _plan_record(path)) is not None]
 
 
 def _corpus_records() -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -492,30 +473,31 @@ def _corpus_records() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         return [], {"available": False, "reason": "cross_project_corpus unavailable"}
     if not isinstance(result, Mapping) or not result.get("available"):
         return [], {"available": False, "reason": "SB-7 corpus not advertised (fetch_corpus fail-open)"}
-    records: list[dict[str, Any]] = []
     samples = result.get("samples", {})
-    if isinstance(samples, Mapping):
-        for arch, items in samples.items():
-            if isinstance(items, list):
-                for item in items:
-                    record: dict[str, Any] = {"archetype": str(arch), "source": "cross-project-corpus"}
-                    if isinstance(item, Mapping):
-                        record.update({k: item[k] for k in ("seconds", "project", "ts") if k in item})
-                    records.append(record)
+    records: list[dict[str, Any]] = [
+        {
+            "archetype": str(arch),
+            "source": "cross-project-corpus",
+            **({k: item[k] for k in ("seconds", "project", "ts") if k in item} if isinstance(item, Mapping) else {}),
+        }
+        for arch, items in (samples.items() if isinstance(samples, Mapping) else ())
+        if isinstance(items, list)
+        for item in items
+    ]
     return records, {"available": True, "samples": len(records)}
 
 
 def _bench_note(root: Path, bench_path: Path | None) -> dict[str, Any]:
     """SP-6 bench report (optional): consumed if a file exists, else noted."""
     candidates = [bench_path] if bench_path else sorted(root.glob(".swarm/*bench*.json"))
-    for path in candidates:
-        if path and path.exists():
-            try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return {"available": False, "reason": f"bench file {path} unreadable"}
-            return {"available": True, "path": str(path), "document": doc}
-    return {"available": False, "reason": "no SP-6 bench report found (swarm/store_bench.py not landed yet)"}
+    path = next((p for p in candidates if p and p.exists()), None)
+    if path is None:
+        return {"available": False, "reason": "no SP-6 bench report found (swarm/store_bench.py not landed yet)"}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"available": False, "reason": f"bench file {path} unreadable"}
+    return {"available": True, "path": str(path), "document": doc}
 
 
 def collect_local_corpus(

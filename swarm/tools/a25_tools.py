@@ -54,9 +54,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
-from typing import Any, SupportsFloat
+from functools import reduce
+from itertools import accumulate, islice, starmap
+from typing import Any, NamedTuple, SupportsFloat
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 Report = dict[str, Any]  # a tool result: JSON-shaped, its values are validated where they are read
 Finding = dict[str, str]  # one finding: {id, severity, subject, summary}
@@ -204,6 +207,49 @@ def _desired_healthy(replicas: int, min_spec: str | None, max_spec: str | None, 
 # --- 1. PodDisruptionBudget versus replicas ---------------------------------------------------------------------
 
 
+def _pdb_workload(w: dict[str, Any]) -> tuple[dict[str, Any], list[Finding]]:
+    """The budget row of one workload and the findings it raises."""
+    name, replicas = w["name"], w["replicas"]
+    ready = w.get("ready_replicas", replicas)
+    policy = w.get("unhealthy_pod_eviction_policy", "IfHealthyBudget")
+    desired = _desired_healthy(replicas, w.get("min_available"), w.get("max_unavailable"), f"workload {name}",
+                               ("workloads", "workloads"))
+    findings: list[Finding] = []
+    if desired is None:
+        if replicas >= 2:
+            findings.append(_finding("pdb-missing", "major", name,
+                                     f"{replicas} replicas and no PodDisruptionBudget: a node drain may evict them all at once"))
+        elif replicas == 1:
+            findings.append(_finding("single-replica", "minor", name,
+                                     "one replica: any eviction is downtime and a PodDisruptionBudget cannot prevent it"))
+        return {"workload": name, "has_pdb": False, "desired_healthy": 0, "disruptions_allowed": replicas}, findings
+    allowed = max(0, replicas - desired)
+    budget = {"workload": name, "has_pdb": True, "desired_healthy": desired, "disruptions_allowed": allowed}
+    if replicas == 0:
+        return budget, findings
+    unsatisfiable = desired > replicas
+    if unsatisfiable:
+        findings.append(_finding("pdb-unsatisfiable", "blocker", name,
+                                 f"budget demands {desired} healthy pods but only {replicas} replicas exist: every eviction is refused"))
+    elif allowed == 0:
+        findings.append(_finding("pdb-blocks-eviction", "major", name,
+                                 f"budget allows 0 voluntary disruptions of {replicas} replicas: node drains and upgrades stall"))
+    elif replicas >= 2 and allowed >= replicas:
+        findings.append(_finding("pdb-no-protection", "major", name,
+                                 f"budget allows all {replicas} replicas to be evicted at once"))
+    elif replicas >= 3 and allowed * 2 > replicas:
+        findings.append(_finding("pdb-permissive", "minor", name,
+                                 f"budget allows {allowed} of {replicas} replicas to be evicted at once (more than half)"))
+    elif replicas == 1:
+        findings.append(_finding("single-replica", "minor", name,
+                                 "one replica: the budget allows its eviction, so any drain is downtime and the budget protects nothing"))
+    if not unsatisfiable and ready < desired and policy == "IfHealthyBudget":
+        findings.append(_finding("pdb-stuck-unhealthy", "major", name,
+                                 f"{ready} ready of {desired} desired healthy: with IfHealthyBudget the not-ready pods cannot be "
+                                 "evicted; set unhealthyPodEvictionPolicy AlwaysAllow"))
+    return budget, findings
+
+
 def pdb_check(payload: dict[str, Any]) -> Report:
     """Per workload: is a PodDisruptionBudget present, satisfiable, non-blocking and protective?
 
@@ -222,61 +268,54 @@ def pdb_check(payload: dict[str, Any]) -> Report:
     def work() -> Report:
         items = payload["workloads"]
         _unique([w["name"] for w in items], "workloads", "workload")
-        findings: list[Finding] = []
-        budgets: list[dict[str, Any]] = []
-        without = blocking = unsafe = 0
-        for w in sorted(items, key=lambda w: w["name"]):
-            name, replicas = w["name"], w["replicas"]
-            ready = w.get("ready_replicas", replicas)
-            policy = w.get("unhealthy_pod_eviction_policy", "IfHealthyBudget")
-            desired = _desired_healthy(replicas, w.get("min_available"), w.get("max_unavailable"), f"workload {name}",
-                                       ("workloads", "workloads"))
-            if desired is None:
-                without += 1
-                budgets.append({"workload": name, "has_pdb": False, "desired_healthy": 0, "disruptions_allowed": replicas})
-                if replicas >= 2:
-                    findings.append(_finding("pdb-missing", "major", name,
-                                             f"{replicas} replicas and no PodDisruptionBudget: a node drain may evict them all at once"))
-                elif replicas == 1:
-                    findings.append(_finding("single-replica", "minor", name,
-                                             "one replica: any eviction is downtime and a PodDisruptionBudget cannot prevent it"))
-                continue
-            allowed = max(0, replicas - desired)
-            budgets.append({"workload": name, "has_pdb": True, "desired_healthy": desired, "disruptions_allowed": allowed})
-            if replicas == 0:
-                continue
-            unsatisfiable = desired > replicas
-            if unsatisfiable:
-                blocking += 1
-                findings.append(_finding("pdb-unsatisfiable", "blocker", name,
-                                         f"budget demands {desired} healthy pods but only {replicas} replicas exist: every eviction is refused"))
-            elif allowed == 0:
-                blocking += 1
-                findings.append(_finding("pdb-blocks-eviction", "major", name,
-                                         f"budget allows 0 voluntary disruptions of {replicas} replicas: node drains and upgrades stall"))
-            elif replicas >= 2 and allowed >= replicas:
-                unsafe += 1
-                findings.append(_finding("pdb-no-protection", "major", name,
-                                         f"budget allows all {replicas} replicas to be evicted at once"))
-            elif replicas >= 3 and allowed * 2 > replicas:
-                unsafe += 1
-                findings.append(_finding("pdb-permissive", "minor", name,
-                                         f"budget allows {allowed} of {replicas} replicas to be evicted at once (more than half)"))
-            elif replicas == 1:
-                findings.append(_finding("single-replica", "minor", name,
-                                         "one replica: the budget allows its eviction, so any drain is downtime and the budget protects nothing"))
-            if not unsatisfiable and ready < desired and policy == "IfHealthyBudget":
-                findings.append(_finding("pdb-stuck-unhealthy", "major", name,
-                                         f"{ready} ready of {desired} desired healthy: with IfHealthyBudget the not-ready pods cannot be "
-                                         "evicted; set unhealthyPodEvictionPolicy AlwaysAllow"))
-        findings = _ordered(findings)
-        return {"state": "SUCCESS", "workloads_checked": len(items), "without_pdb": without, "blocking": blocking,
-                "unsafe": unsafe, "budgets": budgets, "status": _status(findings), "findings": findings}
+        assessed = [_pdb_workload(w) for w in sorted(items, key=lambda w: w["name"])]
+        budgets = [budget for budget, _ in assessed]
+        findings = _ordered([f for _, raised in assessed for f in raised])
+        return {"state": "SUCCESS", "workloads_checked": len(items),
+                "without_pdb": sum(not b["has_pdb"] for b in budgets),
+                "blocking": sum(f["id"] in ("pdb-unsatisfiable", "pdb-blocks-eviction") for f in findings),
+                "unsafe": sum(f["id"] in ("pdb-no-protection", "pdb-permissive") for f in findings),
+                "budgets": budgets, "status": _status(findings), "findings": findings}
 
     return _reply(payload, _guard(work))
 
 
 # --- 2. topology spread and anti-affinity versus zone count ------------------------------------------------------
+
+
+class _Placement(NamedTuple):
+    """What one spread constraint or anti-affinity rule guarantees."""
+
+    key: str
+    hard: bool
+    worst: int  # most pods in one domain of `key` (only meaningful when hard)
+    pending: int  # replicas that can never be scheduled
+
+
+def _spread_placement(constraint: dict[str, Any], domains: dict[str, int], replicas: int) -> _Placement:
+    key = constraint["topology_key"]
+    if key not in domains:
+        raise _Invalid("spread_constraints", "a spread constraint names a topology key with no entry in topology_domains")
+    hard = constraint["when_unsatisfiable"] == "DoNotSchedule"
+    min_domains = constraint.get("min_domains")
+    if min_domains is not None and not hard:
+        raise _Invalid("spread_constraints", "min_domains is only valid with whenUnsatisfiable=DoNotSchedule")
+    count, skew = domains[key], constraint["max_skew"]
+    if not hard:
+        return _Placement(key, False, replicas, 0)
+    worst = min(replicas, (replicas + (count - 1) * skew) // count)
+    if min_domains is not None and min_domains > count:
+        return _Placement(key, True, min(worst, skew), replicas - count * skew)
+    return _Placement(key, True, worst, 0)
+
+
+def _affinity_placement(rule: dict[str, Any], domains: dict[str, int], replicas: int) -> _Placement:
+    key = rule["topology_key"]
+    if key not in domains:
+        raise _Invalid("anti_affinity", "an anti-affinity rule names a topology key with no entry in topology_domains")
+    if rule["mode"] == "required":
+        return _Placement(key, True, min(1, replicas), replicas - domains[key])
+    return _Placement(key, False, replicas, 0)
 
 
 def spread_check(payload: dict[str, Any]) -> Report:
@@ -295,54 +334,23 @@ def spread_check(payload: dict[str, Any]) -> Report:
         workload, replicas = payload["workload"], payload["replicas"]
         if payload["min_available_replicas"] > replicas:
             raise _Invalid("min_available_replicas", "min_available_replicas cannot exceed replicas")
-        domains: dict[str, int] = {}
-        for domain in payload["topology_domains"]:
-            if domain["key"] in domains:
-                raise _Invalid("topology_domains", "topology_domains lists one topology key twice")
-            domains[domain["key"]] = domain["count"]
+        domains: dict[str, int] = {d["key"]: d["count"] for d in payload["topology_domains"]}
+        if len(domains) != len(payload["topology_domains"]):
+            raise _Invalid("topology_domains", "topology_domains lists one topology key twice")
         zone_key = ZONE_KEY if ZONE_KEY in domains else LEGACY_ZONE_KEY if LEGACY_ZONE_KEY in domains else None
         if zone_key is None:
             raise _Invalid("topology_domains", f"topology_domains must include {ZONE_KEY}")
         zones = domains[zone_key]
         zone_keys = {ZONE_KEY, LEGACY_ZONE_KEY}
         findings: list[Finding] = []
-        guarantees: list[int] = []
-        hard_zone = soft_zone = legacy = False
-        pending = 0
-        for constraint in payload["spread_constraints"]:
-            key = constraint["topology_key"]
-            if key not in domains:
-                raise _Invalid("spread_constraints", "a spread constraint names a topology key with no entry in topology_domains")
-            hard = constraint["when_unsatisfiable"] == "DoNotSchedule"
-            min_domains = constraint.get("min_domains")
-            if min_domains is not None and not hard:
-                raise _Invalid("spread_constraints", "min_domains is only valid with whenUnsatisfiable=DoNotSchedule")
-            count, skew = domains[key], constraint["max_skew"]
-            legacy = legacy or key == LEGACY_ZONE_KEY
-            if not hard:
-                soft_zone = soft_zone or key in zone_keys
-                continue
-            worst = min(replicas, (replicas + (count - 1) * skew) // count)
-            if min_domains is not None and min_domains > count:
-                worst = min(worst, skew)
-                pending = max(pending, replicas - count * skew)
-            if key in zone_keys:
-                hard_zone = True
-                guarantees.append(worst)
-        for rule in payload["anti_affinity"]:
-            key = rule["topology_key"]
-            if key not in domains:
-                raise _Invalid("anti_affinity", "an anti-affinity rule names a topology key with no entry in topology_domains")
-            legacy = legacy or key == LEGACY_ZONE_KEY
-            if rule["mode"] == "required":
-                pending = max(pending, replicas - domains[key])
-                if key in zone_keys:
-                    hard_zone = True
-                    guarantees.append(min(1, replicas))
-            elif key in zone_keys:
-                soft_zone = True
-        pending = max(0, pending)
-        worst_zone = min(guarantees) if guarantees else replicas
+        placements = [_spread_placement(c, domains, replicas) for c in payload["spread_constraints"]]
+        placements += [_affinity_placement(r, domains, replicas) for r in payload["anti_affinity"]]
+        guarantees = [p.worst for p in placements if p.hard and p.key in zone_keys]
+        hard_zone = bool(guarantees)
+        soft_zone = any(not p.hard and p.key in zone_keys for p in placements)
+        legacy = any(p.key == LEGACY_ZONE_KEY for p in placements)
+        pending = max([0, *(p.pending for p in placements)])
+        worst_zone = min(guarantees, default=replicas)
         survivors = replicas - worst_zone
         if pending:
             findings.append(_finding("unschedulable-replicas", "blocker", workload,
@@ -378,6 +386,45 @@ def spread_check(payload: dict[str, Any]) -> Report:
 # --- 3. probe sanity ---------------------------------------------------------------------------------------------
 
 
+def _container_findings(container: dict[str, Any], serves: bool, expected: float | None) -> list[Finding]:
+    name = container["name"]
+    startup, liveness, readiness = (_probe(container.get(kind)) for kind in ("startup", "liveness", "readiness"))
+    rejected = next((kind for kind, probe in (("startup", startup), ("liveness", liveness))
+                     if probe is not None and probe["success_threshold"] != 1), None)
+    if rejected is not None:
+        raise _Invalid("containers", f"a container's {rejected} success_threshold must be 1")
+    findings: list[Finding] = []
+    if readiness is None and serves:
+        findings.append(_finding("readiness-missing", "major", name,
+                                 "no readiness probe: the pod receives traffic as soon as the container starts"))
+    if liveness is None:
+        findings.append(_finding("liveness-missing", "info", name, "no liveness probe: a hung process is never restarted"))
+    else:
+        window = liveness["failure_threshold"] * liveness["period_seconds"]
+        if window < LIVENESS_MIN_WINDOW_S:
+            findings.append(_finding("liveness-too-aggressive", "major", name,
+                                     f"liveness restarts after {window}s of failures (failureThreshold "
+                                     f"{liveness['failure_threshold']} x period {liveness['period_seconds']}s < {LIVENESS_MIN_WINDOW_S}s)"))
+    if (liveness is not None and readiness is not None and liveness["endpoint"]
+            and (liveness["kind"], liveness["endpoint"]) == (readiness["kind"], readiness["endpoint"])):
+        findings.append(_finding("liveness-equals-readiness", "minor", name,
+                                 f"liveness and readiness use the same {liveness['kind']} probe target: a failing dependency restarts "
+                                 "the pod instead of only removing it from the Service"))
+    guard = startup if startup is not None else liveness
+    if expected is not None and guard is not None:
+        budget = guard["initial_delay_seconds"] + guard["failure_threshold"] * guard["period_seconds"]
+        kind = "startup" if startup is not None else "liveness"
+        if budget < _dec(expected):
+            rule = "startup-budget-too-small" if startup is not None else "liveness-kills-slow-start"
+            findings.append(_finding(rule, "blocker", name,
+                                     f"{kind} probe allows {budget}s but the container needs {_fmt(expected)}s to start: it is "
+                                     "restarted before it is ready"))
+        elif budget < _dec(expected) * STARTUP_HEADROOM:
+            findings.append(_finding("thin-startup-budget", "minor", name,
+                                     f"{kind} probe allows {budget}s for a {_fmt(expected)}s start (under 1.25x headroom)"))
+    return findings
+
+
 def _probe(spec: dict[str, Any] | None) -> dict[str, Any] | None:
     if spec is None:
         return None
@@ -403,46 +450,9 @@ def probe_check(payload: dict[str, Any]) -> Report:
         expected = payload.get("expected_startup_seconds")
         containers = payload["containers"]
         _unique([c["name"] for c in containers], "containers", "container")
-        findings: list[Finding] = []
-        missing_readiness = probes = 0
-        for container in sorted(containers, key=lambda c: c["name"]):
-            name = container["name"]
-            startup, liveness, readiness = (_probe(container.get(kind)) for kind in ("startup", "liveness", "readiness"))
-            probes += sum(p is not None for p in (startup, liveness, readiness))
-            for kind, probe in (("startup", startup), ("liveness", liveness)):
-                if probe is not None and probe["success_threshold"] != 1:
-                    raise _Invalid("containers", f"a container's {kind} success_threshold must be 1")
-            if readiness is None:
-                missing_readiness += 1
-                if serves:
-                    findings.append(_finding("readiness-missing", "major", name,
-                                             "no readiness probe: the pod receives traffic as soon as the container starts"))
-            if liveness is None:
-                findings.append(_finding("liveness-missing", "info", name, "no liveness probe: a hung process is never restarted"))
-            else:
-                window = liveness["failure_threshold"] * liveness["period_seconds"]
-                if window < LIVENESS_MIN_WINDOW_S:
-                    findings.append(_finding("liveness-too-aggressive", "major", name,
-                                             f"liveness restarts after {window}s of failures (failureThreshold "
-                                             f"{liveness['failure_threshold']} x period {liveness['period_seconds']}s < {LIVENESS_MIN_WINDOW_S}s)"))
-            if (liveness is not None and readiness is not None and liveness["endpoint"]
-                    and (liveness["kind"], liveness["endpoint"]) == (readiness["kind"], readiness["endpoint"])):
-                findings.append(_finding("liveness-equals-readiness", "minor", name,
-                                         f"liveness and readiness use the same {liveness['kind']} probe target: a failing dependency restarts "
-                                         "the pod instead of only removing it from the Service"))
-            guard = startup if startup is not None else liveness
-            if expected is not None and guard is not None:
-                budget = guard["initial_delay_seconds"] + guard["failure_threshold"] * guard["period_seconds"]
-                kind = "startup" if startup is not None else "liveness"
-                if budget < _dec(expected):
-                    rule = "startup-budget-too-small" if startup is not None else "liveness-kills-slow-start"
-                    findings.append(_finding(rule, "blocker", name,
-                                             f"{kind} probe allows {budget}s but the container needs {_fmt(expected)}s to start: it is "
-                                             "restarted before it is ready"))
-                elif budget < _dec(expected) * STARTUP_HEADROOM:
-                    findings.append(_finding("thin-startup-budget", "minor", name,
-                                             f"{kind} probe allows {budget}s for a {_fmt(expected)}s start (under 1.25x headroom)"))
-        findings = _ordered(findings)
+        findings = _ordered([f for c in sorted(containers, key=lambda c: c["name"]) for f in _container_findings(c, serves, expected)])
+        missing_readiness = sum(c.get("readiness") is None for c in containers)
+        probes = sum(c.get(kind) is not None for c in containers for kind in ("startup", "liveness", "readiness"))
         return {"state": "SUCCESS", "containers_checked": len(containers), "missing_readiness": missing_readiness,
                 "probes_defined": probes, "status": _status(findings), "findings": [{**f, "subject": f"{workload}/{f['subject']}"} for f in findings]}
 
@@ -450,6 +460,48 @@ def probe_check(payload: dict[str, Any]) -> Report:
 
 
 # --- 4. backup coverage ------------------------------------------------------------------------------------------
+
+
+def _latest(current: datetime | None, candidate: datetime | None) -> datetime | None:
+    return max((stamp for stamp in (current, candidate) if stamp is not None), default=None)
+
+
+def _asset_findings(asset: dict[str, Any], entry: dict[str, Any] | None, as_of: datetime,
+                    payload: dict[str, Any]) -> list[Finding]:
+    """Findings for one asset, given its merged backup jobs (None when it has none)."""
+    name, critical = asset["name"], asset["criticality"] == "critical"
+    rpo = _dec(asset["rpo_hours"])
+    if entry is None:
+        return [_finding("backup-missing", "blocker" if critical else "major", name,
+                         f"{asset['kind']} {asset['criticality']} asset has no backup job")]
+    findings: list[Finding] = []
+    if _dec(entry["interval"]) > rpo:
+        findings.append(_finding("schedule-exceeds-rpo", "major", name,
+                                 f"backup every {_fmt(entry['interval'])}h cannot meet an RPO of {_fmt(rpo)}h"))
+    if entry["last"] is None:
+        findings.append(_finding("backup-never-succeeded", "blocker" if critical else "major", name,
+                                 "backup job has no successful run"))
+    else:
+        age = _seconds(as_of - entry["last"])
+        if age > 2 * rpo * 3600:
+            findings.append(_finding("backup-stale", "blocker", name,
+                                     f"last success {_fmt(age / 3600)}h ago, more than twice the RPO of {_fmt(rpo)}h"))
+        elif age > rpo * 3600:
+            findings.append(_finding("backup-stale", "major", name,
+                                     f"last success {_fmt(age / 3600)}h ago exceeds the RPO of {_fmt(rpo)}h"))
+    if entry["retention"] < payload["min_retention_days"]:
+        findings.append(_finding("retention-too-short", "major", name,
+                                 f"retention {entry['retention']}d is below the required {payload['min_retention_days']}d"))
+    if not entry["offsite"]:
+        findings.append(_finding("no-offsite-copy", "major" if critical else "minor", name,
+                                 "no copy outside the failure domain of the source"))
+    if entry["tested"] is None:
+        findings.append(_finding("restore-untested", "major" if critical else "minor", name,
+                                 "no restore test recorded: the backup is unproven"))
+    elif _seconds(as_of - entry["tested"]) > payload["restore_test_max_age_days"] * DAY_SECONDS:
+        findings.append(_finding("restore-test-stale", "minor", name,
+                                 f"last restore test is older than {payload['restore_test_max_age_days']}d"))
+    return findings
 
 
 def backup_coverage(payload: dict[str, Any]) -> Report:
@@ -471,63 +523,28 @@ def backup_coverage(payload: dict[str, Any]) -> Report:
         _unique([a["name"] for a in assets], "assets", "asset")
         known = {a["name"] for a in assets}
         merged: dict[str, dict[str, Any]] = {}
-        for job in payload["jobs"]:
+
+        def merge_job(job: dict[str, Any]) -> None:
             if job["asset"] not in known:
                 raise _Invalid("jobs", "a job references an asset that is not in assets")
             last = _ts(job["last_success"], "jobs") if "last_success" in job else None
             tested = _ts(job["last_restore_test"], "jobs") if "last_restore_test" in job else None
-            for stamp in (last, tested):
-                if stamp is not None and stamp > as_of:
-                    raise _Invalid("jobs", "a job has a timestamp after as_of")
+            if any(stamp is not None and stamp > as_of for stamp in (last, tested)):
+                raise _Invalid("jobs", "a job has a timestamp after as_of")
             combined = merged.setdefault(job["asset"], {"interval": job["interval_hours"], "retention": job["retention_days"],
                                                          "last": last, "offsite": job["offsite"], "tested": tested})
             combined["interval"] = min(combined["interval"], job["interval_hours"])
             combined["retention"] = max(combined["retention"], job["retention_days"])
             combined["offsite"] = combined["offsite"] or job["offsite"]
-            for key, stamp in (("last", last), ("tested", tested)):
-                if stamp is not None and (combined[key] is None or stamp > combined[key]):
-                    combined[key] = stamp
-        findings: list[Finding] = []
-        covered = protected = 0
-        for asset in sorted(assets, key=lambda a: a["name"]):
-            name, critical = asset["name"], asset["criticality"] == "critical"
-            rpo = _dec(asset["rpo_hours"])
-            entry = merged.get(name)
-            before = len(findings)
-            if entry is None:
-                findings.append(_finding("backup-missing", "blocker" if critical else "major", name,
-                                         f"{asset['kind']} {asset['criticality']} asset has no backup job"))
-            else:
-                covered += 1
-                if _dec(entry["interval"]) > rpo:
-                    findings.append(_finding("schedule-exceeds-rpo", "major", name,
-                                             f"backup every {_fmt(entry['interval'])}h cannot meet an RPO of {_fmt(rpo)}h"))
-                if entry["last"] is None:
-                    findings.append(_finding("backup-never-succeeded", "blocker" if critical else "major", name,
-                                             "backup job has no successful run"))
-                else:
-                    age = _seconds(as_of - entry["last"])
-                    if age > 2 * rpo * 3600:
-                        findings.append(_finding("backup-stale", "blocker", name,
-                                                 f"last success {_fmt(age / 3600)}h ago, more than twice the RPO of {_fmt(rpo)}h"))
-                    elif age > rpo * 3600:
-                        findings.append(_finding("backup-stale", "major", name,
-                                                 f"last success {_fmt(age / 3600)}h ago exceeds the RPO of {_fmt(rpo)}h"))
-                if entry["retention"] < payload["min_retention_days"]:
-                    findings.append(_finding("retention-too-short", "major", name,
-                                             f"retention {entry['retention']}d is below the required {payload['min_retention_days']}d"))
-                if not entry["offsite"]:
-                    findings.append(_finding("no-offsite-copy", "major" if critical else "minor", name,
-                                             "no copy outside the failure domain of the source"))
-                if entry["tested"] is None:
-                    findings.append(_finding("restore-untested", "major" if critical else "minor", name,
-                                             "no restore test recorded: the backup is unproven"))
-                elif _seconds(as_of - entry["tested"]) > payload["restore_test_max_age_days"] * DAY_SECONDS:
-                    findings.append(_finding("restore-test-stale", "minor", name,
-                                             f"last restore test is older than {payload['restore_test_max_age_days']}d"))
-            if not any(f["severity"] in ("blocker", "major") for f in findings[before:]):
-                protected += 1
-        findings = _ordered(findings)
+            combined["last"] = _latest(combined["last"], last)
+            combined["tested"] = _latest(combined["tested"], tested)
+
+        kernel.each(merge_job, payload["jobs"])
+        per_asset = [_asset_findings(a, merged.get(a["name"]), as_of, payload)
+                     for a in sorted(assets, key=lambda a: a["name"])]
+        covered = sum(a["name"] in merged for a in assets)
+        protected = sum(not any(f["severity"] in ("blocker", "major") for f in raised) for raised in per_asset)
+        findings = _ordered([f for raised in per_asset for f in raised])
         return {"state": "SUCCESS", "assets_total": len(assets), "assets_covered": covered, "assets_protected": protected,
                 "coverage_percent": _round(Decimal(covered) * 100 / Decimal(len(assets)), 2), "status": _status(findings),
                 "findings": findings}
@@ -631,14 +648,18 @@ def chaos_spec_check(payload: dict[str, Any]) -> Report:
         if payload["duration_minutes"] > payload["max_duration_minutes"]:
             findings.append(_finding("duration-exceeds-limit", "major", name,
                                      f"{payload['duration_minutes']} min exceeds the {payload['max_duration_minutes']} min limit"))
-        for number, window in enumerate(payload["freeze_windows"], 1):
+
+        def freeze_conflict(number: int, window: dict[str, Any]) -> Finding | None:
             w_start, w_end = _ts(window["start"], "freeze_windows"), _ts(window["end"], "freeze_windows")
             if w_end <= w_start:
                 raise _Invalid("freeze_windows", f"freeze window #{number} ends before it starts")
             if start < w_end and end > w_start:
                 # the free-text reason is not echoed: operators paste tickets, links and tokens into it
-                findings.append(_finding("freeze-window", "blocker" if production else "major", name,
-                                         f"overlaps freeze window #{number} ({window['start']} to {window['end']})"))
+                return _finding("freeze-window", "blocker" if production else "major", name,
+                                f"overlaps freeze window #{number} ({window['start']} to {window['end']})")
+            return None
+
+        findings.extend(filter(None, starmap(freeze_conflict, enumerate(payload["freeze_windows"], 1))))
         if not payload["rollback_documented"]:
             findings.append(_finding("no-rollback-plan", "major", name, "no documented rollback or recovery step"))
         if production:
@@ -662,6 +683,22 @@ def chaos_spec_check(payload: dict[str, Any]) -> Report:
 # --- 7. FMEA risk priority numbers -------------------------------------------------------------------------------
 
 
+def _fmea_finding(mode: dict[str, Any], threshold: int) -> Finding | None:
+    if mode["rpn"] >= 2 * threshold:
+        severity = "blocker"
+    elif mode["action_required"]:
+        severity = "major"
+    elif 2 * mode["rpn"] >= threshold:
+        severity = "minor"
+    else:
+        return None
+    rule = ("rpn-over-threshold" if mode["rpn"] >= threshold
+            else "critical-severity" if mode["severity"] >= FMEA_ALWAYS_ACT_SEVERITY else "rpn-approaching")
+    return _finding(rule, severity, mode["id"],
+                    f"RPN {mode['rpn']} (S{mode['severity']} x O{mode['occurrence']} x D{mode['detection']}) "
+                    f"against threshold {threshold}")
+
+
 def fmea_rpn(payload: dict[str, Any]) -> Report:
     """FMEA: RPN = severity x occurrence x detection (each 1-10, detection 10 = hardest to detect).
 
@@ -677,32 +714,17 @@ def fmea_rpn(payload: dict[str, Any]) -> Report:
         modes = payload["modes"]
         threshold = payload["rpn_threshold"]
         _unique([m["id"] for m in modes], "modes", "failure mode")
-        ranked = sorted(({"id": m["id"], "rpn": m["severity"] * m["occurrence"] * m["detection"], "severity": m["severity"],
-                          "occurrence": m["occurrence"], "detection": m["detection"]} for m in modes),
+        scored = ((m, m["severity"] * m["occurrence"] * m["detection"]) for m in modes)
+        ranked = sorted(({"id": m["id"], "rpn": rpn, "severity": m["severity"], "occurrence": m["occurrence"],
+                          "detection": m["detection"],
+                          "action_required": rpn >= threshold or m["severity"] >= FMEA_ALWAYS_ACT_SEVERITY}
+                         for m, rpn in scored),
                         key=lambda m: (-m["rpn"], -m["severity"], m["id"]))
-        findings: list[Finding] = []
         total = sum(m["rpn"] for m in ranked)
-        cumulative = pareto = 0
-        for mode in ranked:
-            mode["action_required"] = mode["rpn"] >= threshold or mode["severity"] >= FMEA_ALWAYS_ACT_SEVERITY
-            if mode["rpn"] >= 2 * threshold:
-                severity = "blocker"
-            elif mode["action_required"]:
-                severity = "major"
-            elif 2 * mode["rpn"] >= threshold:
-                severity = "minor"
-            else:
-                severity = None
-            if severity:
-                rule = ("rpn-over-threshold" if mode["rpn"] >= threshold
-                        else "critical-severity" if mode["severity"] >= FMEA_ALWAYS_ACT_SEVERITY else "rpn-approaching")
-                findings.append(_finding(rule, severity, mode["id"],
-                                         f"RPN {mode['rpn']} (S{mode['severity']} x O{mode['occurrence']} x D{mode['detection']}) "
-                                         f"against threshold {threshold}"))
-            if Decimal(cumulative) < PARETO_SHARE * total:
-                pareto += 1
-                cumulative += mode["rpn"]
-        findings = _ordered(findings)
+        # a mode is in the Pareto set while the modes ranked above it sum to less than the share
+        above = islice(accumulate((m["rpn"] for m in ranked), initial=0), len(ranked))
+        pareto = sum(Decimal(cumulative) < PARETO_SHARE * total for cumulative in above)
+        findings = _ordered([f for m in ranked if (f := _fmea_finding(m, threshold)) is not None])
         return {"state": "SUCCESS", "modes_total": len(modes), "requiring_action": sum(m["action_required"] for m in ranked),
                 "max_rpn": ranked[0]["rpn"], "total_rpn": total, "pareto_count": pareto, "ranked": ranked,
                 "status": _status(findings), "findings": findings}
@@ -816,6 +838,54 @@ def shutdown_check(payload: dict[str, Any]) -> Report:
 # --- 10. DR drill cadence ----------------------------------------------------------------------------------------
 
 
+def _target_finding(kind: str, requirement: dict[str, Any], drill: dict[str, Any]) -> Finding | None:
+    """The finding of one recovery target (`rto` or `rpo`) against the last counted drill."""
+    name, measured_key = requirement["scenario"], f"measured_{kind}_minutes"
+    target = requirement.get(f"target_{kind}_minutes")
+    if target is None:
+        return None
+    if measured_key not in drill:
+        return _finding(f"{kind}-not-measured", "minor", name, f"the last counted drill did not measure {kind.upper()}")
+    if _dec(drill[measured_key]) > _dec(target):
+        return _finding(f"{kind}-target-missed", "major", name,
+                        f"measured {kind.upper()} {_fmt(drill[measured_key])} min exceeds the {_fmt(target)} min target")
+    return None
+
+
+def _scenario_status(req: dict[str, Any], history: list[tuple[datetime, Report]],
+                     as_of: datetime) -> tuple[Report, list[Finding]]:
+    """The schedule entry of one required scenario and the findings it raises."""
+    name, interval = req["scenario"], req["max_interval_days"]
+    drills = sorted(history, key=lambda d: d[0])
+    counted = [d for d in drills if d[1]["outcome"] == "passed" and (not req["require_evidence"] or d[1]["evidence_ref"])]
+    findings: list[Finding] = []
+    entry: Report = {"scenario": name, "state": "never-drilled", "last_passed_at": "", "due_at": "", "days_until_due": 0}
+    if not drills:
+        findings.append(_finding("never-drilled", "blocker", name, "no drill recorded for this scenario"))
+    elif not counted:
+        findings.append(_finding("no-passing-drill", "blocker", name,
+                                 "no passed drill" + (" with evidence" if req["require_evidence"] else "") + " on record"))
+    else:
+        last_when, last = counted[-1]
+        due = _after(last_when, timedelta(days=interval), "drills")
+        until = _seconds(due - as_of) / DAY_SECONDS
+        elapsed = _seconds(as_of - last_when) / DAY_SECONDS
+        late = elapsed > interval
+        if late:
+            findings.append(_finding("drill-overdue", "blocker" if elapsed > 2 * interval else "major", name,
+                                     f"last counted drill {_fmt(round(elapsed, 2))} days ago, interval {interval} days"))
+        entry = {"scenario": name, "state": "overdue" if late else "compliant", "last_passed_at": last_when.isoformat(),
+                 "due_at": due.isoformat(), "days_until_due": _round(until, 2)}
+        if drills[-1][0] > last_when and drills[-1][1]["outcome"] != "passed":
+            findings.append(_finding("latest-drill-failed", "major", name,
+                                     f"latest drill ({drills[-1][1]['outcome']}) is newer than the last counted pass"))
+        findings.extend(f for kind in ("rto", "rpo") if (f := _target_finding(kind, req, last)) is not None)
+    if drills and req["require_evidence"] and drills[-1][1]["outcome"] == "passed" and not drills[-1][1]["evidence_ref"]:
+        findings.append(_finding("drill-without-evidence", "major", name,
+                                 f"the latest passed drill ({drills[-1][0].isoformat()}) has no evidence_ref and does not count"))
+    return entry, findings
+
+
 def drill_cadence(payload: dict[str, Any]) -> Report:
     """Are DR drills run often enough, with evidence, and do they meet RTO and RPO?
 
@@ -833,63 +903,28 @@ def drill_cadence(payload: dict[str, Any]) -> Report:
         _unique([r["scenario"] for r in requirements], "requirements", "scenario")
         by_scenario: dict[str, list[tuple[datetime, Report]]] = {}
         first_drill: dict[str, int] = {}
-        for index, drill in enumerate(payload["drills"]):
+
+        def file_drill(index: int, drill: dict[str, Any]) -> None:
             when = _ts(drill["performed_at"], "drills")
             if when > as_of:
                 raise _Invalid("drills", "a drill is dated after as_of")
             by_scenario.setdefault(drill["scenario"], []).append((when, drill))
             first_drill.setdefault(drill["scenario"], index)
-        findings: list[Finding] = []
-        schedule: list[Report] = []
-        compliant = overdue = never = 0
-        for req in sorted(requirements, key=lambda r: r["scenario"]):
-            name, interval = req["scenario"], req["max_interval_days"]
-            drills = sorted(by_scenario.get(name, []), key=lambda d: d[0])
-            counted = [d for d in drills if d[1]["outcome"] == "passed" and (not req["require_evidence"] or d[1]["evidence_ref"])]
-            before = len(findings)
-            if not drills:
-                never += 1
-                findings.append(_finding("never-drilled", "blocker", name, "no drill recorded for this scenario"))
-                schedule.append({"scenario": name, "state": "never-drilled", "last_passed_at": "", "due_at": "", "days_until_due": 0})
-            elif not counted:
-                never += 1
-                findings.append(_finding("no-passing-drill", "blocker", name,
-                                         "no passed drill" + (" with evidence" if req["require_evidence"] else "") + " on record"))
-                schedule.append({"scenario": name, "state": "never-drilled", "last_passed_at": "", "due_at": "", "days_until_due": 0})
-            else:
-                last_when, last = counted[-1]
-                due = _after(last_when, timedelta(days=interval), "drills")
-                until = _seconds(due - as_of) / DAY_SECONDS
-                elapsed = _seconds(as_of - last_when) / DAY_SECONDS
-                late = elapsed > interval
-                if late:
-                    overdue += 1
-                    findings.append(_finding("drill-overdue", "blocker" if elapsed > 2 * interval else "major", name,
-                                             f"last counted drill {_fmt(round(elapsed, 2))} days ago, interval {interval} days"))
-                schedule.append({"scenario": name, "state": "overdue" if late else "compliant", "last_passed_at": last_when.isoformat(),
-                                 "due_at": due.isoformat(), "days_until_due": _round(until, 2)})
-                if drills[-1][0] > last_when and drills[-1][1]["outcome"] != "passed":
-                    findings.append(_finding("latest-drill-failed", "major", name,
-                                             f"latest drill ({drills[-1][1]['outcome']}) is newer than the last counted pass"))
-                for kind, measured_key, target_key in (("rto", "measured_rto_minutes", "target_rto_minutes"),
-                                                       ("rpo", "measured_rpo_minutes", "target_rpo_minutes")):
-                    target = req.get(target_key)
-                    if target is None:
-                        continue
-                    if measured_key not in last:
-                        findings.append(_finding(f"{kind}-not-measured", "minor", name, f"the last counted drill did not measure {kind.upper()}"))
-                    elif _dec(last[measured_key]) > _dec(target):
-                        findings.append(_finding(f"{kind}-target-missed", "major", name,
-                                                 f"measured {kind.upper()} {_fmt(last[measured_key])} min exceeds the {_fmt(target)} min target"))
-            if drills and req["require_evidence"] and drills[-1][1]["outcome"] == "passed" and not drills[-1][1]["evidence_ref"]:
-                findings.append(_finding("drill-without-evidence", "major", name,
-                                         f"the latest passed drill ({drills[-1][0].isoformat()}) has no evidence_ref and does not count"))
-            if not any(f["severity"] in ("blocker", "major") for f in findings[before:]):
-                compliant += 1
+
+        kernel.each_star(file_drill, enumerate(payload["drills"]))
+        statuses = [_scenario_status(req, by_scenario.get(req["scenario"], []), as_of)
+                    for req in sorted(requirements, key=lambda r: r["scenario"])]
+        schedule = [entry for entry, _ in statuses]
+        compliant = sum(not any(f["severity"] in ("blocker", "major") for f in raised) for _, raised in statuses)
+        overdue = sum(entry["state"] == "overdue" for entry in schedule)
+        never = sum(entry["state"] == "never-drilled" for entry in schedule)
+        findings = [f for _, raised in statuses for f in raised]
         required = {r["scenario"] for r in requirements}
-        for scenario in sorted(set(by_scenario) - required):
-            findings.append(_finding("drill-without-requirement", "info", f"drills[{first_drill[scenario]}]",
-                                     "drills exist for a scenario that has no cadence requirement"))
+        findings.extend(
+            _finding("drill-without-requirement", "info", f"drills[{first_drill[scenario]}]",
+                     "drills exist for a scenario that has no cadence requirement")
+            for scenario in sorted(set(by_scenario) - required)
+        )
         findings = _ordered(findings)
         return {"state": "SUCCESS", "scenarios_total": len(requirements), "compliant": compliant, "overdue": overdue,
                 "never_drilled": never, "schedule": schedule, "status": _status(findings), "findings": findings}
@@ -898,6 +933,48 @@ def drill_cadence(payload: dict[str, Any]) -> Report:
 
 
 # --- 11. load-shedding policy ------------------------------------------------------------------------------------
+
+
+def _demand_row(c: dict[str, Any]) -> dict[str, Any]:
+    if c["reserved_concurrency"] > c["max_concurrency"]:
+        raise _Invalid("classes", "a class's reserved_concurrency exceeds its max_concurrency")
+    needed = _ceil(_dec(c["expected_rps"]) * _dec(c["p99_service_ms"]) / 1000)
+    return {"c": c, "needed": needed, "cap": min(needed, c["max_concurrency"]), "admitted": 0}
+
+
+def _grant(row: dict[str, Any], wanted: int, left: int) -> int:
+    """Admit up to `wanted` more slots to `row` and return the capacity still left."""
+    take = min(wanted, left)
+    row["admitted"] += take
+    return left - take
+
+
+def _class_outcome(row: dict[str, Any], top: int, timeout: Decimal) -> tuple[dict[str, Any], list[Finding]]:
+    """The shed-plan entry of one admitted class and the findings it raises."""
+    c, needed = row["c"], row["needed"]
+    shed = Decimal(needed - row["admitted"]) * 100 / needed if needed else Decimal(0)
+    entry = {"class": c["name"], "needed_concurrency": needed, "admitted_concurrency": row["admitted"],
+             "shed_percent": _round(shed, 2)}
+    findings: list[Finding] = []
+    if shed > 0 and not c["sheddable"]:
+        findings.append(_finding("non-sheddable-class-starved", "blocker", c["name"],
+                                 f"needs {needed} concurrent slots, admitted {row['admitted']} ({_fmt(round(shed, 2))}% shed) but is not sheddable"))
+    elif shed > 0:
+        findings.append(_finding("shed-at-nominal-load", "minor", c["name"],
+                                 f"needs {needed} concurrent slots, admitted {row['admitted']}: {_fmt(round(shed, 2))}% shed at expected load"))
+    if not c["queue_bounded"]:
+        findings.append(_finding("unbounded-queue", "blocker", c["name"], "unbounded queue: overload grows latency without limit"))
+    elif c["queue_depth"]:
+        wait = Decimal(c["queue_depth"]) * _dec(c["p99_service_ms"]) / c["max_concurrency"]
+        total = wait + _dec(c["p99_service_ms"])
+        if total > timeout:
+            findings.append(_finding("queue-wait-exceeds-timeout", "major", c["name"],
+                                     f"a full queue waits {_fmt(round(wait, 2))} ms and then needs {_fmt(_dec(c['p99_service_ms']))} ms of "
+                                     f"service: {_fmt(round(total, 2))} ms, longer than the {_fmt(timeout)} ms client timeout"))
+    if c["priority"] == top and c["reserved_concurrency"] < row["cap"]:
+        findings.append(_finding("critical-class-unreserved", "minor", c["name"],
+                                 f"top-priority class reserves {c['reserved_concurrency']} of the {row['cap']} slots it needs"))
+    return entry, findings
 
 
 def load_shed_check(payload: dict[str, Any]) -> Report:
@@ -919,22 +996,11 @@ def load_shed_check(payload: dict[str, Any]) -> Report:
         capacity, timeout = payload["capacity_concurrency"], _dec(payload["client_timeout_ms"])
         classes = payload["classes"]
         _unique([c["name"] for c in classes], "classes", "class")
-        rows = []
-        for c in classes:
-            if c["reserved_concurrency"] > c["max_concurrency"]:
-                raise _Invalid("classes", "a class's reserved_concurrency exceeds its max_concurrency")
-            needed = _ceil(_dec(c["expected_rps"]) * _dec(c["p99_service_ms"]) / 1000)
-            rows.append({"c": c, "needed": needed, "cap": min(needed, c["max_concurrency"]), "admitted": 0})
+        rows = [_demand_row(c) for c in classes]
         rows.sort(key=lambda r: (r["c"]["priority"], r["c"]["name"]))
-        left = capacity
-        for row in rows:
-            take = min(row["cap"], row["c"]["reserved_concurrency"], left)
-            row["admitted"] = take
-            left -= take
-        for row in rows:
-            take = min(row["cap"] - row["admitted"], left)
-            row["admitted"] += take
-            left -= take
+        # reservations first, then whatever capacity remains up to each class's cap
+        left = reduce(lambda left, r: _grant(r, min(r["cap"], r["c"]["reserved_concurrency"]), left), rows, capacity)
+        reduce(lambda left, r: _grant(r, r["cap"] - r["admitted"], left), rows, left)
         findings: list[Finding] = []
         reserved_total = sum(c["reserved_concurrency"] for c in classes)
         if reserved_total > capacity:
@@ -944,31 +1010,9 @@ def load_shed_check(payload: dict[str, Any]) -> Report:
         if len({c["priority"] for c in classes}) < 2:
             findings.append(_finding("no-priority-differentiation", "minor", "classes",
                                      "all traffic shares one priority: overload sheds at random, not by importance"))
-        plan = []
-        for row in rows:
-            c, needed = row["c"], row["needed"]
-            shed = Decimal(needed - row["admitted"]) * 100 / needed if needed else Decimal(0)
-            plan.append({"class": c["name"], "needed_concurrency": needed, "admitted_concurrency": row["admitted"],
-                         "shed_percent": _round(shed, 2)})
-            if shed > 0 and not c["sheddable"]:
-                findings.append(_finding("non-sheddable-class-starved", "blocker", c["name"],
-                                         f"needs {needed} concurrent slots, admitted {row['admitted']} ({_fmt(round(shed, 2))}% shed) but is not sheddable"))
-            elif shed > 0:
-                findings.append(_finding("shed-at-nominal-load", "minor", c["name"],
-                                         f"needs {needed} concurrent slots, admitted {row['admitted']}: {_fmt(round(shed, 2))}% shed at expected load"))
-            if not c["queue_bounded"]:
-                findings.append(_finding("unbounded-queue", "blocker", c["name"], "unbounded queue: overload grows latency without limit"))
-            elif c["queue_depth"]:
-                wait = Decimal(c["queue_depth"]) * _dec(c["p99_service_ms"]) / c["max_concurrency"]
-                total = wait + _dec(c["p99_service_ms"])
-                if total > timeout:
-                    findings.append(_finding("queue-wait-exceeds-timeout", "major", c["name"],
-                                             f"a full queue waits {_fmt(round(wait, 2))} ms and then needs {_fmt(_dec(c['p99_service_ms']))} ms of "
-                                             f"service: {_fmt(round(total, 2))} ms, longer than the {_fmt(timeout)} ms client timeout"))
-            if c["priority"] == top and c["reserved_concurrency"] < row["cap"]:
-                findings.append(_finding("critical-class-unreserved", "minor", c["name"],
-                                         f"top-priority class reserves {c['reserved_concurrency']} of the {row['cap']} slots it needs"))
-        findings = _ordered(findings)
+        outcomes = [_class_outcome(row, top, timeout) for row in rows]
+        plan = [entry for entry, _ in outcomes]
+        findings = _ordered(findings + [f for _, raised in outcomes for f in raised])
         return {"state": "SUCCESS", "total_needed_concurrency": sum(r["needed"] for r in rows), "capacity_concurrency": capacity,
                 "overloaded": any(r["admitted"] < r["needed"] for r in rows), "shed_plan": plan, "status": _status(findings),
                 "findings": findings}

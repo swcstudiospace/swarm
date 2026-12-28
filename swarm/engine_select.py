@@ -61,6 +61,7 @@ from typing import Any, Callable, Iterator
 from swarm import _native_loader, runlog
 from swarm.errors import ErrorCode, SwarmError
 from swarm.script_base import AgentScript
+from swarm.continuum import kernel
 
 RUST_CALL_TIMEOUT_S = 660  # the binary's own deadline is 600 s and does not cover its start-up or its stdin read
 RUST_FALLBACK_CODES = frozenset({"E-INTERNAL", "E-DEP", "E-CAPACITY", "E-CONTRACT", "E-INPUT"})
@@ -184,8 +185,7 @@ def child_home(env: dict[str, str]) -> Iterator[dict[str, str]]:
 def binary_sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
+        kernel.each(digest.update, iter(lambda: handle.read(1 << 20), b""))
     return digest.hexdigest()
 
 

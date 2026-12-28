@@ -105,25 +105,24 @@ def qualifying_calls(
     """The `swarm.tool.call` rows that count toward `task_id` (see the module docstring)."""
     allowed = frozenset(permitted)
     floor = float(int(since))
-    out: list[Mapping[str, Any]] = []
-    for ev in events:
+
+    def qualifies(ev: Mapping[str, Any]) -> bool:
         if ev.get("type") != "swarm.tool.call" or ev.get("correlation_id") != correlation_id:
-            continue
+            return False
         msg_id = ev.get("msg_id")
         if not msg_id or msg_id in exclude:  # unidentifiable rows cannot be spent on one task; excluded rows are spent
-            continue
+            return False
         if ev.get("task_id") not in (None, "", task_id):
-            continue
+            return False
         body = ev.get("payload")
         if not isinstance(body, dict) or body.get("caller") != agent_id or body.get("state") not in _OK:
-            continue
+            return False
         if body.get("tool") not in allowed:
-            continue
+            return False
         stamp = _epoch(ev.get("ts"))
-        if stamp is None or stamp < floor:
-            continue
-        out.append(ev)
-    return out
+        return stamp is not None and stamp >= floor
+
+    return [ev for ev in events if qualifies(ev)]
 
 
 def evaluate(

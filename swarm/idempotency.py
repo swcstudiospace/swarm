@@ -45,6 +45,44 @@ class IdempotencyRecord:
     updated_at: float
 
 
+def _record_from_entry(key: str, entry: object) -> IdempotencyRecord:
+    """Validate one persisted entry; any malformed field is a corrupt store."""
+    corrupt = f"idempotency store is corrupt: record {key!r}"
+    if not isinstance(entry, dict):
+        raise SwarmError(ErrorCode.E_INTERNAL, corrupt)
+    status = entry.get("status")
+    if not isinstance(status, str) or status not in _STATUSES:
+        raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: unknown status {status!r}")
+    fingerprint = entry.get("fingerprint")
+    if not isinstance(fingerprint, str):
+        raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: fingerprint must be a string")
+    record_key = entry.get("key", key)
+    if not isinstance(record_key, str):
+        raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: key must be a string")
+    result = entry.get("result")
+    if result is not None and not isinstance(result, str):
+        raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: result must be a string or null")
+    error = entry.get("error")
+    if error is not None and not isinstance(error, str):
+        raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: error must be a string or null")
+
+    def _timestamp(field: str) -> float:
+        value = entry.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: {field} must be a number")
+        return float(value)
+
+    return IdempotencyRecord(
+        key=record_key,
+        status=status,
+        fingerprint=fingerprint,
+        result=result,
+        error=error,
+        created_at=_timestamp("created_at"),
+        updated_at=_timestamp("updated_at"),
+    )
+
+
 class IdempotencyStore:
     """Thread-safe, file-backed idempotency records keyed by caller-supplied key."""
 
@@ -74,41 +112,7 @@ class IdempotencyStore:
         records = payload.get("records", {})
         if not isinstance(records, dict):
             raise SwarmError(ErrorCode.E_INTERNAL, "idempotency store records must be an object")
-        for key, entry in records.items():
-            corrupt = f"idempotency store is corrupt: record {key!r}"
-            if not isinstance(entry, dict):
-                raise SwarmError(ErrorCode.E_INTERNAL, corrupt)
-            status = entry.get("status")
-            if not isinstance(status, str) or status not in _STATUSES:
-                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: unknown status {status!r}")
-            fingerprint = entry.get("fingerprint")
-            if not isinstance(fingerprint, str):
-                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: fingerprint must be a string")
-            record_key = entry.get("key", key)
-            if not isinstance(record_key, str):
-                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: key must be a string")
-            result = entry.get("result")
-            if result is not None and not isinstance(result, str):
-                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: result must be a string or null")
-            error = entry.get("error")
-            if error is not None and not isinstance(error, str):
-                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: error must be a string or null")
-
-            def _timestamp(field: str) -> float:
-                value = entry.get(field)
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: {field} must be a number")
-                return float(value)
-
-            self._records[str(key)] = IdempotencyRecord(
-                key=record_key,
-                status=status,
-                fingerprint=fingerprint,
-                result=result,
-                error=error,
-                created_at=_timestamp("created_at"),
-                updated_at=_timestamp("updated_at"),
-            )
+        self._records.update((str(key), _record_from_entry(key, entry)) for key, entry in records.items())
 
     def _save(self) -> None:
         payload: dict[str, object] = {

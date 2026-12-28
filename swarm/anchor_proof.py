@@ -150,9 +150,8 @@ def anchor_position(
         event_list: list[Mapping[str, Any]] = []
     else:
         event_list = list(events)
-    for event in event_list:
-        if not isinstance(event, Mapping):
-            raise ValueError("anchor_position events must be mappings")
+    if not all(isinstance(event, Mapping) for event in event_list):
+        raise ValueError("anchor_position events must be mappings")
     bucket = _hour_bucket(hour)
     payload = {
         "correlation_id": correlation_id,

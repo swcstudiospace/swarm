@@ -25,7 +25,9 @@ from __future__ import annotations
 import calendar
 import re
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, Iterable, Mapping
+from .continuum import kernel
 
 __all__ = [
     "DEFAULT_TTL_S",
@@ -94,12 +96,13 @@ def lane_last_seen(lease: Mapping[str, Any] | None, event_walls: Iterable[float]
             pass
         elif isinstance(at, (int, float)) and at > 0:
             seen = float(at)
-    for wall in event_walls:
-        if isinstance(wall, bool):
-            continue
-        if isinstance(wall, (int, float)) and wall > 0 and (seen is None or wall > seen):
-            seen = float(wall)
-    return seen
+
+    stamps = (
+        float(wall)
+        for wall in event_walls
+        if not isinstance(wall, bool) and isinstance(wall, (int, float)) and wall > 0
+    )
+    return max(chain(() if seen is None else (seen,), stamps), default=None)
 
 
 def is_alive(last_seen_wall: float | None, ttl_s: int, now_wall: float) -> bool:
@@ -125,6 +128,30 @@ class LanePresence:
     reason: str | None
 
 
+def _lane_stamps(rec: Mapping[str, Any]) -> list[tuple[str, float]]:
+    """``(lane, wall)`` for every lane one heartbeat/activity record names."""
+    if not isinstance(rec, Mapping):
+        return []
+    if rec.get("type") not in (EV_HEARTBEAT, EV_ACTIVITY):
+        return []
+    wall = parse_ts(rec.get("ts"))
+    if wall is None:
+        return []
+    names: set[str] = set()
+    task_id = rec.get("task_id")
+    if isinstance(task_id, str) and task_id:
+        names.add(task_id)
+    payload = rec.get("payload")
+    if isinstance(payload, Mapping):
+        run_id = payload.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            names.add(run_id)
+            base = run_id.split(".a")[0] if ".a" in run_id else run_id
+            if base:
+                names.add(base)
+    return [(name, wall) for name in names]
+
+
 def _event_walls_by_lane(events: Iterable[Mapping[str, Any]]) -> dict[str, list[float]]:
     """Parsed heartbeat/activity walls keyed by lane (task id).
 
@@ -133,29 +160,57 @@ def _event_walls_by_lane(events: Iterable[Mapping[str, Any]]) -> dict[str, list[
     a record names gets the record's stamp.
     """
     out: dict[str, list[float]] = {}
-    for rec in events:
-        if not isinstance(rec, Mapping):
-            continue
-        if rec.get("type") not in (EV_HEARTBEAT, EV_ACTIVITY):
-            continue
-        wall = parse_ts(rec.get("ts"))
-        if wall is None:
-            continue
-        names: set[str] = set()
-        task_id = rec.get("task_id")
-        if isinstance(task_id, str) and task_id:
-            names.add(task_id)
-        payload = rec.get("payload")
-        if isinstance(payload, Mapping):
-            run_id = payload.get("run_id")
-            if isinstance(run_id, str) and run_id:
-                names.add(run_id)
-                base = run_id.split(".a")[0] if ".a" in run_id else run_id
-                if base:
-                    names.add(base)
-        for name in names:
-            out.setdefault(name, []).append(wall)
+
+    def add_stamp(name: str, wall: float) -> None:
+        out.setdefault(name, []).append(wall)
+
+    kernel.each_star(add_stamp, chain.from_iterable(map(_lane_stamps, events)))
     return out
+
+
+def _lane_of(
+    task: Mapping[str, Any],
+    walls: Mapping[str, list[float]],
+    now_wall: float,
+    default_ttl_s: int,
+) -> LanePresence | None:
+    """Liveness of one task lane; None for a malformed task."""
+    if not isinstance(task, Mapping):
+        return None
+    task_id = task.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    notes = task.get("notes_json")
+    lease = notes.get("lease") if isinstance(notes, Mapping) else None
+    if not isinstance(lease, Mapping):
+        lease = None
+    graph = lease.get("graph_id") if lease else None
+    graph_id = graph if isinstance(graph, str) and graph else UNBOUND_GRAPH
+    agent = lease.get("agent") if lease else None
+    if not isinstance(agent, str) or not agent:
+        agent = task.get("agent_id")
+        agent = agent if isinstance(agent, str) and agent else None
+    session = lease.get("session_id") if lease else None
+    session_id = session if isinstance(session, str) and session else None
+    ttl_s = _ttl_of(lease, default_ttl_s)
+    last_seen = lane_last_seen(lease, walls.get(task_id, []))
+    alive = is_alive(last_seen, ttl_s, now_wall)
+    if alive:
+        reason = None
+    elif last_seen is None:
+        reason = "no-signal"
+    else:
+        reason = "heartbeat-stale"
+    return LanePresence(
+        task_id=task_id,
+        graph_id=graph_id,
+        agent=agent,
+        session_id=session_id,
+        alive=alive,
+        last_seen_wall=last_seen,
+        ttl_s=ttl_s,
+        reason=reason,
+    )
 
 
 def derive(
@@ -166,47 +221,9 @@ def derive(
 ) -> list[LanePresence]:
     """Liveness of every task lane, in input order. Malformed tasks are skipped."""
     walls = _event_walls_by_lane(events)
-    lanes: list[LanePresence] = []
-    for task in tasks:
-        if not isinstance(task, Mapping):
-            continue
-        task_id = task.get("task_id")
-        if not isinstance(task_id, str) or not task_id:
-            continue
-        notes = task.get("notes_json")
-        lease = notes.get("lease") if isinstance(notes, Mapping) else None
-        if not isinstance(lease, Mapping):
-            lease = None
-        graph = lease.get("graph_id") if lease else None
-        graph_id = graph if isinstance(graph, str) and graph else UNBOUND_GRAPH
-        agent = lease.get("agent") if lease else None
-        if not isinstance(agent, str) or not agent:
-            agent = task.get("agent_id")
-            agent = agent if isinstance(agent, str) and agent else None
-        session = lease.get("session_id") if lease else None
-        session_id = session if isinstance(session, str) and session else None
-        ttl_s = _ttl_of(lease, default_ttl_s)
-        last_seen = lane_last_seen(lease, walls.get(task_id, []))
-        alive = is_alive(last_seen, ttl_s, now_wall)
-        if alive:
-            reason = None
-        elif last_seen is None:
-            reason = "no-signal"
-        else:
-            reason = "heartbeat-stale"
-        lanes.append(
-            LanePresence(
-                task_id=task_id,
-                graph_id=graph_id,
-                agent=agent,
-                session_id=session_id,
-                alive=alive,
-                last_seen_wall=last_seen,
-                ttl_s=ttl_s,
-                reason=reason,
-            )
-        )
-    return lanes
+    return [
+        lane for task in tasks if (lane := _lane_of(task, walls, now_wall, default_ttl_s)) is not None
+    ]
 
 
 def waiting_on_lane(lanes: Iterable[LanePresence], now_wall: float) -> list[dict[str, Any]]:
@@ -216,26 +233,23 @@ def waiting_on_lane(lanes: Iterable[LanePresence], now_wall: float) -> list[dict
     ``waiting-on-lane`` reason and the last-seen attached. Unknown lanes
     (``no-signal``) carry no last-seen and yield no candidate.
     """
-    candidates: list[dict[str, Any]] = []
-    for lane in lanes:
-        if lane.alive or lane.last_seen_wall is None:
-            continue
-        candidates.append(
-            {
-                "kind": "lease",
-                "detail": {
-                    "reason": WAITING_ON_LANE,
-                    "lane": lane.task_id,
-                    "graph": lane.graph_id,
-                    "agent": lane.agent,
-                    "session": lane.session_id,
-                    "last_seen_wall": round(lane.last_seen_wall, 3),
-                    "last_seen_age_s": round(max(0.0, now_wall - lane.last_seen_wall), 3),
-                    "ttl_s": lane.ttl_s,
-                },
-            }
-        )
-    return candidates
+    return [
+        {
+            "kind": "lease",
+            "detail": {
+                "reason": WAITING_ON_LANE,
+                "lane": lane.task_id,
+                "graph": lane.graph_id,
+                "agent": lane.agent,
+                "session": lane.session_id,
+                "last_seen_wall": round(lane.last_seen_wall, 3),
+                "last_seen_age_s": round(max(0.0, now_wall - lane.last_seen_wall), 3),
+                "ttl_s": lane.ttl_s,
+            },
+        }
+        for lane in lanes
+        if not lane.alive and lane.last_seen_wall is not None
+    ]
 
 
 def presence_block(
@@ -248,7 +262,8 @@ def presence_block(
     lanes and sessions, the flat lane rows, and the waiting-on-lane candidates."""
     lanes = derive(tasks, events, now_wall, default_ttl_s)
     graphs: dict[str, dict[str, Any]] = {}
-    for lane in lanes:
+
+    def file_lane(lane: LanePresence) -> None:
         bucket = graphs.setdefault(lane.graph_id, {"alive": [], "dead": [], "unknown": [], "sessions": []})
         if lane.alive:
             bucket["alive"].append(lane.task_id)
@@ -258,8 +273,9 @@ def presence_block(
             bucket["unknown"].append(lane.task_id)
         else:
             bucket["dead"].append(lane.task_id)
-    for bucket in graphs.values():
-        bucket["sessions"] = sorted(bucket["sessions"])
+
+    kernel.each(file_lane, lanes)
+    kernel.each(lambda bucket: bucket["sessions"].sort(), graphs.values())
     candidates = waiting_on_lane(lanes, now_wall)
     lane_rows = [
         {

@@ -20,10 +20,12 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 __all__ = [
     "DEFAULT_PHASES",
@@ -316,31 +318,33 @@ def render_markdown(ledger: HitlLedger) -> str:
         f"Open blocking: {open_blocking_count(ledger)}",
         "",
     ]
-    for item in ordered:
-        lines.append(f"## {item.id} - {item.header}")
-        lines.append("")
-        lines.append(f"- id: {item.id}")
-        lines.append(f"- phase: {item.phase}")
-        lines.append(f"- header: {item.header}")
-        lines.append(f"- blocking: {'true' if item.blocking else 'false'}")
-        lines.append(f"- status: {item.status}")
-        lines.append(f"- default: {item.default}")
-        lines.append(f"- answer: {item.answer or ''}")
-        lines.append(f"- question: {item.question}")
-        lines.append(f"- why: {item.why}")
-        lines.append("- options:")
-        for option in item.options:
-            lines.append(f"  - {option.label}: {option.description}")
-        lines.append("")
-    lines.append(_GATE_HEADING)
-    lines.append("")
-    lines.append("| Phase | Blocking ids | Open blocking |")
-    lines.append("|---|---|---|")
-    for phase in sorted(ledger.phase_blockers):
+
+    def item_section(item: HitlItem) -> list[str]:
+        return [
+            f"## {item.id} - {item.header}",
+            "",
+            f"- id: {item.id}",
+            f"- phase: {item.phase}",
+            f"- header: {item.header}",
+            f"- blocking: {'true' if item.blocking else 'false'}",
+            f"- status: {item.status}",
+            f"- default: {item.default}",
+            f"- answer: {item.answer or ''}",
+            f"- question: {item.question}",
+            f"- why: {item.why}",
+            "- options:",
+            *(f"  - {option.label}: {option.description}" for option in item.options),
+            "",
+        ]
+
+    def gate_row(phase: str) -> str:
         ids = ledger.phase_blockers[phase]
         ids_cell = ", ".join(ids) if ids else "-"
-        open_count = len(_open_ids_for(ledger, phase))
-        lines.append(f"| {phase} | {ids_cell} | {open_count} |")
+        return f"| {phase} | {ids_cell} | {len(_open_ids_for(ledger, phase))} |"
+
+    lines.extend(chain.from_iterable(map(item_section, ordered)))
+    lines.extend((_GATE_HEADING, "", "| Phase | Blocking ids | Open blocking |", "|---|---|---|"))
+    lines.extend(map(gate_row, sorted(ledger.phase_blockers)))
     lines.append("")
     return "\n".join(lines)
 
@@ -375,7 +379,8 @@ def parse_markdown(text: str) -> HitlLedger:
         current = None
         options = []
 
-    for raw in text.splitlines():
+    def consume_line(raw: str) -> None:
+        nonlocal current, in_gates, in_options
         line = raw.rstrip()
         gate_match = _ITEM_HEADING.match(line)
         if gate_match:
@@ -383,37 +388,37 @@ def parse_markdown(text: str) -> HitlLedger:
             in_gates = False
             in_options = False
             current = {"id": gate_match.group(1), "header": gate_match.group(2).strip()}
-            continue
+            return
         if line.strip() == _GATE_HEADING:
             flush()
             in_gates = True
             in_options = False
-            continue
+            return
         if in_gates:
             if not line.startswith("|"):
-                continue
+                return
             cells = [cell.strip() for cell in line.strip("|").split("|")]
             if len(cells) != 3:
-                continue
+                return
             phase, ids_cell = cells[0], cells[1]
             if not phase or phase == "Phase" or set(phase) <= {"-", ":", " "}:
-                continue
+                return
             ids = [] if ids_cell in ("", "-") else [part.strip() for part in ids_cell.split(",") if part.strip()]
             phase_blockers[phase] = ids
-            continue
+            return
         if current is None:
-            continue
+            return
         if line.startswith("  - "):
             if in_options:
                 raw_option = line[4:]
                 label, _, description = raw_option.partition(": ")
                 options.append(_option(label.strip(), description.strip()))
-            continue
+            return
         if line.startswith("- "):
             body = line[2:]
             if body.startswith("options:"):
                 in_options = True
-                continue
+                return
             in_options = False
             key, sep, value = body.partition(": ")
             value = value.strip() if sep else ""
@@ -423,9 +428,11 @@ def parse_markdown(text: str) -> HitlLedger:
                 current["answer"] = value if value != "" else None
             elif key in ("id", "phase", "header", "status", "default", "question", "why"):
                 current[key] = value
-            continue
+            return
         if line == "":
             in_options = False
+
+    kernel.each(consume_line, text.splitlines())
     flush()
     return HitlLedger(items=items, phase_blockers=phase_blockers)
 
@@ -464,8 +471,8 @@ def load_ledger(md_path: Path, json_path: Path | None = None) -> HitlLedger:
         raw_items = payload.get("items", [])
         if not isinstance(raw_items, list):
             raise ValueError("ledger JSON items must be a list")
-        items: list[HitlItem] = []
-        for raw in raw_items:
+
+        def from_json(raw: Any) -> HitlItem:
             if not isinstance(raw, dict):
                 raise ValueError("ledger item must be an object")
             raw_options = raw.get("options", [])
@@ -475,26 +482,24 @@ def load_ledger(md_path: Path, json_path: Path | None = None) -> HitlLedger:
                 if isinstance(opt, dict)
             ]
             answer = raw.get("answer")
-            items.append(
-                HitlItem(
-                    id=str(raw.get("id", "")),
-                    phase=str(raw.get("phase", "")),
-                    header=str(raw.get("header", "")),
-                    question=str(raw.get("question", "")),
-                    why=str(raw.get("why", "")),
-                    options=parsed_options,
-                    default=str(raw.get("default", "")),
-                    blocking=bool(raw.get("blocking", False)),
-                    status=str(raw.get("status", "OPEN")),
-                    answer=str(answer) if answer is not None else None,
-                )
+            return HitlItem(
+                id=str(raw.get("id", "")),
+                phase=str(raw.get("phase", "")),
+                header=str(raw.get("header", "")),
+                question=str(raw.get("question", "")),
+                why=str(raw.get("why", "")),
+                options=parsed_options,
+                default=str(raw.get("default", "")),
+                blocking=bool(raw.get("blocking", False)),
+                status=str(raw.get("status", "OPEN")),
+                answer=str(answer) if answer is not None else None,
             )
+
+        items = [from_json(raw) for raw in raw_items]
         raw_gates = payload.get("phase_blockers", {})
         gates: dict[str, list[str]] = {}
         if isinstance(raw_gates, dict):
-            for phase, ids in raw_gates.items():
-                if isinstance(ids, list):
-                    gates[str(phase)] = [str(x) for x in ids]
+            gates = {str(phase): [str(x) for x in ids] for phase, ids in raw_gates.items() if isinstance(ids, list)}
         return HitlLedger(items=items, phase_blockers=gates)
     return parse_markdown(md_path.read_text(encoding="utf-8"))
 
@@ -504,48 +509,54 @@ def validate(ledger: HitlLedger, known_phases: list[str] | None = None) -> list[
     problems: list[str] = []
     seen: set[str] = set()
     by_id: dict[str, HitlItem] = {}
-    for item in ledger.items:
+
+    def check_item(item: HitlItem) -> None:
         if not item.id:
             problems.append("item with empty id")
-            continue
+            return
         if item.id in seen:
             problems.append(f"duplicate item id {item.id}")
         seen.add(item.id)
         by_id[item.id] = item
-        for field_name, value in (
-            ("phase", item.phase),
-            ("header", item.header),
-            ("question", item.question),
-            ("default", item.default),
-        ):
-            if not value.strip():
-                problems.append(f"{item.id}: empty {field_name}")
+        problems.extend(
+            f"{item.id}: empty {field_name}"
+            for field_name, value in (
+                ("phase", item.phase),
+                ("header", item.header),
+                ("question", item.question),
+                ("default", item.default),
+            )
+            if not value.strip()
+        )
         if not item.options:
             problems.append(f"{item.id}: no options")
         if item.status not in _STATUSES:
             problems.append(f"{item.id}: invalid status {item.status!r}")
         if item.status == "ANSWERED" and not (item.answer or "").strip():
             problems.append(f"{item.id}: ANSWERED without an answer")
-    for phase, ids in ledger.phase_blockers.items():
-        for blocker_id in ids:
-            referenced = by_id.get(blocker_id)
-            if referenced is None:
-                problems.append(f"phase {phase}: unknown blocker id {blocker_id}")
-            elif not referenced.blocking:
-                problems.append(f"phase {phase}: blocker {blocker_id} is not marked blocking")
+
+    kernel.each(check_item, ledger.items)
+    problems.extend(
+        f"phase {phase}: unknown blocker id {blocker_id}"
+        if blocker_id not in by_id
+        else f"phase {phase}: blocker {blocker_id} is not marked blocking"
+        for phase, ids in ledger.phase_blockers.items()
+        for blocker_id in ids
+        if blocker_id not in by_id or not by_id[blocker_id].blocking
+    )
     phases = list(known_phases) if known_phases is not None else list(ledger.phase_blockers)
-    for phase in phases:
-        if phase not in ledger.phase_blockers:
-            problems.append(f"phase {phase}: no entry in phase_blockers (use [] for no blockers)")
+    problems.extend(
+        f"phase {phase}: no entry in phase_blockers (use [] for no blockers)"
+        for phase in phases
+        if phase not in ledger.phase_blockers
+    )
     return problems
 
 
 def _open_ids_for(ledger: HitlLedger, phase: str) -> list[str]:
     candidates: set[str] = set()
     candidates.update(ledger.phase_blockers.get(phase, []))
-    for item in ledger.items:
-        if item.phase == phase:
-            candidates.add(item.id)
+    candidates.update(item.id for item in ledger.items if item.phase == phase)
     open_ids = [
         item.id
         for item in ledger.items
@@ -580,9 +591,8 @@ def answer(ledger: HitlLedger, item_id: str, answer: str) -> None:
     text = answer.strip()
     if not text:
         raise ValueError("answer must not be empty")
-    for item in ledger.items:
-        if item.id == item_id:
-            item.status = "ANSWERED"
-            item.answer = text
-            return
-    raise ValueError(f"unknown HITL item {item_id!r}")
+    item = next((item for item in ledger.items if item.id == item_id), None)
+    if item is None:
+        raise ValueError(f"unknown HITL item {item_id!r}")
+    item.status = "ANSWERED"
+    item.answer = text

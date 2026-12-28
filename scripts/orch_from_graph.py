@@ -46,6 +46,8 @@ import hashlib
 import json
 import re
 import sys
+from functools import reduce
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,6 +55,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.manifest import load_manifest  # noqa: E402
 from swarm.script_base import AgentScript, check_task_id  # noqa: E402
 from swarm.substrate_tee import is_graph_id  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 _FILE = re.compile(
     r"(?<![\w@./-])"
@@ -145,16 +148,7 @@ def _owner(path: str) -> str | None:
 
 
 def _files(step: str) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for match in _FILE.findall(step):
-        if match in seen:
-            continue
-        seen.add(match)
-        agent = _owner(match)
-        if agent is not None:
-            found.append((match, agent))
-    return found
+    return [(path, agent) for path in dict.fromkeys(_FILE.findall(step)) if (agent := _owner(path)) is not None]
 
 
 def _read_summary(path: Path) -> tuple[dict, str]:
@@ -178,7 +172,8 @@ def _nodes(data: dict) -> list[dict]:
     if not isinstance(nodes, list) or not nodes:
         raise SwarmError(ErrorCode.E_INPUT, "summary nodes must be a non-empty list")
     seen: set[str] = set()
-    for node in nodes:
+
+    def check_node(node: object) -> None:
         if not isinstance(node, dict):
             raise SwarmError(ErrorCode.E_INPUT, "each node must be an object")
         node_id = node.get("id")
@@ -207,77 +202,85 @@ def _nodes(data: dict) -> list[dict]:
         deps = node.get("depends_on")
         if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps):
             raise SwarmError(ErrorCode.E_INPUT, f"node {node_id} depends_on must be a list of node ids")
+
+    kernel.each(check_node, nodes)
     return nodes
 
 
 def _dependencies(nodes: list[dict]) -> dict[str, list[str]]:
     ids: set[str] = set()
-    for node in nodes:
+
+    def claim_id(node: dict) -> None:
         if node["id"] in ids:
             raise SwarmError(ErrorCode.E_INPUT, f"duplicate node id {node['id']}")
         ids.add(node["id"])
-    deps: dict[str, list[str]] = {}
-    for node in nodes:
-        cleaned: list[str] = []
-        for dep in node["depends_on"]:
-            if dep not in ids:
-                raise SwarmError(ErrorCode.E_INPUT, f"node {node['id']} depends on unknown node {dep}")
-            if dep not in cleaned:
-                cleaned.append(dep)
-        deps[node["id"]] = cleaned
-    return deps
+
+    def known_deps(node: dict) -> list[str]:
+        unknown = next((dep for dep in node["depends_on"] if dep not in ids), None)
+        if unknown is not None:
+            raise SwarmError(ErrorCode.E_INPUT, f"node {node['id']} depends on unknown node {unknown}")
+        return list(dict.fromkeys(node["depends_on"]))
+
+    kernel.each(claim_id, nodes)
+    return {node["id"]: known_deps(node) for node in nodes}
 
 
 def _cycle_path(deps: dict[str, list[str]]) -> str:
     """One cycle, found with an explicit stack so a long chain cannot hit Python's recursion limit."""
     white, grey, black = 0, 1, 2
     color = {node_id: white for node_id in deps}
-    for start in deps:
+
+    def search(start: str) -> str | None:
         if color[start] != white:
-            continue
-        stack = [(start, 0)]
-        path: list[str] = []
-        while stack:
-            node_id, index = stack[-1]
-            if color[node_id] == white:
-                color[node_id] = grey
-                path.append(node_id)
-            outgoing = deps[node_id]
-            if index < len(outgoing):
-                stack[-1] = (node_id, index + 1)
-                nxt = outgoing[index]
-                if color[nxt] == grey:
-                    cycle = path[path.index(nxt):] + [nxt]
-                    return " -> ".join(cycle)
-                if color[nxt] == white:
-                    stack.append((nxt, 0))
-            else:
-                color[node_id] = black
-                path.pop()
-                stack.pop()
-    return "dependency cycle"
+            return None
+        color[start] = grey
+        path = [start]
+        pending = [iter(deps[start])]
+
+        def walk_edge() -> str | None:
+            if not pending:
+                return ""
+            nxt = next(pending[-1], None)
+            if nxt is None:
+                color[path.pop()] = black
+                pending.pop()
+            elif color[nxt] == grey:
+                return " -> ".join([*path[path.index(nxt):], nxt])
+            elif color[nxt] == white:
+                color[nxt] = grey
+                path.append(nxt)
+                pending.append(iter(deps[nxt]))
+            return None
+
+        return kernel.unfold(walk_edge) or None
+
+    return kernel.first(search, deps) or "dependency cycle"
 
 
 def _topo(nodes: list[dict], deps: dict[str, list[str]]) -> list[str]:
     """Dependency order, stable against the summary's node order. orch_plan indexes dependencies as it goes."""
-    index = {node["id"]: i for i, node in enumerate(nodes)}
+    names = [node["id"] for node in nodes]
+    index = {node_id: i for i, node_id in enumerate(names)}
     indeg = {node_id: len(node_deps) for node_id, node_deps in deps.items()}
     children: dict[str, list[str]] = {node_id: [] for node_id in deps}
-    for node_id, node_deps in deps.items():
-        for dep in node_deps:
-            children[dep].append(node_id)
-    ready = sorted((node_id for node_id, count in indeg.items() if count == 0), key=lambda node_id: index[node_id])
-    ordered: list[str] = []
-    while ready:
-        node_id = ready.pop(0)
-        ordered.append(node_id)
-        newly = []
-        for child in children[node_id]:
-            indeg[child] -= 1
-            if indeg[child] == 0:
-                newly.append(child)
-        ready.extend(newly)
-        ready.sort(key=lambda item: index[item])
+    kernel.each_star(
+        lambda dep, child: children[dep].append(child),
+        ((dep, node_id) for node_id, node_deps in deps.items() for dep in node_deps),
+    )
+    ready = [index[node_id] for node_id, count in indeg.items() if count == 0]
+    heapify(ready)
+
+    def unblock(child: str) -> None:
+        indeg[child] -= 1
+        if indeg[child] == 0:
+            heappush(ready, index[child])
+
+    def take_next() -> tuple[str]:
+        node_id = names[heappop(ready)]
+        kernel.each(unblock, children[node_id])
+        return (node_id,)
+
+    ordered: list[str] = list(kernel.emit_while(lambda: ready, take_next))
     if len(ordered) != len(nodes):
         raise SwarmError(ErrorCode.E_INPUT, f"dependency cycle: {_cycle_path(deps)}")
     return ordered
@@ -291,7 +294,8 @@ def _waves(data: dict, deps: dict[str, list[str]]) -> list | None:
         raise SwarmError(ErrorCode.E_INPUT, "waves must be a non-empty list when present")
     seen: dict[str, int] = {}
     numbers: set[int] = set()
-    for wave in waves:
+
+    def place_wave(wave: object) -> None:
         if not isinstance(wave, dict):
             raise SwarmError(ErrorCode.E_INPUT, "each wave must be an object")
         number = wave.get("wave")
@@ -305,22 +309,30 @@ def _waves(data: dict, deps: dict[str, list[str]]) -> list | None:
         ids = wave.get("ids")
         if not isinstance(ids, list) or not ids or not all(isinstance(item, str) for item in ids):
             raise SwarmError(ErrorCode.E_INPUT, f"wave {number} ids must be a non-empty list of node ids")
-        for node_id in ids:
+
+        def place_node(node_id: str) -> None:
             if node_id not in deps:
                 raise SwarmError(ErrorCode.E_INPUT, f"wave {number} names unknown node {node_id}")
             if node_id in seen:
                 raise SwarmError(ErrorCode.E_INPUT, f"node {node_id} appears in more than one wave")
             seen[node_id] = number
+
+        kernel.each(place_node, ids)
+
+    kernel.each(place_wave, waves)
     missing = [node_id for node_id in deps if node_id not in seen]
     if missing:
         raise SwarmError(ErrorCode.E_INPUT, f"nodes missing from waves: {', '.join(missing)}")
-    for node_id, node_deps in deps.items():
-        for dep in node_deps:
-            if seen[dep] >= seen[node_id]:
-                raise SwarmError(
-                    ErrorCode.E_INPUT,
-                    f"node {node_id} (wave {seen[node_id]}) depends on {dep} (wave {seen[dep]})",
-                )
+    misordered = next(
+        ((node_id, dep) for node_id, node_deps in deps.items() for dep in node_deps if seen[dep] >= seen[node_id]),
+        None,
+    )
+    if misordered is not None:
+        node_id, dep = misordered
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"node {node_id} (wave {seen[node_id]}) depends on {dep} (wave {seen[dep]})",
+        )
     return waves
 
 
@@ -342,14 +354,12 @@ def _agents_for(node: dict) -> list[tuple[str, str]]:
         return [_SINGLE[kind]]
     if kind == "critique":
         return list(_CRITIQUE)
-    owners: list[str] = []
-    for step in node["steps"]:
-        for _path, agent in _files(step):
-            if agent not in owners:
-                owners.append(agent)
+    owners = sorted(
+        {agent for step in node["steps"] for _path, agent in _files(step)},
+        key=lambda agent: int(agent[1:]),
+    )
     if not owners:
         return [_DESIGN_DEFAULT]
-    owners.sort(key=lambda agent: int(agent[1:]))
     return [(agent, _OWNER_CAPABILITY[agent]) for agent in owners]
 
 
@@ -367,11 +377,12 @@ def _for_agent(step: str, agent: str) -> str | None:
         return None
     if all(owner == agent for _path, owner in owned):
         return step
-    text = step
-    for path, owner in sorted(owned, key=lambda item: len(item[0]), reverse=True):
-        if owner == agent:
-            continue
-        text = re.sub(rf"(?:\s*(?:,|and|or)\s*)?{re.escape(path)}(?:\s*(?:,|and|or)\s*)?", " ", text, count=1)
+    others = [path for path, owner in sorted(owned, key=lambda item: len(item[0]), reverse=True) if owner != agent]
+    text = reduce(
+        lambda kept, path: re.sub(rf"(?:\s*(?:,|and|or)\s*)?{re.escape(path)}(?:\s*(?:,|and|or)\s*)?", " ", kept, count=1),
+        others,
+        step,
+    )
     return re.sub(r"\s+", " ", text).strip(" ,;:")
 
 
@@ -379,12 +390,7 @@ def _acceptance(node: dict, agent: str, multi: bool) -> list[str]:
     steps: list[str] = node["steps"]
     if not multi or node["kind"] == "critique":
         return list(steps)
-    kept: list[str] = []
-    for step in steps:
-        line = _for_agent(step, agent)
-        if line:
-            kept.append(line)
-    return kept
+    return [line for step in steps if (line := _for_agent(step, agent))]
 
 
 def _risk_gates(agent: str) -> tuple[str, list[str]]:
@@ -414,30 +420,32 @@ def convert(data: dict, summary_sha256: str) -> dict:
 
     by_id = {node["id"]: node for node in nodes}
     chosen = [(by_id[node_id], _agents_for(by_id[node_id])) for node_id in order]
-    id_of: dict[str, list[str]] = {}
-    emitted: list[str] = []
-    for node, agents in chosen:
+
+    def check_task_room(task_id: str) -> None:
+        check_task_id(task_id, "task id")
+        if len(task_id) + _PLANNER_PREFIX_CHARS > 128:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"task id {task_id!r} leaves no room for the planner prefix",
+            )
+
+    def split_ids(node: dict, agents: list[tuple[str, str]]) -> list[str]:
         multi = len(agents) > 1
         ids = [f"{node['id']}-{agent.lower()}" if multi else node["id"] for agent, _cap in agents]
-        for task_id in ids:
-            check_task_id(task_id, "task id")
-            if len(task_id) + _PLANNER_PREFIX_CHARS > 128:
-                raise SwarmError(
-                    ErrorCode.E_INPUT,
-                    f"task id {task_id!r} leaves no room for the planner prefix",
-                )
-        id_of[node["id"]] = ids
-        emitted.extend(ids)
+        kernel.each(check_task_room, ids)
+        return ids
+
+    id_of = {node["id"]: split_ids(node, agents) for node, agents in chosen}
+    emitted = [task_id for ids in id_of.values() for task_id in ids]
     if len(emitted) != len(set(emitted)):
         raise SwarmError(ErrorCode.E_INPUT, "task ids collide after splitting nodes")
 
-    tasks = []
-    for node, agents in chosen:
+    def node_tasks(node: dict, agents: list[tuple[str, str]]) -> list[dict]:
         multi = len(agents) > 1
-        expanded: list[str] = []
-        for dep in deps[node["id"]]:
-            expanded.extend(id_of[dep])
-        for (agent, capability), task_id in zip(agents, id_of[node["id"]]):
+        expanded = [task_id for dep in deps[node["id"]] for task_id in id_of[dep]]
+
+        def build_task(pair: tuple[str, str], task_id: str) -> dict:
+            agent, capability = pair
             spec = manifest.get(agent)
             if spec is None:
                 raise SwarmError(ErrorCode.E_INPUT, f"agent {agent} is outside the 30")
@@ -445,7 +453,7 @@ def convert(data: dict, summary_sha256: str) -> dict:
                 raise SwarmError(ErrorCode.E_CONTRACT, f"{agent} does not offer {capability}")
             risk, gates = _risk_gates(agent)
             title = node["title"] if not multi else f"{node['title']} [{agent}]"
-            tasks.append({
+            return {
                 "id": task_id,
                 "node_id": node["id"],
                 "kind": node["kind"],
@@ -456,7 +464,11 @@ def convert(data: dict, summary_sha256: str) -> dict:
                 "gates": gates,
                 "risk_class": risk,
                 "acceptance": _acceptance(node, agent, multi),
-            })
+            }
+
+        return [build_task(pair, task_id) for pair, task_id in zip(agents, id_of[node["id"]])]
+
+    tasks = [task for node, agents in chosen for task in node_tasks(node, agents)]
 
     plan = {"graph_id": graph_id, "summary_sha256": summary_sha256, "tasks": tasks}
     if "root" in data:

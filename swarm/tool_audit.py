@@ -11,6 +11,7 @@ import math
 import threading
 import time
 from dataclasses import asdict, dataclass
+from functools import reduce
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 
@@ -36,28 +37,20 @@ def _sensitive_key(key: str) -> bool:
 
 def redact_payload(payload: Any, secrets: Iterable[str] = ()) -> Any:
     """Recursively redacts sensitive keys and secret substrings in a payload value."""
-    secret_list = [s for s in secrets if isinstance(s, str) and s]
+    secret_list = sorted((s for s in secrets if isinstance(s, str) and s), key=len, reverse=True)
 
     def scrub(text: str) -> str:
-        result = text
-        for secret in sorted(secret_list, key=len, reverse=True):
-            result = result.replace(secret, "[redacted]")
-        return result[:200]
+        return reduce(lambda result, secret: result.replace(secret, "[redacted]"), secret_list, text)[:200]
 
     def walk(value: Any, depth: int) -> Any:
         if depth > 6:
             return "[truncated]"
         if isinstance(value, Mapping):
-            out: dict[str, Any] = {}
-            for key in sorted(value, key=lambda k: str(k)):
-                raw_value = value.get(key)
-                raw_key = str(key)
-                clean_key = scrub(raw_key)
-                if _sensitive_key(raw_key):
-                    out[clean_key] = "[redacted]"
-                else:
-                    out[clean_key] = walk(raw_value, depth + 1)
-            return out
+            return {
+                scrub(raw_key): "[redacted]" if _sensitive_key(raw_key) else walk(value.get(key), depth + 1)
+                for key in sorted(value, key=str)
+                for raw_key in (str(key),)
+            }
         if isinstance(value, (list, tuple)):
             return [walk(item, depth + 1) for item in value]
         if isinstance(value, str):
@@ -106,14 +99,16 @@ class AuditLog:
         return [line for line in raw.splitlines() if line.strip()]
 
     def record(self, invocation: ToolInvocation, *, secrets: Iterable[str] | None = None) -> ToolInvocation:
-        for field_name in ("correlation_id", "project", "worker", "tool"):
-            value = getattr(invocation, field_name)
-            if not isinstance(value, str) or not value.strip():
-                raise SwarmError(
-                    ErrorCode.E_INPUT,
-                    f"audit field {field_name} must be a non-empty string",
-                    field=field_name,
-                )
+        invalid = next(
+            (
+                name
+                for name in ("correlation_id", "project", "worker", "tool")
+                if not isinstance(value := getattr(invocation, name), str) or not value.strip()
+            ),
+            None,
+        )
+        if invalid is not None:
+            raise SwarmError(ErrorCode.E_INPUT, f"audit field {invalid} must be a non-empty string", field=invalid)
         if invocation.outcome not in _OUTCOMES:
             raise SwarmError(
                 ErrorCode.E_INPUT,
@@ -153,34 +148,31 @@ class AuditLog:
     def records(self) -> list[ToolInvocation]:
         with self._lock:
             lines = self._lines()
-        out: list[ToolInvocation] = []
-        for index, line in enumerate(lines):
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SwarmError(
-                    ErrorCode.E_INTERNAL, f"corrupt audit log line {index + 1}: {exc}"
-                ) from exc
-            if not isinstance(raw, dict):
-                raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt audit log line {index + 1}")
-            raw_payload: Any = raw.get("payload")
-            payload_map: dict[str, Any]
-            if isinstance(raw_payload, dict):
-                payload_map = {str(k): v for k, v in raw_payload.items()}
-            else:
-                payload_map = {}
-            out.append(
-                ToolInvocation(
-                    correlation_id=str(raw.get("correlation_id", "")),
-                    project=str(raw.get("project", "")),
-                    worker=str(raw.get("worker", "")),
-                    tool=str(raw.get("tool", "")),
-                    duration_ms=float(raw.get("duration_ms", 0.0)),
-                    outcome=str(raw.get("outcome", "")),
-                    payload=payload_map,
-                )
-            )
-        return out
+        return [_parse_line(number, line) for number, line in enumerate(lines, start=1)]
+
+
+def _parse_line(number: int, line: str) -> ToolInvocation:
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt audit log line {number}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt audit log line {number}")
+    raw_payload: Any = raw.get("payload")
+    payload_map: dict[str, Any]
+    if isinstance(raw_payload, dict):
+        payload_map = {str(k): v for k, v in raw_payload.items()}
+    else:
+        payload_map = {}
+    return ToolInvocation(
+        correlation_id=str(raw.get("correlation_id", "")),
+        project=str(raw.get("project", "")),
+        worker=str(raw.get("worker", "")),
+        tool=str(raw.get("tool", "")),
+        duration_ms=float(raw.get("duration_ms", 0.0)),
+        outcome=str(raw.get("outcome", "")),
+        payload=payload_map,
+    )
 
 
 class AuditedCall:
@@ -258,11 +250,9 @@ def resolve_tool(
     tools = manifest.get("tools")
     if not isinstance(tools, list):
         raise SwarmError(ErrorCode.E_CONTRACT, "capability manifest has no tools list")
-    entry: dict[str, Any] | None = None
-    for candidate in tools:
-        if isinstance(candidate, dict) and candidate.get("name") == tool_name:
-            entry = candidate
-            break
+    entry: dict[str, Any] | None = next(
+        (c for c in tools if isinstance(c, dict) and c.get("name") == tool_name), None
+    )
     if entry is None:
         raise SwarmError(
             ErrorCode.E_INPUT,

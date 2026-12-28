@@ -39,12 +39,16 @@ Reference constants (public sources, checked 2026-10-20) and what is house polic
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
+from itertools import pairwise, takewhile
+from operator import itemgetter
 from typing import Any, NoReturn, SupportsFloat
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 HOURS_PER_MONTH = Fraction(730)
@@ -185,10 +189,12 @@ def _median(values: list[Fraction]) -> Fraction:
 def _unique(field: str, names: list[str], what: str) -> None:
     """Reject a repeated identifier by position, not by value."""
     seen: dict[str, int] = {}
-    for index, name in enumerate(names):
-        if name in seen:
-            _bad(field, f"duplicate {what}: entry {index} repeats entry {seen[name]}")
-        seen[name] = index
+    repeated = next(
+        ((index, earlier) for index, name in enumerate(names) if (earlier := seen.setdefault(name, index)) != index),
+        None,
+    )
+    if repeated:
+        _bad(field, f"duplicate {what}: entry {repeated[0]} repeats entry {repeated[1]}")
 
 
 # --- unit economics --------------------------------------------------------------------------------------------
@@ -203,11 +209,14 @@ def unit_cost(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         totals: dict[str, Fraction] = {}
-        for index, item in enumerate(payload["costs"]):
+
+        def add_cost(index: int, item: dict[str, Any]) -> None:
             category = item["category"].strip()
             if not category:
                 _bad("costs", f"costs[{index}].category must not be blank")
             totals[category] = totals.get(category, Fraction(0)) + _fr(item["amount"])
+
+        kernel.each_star(add_cost, enumerate(payload["costs"]))
         total = sum(totals.values(), Fraction(0))
         unit = payload["unit"]
         per_unit = total / _fr(payload["volume"])
@@ -283,10 +292,9 @@ def rightsize(payload: dict[str, Any]) -> dict[str, Any]:
         hours = _fr(payload.get("hours_per_month", 730))
         cpu_price, mem_price = _fr(payload["cpu_price_per_core_hour"]), _fr(payload["mem_price_per_gib_hour"])
         _unique("workloads", [w["name"] for w in payload["workloads"]], "workload name")
-        records, findings = [], []
-        counts = {"downsize": 0, "upsize": 0, "mixed": 0, "keep": 0}
-        gross, extra = Fraction(0), Fraction(0)
-        for index, w in enumerate(payload["workloads"]):
+        findings: list[dict[str, Any]] = []
+
+        def size_workload(index: int, w: dict[str, Any]) -> tuple[dict[str, Any], list[Fraction]]:
             name = w["name"]
             if w["cpu_p95_m"] > w["cpu_p99_m"]:
                 _bad("workloads", f"workloads[{index}]: cpu_p95_m must not exceed cpu_p99_m")
@@ -310,33 +318,36 @@ def rightsize(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_finding(f"RS-{name}-mem-peak", "major", f"{name}: memory p99 {_num(mem_p99)}MiB is above the request {_num(mem_req)}MiB (eviction candidate under node pressure)"))
             actions = {cpu_action, mem_action} - {"keep"}
             action = "keep" if not actions else (next(iter(actions)) if len(actions) == 1 else "mixed")
-            saving = Fraction(0)
             replicas = Fraction(w["replicas"])
-            deltas = (
-                ("cpu", cpu_action, cpu_req, cpu_rec, "m", cpu_price / 1000),
-                ("mem", mem_action, mem_req, mem_rec, "MiB", mem_price / 1024),
+            resizes = [
+                (resource, act, req, rec, unit_name, (req - rec) * price_per_unit * replicas * hours)
+                for resource, act, req, rec, unit_name, price_per_unit in (
+                    ("cpu", cpu_action, cpu_req, cpu_rec, "m", cpu_price / 1000),
+                    ("mem", mem_action, mem_req, mem_rec, "MiB", mem_price / 1024),
+                )
+                if act != "keep"
+            ]
+            findings.extend(
+                _finding(f"RS-{name}-{resource}", "minor" if act == "downsize" else "major", f"{name}: {resource} request {_num(req)}{unit_name} -> {_num(rec)}{unit_name} ({act})")
+                for resource, act, req, rec, unit_name, _ in resizes
             )
-            for resource, act, req, rec, unit_name, price_per_unit in deltas:
-                if act == "keep":
-                    continue
-                delta = (req - rec) * price_per_unit * replicas * hours
-                saving += delta
-                if delta > 0:
-                    gross += delta
-                else:
-                    extra -= delta
-                severity = "minor" if act == "downsize" else "major"
-                findings.append(_finding(f"RS-{name}-{resource}", severity, f"{name}: {resource} request {_num(req)}{unit_name} -> {_num(rec)}{unit_name} ({act})"))
-            counts[action] += 1
-            records.append({
+            deltas = [delta for *_, delta in resizes]
+            record = {
                 "name": name,
                 "action": action,
                 "cpu_request_m": _r(cpu_req),
                 "cpu_recommended_m": int(cpu_rec if cpu_action != "keep" else math.ceil(cpu_req)),
                 "mem_request_mib": _r(mem_req),
                 "mem_recommended_mib": int(mem_rec if mem_action != "keep" else math.ceil(mem_req)),
-                "monthly_saving": _r(saving, 2),
-            })
+                "monthly_saving": _r(sum(deltas, Fraction(0)), 2),
+            }
+            return record, deltas
+
+        sized = [size_workload(index, w) for index, w in enumerate(payload["workloads"])]
+        records = [record for record, _ in sized]
+        counts = Counter(record["action"] for record in records)
+        gross = sum((delta for _, deltas in sized for delta in deltas if delta > 0), Fraction(0))
+        extra = -sum((delta for _, deltas in sized for delta in deltas if delta <= 0), Fraction(0))
         changed = len(records) - counts["keep"]
         return {
             "state": "SUCCESS",
@@ -515,19 +526,19 @@ def spend_anomaly(payload: dict[str, Any]) -> dict[str, Any]:
                 method, scale, factor = "mean_ad", mean_ad * MEAN_AD_FACTOR, Fraction(1)
             else:
                 method, scale, factor = "constant", Fraction(0), Fraction(1)
-        anomalies, findings = [], []
-        excess = Fraction(0)
-        if scale > 0:
-            for index, value in enumerate(values):
-                z = factor * (value - median) / scale
-                if abs(z) > threshold:
-                    up = value > median
-                    when = (start + timedelta(days=index)).isoformat()
-                    if up:
-                        excess += value - median
-                    severity = ("major" if abs(z) >= threshold * 2 else "minor") if up else "info"
-                    findings.append(_finding(f"SA-{when}", severity, f"{when}: spend {_num(value)} is {'above' if up else 'below'} the median {_num(median)} (z={_num(z)})"))
-                    anomalies.append({"index": index, "date": when, "value": _r(value, 4), "z_score": _r(z, 3), "direction": "up" if up else "down"})
+        findings: list[dict[str, Any]] = []
+        scored = ((index, value, factor * (value - median) / scale) for index, value in enumerate(values) if scale > 0)
+        flagged = [(index, value, z) for index, value, z in scored if abs(z) > threshold]
+        excess = sum((value - median for _, value, _ in flagged if value > median), Fraction(0))
+
+        def anomaly(index: int, value: Fraction, z: Fraction) -> dict[str, Any]:
+            up = value > median
+            when = (start + timedelta(days=index)).isoformat()
+            severity = ("major" if abs(z) >= threshold * 2 else "minor") if up else "info"
+            findings.append(_finding(f"SA-{when}", severity, f"{when}: spend {_num(value)} is {'above' if up else 'below'} the median {_num(median)} (z={_num(z)})"))
+            return {"index": index, "date": when, "value": _r(value, 4), "z_score": _r(z, 3), "direction": "up" if up else "down"}
+
+        anomalies = [anomaly(index, value, z) for index, value, z in flagged]
         return {
             "state": "SUCCESS",
             "day_count": len(values),
@@ -557,22 +568,27 @@ def _tag_problems(tags: list[dict[str, Any]], required: list[str], allowed: dict
     required `owner` and is reported as case_mismatch. Only required keys are judged; a repeated key is judged on
     every one of its values, so a blank or invalid duplicate is not hidden behind a valid first value."""
     by_key: dict[str, list[str]] = {}
-    for tag in tags:
+
+    def index_tag(tag: dict[str, Any]) -> None:
         by_key.setdefault(tag["key"], []).append(tag["value"])
+
+    kernel.each(index_tag, tags)
     folded = {key.lower() for key in by_key}
-    problems: list[tuple[str, str]] = []
-    for key in required:
+
+    def key_problems(key: str) -> list[tuple[str, str]]:
         values = by_key.get(key)
         if values is None:
-            problems.append(("case_mismatch" if key.lower() in folded else "missing", key))
-            continue
+            return [("case_mismatch" if key.lower() in folded else "missing", key)]
+        found: list[tuple[str, str]] = []
         if len(values) > 1:
-            problems.append(("duplicate_key", key))
+            found.append(("duplicate_key", key))
         if any(_blank(value) for value in values):
-            problems.append(("empty_value", key))
+            found.append(("empty_value", key))
         if key in allowed and any(not _blank(value) and value not in allowed[key] for value in values):
-            problems.append(("invalid_value", key))
-    return problems
+            found.append(("invalid_value", key))
+        return found
+
+    return [problem for key in required for problem in key_problems(key)]
 
 
 def tag_coverage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -591,38 +607,35 @@ def tag_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         required = payload["required_keys"]
         _unique("required_keys", required, "required key")
         allowed: dict[str, list[str]] = {}
-        for index, rule in enumerate(payload.get("allowed_values", [])):
+
+        def add_rule(index: int, rule: dict[str, Any]) -> None:
             if rule["key"] not in required:
                 _bad("allowed_values", f"allowed_values[{index}].key is not one of required_keys")
             if rule["key"] in allowed:
                 _bad("allowed_values", f"allowed_values[{index}].key repeats an earlier allowed_values key")
             allowed[rule["key"]] = list(rule["values"])
+
+        kernel.each_star(add_rule, enumerate(payload.get("allowed_values", [])))
         min_cov = _fr(payload.get("min_coverage_pct", 95))
-        total_cost = compliant_cost = Fraction(0)
-        compliant = 0
-        counts = {name: 0 for name in PROBLEM_TYPES}
-        offenders = []
-        for resource in resources:
-            cost = _fr(resource["monthly_cost"])
-            total_cost += cost
-            problems = _tag_problems(resource["tags"], required, allowed)
-            if not problems:
-                compliant += 1
-                compliant_cost += cost
-                continue
-            for problem, _ in problems:
-                counts[problem] += 1
-            offenders.append((cost, resource["id"], problems))
+        assessed = [(_fr(r["monthly_cost"]), r, _tag_problems(r["tags"], required, allowed)) for r in resources]
+        total_cost = sum((cost for cost, _, _ in assessed), Fraction(0))
+        compliant_costs = [cost for cost, _, problems in assessed if not problems]
+        compliant = len(compliant_costs)
+        compliant_cost = sum(compliant_costs, Fraction(0))
+        counts = Counter(problem for _, _, problems in assessed for problem, _ in problems)
+        offenders = [(cost, resource["id"], problems) for cost, resource, problems in assessed if problems]
         count = len(resources)
         coverage = Fraction(compliant, count) * 100
         cost_coverage = compliant_cost / total_cost * 100 if total_cost > 0 else coverage
         offenders.sort(key=lambda item: (-item[0], item[1]))
-        findings = []
-        for cost, rid, problems in offenders[:MAX_FINDINGS]:
+
+        def offender_finding(cost: Fraction, rid: str, problems: list[tuple[str, str]]) -> dict[str, Any]:
             severity = "major" if any(p in BLOCKING_PROBLEMS for p, _ in problems) else "minor"
             ordered = sorted(problems)
             detail = "; ".join(f"{p}: {k}" for p, k in ordered[:5]) + (f"; (+{len(ordered) - 5} more)" if len(ordered) > 5 else "")
-            findings.append(_finding(rid, severity, f"{rid} ({_num(cost)}/month) {detail}"))
+            return _finding(rid, severity, f"{rid} ({_num(cost)}/month) {detail}")
+
+        findings = [offender_finding(cost, rid, problems) for cost, rid, problems in offenders[:MAX_FINDINGS]]
         return {
             "state": "SUCCESS",
             "resource_count": count,
@@ -652,31 +665,33 @@ def idle_resources(payload: dict[str, Any]) -> dict[str, Any]:
         threshold = _fr(payload["threshold_pct"])
         min_days = payload["min_idle_days"]
         _unique("resources", [r["id"] for r in payload["resources"]], "resource id")
-        idle, insufficient, findings = [], [], []
-        idle_cost = Fraction(0)
-        for resource in payload["resources"]:
+        idle: list[dict[str, Any]] = []
+        insufficient: list[str] = []
+        findings: list[dict[str, Any]] = []
+
+        def assess(resource: dict[str, Any]) -> Fraction:
+            """Record the resource's verdict and return the monthly cost it wastes."""
             series = resource["daily_utilization_pct"]
             if len(series) < min_days:
                 insufficient.append(resource["id"])
-                continue
-            run = 0
-            for sample in reversed(series):
-                if _fr(sample) < threshold:
-                    run += 1
-                else:
-                    break
+                return Fraction(0)
+            run = sum(1 for _ in takewhile(lambda sample: _fr(sample) < threshold, reversed(series)))
             if run < min_days:
-                continue
+                return Fraction(0)
             cost = _fr(resource["monthly_cost"])
-            idle_cost += cost
             kind = resource["kind"]
             idle.append({"id": resource["id"], "kind": kind, "idle_days": run, "monthly_cost": _r(cost, 2), "recommendation": RECOMMENDATION_BY_KIND[kind]})
             findings.append(_finding(resource["id"], "major" if run == len(series) else "minor",
                                      f"{resource['id']} ({kind}) idle for {run} day(s) below {_num(threshold)}%: {_num(cost)}/month"))
+            return cost
+
+        idle_cost = sum((assess(resource) for resource in payload["resources"]), Fraction(0))
         idle.sort(key=lambda item: (-item["monthly_cost"], item["id"]))
         findings.sort(key=lambda item: (item["severity"] != "major", item["id"]))
-        for rid in sorted(insufficient):
-            findings.append(_finding(rid, "info", f"{rid}: fewer than {min_days} daily samples, idleness cannot be judged"))
+        findings.extend(
+            _finding(rid, "info", f"{rid}: fewer than {min_days} daily samples, idleness cannot be judged")
+            for rid in sorted(insufficient)
+        )
         return {
             "state": "SUCCESS",
             "resource_count": len(payload["resources"]),
@@ -710,49 +725,51 @@ def storage_tiering(payload: dict[str, Any]) -> dict[str, Any]:
         if len(tiers) != len(payload["tiers"]):
             _bad("tiers", "tier names must be unique")
         _unique("datasets", [d["name"] for d in payload["datasets"]], "dataset name")
-        records, findings = [], []
-        saving_total = transition_total = Fraction(0)
-        moves = 0
+        findings: list[dict[str, Any]] = []
+        moved: list[tuple[Fraction, Fraction]] = []  # (monthly saving, transition cost) of each dataset that moves
 
         def monthly(tier: dict[str, Any], size: Fraction, reads: Fraction) -> Fraction:
             return size * _fr(tier["storage_per_gb_month"]) + reads * _fr(tier["retrieval_per_gb"])
 
-        for dataset_index, dataset in enumerate(payload["datasets"]):
+        def place(dataset_index: int, dataset: dict[str, Any]) -> dict[str, Any]:
             current = tiers.get(dataset["current_tier"])
             if current is None:
                 _bad("datasets", f"datasets[{dataset_index}].current_tier is not one of the listed tiers")
             size, reads = _fr(dataset["size_gb"]), _fr(dataset["monthly_read_gb"])
             months = Fraction(dataset["retention_days"], MONTH_DAYS)
             now_cost = monthly(current, size, reads)
-            best = None
-            for name in sorted(tiers):
-                tier = tiers[name]
-                if name == current["name"] or dataset["retention_days"] < tier["min_storage_days"]:
-                    continue
-                saving = now_cost - monthly(tier, size, reads)
-                transition = size * _fr(tier["transition_in_per_gb"])
-                net = saving * months - transition
-                if best is None or net > best[0]:
-                    best = (net, name, saving, transition)
-            if best is not None and best[0] > 0:
-                net, target, saving, transition = best
-                moves += 1
-                saving_total += saving
-                transition_total += transition
-                payback = transition / saving
-                records.append({
-                    "name": dataset["name"], "current_tier": current["name"], "recommended_tier": target,
-                    "monthly_cost_now": _r(now_cost, 2), "monthly_cost_after": _r(now_cost - saving, 2),
-                    "monthly_saving": _r(saving, 2), "transition_cost": _r(transition, 2),
-                    "net_saving_over_retention": _r(net, 2), "payback_months": _r(payback),
-                })
-                findings.append(_finding(f"ST-{dataset['name']}", "minor", f"{dataset['name']}: move {current['name']} -> {target}, saves {_num(saving)}/month, payback {_num(payback)} month(s)"))
-            else:
-                records.append({
+
+            def option(name: str) -> tuple[Fraction, str, Fraction, Fraction]:
+                saving = now_cost - monthly(tiers[name], size, reads)
+                transition = size * _fr(tiers[name]["transition_in_per_gb"])
+                return saving * months - transition, name, saving, transition
+
+            options = (
+                option(name) for name in sorted(tiers)
+                if not (name == current["name"] or dataset["retention_days"] < tiers[name]["min_storage_days"])
+            )
+            best = max(options, key=itemgetter(0), default=None)
+            if best is None or best[0] <= 0:
+                return {
                     "name": dataset["name"], "current_tier": current["name"], "recommended_tier": current["name"],
                     "monthly_cost_now": _r(now_cost, 2), "monthly_cost_after": _r(now_cost, 2),
                     "monthly_saving": 0.0, "transition_cost": 0.0, "net_saving_over_retention": 0.0, "payback_months": 0.0,
-                })
+                }
+            net, target, saving, transition = best
+            moved.append((saving, transition))
+            payback = transition / saving
+            findings.append(_finding(f"ST-{dataset['name']}", "minor", f"{dataset['name']}: move {current['name']} -> {target}, saves {_num(saving)}/month, payback {_num(payback)} month(s)"))
+            return {
+                "name": dataset["name"], "current_tier": current["name"], "recommended_tier": target,
+                "monthly_cost_now": _r(now_cost, 2), "monthly_cost_after": _r(now_cost - saving, 2),
+                "monthly_saving": _r(saving, 2), "transition_cost": _r(transition, 2),
+                "net_saving_over_retention": _r(net, 2), "payback_months": _r(payback),
+            }
+
+        records = [place(index, dataset) for index, dataset in enumerate(payload["datasets"])]
+        moves = len(moved)
+        saving_total = sum((saving for saving, _ in moved), Fraction(0))
+        transition_total = sum((transition for _, transition in moved), Fraction(0))
         return {
             "state": "SUCCESS",
             "dataset_count": len(records),
@@ -790,24 +807,26 @@ def egress_cost(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         rates = payload["rates"]
         tiers = payload["internet_tiers"]
-        previous = None
-        for index, tier in enumerate(tiers):
-            start = _fr(tier["starts_at_gb"])
-            if index == 0 and start != 0:
-                _bad("internet_tiers", "the first tier must start at 0 GB")
-            if previous is not None and start <= previous:
-                _bad("internet_tiers", "starts_at_gb must be strictly ascending")
-            previous = start
+        starts = [_fr(tier["starts_at_gb"]) for tier in tiers]
+        if starts and starts[0] != 0:
+            _bad("internet_tiers", "the first tier must start at 0 GB")
+        if any(start <= previous for previous, start in pairwise(starts)):
+            _bad("internet_tiers", "starts_at_gb must be strictly ascending")
         gb = {"cross_az": Fraction(0), "cross_region": Fraction(0), "internet": Fraction(0), "nat_processing": Fraction(0)}
-        for flow in payload["flows"]:
+
+        def add_flow(flow: dict[str, Any]) -> None:
             gb[flow["kind"]] += _fr(flow["monthly_gb"])
             if flow["via_nat"]:
                 gb["nat_processing"] += _fr(flow["monthly_gb"])
-        internet_cost = Fraction(0)
-        for index, tier in enumerate(tiers):
-            low = _fr(tier["starts_at_gb"])
-            high = _fr(tiers[index + 1]["starts_at_gb"]) if index + 1 < len(tiers) else gb["internet"]
-            internet_cost += _fr(tier["per_gb"]) * max(Fraction(0), min(gb["internet"], high) - low)
+
+        kernel.each(add_flow, payload["flows"])
+        internet_cost = sum(
+            (
+                _fr(tier["per_gb"]) * max(Fraction(0), min(gb["internet"], high) - low)
+                for tier, low, high in zip(tiers, starts, [*starts[1:], gb["internet"]])
+            ),
+            Fraction(0),
+        )
         cost = {
             "cross_az": gb["cross_az"] * _fr(rates["cross_az_per_gb"]),
             "cross_region": gb["cross_region"] * _fr(rates["cross_region_per_gb"]),
@@ -817,19 +836,17 @@ def egress_cost(payload: dict[str, Any]) -> dict[str, Any]:
         total = sum(cost.values(), Fraction(0))
         blended = internet_cost / gb["internet"] if gb["internet"] > 0 else Fraction(0)
         flow_rate = {"cross_az": _fr(rates["cross_az_per_gb"]), "cross_region": _fr(rates["cross_region_per_gb"]), "internet": blended}
-        per_flow = []
-        for flow in payload["flows"]:
+
+        def price(flow: dict[str, Any]) -> tuple[Fraction, str, str, Fraction]:
             volume = _fr(flow["monthly_gb"])
             flow_cost = volume * flow_rate[flow["kind"]] + (volume * _fr(rates["nat_processing_per_gb"]) if flow["via_nat"] else 0)
-            per_flow.append((flow_cost, flow["name"], flow["kind"], volume))
-        per_flow.sort(key=lambda item: (-item[0], item[1]))
-        dominant, findings = "", []
-        if total > 0:
-            for category in sorted(cost):
-                if cost[category] * 2 >= total:
-                    dominant = category
-                    findings.append(_finding(f"EG-{category}", "minor", f"{category} is {_num(cost[category] / total * 100)}% of transfer cost: {EGRESS_ADVICE[category]}"))
-                    break
+            return flow_cost, flow["name"], flow["kind"], volume
+
+        per_flow = sorted((price(flow) for flow in payload["flows"]), key=lambda item: (-item[0], item[1]))
+        dominant = next((category for category in sorted(cost) if cost[category] * 2 >= total), "") if total > 0 else ""
+        findings = []
+        if dominant:
+            findings.append(_finding(f"EG-{dominant}", "minor", f"{dominant} is {_num(cost[dominant] / total * 100)}% of transfer cost: {EGRESS_ADVICE[dominant]}"))
         return {
             "state": "SUCCESS",
             "total_gb": _r(sum((gb[k] for k in ("cross_az", "cross_region", "internet")), Fraction(0))),
@@ -864,10 +881,9 @@ def spot_suitability(payload: dict[str, Any]) -> dict[str, Any]:
         min_savings = _fr(payload.get("min_savings_pct", 30))
         floor_pct = _fr(payload.get("on_demand_floor_pct", 20))
         _unique("workloads", [w["name"] for w in payload["workloads"]], "workload name")
-        records, findings = [], []
-        saving_total = Fraction(0)
-        counts = {"suitable": 0, "marginal": 0, "unsuitable": 0}
-        for index, w in enumerate(payload["workloads"]):
+        findings: list[dict[str, Any]] = []
+
+        def assess(index: int, w: dict[str, Any]) -> tuple[dict[str, Any], Fraction]:
             tolerance = w["fault_tolerance"]
             if tolerance == "checkpointed" and "checkpoint_interval_minutes" not in w:
                 _bad("workloads", f"workloads[{index}]: checkpointed work needs checkpoint_interval_minutes")
@@ -890,19 +906,23 @@ def spot_suitability(payload: dict[str, Any]) -> dict[str, Any]:
                 verdict, reason = "marginal", "on-demand-floor-leaves-no-spot-replicas"
             else:
                 verdict, reason = "suitable", "ok"
-            counts[verdict] += 1
             spot_replicas, saving = 0, Fraction(0)
             if verdict == "suitable":
                 spot_replicas = w["replicas"] - max(1, math.ceil(w["replicas"] * floor_pct / 100))
                 saving = spot_replicas * HOURS_PER_MONTH * (on_demand - effective)
-                saving_total += saving
                 findings.append(_finding(f"SP-{w['name']}", "minor", f"{w['name']}: run {spot_replicas} of {w['replicas']} replicas on spot, saves {_num(saving)}/month ({_num(savings)}% per instance-hour)"))
             else:
                 findings.append(_finding(f"SP-{w['name']}", "info", f"{w['name']}: {verdict} ({reason})"))
-            records.append({
+            record = {
                 "name": w["name"], "verdict": verdict, "reason": reason, "effective_spot_hourly": _r(effective, 6),
                 "savings_pct": _r(savings), "spot_replicas": spot_replicas, "monthly_saving": _r(saving, 2),
-            })
+            }
+            return record, saving
+
+        assessed = [assess(index, w) for index, w in enumerate(payload["workloads"])]
+        records = [record for record, _ in assessed]
+        saving_total = sum((saving for _, saving in assessed), Fraction(0))
+        counts = Counter(record["verdict"] for record in records)
         return {
             "state": "SUCCESS",
             "workload_count": len(records),
@@ -931,11 +951,14 @@ def carbon_estimate(payload: dict[str, Any]) -> dict[str, Any]:
     emissions, else no_action. Embodied emissions and network energy are out of scope."""
 
     def work() -> dict[str, Any]:
-        grid = {}
-        for grid_index, row in enumerate(payload["grid_intensity"]):
+        grid: dict[str, dict[str, Any]] = {}
+
+        def add_region(grid_index: int, row: dict[str, Any]) -> None:
             if row["region"] in grid:
                 _bad("grid_intensity", f"grid_intensity[{grid_index}] repeats an earlier region")
             grid[row["region"]] = row
+
+        kernel.each_star(add_region, enumerate(payload["grid_intensity"]))
         _unique("workloads", [w["name"] for w in payload["workloads"]], "workload name")
         pue = _fr(payload["pue"])
         min_saving = _fr(payload.get("min_saving_pct", 10))
@@ -943,22 +966,26 @@ def carbon_estimate(payload: dict[str, Any]) -> dict[str, Any]:
         best = eligible[0] if eligible else ""
         best_intensity = _fr(grid[best]["g_co2e_per_kwh"]) if best else Fraction(0)
         by_region: dict[str, Fraction] = {}
-        records, findings = [], []
-        energy_total = emissions_total = saving_total = Fraction(0)
-        for index, w in enumerate(payload["workloads"]):
+        findings: list[dict[str, Any]] = []
+
+        def assess(index: int, w: dict[str, Any]) -> tuple[dict[str, Any], Fraction, Fraction, Fraction]:
             if w["region"] not in grid:
                 _bad("workloads", f"workloads[{index}]: its region has no grid_intensity row")
             intensity = _fr(grid[w["region"]]["g_co2e_per_kwh"])
             kwh = _fr(w["avg_power_w"]) * _fr(w["hours"]) / 1000 * pue
             kg = kwh * intensity / 1000
             saving = max(Fraction(0), kwh * (intensity - best_intensity) / 1000) if best else Fraction(0)
-            energy_total += kwh
-            emissions_total += kg
-            saving_total += saving
             by_region[w["region"]] = by_region.get(w["region"], Fraction(0)) + kg
-            records.append({"name": w["name"], "region": w["region"], "energy_kwh": _r(kwh), "kg_co2e": _r(kg), "potential_saving_kg": _r(saving)})
             if saving > 0:
                 findings.append(_finding(f"CO-{w['name']}", "info", f"{w['name']}: moving {w['region']} -> {best} avoids {_num(saving)} kgCO2e"))
+            record = {"name": w["name"], "region": w["region"], "energy_kwh": _r(kwh), "kg_co2e": _r(kg), "potential_saving_kg": _r(saving)}
+            return record, kwh, kg, saving
+
+        assessed = [assess(index, w) for index, w in enumerate(payload["workloads"])]
+        records = [record for record, *_ in assessed]
+        energy_total = sum((kwh for _, kwh, _, _ in assessed), Fraction(0))
+        emissions_total = sum((kg for _, _, kg, _ in assessed), Fraction(0))
+        saving_total = sum((saving for *_, saving in assessed), Fraction(0))
         saving_pct = saving_total / emissions_total * 100 if emissions_total > 0 else Fraction(0)
         return {
             "state": "SUCCESS",
@@ -1008,26 +1035,32 @@ def showback(payload: dict[str, Any]) -> dict[str, Any]:
         floors = [math.floor(x) for x in exact]
         leftover = cents - sum(floors)
         order = sorted(range(len(consumers)), key=lambda i: (-(exact[i] - floors[i]), consumers[i]["team"]))
-        for i in order[:leftover]:
-            floors[i] += 1
-        rows = []
-        for i, c in enumerate(consumers):
+        rounded_up = set(order[:leftover])
+        floors = [floor + (i in rounded_up) for i, floor in enumerate(floors)]
+
+        def allocation(i: int, c: dict[str, Any]) -> dict[str, Any]:
             direct = _fr(c["direct_cost"])
-            rows.append({
+            return {
                 "team": c["team"], "direct_cost": _r(direct, 4), "shared_allocation": _r(Fraction(floors[i], 100), 2),
                 "total_cost": _r(direct + Fraction(floors[i], 100), 4),
                 "share_pct": _r(Fraction(floors[i], cents) * 100) if cents else 0.0,
-            })
+            }
+
+        rows = [allocation(i, c) for i, c in enumerate(consumers)]
         rows.sort(key=lambda row: row["team"])
-        findings = []
+        findings: list[dict[str, Any]] = []
         if len(consumers) > 1 and cents:
-            for i in sorted(range(len(consumers)), key=lambda i: consumers[i]["team"]):
-                if floors[i] * 2 >= cents:
-                    findings.append(_finding(f"SB-{consumers[i]['team']}", "info", f"{consumers[i]['team']} carries {_num(Fraction(floors[i], cents) * 100)}% of the shared cost"))
+            findings.extend(
+                _finding(f"SB-{consumers[i]['team']}", "info", f"{consumers[i]['team']} carries {_num(Fraction(floors[i], cents) * 100)}% of the shared cost")
+                for i in sorted(range(len(consumers)), key=lambda i: consumers[i]["team"])
+                if floors[i] * 2 >= cents
+            )
         if method == "usage":
-            for c in sorted(consumers, key=lambda c: c["team"]):
-                if _fr(c["usage"]) == 0:
-                    findings.append(_finding(f"SB-{c['team']}-idle", "info", f"{c['team']} reported no usage and receives no shared cost"))
+            findings.extend(
+                _finding(f"SB-{c['team']}-idle", "info", f"{c['team']} reported no usage and receives no shared cost")
+                for c in sorted(consumers, key=lambda c: c["team"])
+                if _fr(c["usage"]) == 0
+            )
         return {
             "state": "SUCCESS",
             "method": method,

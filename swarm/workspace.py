@@ -33,6 +33,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Mapping
 
+from .continuum import kernel
 from .manifest import agent_slug
 
 SPEC: dict[str, Any] = json.loads((Path(__file__).resolve().parent / "substrate_mcp.json").read_text(encoding="utf-8"))
@@ -113,10 +114,9 @@ def _open_directory(path: Path, *, create: bool = False, private: bool = False,
     """Walk from the root with pinned, no-follow directory descriptors, never through an ancestor symlink."""
     path = path.absolute()
     fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
-    current = Path(path.anchor)
     try:
-        for part in path.parts[1:]:
-            current /= part
+        def descend(part: str) -> None:
+            nonlocal fd
             try:
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except FileNotFoundError:
@@ -132,6 +132,8 @@ def _open_directory(path: Path, *, create: bool = False, private: bool = False,
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
+
+        kernel.each(descend, path.parts[1:])
         if private:
             _private_directory(path, os.fstat(fd))
         return fd
@@ -211,25 +213,29 @@ def read_token(path: Path) -> str:
 
 
 def _stage_file(fd: int, data: bytes, mode: int) -> tuple[str, FileState]:
-    for _ in range(16):
+    def create(_: int) -> tuple[str, int] | None:
         name = f".substrate-{secrets.token_hex(16)}.tmp"
         try:
-            target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            return name, os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         except FileExistsError:
-            continue
-        try:
-            with os.fdopen(target, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fchmod(stream.fileno(), mode)
-            state = _file_state(fd, name)
-            if state is None:
-                raise EnvFileProblem("substrate staging file disappeared; re-run")
-            return name, state
-        except BaseException:
-            os.unlink(name, dir_fd=fd)
-            raise
-    raise FileExistsError("cannot allocate an exclusive substrate staging file")
+            return None
+
+    created = kernel.first(create, range(16))
+    if created is None:
+        raise FileExistsError("cannot allocate an exclusive substrate staging file")
+    name, target = created
+    try:
+        with os.fdopen(target, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+        state = _file_state(fd, name)
+        if state is None:
+            raise EnvFileProblem("substrate staging file disappeared; re-run")
+        return name, state
+    except BaseException:
+        os.unlink(name, dir_fd=fd)
+        raise
 
 
 @dataclass
@@ -284,69 +290,78 @@ class FileTransaction:
             os.close(current)
 
     def commit(self) -> None:
-        for item in self.writes:
-            self._check(item)
-        for item in self.writes:
-            self._check(item)
-            os.replace(item.staged, item.path.name, src_dir_fd=item.fd, dst_dir_fd=item.fd)
-            item.staged = ""
-            item.committed = True
+        kernel.each(self._check, self.writes)
+        kernel.each(self._publish, self.writes)
         self.complete = True
+
+    def _publish(self, item: _Write) -> None:
+        self._check(item)
+        os.replace(item.staged, item.path.name, src_dir_fd=item.fd, dst_dir_fd=item.fd)
+        item.staged = ""
+        item.committed = True
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
                  tb: TracebackType | None) -> None:
-        problems = []
+        problems: list[str] = []
+
+        def roll_back(item: _Write) -> None:
+            if not item.committed:
+                return
+            try:
+                if _file_state(item.fd, item.path.name) != item.installed:
+                    problems.append(f"{item.path}: external intervening change preserved")
+                elif item.restore:
+                    os.replace(item.restore, item.path.name, src_dir_fd=item.fd, dst_dir_fd=item.fd)
+                    item.restore = ""
+                else:
+                    os.unlink(item.path.name, dir_fd=item.fd)
+            except (OSError, EnvFileProblem):
+                if item.restore:
+                    try:
+                        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+                        rfd = os.open(item.restore, flags, dir_fd=item.fd)
+                        try:
+                            rst = os.fstat(rfd)
+                            if stat.S_ISREG(rst.st_mode):
+                                os.fchmod(rfd, 0o600)
+                        finally:
+                            os.close(rfd)
+                    except OSError:
+                        pass
+                    recovery = item.path.parent / item.restore
+                    item.restore = ""  # retain on disk: do not unlink in cleanup
+                    problems.append(f"{item.path}: rollback could not restore this file; recovery copy retained at {recovery}")
+                else:
+                    problems.append(f"{item.path}: rollback could not restore this file")
+
+        def discard(item: _Write) -> None:
+            def remove(name: str) -> None:
+                try:
+                    os.unlink(name, dir_fd=item.fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    problems.append(f"{item.path}: could not remove a staging file")
+
+            kernel.each(remove, filter(None, (item.staged, item.restore)))
+            os.close(item.fd)
+
+        def release(fd: int, name: str, st: os.stat_result) -> None:
+            try:
+                now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not self.complete and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                    os.rmdir(name, dir_fd=fd)  # only empty directories we created
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
         try:
             if not self.complete:
-                for item in reversed(self.writes):
-                    if not item.committed:
-                        continue
-                    try:
-                        if _file_state(item.fd, item.path.name) != item.installed:
-                            problems.append(f"{item.path}: external intervening change preserved")
-                        elif item.restore:
-                            os.replace(item.restore, item.path.name, src_dir_fd=item.fd, dst_dir_fd=item.fd)
-                            item.restore = ""
-                        else:
-                            os.unlink(item.path.name, dir_fd=item.fd)
-                    except (OSError, EnvFileProblem):
-                        if item.restore:
-                            try:
-                                flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-                                rfd = os.open(item.restore, flags, dir_fd=item.fd)
-                                try:
-                                    rst = os.fstat(rfd)
-                                    if stat.S_ISREG(rst.st_mode):
-                                        os.fchmod(rfd, 0o600)
-                                finally:
-                                    os.close(rfd)
-                            except OSError:
-                                pass
-                            recovery = item.path.parent / item.restore
-                            item.restore = ""  # retain on disk: do not unlink in cleanup
-                            problems.append(f"{item.path}: rollback could not restore this file; recovery copy retained at {recovery}")
-                        else:
-                            problems.append(f"{item.path}: rollback could not restore this file")
+                kernel.each(roll_back, reversed(self.writes))
         finally:
-            for item in self.writes:
-                for name in (item.staged, item.restore):
-                    if name:
-                        try:
-                            os.unlink(name, dir_fd=item.fd)
-                        except FileNotFoundError:
-                            pass
-                        except OSError:
-                            problems.append(f"{item.path}: could not remove a staging file")
-                os.close(item.fd)
-            for fd, name, st in reversed(self.created):
-                try:
-                    now = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if not self.complete and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-                        os.rmdir(name, dir_fd=fd)  # only empty directories we created
-                except OSError:
-                    pass
-                finally:
-                    os.close(fd)
+            kernel.each(discard, self.writes)
+            kernel.each_star(release, reversed(self.created))
         if problems:
             raise EnvFileProblem("; ".join(problems)) from exc
 

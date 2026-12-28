@@ -17,10 +17,21 @@ import secrets
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from itertools import chain, islice
+from typing import Any, Callable, Iterable
 
 from . import substrate_client
 from .errors import SwarmError, ErrorCode
+from .continuum import kernel
+
+
+_NOT_JSON_WS = re.compile(r"[^ \t\r\n]")
+# A quoted string, skipping escape pairs; possessive so an unterminated one fails in linear time.
+_JSON_STRING_PATTERN = r'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+_JSON_STRING = re.compile(_JSON_STRING_PATTERN, re.DOTALL)
+# A whole string, a container bracket, or the lone quote of an unterminated string.
+_JSON_STRUCTURE = re.compile(_JSON_STRING_PATTERN + r'|["{}\[\]]', re.DOTALL)
+_JSON_SCALAR_END = re.compile(r"[,}\] \t\r\n]")
 
 
 @dataclass(frozen=True)
@@ -141,10 +152,13 @@ def parse_workbook_ref(value: Any) -> WorkbookRef:
 
 def _object_pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
-    for key, value in pairs:
+
+    def add_unique(key: str, value: Any) -> None:
         if key in obj:
             raise ValueError(f"duplicate JSON key {key!r}")
         obj[key] = value
+
+    kernel.each_star(add_unique, pairs)
     return obj
 
 
@@ -218,14 +232,16 @@ def _validate_step_text_fields(step: Any) -> None:
             ErrorCode.E_CONTRACT,
             f"workbook step {step.id!r} acceptance exceeds {_MAX_STEP_ENTRY_LEN} characters",
         )
-    for field_name in ("tools", "skills", "checks", "guards"):
+
+    def require_string_list(field_name: str) -> None:
         values = getattr(step, field_name, ())
         if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {step.id!r} field {field_name!r} must be a list of strings",
             )
-        for entry in values:
+
+        def require_clean_entry(entry: Any) -> None:
             if not isinstance(entry, str):
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
@@ -242,6 +258,10 @@ def _validate_step_text_fields(step: Any) -> None:
                     f"workbook step {step.id!r} field {field_name!r} entry exceeds {_MAX_STEP_ENTRY_LEN} characters",
                 )
 
+        kernel.each(require_clean_entry, values)
+
+    kernel.each(require_string_list, ("tools", "skills", "checks", "guards"))
+
 
 def validate_step_dependencies(steps: Any) -> None:
     """Refuse self-dependencies, unknown dependency ids and dependency cycles.
@@ -253,7 +273,8 @@ def validate_step_dependencies(steps: Any) -> None:
     """
     steps = tuple(steps)
     seen: set[str] = set()
-    for step in steps:
+
+    def require_well_formed(step: Any) -> None:
         if not isinstance(step.id, str) or not step.id:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -283,7 +304,8 @@ def validate_step_dependencies(steps: Any) -> None:
                 ErrorCode.E_INPUT,
                 f"workbook step {step.id} depends_on must be a list of step ids",
             )
-        for dep in step.depends_on:
+
+        def require_clean_dependency(dep: Any) -> None:
             if not isinstance(dep, str):
                 raise SwarmError(
                     ErrorCode.E_INPUT,
@@ -300,49 +322,57 @@ def validate_step_dependencies(steps: Any) -> None:
                     ErrorCode.E_INPUT,
                     f"workbook step {step.id!r} depends_on entries must be at most {_MAX_STEP_ENTRY_LEN} characters",
                 )
-    ids = seen
-    for step in steps:
-        for dep in step.depends_on:
+
+        kernel.each(require_clean_dependency, step.depends_on)
+
+    kernel.each(require_well_formed, steps)
+
+    def require_known_dependencies(step: Any) -> None:
+        def require_known(dep: str) -> None:
             if dep == step.id:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step.id} depends on itself (self-dependency)",
                 )
-            if dep not in ids:
+            if dep not in seen:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step.id} depends on unknown step {dep!r}",
                 )
+
+        kernel.each(require_known, step.depends_on)
+
+    kernel.each(require_known_dependencies, steps)
     by_id = {step.id: step for step in steps}
-    state: dict[str, int] = {}  # absent/0 unvisited, 1 on stack, 2 done
+    state: dict[str, int] = {}  # absent unvisited, 1 on stack, 2 done
+
     # Iterative DFS: an explicit iterator stack keeps a long dependency
     # chain from hitting the Python recursion limit (RecursionError).
-    for step in steps:
-        if state.get(step.id, 0) != 0:
-            continue
-        path: list[str] = [step.id]
-        state[step.id] = 1
-        todo: list[tuple[str, Any]] = [(step.id, iter(by_id[step.id].depends_on))]
-        while todo:
-            node, deps = todo[-1]
-            pushed = False
-            for dep in deps:
-                if state.get(dep, 0) == 1:
-                    cycle = path[path.index(dep):] + [dep]
-                    raise SwarmError(
-                        ErrorCode.E_CONTRACT,
-                        "workbook step dependency cycle: " + " -> ".join(cycle),
-                    )
-                if state.get(dep, 0) == 0:
-                    state[dep] = 1
-                    path.append(dep)
-                    todo.append((dep, iter(by_id[dep].depends_on)))
-                    pushed = True
-                    break
-            if not pushed:
+    def require_acyclic_from(root: str) -> None:
+        path = [root]
+        state[root] = 1
+        todo = [iter(by_id[root].depends_on)]
+
+        def walk() -> bool | None:
+            dep = next((d for d in todo[-1] if state.get(d) != 2), None)
+            if dep is None:
                 todo.pop()
-                path.pop()
-                state[node] = 2
+                state[path.pop()] = 2
+                return None if todo else True
+            if state.get(dep) == 1:
+                cycle = path[path.index(dep):] + [dep]
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    "workbook step dependency cycle: " + " -> ".join(cycle),
+                )
+            state[dep] = 1
+            path.append(dep)
+            todo.append(iter(by_id[dep].depends_on))
+            return None
+
+        kernel.unfold(walk)
+
+    kernel.each(require_acyclic_from, (step.id for step in steps if step.id not in state))
 
 
 def serialize_workbook(workbook: Workbook) -> bytes:
@@ -351,8 +381,7 @@ def serialize_workbook(workbook: Workbook) -> bytes:
     ``depends_on`` is omitted when empty so legacy steps keep their
     pre-depends_on canonical bytes/digest; verify defaults it to ``()``.
     """
-    steps_doc = []
-    for step in workbook.steps:
+    def step_document(step: WorkbookStep) -> dict[str, Any]:
         entry = {
             "id": step.id,
             "tools": list(step.tools),
@@ -363,27 +392,22 @@ def serialize_workbook(workbook: Workbook) -> bytes:
         }
         if step.depends_on:
             entry["depends_on"] = list(step.depends_on)
-        steps_doc.append(entry)
-    doc = {"steps": steps_doc}
+        return entry
+
+    doc = {"steps": [step_document(step) for step in workbook.steps]}
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _json_skip_ws(text: str, i: int) -> int:
-    while i < len(text) and text[i] in " \t\r\n":
-        i += 1
-    return i
+    found = _NOT_JSON_WS.search(text, i)
+    return found.start() if found else len(text)
 
 
 def _json_scan_string(text: str, i: int) -> int:
-    j = i + 1
-    while j < len(text):
-        if text[j] == "\\":
-            j += 2
-            continue
-        if text[j] == '"':
-            return j + 1
-        j += 1
-    raise ValueError("unterminated string")
+    found = _JSON_STRING.match(text, i)
+    if found is None:
+        raise ValueError("unterminated string")
+    return found.end()
 
 
 def _json_scan_value(text: str, i: int) -> int:
@@ -394,25 +418,27 @@ def _json_scan_value(text: str, i: int) -> int:
         return _json_scan_string(text, i)
     if text[i] in "{[":
         stack: list[str] = []
-        j = i
-        while j < len(text):
-            if text[j] == '"':
-                j = _json_scan_string(text, j)
-                continue
-            if text[j] in "{[":
-                stack.append("}" if text[j] == "{" else "]")
-            elif text[j] in "}]":
-                if not stack or stack[-1] != text[j]:
+
+        def end_of_container(token: re.Match[str]) -> int | None:
+            lexeme = token[0]
+            if lexeme == '"':
+                raise ValueError("unterminated string")
+            if lexeme in ("{", "["):
+                stack.append("}" if lexeme == "{" else "]")
+            elif lexeme in ("}", "]"):
+                if not stack or stack[-1] != lexeme:
                     raise ValueError("mismatched container closer")
                 stack.pop()
                 if not stack:
-                    return j + 1
-            j += 1
-        raise ValueError("unterminated container")
-    j = i
-    while j < len(text) and text[j] not in ",}] \t\r\n":
-        j += 1
-    return j
+                    return token.end()
+            return None
+
+        closed_at = kernel.first(end_of_container, _JSON_STRUCTURE.finditer(text, i))
+        if closed_at is None:
+            raise ValueError("unterminated container")
+        return closed_at
+    end = _JSON_SCALAR_END.search(text, i)
+    return end.start() if end else len(text)
 
 
 def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, int]], int]:
@@ -423,7 +449,8 @@ def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, in
     i = _json_skip_ws(text, start + 1)
     if i < len(text) and text[i] == "}":
         return entries, i
-    while True:
+
+    def read_entry(i: int) -> int | kernel.Land[tuple[list[tuple[str, int, int]], int]]:
         i = _json_skip_ws(text, i)
         if text[i] != '"':
             raise ValueError("expected object key")
@@ -437,11 +464,12 @@ def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, in
         entries.append((key, value_start, value_end))
         i = _json_skip_ws(text, value_end)
         if i < len(text) and text[i] == ",":
-            i += 1
-            continue
+            return i + 1
         if i < len(text) and text[i] == "}":
-            return entries, i
+            return kernel.Land((entries, i))
         raise ValueError("expected ',' or '}' in object")
+
+    return kernel.drive(read_entry, i)
 
 
 def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
@@ -451,17 +479,19 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
     i = _json_skip_ws(text, start + 1)
     if i < len(text) and text[i] == "]":
         return spans
-    while True:
+
+    def read_element(i: int) -> int | kernel.Land[list[tuple[int, int]]]:
         elem_start = _json_skip_ws(text, i)
         elem_end = _json_scan_value(text, elem_start)
         spans.append((elem_start, elem_end))
         i = _json_skip_ws(text, elem_end)
         if i < len(text) and text[i] == ",":
-            i += 1
-            continue
+            return i + 1
         if i < len(text) and text[i] == "]":
-            return spans
+            return kernel.Land(spans)
         raise ValueError("expected ',' or ']' in array")
+
+    return kernel.drive(read_element, i)
 
 
 _WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
@@ -511,12 +541,34 @@ def _any_symlinked_prefix(path: Path, stop_at: Path | None = None) -> bool:
     compatibility and ignored.
     """
     absolute = Path(os.path.abspath(path))
-    prefix = Path(absolute.anchor)
-    for part in absolute.parts[1:]:
-        prefix = prefix / part
-        if prefix.is_symlink():
-            return True
-    return False
+    prefixes = islice(chain(reversed(absolute.parents), (absolute,)), 1, None)  # the anchor cannot be a link
+    return any(prefix.is_symlink() for prefix in prefixes)
+
+
+def _close_quietly(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _open_chain(fds: list[int], parts: Iterable[str], flags: int) -> int:
+    """Open ``parts`` one below the other starting at ``fds[-1]``; every new fd joins ``fds``."""
+    kernel.each(lambda part: fds.append(os.open(part, flags, dir_fd=fds[-1])), parts)
+    return fds[-1]
+
+
+def _read_at_most(fd: int, limit: int) -> bytes | None:
+    """Read ``fd`` to EOF, or ``None`` as soon as it holds more than ``limit`` bytes."""
+    buffer = bytearray()
+
+    def read_chunk() -> bool | None:
+        chunk = os.read(fd, min(65536, limit + 1 - len(buffer)))
+        buffer.extend(chunk)
+        return True if not chunk or len(buffer) > limit else None
+
+    kernel.unfold(read_chunk)
+    return None if len(buffer) > limit else bytes(buffer)
 
 
 def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
@@ -562,10 +614,8 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
         dir_fds.append(current_fd)
         if _fstat_identity(current_fd) != _pre_identity:
             raise OSError("stop_at changed during traversal")
-        for part in relative.parts[:-1]:
-            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
-            dir_fds.append(next_fd)
-            current_fd = next_fd
+
+        current_fd = _open_chain(dir_fds, relative.parts[:-1], dir_flags)
         file_fd = os.open(
             relative.parts[-1],
             os.O_RDONLY
@@ -582,11 +632,7 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
                 pass
         return None
     finally:
-        for fd in dir_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        kernel.each(_close_quietly, dir_fds)
 
 
 def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
@@ -603,21 +649,12 @@ def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
     base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fds: list[int] = []
     try:
-        current_fd = os.open(absolute.anchor, base_flags | nofollow)
-        fds.append(current_fd)
-        for part in absolute.parts[1:]:
-            next_fd = os.open(part, base_flags | nofollow, dir_fd=current_fd)
-            fds.append(next_fd)
-            current_fd = next_fd
-        result = current_fd
+        fds.append(os.open(absolute.anchor, base_flags | nofollow))
+        result = _open_chain(fds, absolute.parts[1:], base_flags | nofollow)
         fds.remove(result)
         return result
     finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        kernel.each(_close_quietly, fds)
 
 
 def _fstat_identity(fd: int) -> tuple[int, int]:
@@ -639,23 +676,14 @@ def _open_directory_relative(start_fd: int, parts: tuple[str, ...]) -> int | Non
     )
     fds: list[int] = []
     try:
-        current_fd = os.dup(start_fd)
-        fds.append(current_fd)
-        for part in parts:
-            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
-            fds.append(next_fd)
-            current_fd = next_fd
-        result = current_fd
+        fds.append(os.dup(start_fd))
+        result = _open_chain(fds, parts, dir_flags)
         fds.remove(result)
         return result
     except OSError:
         return None
     finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        kernel.each(_close_quietly, fds)
 
 
 def _open_file_relative(start_fd: int, parts: tuple[str, ...]) -> int | None:
@@ -853,20 +881,13 @@ def backfill_depends_on_file(path: Any) -> bool:
         # interruption, sparse/proc-like regular file) without the file
         # having changed. Growth/truncation during the read is then
         # detected by re-fstat on the same fd, not by length alone.
-        _chunks: list[bytes] = []
-        _total = 0
-        while True:
-            _chunk = os.read(fd, min(65536, _WORKBOOK_BACKFILL_MAX_BYTES + 1 - _total))
-            if not _chunk:
-                break
-            _chunks.append(_chunk)
-            _total += len(_chunk)
-            if _total > _WORKBOOK_BACKFILL_MAX_BYTES:
-                raise SwarmError(
-                    ErrorCode.E_INPUT,
-                    f"cannot backfill workbook {target}: exceeds "
-                    f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
-                )
+        raw = _read_at_most(fd, _WORKBOOK_BACKFILL_MAX_BYTES)
+        if raw is None:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: exceeds "
+                f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
+            )
         _after = os.fstat(fd)
         # Exclude ctime: the read may bump atime (relatime), which also
         # bumps ctime without the file having changed.
@@ -878,7 +899,6 @@ def backfill_depends_on_file(path: Any) -> bool:
                 f"cannot backfill workbook {target}: changed while reading",
             )
         info = _after
-        raw = b"".join(_chunks)
         os.close(fd)
         fd = -1
         raw_text = raw.decode("utf-8")
@@ -904,12 +924,13 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: no steps list"
         )
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict):
-            raise SwarmError(
-                ErrorCode.E_INPUT,
-                f"cannot backfill workbook {target}: step {index} is not an object",
-            )
+
+    not_object = next((i for i, step in enumerate(steps) if not isinstance(step, dict)), None)
+    if not_object is not None:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: step {not_object} is not an object",
+        )
     missing = [i for i, step in enumerate(steps) if "depends_on" not in step]
     if not missing:
         return False
@@ -923,22 +944,23 @@ def backfill_depends_on_file(path: Any) -> bool:
         spans = _json_array_element_spans(raw_text, steps_start)
         if len(spans) != len(steps):
             raise ValueError("steps array span mismatch")
-        insertions: list[tuple[int, str]] = []
-        for index in missing:
+
+        def insertion_for(index: int) -> tuple[int, str] | None:
             elem_start, _elem_end = spans[index]
             entries, close = _json_object_entries(raw_text, elem_start)
             if any(k == "depends_on" for k, _vs, _ve in entries):
-                continue
-            pos = close
-            while pos > elem_start and raw_text[pos - 1] in " \t\r\n":
-                pos -= 1
-            fragment = '"depends_on": []' if raw_text[pos - 1] == "{" else ', "depends_on": []'
-            insertions.append((pos, fragment))
+                return None
+            pos = elem_start + len(raw_text[elem_start:close].rstrip(" \t\r\n"))
+            return pos, '"depends_on": []' if raw_text[pos - 1] == "{" else ', "depends_on": []'
+
+        # ``missing`` is ascending, so the insertion points are too.
+        insertions = [found for index in missing if (found := insertion_for(index)) is not None]
         if len(insertions) != len(missing):
             raise ValueError("could not locate every step object to backfill")
-        new_text = raw_text
-        for pos, fragment in sorted(insertions, reverse=True):
-            new_text = new_text[:pos] + fragment + new_text[pos:]
+        starts = [0, *(pos for pos, _ in insertions)]
+        new_text = "".join(
+            raw_text[start:pos] + fragment for start, (pos, fragment) in zip(starts, insertions)
+        ) + raw_text[starts[-1]:]
     except (ValueError, IndexError, StopIteration) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -988,20 +1010,22 @@ def backfill_depends_on_file(path: Any) -> bool:
                 pass
         if dir_fd is None or dir_fd == -1:
             raise OSError("changed before replace")
-        tmp_fd = -1
-        for _attempt in range(100):
+
+        def create_temporary(_attempt: int) -> int | None:
+            nonlocal tmp_name
             tmp_name = f"{write_target.name}.{secrets.token_hex(16)}.tmp"
             try:
-                tmp_fd = os.open(
+                return os.open(
                     tmp_name,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                     0o600,
                     dir_fd=dir_fd,
                 )
-                break
             except FileExistsError:
-                continue
-        if tmp_fd == -1:
+                return None
+
+        tmp_fd = kernel.first(create_temporary, range(100))
+        if tmp_fd is None:
             raise OSError("could not create temporary file for backfill")
         with os.fdopen(tmp_fd, "wb") as handle:
             tmp_fd = -1
@@ -1046,20 +1070,7 @@ def backfill_depends_on_file(path: Any) -> bool:
                     ):
                         _old_raw = None
                     else:
-                        _old_chunks = []
-                        _old_total = 0
-                        while True:
-                            _c = os.read(
-                                _old_fd,
-                                min(65536, _WORKBOOK_BACKFILL_MAX_BYTES + 1 - _old_total),
-                            )
-                            if not _c:
-                                break
-                            _old_chunks.append(_c)
-                            _old_total += len(_c)
-                            if _old_total > _WORKBOOK_BACKFILL_MAX_BYTES:
-                                break
-                        _old_raw = b"".join(_old_chunks) if _old_total <= _WORKBOOK_BACKFILL_MAX_BYTES else None
+                        _old_raw = _read_at_most(_old_fd, _WORKBOOK_BACKFILL_MAX_BYTES)
                 finally:
                     os.close(_old_fd)
             except OSError:
@@ -1091,15 +1102,16 @@ def backfill_depends_on_file(path: Any) -> bool:
             assert tmp_name is not None
             _tmp_info = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
             _tmp_identity = (_tmp_info.st_dev, _tmp_info.st_ino)
-            _backup_name: str | None = None
-            for _attempt in range(100):
-                _candidate = f"{write_target.name}.{secrets.token_hex(16)}.bak"
+
+            def link_backup(_attempt: int) -> str | None:
+                candidate = f"{write_target.name}.{secrets.token_hex(16)}.bak"
                 try:
-                    os.link(write_target.name, _candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                    os.link(write_target.name, candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
                 except FileExistsError:
-                    continue
-                _backup_name = _candidate
-                break
+                    return None
+                return candidate
+
+            _backup_name: str | None = kernel.first(link_backup, range(100))
             if _backup_name is None:
                 raise OSError("could not preserve original file for backfill")
             _bak_info = os.stat(_backup_name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1173,6 +1185,16 @@ def backfill_depends_on_file(path: Any) -> bool:
 _DEPENDENCY_PROSE = re.compile(r"\b(depends on|blocked by)\b", re.IGNORECASE)
 
 
+def _is_prose_document(path: Path) -> bool:
+    """A regular, non-symlink markdown or text file."""
+    if path.is_symlink() or path.suffix.lower() not in {".md", ".markdown", ".txt"}:
+        return False
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
     """Scan markdown/text files for dependency prose; reads only, writes nothing.
 
@@ -1188,10 +1210,11 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
     untrusted inputs.
     """
     files: list[tuple[Path, Path, Path]] = []
-    for raw in paths:
+
+    def collect_files(raw: Any) -> None:
         candidate = Path(raw)
         if candidate.is_symlink():
-            continue
+            return
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
             # Boundary at the caller-named root: ancestors above it
@@ -1199,45 +1222,41 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             # the root itself and below are opened NOFOLLOW.
             _boundary = absolute
             if _any_symlinked_prefix(absolute, stop_at=_boundary):
-                continue
+                return
             stop_at = _boundary
             walked: list[Path] = []
-            for root, dirs, names in os.walk(candidate, followlinks=False):
+
+            def collect_directory(root: str, dirs: list[str], names: list[str]) -> None:
                 root_path = Path(root)
                 dirs[:] = sorted(
                     d for d in dirs if not (root_path / d).is_symlink()
                 )
-                for name in sorted(names):
-                    p = root_path / name
-                    if p.is_symlink() or p.suffix.lower() not in {".md", ".markdown", ".txt"}:
-                        continue
-                    try:
-                        if not stat.S_ISREG(p.lstat().st_mode):
-                            continue
-                    except OSError:
-                        continue
-                    walked.append(p)
-            for p in sorted(walked):
-                files.append((p, Path(os.path.abspath(p)), stop_at))
+                walked.extend(p for p in (root_path / name for name in sorted(names)) if _is_prose_document(p))
+
+            kernel.each_star(collect_directory, os.walk(candidate, followlinks=False))
+            files.extend((p, Path(os.path.abspath(p)), stop_at) for p in sorted(walked))
         else:
             # Explicitly named file: boundary at its containing
             # directory; ancestors above it are traversed as named,
             # the directory itself and below are opened NOFOLLOW.
             _boundary = absolute.parent
             if _any_symlinked_prefix(absolute, stop_at=_boundary):
-                continue
+                return
             files.append((candidate, absolute, _boundary))
+
+    kernel.each(collect_files, paths)
     candidates: list[dict[str, Any]] = []
-    for source, open_path, stop_at in files:
+
+    def scan_file(source: Path, open_path: Path, stop_at: Path) -> None:
         # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
         # component): no pathname check-then-open window remains, so a
         # swapped-in symlinked intermediate directory or file fails
         # closed and is skipped instead of redirecting the read.
         if _any_symlinked_prefix(open_path, stop_at=stop_at):
-            continue
+            return
         fd = _open_no_symlink_traversal(open_path, stop_at)
         if fd is None:
-            continue
+            return
         try:
             info = os.fstat(fd)
             if (
@@ -1245,33 +1264,35 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
                 or info.st_nlink != 1
                 or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES
             ):
-                continue
+                return
             with os.fdopen(fd, "rb") as handle:
                 fd = -1
                 raw = handle.read(_WORKBOOK_BACKFILL_MAX_BYTES + 1)
             if len(raw) > _WORKBOOK_BACKFILL_MAX_BYTES:
-                continue
+                return
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
-            continue
+            return
         finally:
             if fd != -1:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            match = _DEPENDENCY_PROSE.search(line)
-            if match:
-                stripped = line.strip()
-                if _contains_control_characters(stripped):
-                    continue
-                candidates.append({
-                    "path": str(source),
-                    "line": lineno,
-                    "text": stripped,
-                    "match": match.group(1).lower(),
-                })
+
+        candidates.extend(
+            {
+                "path": str(source),
+                "line": lineno,
+                "text": stripped,
+                "match": match.group(1).lower(),
+            }
+            for lineno, line in enumerate(text.splitlines(), start=1)
+            if (match := _DEPENDENCY_PROSE.search(line))
+            and not _contains_control_characters(stripped := line.strip())
+        )
+
+    kernel.each_star(scan_file, files)
     return candidates
 
 
@@ -1287,9 +1308,10 @@ def default_fetch(ref: WorkbookRef) -> bytes | None:
     """Local file when named, else the substrate registry when enabled, else absent (fail-open)."""
     candidates = [ref.path] if ref.path else []
     candidates.append(ref.handle)
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return Path(candidate).read_bytes()
+
+    local = next((c for c in candidates if c and Path(c).is_file()), None)
+    if local is not None:
+        return Path(local).read_bytes()
     if substrate_client.enabled():
         reply = substrate_client.rest_post(f"/workbooks/{ref.handle}", {})
         if reply is None or reply[0] != 200 or not reply[1]:
@@ -1329,8 +1351,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step.get('id')!r} field {field_name!r} must be a list of strings",
             )
-        result: list[str] = []
-        for item in value:
+
+        def require_clean_string(item: Any) -> None:
             if not isinstance(item, str):
                 raise SwarmError(
                     ErrorCode.E_INPUT,
@@ -1340,8 +1362,9 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {item!r}")
             if len(item) > _MAX_STEP_ENTRY_LEN:
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must be at most {_MAX_STEP_ENTRY_LEN} characters")
-            result.append(item)
-        return tuple(result)
+
+        kernel.each(require_clean_string, value)
+        return tuple(value)
 
     def coerced_str_list(step: Any, field_name: str) -> tuple[str, ...]:
         # Legacy fields (tools/skills/checks) predate strict typing:
@@ -1356,8 +1379,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step.get('id')!r} field {field_name!r} must be a list of strings",
             )
-        coerced: list[str] = []
-        for item in value:
+        def coerce_entry(item: Any) -> str:
             if isinstance(item, bool) or item is None or not isinstance(item, (str, int)):
                 raise SwarmError(
                     ErrorCode.E_INPUT,
@@ -1370,11 +1392,11 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {entry!r}")
             if len(entry) > _MAX_STEP_ENTRY_LEN:
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must be at most {_MAX_STEP_ENTRY_LEN} characters")
-            coerced.append(entry)
-        return tuple(coerced)
+            return entry
 
-    parsed_steps: list[WorkbookStep] = []
-    for s in steps_raw:
+        return tuple(map(coerce_entry, value))
+
+    def parse_step(s: Any) -> WorkbookStep:
         if not isinstance(s, dict):
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
@@ -1417,28 +1439,30 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step_id!r} field 'acceptance' must be at most {_MAX_STEP_ENTRY_LEN} characters",
             )
-        parsed_steps.append(
-            WorkbookStep(
-                id=step_id,
-                tools=coerced_str_list(s, "tools"),
-                skills=coerced_str_list(s, "skills"),
-                checks=coerced_str_list(s, "checks"),
-                acceptance=acceptance,
-                guards=str_list(s, "guards"),
-                depends_on=str_list(s, "depends_on"),
-            )
+        return WorkbookStep(
+            id=step_id,
+            tools=coerced_str_list(s, "tools"),
+            skills=coerced_str_list(s, "skills"),
+            checks=coerced_str_list(s, "checks"),
+            acceptance=acceptance,
+            guards=str_list(s, "guards"),
+            depends_on=str_list(s, "depends_on"),
         )
-    steps = tuple(parsed_steps)
+
+    steps = tuple(map(parse_step, steps_raw))
     from . import loop_contract
 
-    for step in steps:
-        for guard in step.guards:
-            if guard not in loop_contract.GUARD_CATALOGUE:
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    f"workbook step {step.id} cites unknown guard {guard!r}; "
-                    f"known: {sorted(loop_contract.GUARD_CATALOGUE)}",
-                )
+    unknown = next(
+        ((step, guard) for step in steps for guard in step.guards if guard not in loop_contract.GUARD_CATALOGUE),
+        None,
+    )
+    if unknown is not None:
+        step, guard = unknown
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step.id} cites unknown guard {guard!r}; "
+            f"known: {sorted(loop_contract.GUARD_CATALOGUE)}",
+        )
     validate_step_dependencies(steps)
     return Workbook(ref=ref, steps=steps)
 
@@ -1460,17 +1484,27 @@ def _manifest_agents(manifest: Any) -> tuple[list[dict[str, Any]], list[str], li
     return list(manifest or []), [], []
 
 
+def _registered_tool_name(tool: Any) -> str | None:
+    """The name of a ``registered_tools`` entry, a ``{"name": ...}`` dict or a bare string."""
+    if isinstance(tool, dict) and tool.get("name"):
+        return str(tool["name"])
+    return tool if isinstance(tool, str) else None
+
+
 def allowed_tools(manifest: Any) -> set[str]:
     agents, baseline, _ = _manifest_agents(manifest)
     names = set(baseline)
-    for agent in agents:
+
+    def add_agent_tools(agent: dict[str, Any]) -> None:
         names.update(str(t) for t in agent.get("tools", []) or [])
-        for tool in agent.get("registered_tools", []) or []:
-            if isinstance(tool, dict) and tool.get("name"):
-                names.add(str(tool["name"]))
-            elif isinstance(tool, str):
-                names.add(tool)
+        names.update(
+            name
+            for tool in agent.get("registered_tools", []) or []
+            if (name := _registered_tool_name(tool)) is not None
+        )
         names.update(str(t) for t in agent.get("skills", []) or [])
+
+    kernel.each(add_agent_tools, agents)
     names.discard("")
     return names
 
@@ -1478,10 +1512,12 @@ def allowed_tools(manifest: Any) -> set[str]:
 def allowed_skills(manifest: Any) -> set[str]:
     agents, _, baseline_skills = _manifest_agents(manifest)
     names = set(baseline_skills)
-    for agent in agents:
-        names.update(str(t) for t in agent.get("skills", []) or [])
-        for skill in agent.get("skills_list", []) or []:
-            names.add(str(skill))
+    names.update(
+        str(skill)
+        for agent in agents
+        for key in ("skills", "skills_list")
+        for skill in agent.get(key, []) or []
+    )
     names.discard("")
     return names
 
@@ -1497,8 +1533,8 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
     tools_ok = allowed_tools(agents_manifest)
     skills_ok = allowed_skills(agents_manifest)
     # When the manifest names no tools at all there is no policy to check against.
-    lines = []
-    for step in workbook.steps:
+
+    def render_step(step: WorkbookStep) -> str:
         if not isinstance(step.id, str) or not step.id or _contains_control_characters(step.id) or len(step.id) > _MAX_STEP_ENTRY_LEN:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -1510,27 +1546,36 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 ErrorCode.E_INPUT,
                 f"workbook step {step.id} depends_on must be a list of step ids",
             )
-        for _dep in step.depends_on:
+
+        def require_clean_dependency(_dep: str) -> None:
             if not isinstance(_dep, str) or _contains_control_characters(_dep) or len(_dep) > _MAX_STEP_ENTRY_LEN:
                 raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {step.id!r} depends_on entry {_dep!r} contains control characters")
-        for tool in step.tools:
+
+        kernel.each(require_clean_dependency, step.depends_on)
+        def require_allowed_tool(tool: str) -> None:
             if tools_ok and tool not in tools_ok:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step.id} requires tool {tool} outside policy",
                 )
-        for skill in step.skills:
+
+        kernel.each(require_allowed_tool, step.tools)
+
+        def require_allowed_skill(skill: str) -> None:
             if skills_ok and skill not in skills_ok:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step.id} requires skill {skill} outside policy",
                 )
-        lines.append(
+
+        kernel.each(require_allowed_skill, step.skills)
+        return (
             f"Step {step.id}: tools={list(step.tools)} skills={list(step.skills)} "
             f"checks={list(step.checks)} acceptance={step.acceptance} guards={list(step.guards)} "
             f"depends_on={list(step.depends_on)}"
         )
-    return "\n".join(lines)
+
+    return "\n".join([render_step(step) for step in workbook.steps])
 
 
 def step_key(digest: str | None, step_id: str) -> str:
@@ -1550,19 +1595,19 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
     """
     merged: dict[str, Any] = {}
     if isinstance(recorded, dict):
-        for key, entry in recorded.items():
-            if isinstance(entry, dict):
-                merged[str(key)] = dict(entry)
+        merged.update((str(key), dict(entry)) for key, entry in recorded.items() if isinstance(entry, dict))
     elif isinstance(recorded, list):
-        for entry in recorded:
-            if isinstance(entry, dict):
-                merged[step_key(entry.get("digest") or digest, str(entry.get("step_id") or ""))] = dict(entry)
+        merged.update(
+            (step_key(entry.get("digest") or digest, str(entry.get("step_id") or "")), dict(entry))
+            for entry in recorded
+            if isinstance(entry, dict)
+        )
     if not isinstance(result_steps, list):
         raise SwarmError(ErrorCode.E_INPUT, "workbook_steps must be a list")
     before_states = {key: entry.get("state") for key, entry in merged.items()}
     result_keys: set[str] = set()
     # Merge in result order first so sequential checks see one ordered view.
-    for entry in result_steps:
+    def merge_submitted(entry: Any) -> None:
         if not isinstance(entry, dict) or not entry.get("step_id"):
             raise SwarmError(ErrorCode.E_INPUT, "each workbook_steps entry needs a step_id")
         state = str(entry.get("state") or "")
@@ -1587,25 +1632,26 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "guards": [str(g) for g in entry.get("guards", []) or []],
             "attempt": entry.get("attempt") if entry.get("attempt") is not None else 0,
         }
+
+    kernel.each(merge_submitted, result_steps)
     # Order: expected (plan-time) step order first, then anything else in merged order.
-    keys = list(merged)
-    ordered: list[str] = []
+    planned: Iterable[str] = ()
     if isinstance(expected_order, list):
-        for step_id in expected_order:
-            for key in keys:
-                if merged[key].get("step_id") == str(step_id) and key not in ordered:
-                    ordered.append(key)
-    ordered += [key for key in keys if key not in ordered]
-    keys = ordered
+        planned = (
+            key for step_id in expected_order for key in merged if merged[key].get("step_id") == str(step_id)
+        )
+    keys = list(dict.fromkeys(chain(planned, merged)))
     position = {key: i for i, key in enumerate(keys)}
-    for key in keys:
+
+    def settled(key: str) -> bool:
+        """Not re-submitted by this result: the recorded verdict stands."""
+        return key in before_states and before_states.get(key) == merged[key].get("state") and key not in result_keys
+
+    # A step re-submitted in this result (even at the same state) is
+    # re-attested: fresh evidence/gate + current attempt.
+    def attest_step(key: str) -> None:
         entry = merged[key]
         state = entry.get("state")
-        if (key in before_states and before_states.get(key) == state
-                and key not in result_keys):
-            continue  # not re-submitted by this result: keep the recorded verdict.
-            # A step re-submitted in this result (even at the same state) is
-            # re-attested below: fresh evidence/gate + current attempt.
         if state == "waived-by-gate" and before_states.get(key) is None:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -1628,16 +1674,24 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     f"workbook step {entry.get('step_id')} requires a signed gate-verdict attestation for state waived-by-gate",
                 )
         if state not in PASS_STATES:
-            continue
+            return
         if isinstance(expected_order, list) and str(entry.get("step_id")) in [str(s) for s in expected_order]:
             step_ids = [str(s) for s in expected_order]
-            for prior_id in step_ids[: step_ids.index(str(entry.get("step_id")))]:
-                if not any(merged[k].get("step_id") == prior_id and merged[k].get("state") in PASS_STATES for k in merged):
-                    raise SwarmError(
-                        ErrorCode.E_CONTRACT,
-                        f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
-                        f"{prior_id} is not check-passed/evidence-attached",
-                    )
+
+            unmet = next(
+                (
+                    prior_id
+                    for prior_id in step_ids[: step_ids.index(str(entry.get("step_id")))]
+                    if not any(merged[k].get("step_id") == prior_id and merged[k].get("state") in PASS_STATES for k in merged)
+                ),
+                None,
+            )
+            if unmet is not None:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
+                    f"{unmet} is not check-passed/evidence-attached",
+                )
         from . import loop_contract as _lc_ev
 
         _ev_wb, _ev_step = _lc_ev._entity_gate_binding(key)
@@ -1651,25 +1705,26 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 ErrorCode.E_CONTRACT,
                 f"workbook step {entry.get('step_id')} requires evidence for state {state}",
             )
-        for prior in keys[: position[key]]:
-            if merged[prior].get("state") not in PASS_STATES:
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
-                    f"{merged[prior].get('step_id')} is not check-passed/evidence-attached",
-                )
+
+        blocker = next((prior for prior in keys[: position[key]] if merged[prior].get("state") not in PASS_STATES), None)
+        if blocker is not None:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
+                f"{merged[blocker].get('step_id')} is not check-passed/evidence-attached",
+            )
+
+    kernel.each(attest_step, (key for key in keys if not settled(key)))
     # SW-8: guards cited by a recorded step are evaluated through the
     # registry's definition (swarm.loop_contract.evaluate_guard) — the
     # same verdict any other layer reaches from the same spec.
     from . import loop_contract as _lc
 
-    for key in keys:
+    def evaluate_cited_guards(key: str) -> None:
         entry = merged[key]
-        if key in before_states and before_states.get(key) == entry.get("state") and key not in result_keys:
-            continue  # not re-submitted: guard verdicts were settled when recorded
         cited = entry.get("guards") or []
         if not cited:
-            continue
+            return
         context = {
             "entity_id": key,
             "state": entry.get("state"),
@@ -1678,7 +1733,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "verdict": entry.get("state"),
             "attempt": entry.get("attempt") if entry.get("attempt") is not None else 0,
         }
-        for guard in cited:
+
+        def require_guard(guard: Any) -> None:
             verdict = _lc.evaluate_guard(str(guard), context)
             if verdict["verdict"] == "fail":
                 raise SwarmError(
@@ -1686,12 +1742,17 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     f"workbook step {entry.get('step_id')} guard {guard} failed: {verdict['reason']}",
                 )
 
+        kernel.each(require_guard, cited)
+
+    # Guard verdicts of settled steps were decided when they were recorded.
+    kernel.each(evaluate_cited_guards, (key for key in keys if not settled(key)))
+
     from . import loop_contract
 
     # Pre-validate every emission before emitting any: a late
     # SwarmError must not leave earlier events emitted while the
     # merged state is discarded.
-    for entry in result_steps:
+    def validate_emission(entry: Any) -> None:
         _k = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
         _ns = str(entry.get("state") or "")
         if before_states.get(_k) != _ns:
@@ -1701,7 +1762,10 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 gate_ref=entry.get("gate_ref"), attempt=entry.get("attempt"),
                 guards=("workbook.evidence-required", "workbook.sequential-order")
                 if _ns in PASS_STATES else ()))
-    for entry in result_steps:
+
+    kernel.each(validate_emission, result_steps)
+
+    def emit_change(entry: Any) -> None:
         key = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
         new_state = str(entry.get("state") or "")
         if before_states.get(key) != new_state:
@@ -1719,6 +1783,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             )
             if _emitted is None or loop_contract.dropped_events() != _drop_before:
                 raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {key} transition audit event was dropped; refusing to record merged state without audit trail")
+
+    kernel.each(emit_change, result_steps)
     return merged
 
 

@@ -62,31 +62,35 @@ def slugify(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60] or "adr"
 
 
+def _read_adr(p: Path, number: str) -> dict:
+    text = p.read_text(errors="replace")
+    heads = [h.strip() for h in re.findall(r"^#{1,3}\s+(.+)$", text, re.M)]
+    title_m = re.search(r"^#\s+(?:ADR-)?\d+\.?\s*(.+)$", text, re.M)
+    status_m = re.search(r"\*\*Status:\*\*\s*(\w+)|^##\s*Status\s*\n+\s*(\w+)", text, re.M | re.I)
+    status = next((g for g in (status_m.groups() if status_m else ()) if g), "unknown").lower()
+    missing = [s for s in REQUIRED if s != "Status" and not any(h.lower().startswith(s.lower()) for h in heads)]
+    if status == "unknown":
+        missing.append("Status")
+    return {"adr_id": f"ADR-{number}", "file": str(p), "title": title_m.group(1).strip() if title_m else p.stem,
+            "status": status, "missing_sections": missing}
+
+
+def _defects(entry: dict) -> list[tuple[str, str, str, str]]:
+    """(severity, category, message, file) for everything wrong with one indexed ADR."""
+    adr_id, status, missing = entry["adr_id"], entry["status"], entry["missing_sections"]
+    defects = []
+    if missing:
+        defects.append(("major", "adr-structure", f"{adr_id} missing sections: {', '.join(missing)}", entry["file"]))
+    if status not in STATUSES and status != "unknown":
+        defects.append(("minor", "adr-status", f"{adr_id} has non-standard status '{status}'", entry["file"]))
+    return defects
+
+
 def index(adr_dir: Path) -> tuple[list[dict], list[dict]]:
-    entries, findings = [], []
-    for p in sorted(adr_dir.glob("*.md")):
-        m = FILE_RE.match(p.name)
-        if not m:
-            continue
-        text = p.read_text(errors="replace")
-        heads = [h.strip() for h in re.findall(r"^#{1,3}\s+(.+)$", text, re.M)]
-        title_m = re.search(r"^#\s+(?:ADR-)?\d+\.?\s*(.+)$", text, re.M)
-        status_m = re.search(r"\*\*Status:\*\*\s*(\w+)|^##\s*Status\s*\n+\s*(\w+)", text, re.M | re.I)
-        status = next((g for g in (status_m.groups() if status_m else ()) if g), "unknown").lower()
-        missing = [s for s in REQUIRED if s != "Status" and not any(h.lower().startswith(s.lower()) for h in heads)]
-        if status == "unknown":
-            missing.append("Status")
-        entry = {"adr_id": f"ADR-{m.group(1)}", "file": str(p), "title": title_m.group(1).strip() if title_m else p.stem,
-                 "status": status, "missing_sections": missing}
-        entries.append(entry)
-        if missing:
-            findings.append(make_finding(f"AF-{len(findings)+1:03d}", "major", "adr-structure",
-                                         f"{entry['adr_id']} missing sections: {', '.join(missing)}",
-                                         location=str(p), owner_suggestion="A03"))
-        if status not in STATUSES and status != "unknown":
-            findings.append(make_finding(f"AF-{len(findings)+1:03d}", "minor", "adr-status",
-                                         f"{entry['adr_id']} has non-standard status '{status}'",
-                                         location=str(p), owner_suggestion="A03"))
+    entries = [_read_adr(p, m.group(1)) for p in sorted(adr_dir.glob("*.md")) if (m := FILE_RE.match(p.name))]
+    defects = (defect for entry in entries for defect in _defects(entry))
+    findings = [make_finding(f"AF-{n:03d}", severity, category, message, location=location, owner_suggestion="A03")
+                for n, (severity, category, message, location) in enumerate(defects, 1)]
     return entries, findings
 
 

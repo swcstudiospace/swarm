@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 if TYPE_CHECKING:  # typing only; the seam is duck-typed at runtime
     from .hitl_ledger_store import HitlLedgerClient
@@ -101,6 +102,18 @@ def _trim(value: str) -> str:
     return value.strip(_WHITE_SPACE_CHARS)
 
 
+# One Python json escape: \\uXXXX as a unit, otherwise the backslash plus one character.
+_JASON_ESCAPE = re.compile(r"\\(?:u.{4}|.)", re.DOTALL)
+_JASON_SHORT_ESCAPES = {"\\b": "\\u0008", "\\f": "\\u000c"}
+
+
+def _jason_escape(match: re.Match[str]) -> str:
+    escape = match[0]
+    if len(escape) == 2:
+        return _JASON_SHORT_ESCAPES.get(escape, escape)
+    return escape.lower()  # \\uXXXX: only the hex digits can change case
+
+
 def _mirror_jason_escapes(text: str) -> str:
     """Rewrite Python json escapes to Jason's: \\b/\\f become \\u0008/\\u000c.
 
@@ -108,28 +121,7 @@ def _mirror_jason_escapes(text: str) -> str:
     so a literal backslash+b in a value is never rewritten) and \\u hex
     is lowercased, matching Jason.encode!/1 output byte-for-byte.
     """
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\" and i + 1 < len(text):
-            nxt = text[i + 1]
-            if nxt == "b":
-                out.append("\\u0008")
-                i += 2
-            elif nxt == "f":
-                out.append("\\u000c")
-                i += 2
-            elif nxt == "u" and i + 5 < len(text):
-                out.append("\\u" + text[i + 2:i + 6].lower())
-                i += 6
-            else:
-                out.append(text[i:i + 2])
-                i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+    return _JASON_ESCAPE.sub(_jason_escape, text)
 
 
 class ControlMutationGuardError(SwarmError):
@@ -240,21 +232,23 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
         raise refuse("missing-issued-at", "'issued_at' must be a non-empty string")
     # Lone surrogates have no UTF-8 encoding and no Jason counterpart:
     # refuse them identically here instead of diverging at encode time.
-    for _name in _SIGNED_FIELDS:
-        _v = _canonical_str(mutation, _name)
-        if any(0xD800 <= ord(c) <= 0xDFFF for c in _v):
-            raise refuse("unencodable", f"'{_name}' contains a lone surrogate")
+    def require_encodable(name: str) -> None:
+        value = _canonical_str(mutation, name)
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+            raise refuse("unencodable", f"'{name}' contains a lone surrogate")
+
+    kernel.each(require_encodable, _SIGNED_FIELDS)
     return action, target
 
 
 def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
     """Signed/envelope fields with string values stripped (the signed form)."""
-    out: dict[str, Any] = {}
-    for k in (*_SIGNED_FIELDS, "key_id", "sig", "approver_proof"):
-        if k in mutation:
-            value = mutation[k]
-            out[k] = _trim(value) if isinstance(value, str) else value
-    return out
+    return {
+        k: _trim(value) if isinstance(value, str) else value
+        for k in (*_SIGNED_FIELDS, "key_id", "sig", "approver_proof")
+        if k in mutation
+        for value in (mutation[k],)
+    }
 
 
 # Extended ISO8601 only, mirroring Elixir DateTime.from_iso8601:
@@ -620,11 +614,15 @@ def anchor_signed_control_mutation(
     # own key as the victim's fingerprint).
     _ = approver_key_id
     _registry = _trim(os.environ.get("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS") or "")
-    _expected = ""
-    for _entry in _registry.split(","):
-        _name, _sep, _fp = _entry.rpartition(":")
-        if _sep and _trim(_name) == who:
-            _expected = _trim(_fp)
+    # The last registry entry naming the approver wins.
+    _expected = next(
+        (
+            _trim(_fp)
+            for _name, _sep, _fp in (entry.rpartition(":") for entry in reversed(_registry.split(",")))
+            if _sep and _trim(_name) == who
+        ),
+        "",
+    )
     if not _expected:
         raise ControlMutationGuardError(
             ErrorCode.E_DEP,

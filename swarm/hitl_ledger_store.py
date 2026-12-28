@@ -77,6 +77,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 from .errors import ErrorCode, SwarmError
 from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger, open_blocking_ids
+from .continuum import kernel
 
 __all__ = [
     "AnswerRequest",
@@ -322,8 +323,8 @@ def _parse(
     seen_keys: set[str] = set()
     known_items: set[str] = set()
     answered_items: set[str] = set()
-    prev_hash = _GENESIS
-    for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1):
+
+    def accept_line(lineno: int, raw: bytes) -> None:
         at = f"{where}:{lineno}"
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -360,13 +361,14 @@ def _parse(
             answered_items.add(record.item_id or "")
         if record.seq != len(records) + 1:
             raise HitlStoreCorruptError(f"{at}: seq {record.seq} breaks the chain (expected {len(records) + 1})")
-        if record.prev_hash != prev_hash:
+        if record.prev_hash != (records[-1].hash if records else _GENESIS):
             raise HitlStoreCorruptError(f"{at}: prev_hash does not chain to the previous record")
         if record.idempotency_key in seen_keys:
             raise HitlStoreCorruptError(f"{at}: duplicate idempotency key {record.idempotency_key!r}")
         seen_keys.add(record.idempotency_key)
-        prev_hash = record.hash
         records.append(record)
+
+    kernel.each_star(accept_line, enumerate(data.split(b"\n")[:-1], start=1))
     return records
 
 
@@ -387,9 +389,9 @@ def _validate_record(
     seq = obj["seq"]
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         raise HitlStoreCorruptError(f"{at}: seq must be a positive int")
-    for name in ("prev_hash", "hash"):
-        if not _is_hex_digest(obj[name]):
-            raise HitlStoreCorruptError(f"{at}: {name} must be a 64-char hex digest")
+    bad_digest = next((name for name in ("prev_hash", "hash") if not _is_hex_digest(obj[name])), None)
+    if bad_digest is not None:
+        raise HitlStoreCorruptError(f"{at}: {bad_digest} must be a 64-char hex digest")
     if not isinstance(obj["idempotency_key"], str) or not obj["idempotency_key"]:
         raise HitlStoreCorruptError(f"{at}: idempotency_key must be a non-empty string")
     if obj["idempotency_key"] != obj["idempotency_key"].strip():
@@ -407,9 +409,10 @@ def _validate_record(
             raise HitlStoreCorruptError(f"{at}: item snapshot has wrong fields")
         if not isinstance(obj["item_id"], str) or not obj["item_id"] or obj["item_id"] != item.get("id"):
             raise HitlStoreCorruptError(f"{at}: item_id does not match the item snapshot id")
-        for name in ("id", "phase", "header", "question", "why", "default", "status"):
-            if not isinstance(item[name], str):
-                raise HitlStoreCorruptError(f"{at}: item.{name} must be a string")
+        non_string = next((name for name in ("id", "phase", "header", "question", "why", "default", "status")
+                           if not isinstance(item[name], str)), None)
+        if non_string is not None:
+            raise HitlStoreCorruptError(f"{at}: item.{non_string} must be a string")
         if item["status"] not in _STATUSES:
             raise HitlStoreCorruptError(f"{at}: item.status must be one of {sorted(_STATUSES)}")
         if type(item["blocking"]) is not bool:
@@ -459,10 +462,11 @@ def _validate_record(
             "phase_blockers": normalized, "migrator": migrator,
         })
         return HitlRecord(**base, phase_blockers=normalized, approver=migrator, attestation=obj["attestation"])
-    for name in ("item_id", "answer", "approver"):
-        value = obj[name]
-        if not isinstance(value, str) or not value.strip() or value != value.strip():
-            raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty stripped string")
+    unstripped = next((name for name in ("item_id", "answer", "approver")
+                       if not isinstance(obj[name], str) or not obj[name].strip() or obj[name] != obj[name].strip()),
+                      None)
+    if unstripped is not None:
+        raise HitlStoreCorruptError(f"{at}: {unstripped} must be a non-empty stripped string")
     if obj["idempotency_key"].strip().lower().startswith("migrate:"):
         raise HitlStoreCorruptError(f"{at}: answer record must not use a reserved migrate: key")
     if authorized_approvers is not None and obj["approver"] not in authorized_approvers:
@@ -1147,17 +1151,18 @@ class HitlLedgerStore:
         record for an item wins; absent one, the latest item snapshot wins when it is
         ANSWERED (so a superseding OPEN snapshot reopens a forged ANSWERED snapshot)."""
         out: dict[str, HitlDecision] = {}
-        latest_snap: dict[str, HitlRecord] = {}
-        for record in records:
-            if record.item_id is None:
-                continue
-            if record.kind == "answer":
+
+        def keep_first_answer(record: HitlRecord) -> None:
+            if record.kind == "answer" and record.item_id is not None:
                 out.setdefault(record.item_id, _decision_from_record(record, already=True))
-            elif record.kind == "item":
-                latest_snap[record.item_id] = record
-        for item_id, record in latest_snap.items():
-            if item_id not in out and record.item is not None and record.item.get("status") == "ANSWERED":
-                out[item_id] = _decision_from_record(record, already=True)
+
+        kernel.each(keep_first_answer, records)
+        latest_snap = {r.item_id: r for r in records if r.kind == "item" and r.item_id is not None}
+        out.update({
+            item_id: _decision_from_record(record, already=True)
+            for item_id, record in latest_snap.items()
+            if item_id not in out and record.item is not None and record.item.get("status") == "ANSWERED"
+        })
         return out
 
     def ledger_view(self) -> HitlLedger:
@@ -1165,30 +1170,33 @@ class HitlLedgerStore:
         shared winner rule (see ``_winners``) supplies status/answer, latest gates win."""
         records = list(self.records())
         winners = self._winners(records)
-        items: dict[str, HitlItem] = {}
-        gates: dict[str, list[str]] = {}
-        for record in records:
-            if record.kind == "item" and record.item is not None:
-                raw = record.item
-                items[record.item_id or ""] = HitlItem(
-                    id=str(raw.get("id", "")), phase=str(raw.get("phase", "")),
-                    header=str(raw.get("header", "")), question=str(raw.get("question", "")),
-                    why=str(raw.get("why", "")),
-                    options=[HitlOption(str(o.get("label", "")), str(o.get("description", "")))
-                             for o in raw.get("options", []) if isinstance(o, dict)],
-                    default=str(raw.get("default", "")), blocking=bool(raw.get("blocking", False)),
-                    status=str(raw.get("status", "OPEN")),
-                    answer=str(raw["answer"]) if raw.get("answer") is not None else None,
-                )
-            elif record.kind == "gates" and record.phase_blockers is not None:
-                gates = {k: list(v) for k, v in record.phase_blockers.items()}
-        for item_id, winner in winners.items():
+
+        def from_snapshot(raw: dict[str, Any]) -> HitlItem:
+            return HitlItem(
+                id=str(raw.get("id", "")), phase=str(raw.get("phase", "")),
+                header=str(raw.get("header", "")), question=str(raw.get("question", "")),
+                why=str(raw.get("why", "")),
+                options=[HitlOption(str(o.get("label", "")), str(o.get("description", "")))
+                         for o in raw.get("options", []) if isinstance(o, dict)],
+                default=str(raw.get("default", "")), blocking=bool(raw.get("blocking", False)),
+                status=str(raw.get("status", "OPEN")),
+                answer=str(raw["answer"]) if raw.get("answer") is not None else None,
+            )
+
+        items = {r.item_id or "": from_snapshot(r.item) for r in records if r.kind == "item" and r.item is not None}
+        latest_gates: dict[str, list[str]] = next(
+            (r.phase_blockers for r in reversed(records) if r.kind == "gates" and r.phase_blockers is not None), {})
+        gates = {k: list(v) for k, v in latest_gates.items()}
+
+        def apply_winner(item_id: str, winner: HitlDecision) -> None:
             item = items.get(item_id)
             if item is None:  # legacy answer-only record: stub until items arrive
                 item = items[item_id] = HitlItem(id=item_id, phase="", header="", question="", why="",
                                                  options=[], default="", blocking=False)
             item.status = "ANSWERED"
             item.answer = winner.answer
+
+        kernel.each_star(apply_winner, winners.items())
         return HitlLedger(items=list(items.values()), phase_blockers=gates)
 
     def get_answer(self, item_id: str) -> HitlDecision | None:
@@ -1247,16 +1255,15 @@ class HitlLedgerStore:
                 "this item, answer, and idempotency key")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
-            for record in records:
-                if record.idempotency_key != idempotency_key:
-                    continue
-                if record.kind != "answer":
+            replayed = next((r for r in records if r.idempotency_key == idempotency_key), None)
+            if replayed is not None:
+                if replayed.kind != "answer":
                     raise _input(
-                        f"idempotency key {idempotency_key!r} already used by a {record.kind} record"
+                        f"idempotency key {idempotency_key!r} already used by a {replayed.kind} record"
                     )
-                if record.item_id != item_id or record.answer != answer or record.approver != approver:
+                if replayed.item_id != item_id or replayed.answer != answer or replayed.approver != approver:
                     raise _input(f"idempotency key {idempotency_key!r} already used for a different answer")
-                return _decision_from_record(record, already=True)
+                return _decision_from_record(replayed, already=True)
             answer_winner = next(
                 (r for r in records if r.kind == "answer" and r.item_id == item_id), None)
             if answer_winner is not None:
@@ -1352,11 +1359,11 @@ class HitlLedgerStore:
             # rejected no-op (E-INPUT), never a partially persisted migration.
             pending: list[dict[str, Any]] = []
             try:
-                for item in ledger.items:
+                def stage_item(item: HitlItem) -> None:
                     snapshot = _as_dict(item)
                     key = f"migrate:item:{item.id}:{_content_digest(snapshot)}"
                     if key in seen:
-                        continue
+                        return
                     att_payload: dict[str, Any] = {
                         "kind": "item", "idempotency_key": key, "item_id": item.id,
                         "item": snapshot, "migrator": effective,
@@ -1369,6 +1376,8 @@ class HitlLedgerStore:
                                      at, self._authorized_approvers(), self._key())
                     pending.append(payload)
                     seen.add(key)
+
+                kernel.each(stage_item, ledger.items)
                 if not isinstance(ledger.phase_blockers, dict) or not all(
                     isinstance(v, (list, tuple)) for v in ledger.phase_blockers.values()
                 ):
@@ -1398,8 +1407,11 @@ class HitlLedgerStore:
                 raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
             except (AttributeError, TypeError, UnicodeEncodeError) as exc:
                 raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
-            for payload in pending:
+
+            def append_staged(payload: dict[str, Any]) -> None:
                 self._append_locked(fh, records, payload)
+
+            kernel.each(append_staged, pending)
             return len(pending)
 
     def migrate_from_json(

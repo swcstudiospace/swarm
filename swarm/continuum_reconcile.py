@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -105,19 +106,42 @@ async def flow_counts(graphs: list[str]) -> dict[str, int]:
     try:
         js = nc.jetstream()
         info = await js.stream_info("CONTINUUM_MACHINES")
-        counts: dict[str, int] = {}
         prefixes = tuple(f"continuum.machine.{g}/" for g in graphs)
-        for seq in range(info.state.first_seq, info.state.last_seq + 1):
+
+        async def subject(seq: int) -> str | None:
             try:
-                msg = await js.get_msg("CONTINUUM_MACHINES", seq)
+                message = await js.get_msg("CONTINUUM_MACHINES", seq)
             except Exception:
-                continue
-            if msg.subject.startswith(prefixes):
-                node_id = msg.subject[len("continuum.machine."):]
-                counts[node_id] = counts.get(node_id, 0) + 1
-        return counts
+                return None
+            return str(message.subject)
+
+        # awaited one at a time, in sequence order
+        subjects = [await subject(seq) for seq in range(info.state.first_seq, info.state.last_seq + 1)]
+        return dict(Counter(s.removeprefix("continuum.machine.") for s in subjects if s and s.startswith(prefixes)))
     finally:
         await nc.close()
+
+
+def _node_report(node_id: str, flow_count: int) -> dict[str, Any]:
+    hist, snap_state = snapshot_history(node_id)
+    led, last_state = ledger(node_id)
+    # A node with no transition yet is still where create put it.
+    match = hist == led == flow_count and snap_state == (last_state if hist else "proposed")
+    return {
+        "history": hist, "ledger": led, "flow": flow_count,
+        "final_state_snapshot": snap_state,
+        "final_state_ledger": last_state, "match": match}
+
+
+def _graph_report(graph: str, flow: dict[str, int]) -> dict[str, Any]:
+    # A node missing from one view is exactly what must be reported, so all three are inventoried.
+    rows = sql_rows(
+        f"SELECT node_id FROM continuum_snapshots WHERE graph_id = {_lit(graph)} "
+        f"UNION SELECT node_id FROM continuum_transitions WHERE graph_id = {_lit(graph)}")
+    node_ids = {row[0] for row in rows} | {n for n in flow if n.startswith(f"{graph}/")}
+    nodes = {node_id: _node_report(node_id, flow.get(node_id, 0)) for node_id in sorted(node_ids)}
+    totals = {view: sum(node[view] for node in nodes.values()) for view in ("history", "ledger", "flow")}
+    return {"nodes": nodes, "totals": totals}
 
 
 def main(argv: list[str]) -> int:
@@ -126,35 +150,12 @@ def main(argv: list[str]) -> int:
         return 2
     out_path, graphs = argv[1], argv[2:]
     flow = asyncio.run(flow_counts(graphs))
-    report: dict[str, Any] = {"graphs": {}, "totals": {}, "all_match": True}
-    for graph in graphs:
-        # A node missing from one view is exactly what must be reported, so all three are inventoried.
-        rows = sql_rows(
-            f"SELECT node_id FROM continuum_snapshots WHERE graph_id = {_lit(graph)} "
-            f"UNION SELECT node_id FROM continuum_transitions WHERE graph_id = {_lit(graph)}")
-        node_ids = {row[0] for row in rows} | {n for n in flow if n.startswith(f"{graph}/")}
-        nodes = {}
-        g_hist = g_led = g_flow = 0
-        for node_id in sorted(node_ids):
-            hist, snap_state = snapshot_history(node_id)
-            led, last_state = ledger(node_id)
-            fl = flow.get(node_id, 0)
-            # A node with no transition yet is still where create put it.
-            match = hist == led == fl and snap_state == (last_state if hist else "proposed")
-            report["all_match"] = report["all_match"] and match
-            nodes[node_id] = {
-                "history": hist, "ledger": led, "flow": fl,
-                "final_state_snapshot": snap_state,
-                "final_state_ledger": last_state, "match": match}
-            g_hist += hist
-            g_led += led
-            g_flow += fl
-        report["graphs"][graph] = {"nodes": nodes,
-                                   "totals": {"history": g_hist,
-                                              "ledger": g_led,
-                                              "flow": g_flow}}
-        report["totals"][graph] = {"history": g_hist, "ledger": g_led,
-                                   "flow": g_flow}
+    sections = {graph: _graph_report(graph, flow) for graph in graphs}
+    report: dict[str, Any] = {
+        "graphs": sections,
+        "totals": {graph: section["totals"] for graph, section in sections.items()},
+        "all_match": all(node["match"] for section in sections.values() for node in section["nodes"].values()),
+    }
     Path(out_path).write_text(json.dumps(report, indent=1),
                               encoding="utf-8")
     print(json.dumps({"totals": report["totals"],

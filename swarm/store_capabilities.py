@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import threading
 from typing import Any, Mapping
+from .continuum import kernel
 
 __all__ = [
     "FUNCTIONS",
@@ -164,11 +165,8 @@ _plane_fail_streak: dict[str, int] = {plane: 0 for plane in PLANES}
 
 
 def _plane_key(raw: Any) -> str | None:
-    try:
-        key = "".join(ch for ch in str(raw).lower() if ch.isalnum())
-    except Exception:
-        return None
-    return _PLANE_ALIASES.get(key)
+    key = _fold_key(raw)
+    return None if key is None else _PLANE_ALIASES.get(key)
 
 
 def _fold_planes_locked() -> None:
@@ -202,29 +200,23 @@ def _parse_planes(health_reply: Any) -> dict[str, str]:
         if not isinstance(health_reply, Mapping):
             return {}
         section = _section(health_reply)
-        parsed: dict[str, str] = {}
         maps: list[Any] = []
         if isinstance(section, Mapping):
             maps.append(section)
-            for key in ("embedding_planes", "embeddingplanes", "planes"):
-                for raw_key, value in section.items():
-                    try:
-                        norm = "".join(ch for ch in str(raw_key).lower() if ch.isalnum())
-                    except Exception:
-                        continue
-                    if norm == key and isinstance(value, Mapping):
-                        maps.append(value)
+            maps.extend(
+                value
+                for key in ("embedding_planes", "embeddingplanes", "planes")
+                for raw_key, value in section.items()
+                if _fold_key(raw_key) == key and isinstance(value, Mapping)
+            )
         elif isinstance(section, list):
             maps.extend(item for item in section if isinstance(item, Mapping))
-        for mapping in maps:
-            for name, value in mapping.items():
-                try:
-                    plane = _plane_key(name)
-                except Exception:
-                    continue
-                if plane is not None:
-                    parsed[plane] = _normalize_state(value)
-        return parsed
+        return {
+            plane: _normalize_state(value)
+            for mapping in maps
+            for name, value in mapping.items()
+            if (plane := _plane_key(name)) is not None
+        }
     except Exception:
         return {}
 
@@ -239,10 +231,9 @@ def _normalize_state(value: Any) -> str:
         if isinstance(value, bool):
             return UP if value else DOWN
         if isinstance(value, Mapping):
-            for key in ("status", "state", "health"):
-                if value.get(key) is not None:
-                    return _normalize_state(value.get(key))
-            return UNKNOWN
+            # Recurse outside the generator: one frame per level of nesting.
+            found = next((key for key in ("status", "state", "health") if value.get(key) is not None), None)
+            return UNKNOWN if found is None else _normalize_state(value.get(found))
         if isinstance(value, str):
             words = set(_words(value))
             if not words:
@@ -259,23 +250,29 @@ def _normalize_state(value: Any) -> str:
         return UNKNOWN
 
 
-def _alias_key(raw: Any) -> str | None:
+def _fold_key(raw: Any) -> str | None:
+    """``raw`` lower-cased with everything but letters and digits dropped; None when it has no text."""
     try:
-        key = "".join(ch for ch in str(raw).lower() if ch.isalnum())
+        return "".join(ch for ch in str(raw).lower() if ch.isalnum())
     except Exception:
         return None
-    return _STORE_ALIASES.get(key)
+
+
+def _alias_key(raw: Any) -> str | None:
+    key = _fold_key(raw)
+    return None if key is None else _STORE_ALIASES.get(key)
 
 
 def _section(reply: Mapping[str, Any]) -> Any:
-    for key in _NESTED_KEYS:
+    def container_at(key: str) -> Any:
         try:
             found = reply.get(key)
         except Exception:
-            continue
-        if isinstance(found, (Mapping, list)):
-            return found
-    return reply
+            return None
+        return found if isinstance(found, (Mapping, list)) else None
+
+    section = kernel.first(container_at, _NESTED_KEYS)
+    return reply if section is None else section
 
 
 def _parse_stores(health_reply: Any) -> dict[str, str]:
@@ -291,7 +288,7 @@ def _parse_stores(health_reply: Any) -> dict[str, str]:
             items = section
         else:
             return {}
-        nested_norm = frozenset("".join(ch for ch in key.lower() if ch.isalnum()) for key in _NESTED_KEYS)
+        nested_norm = frozenset(_fold_key(key) for key in _NESTED_KEYS)
 
         def _record(name: Any, state_value: Any) -> None:
             fn = _alias_key(name)
@@ -301,49 +298,45 @@ def _parse_stores(health_reply: Any) -> dict[str, str]:
             # One more level: a stores-like container holding the real map,
             # e.g. a frontier check {"health": {"stores": {"memory": "degraded"}}}
             # whose section is {"stores": {...}}.
-            try:
-                norm = "".join(ch for ch in str(name).lower() if ch.isalnum())
-            except Exception:
-                return
+            norm = _fold_key(name)
             if norm in nested_norm and isinstance(state_value, Mapping):
-                for sub_name, sub_value in state_value.items():
-                    try:
-                        sub_fn = _alias_key(sub_name)
-                    except Exception:
-                        continue
-                    if sub_fn is not None:
-                        parsed[sub_fn] = _normalize_state(sub_value)
+                parsed.update(
+                    (sub_fn, _normalize_state(sub_value))
+                    for sub_name, sub_value in state_value.items()
+                    if (sub_fn := _alias_key(sub_name)) is not None
+                )
 
-        for item in items:
+        def first_present(item: Mapping[Any, Any], keys: tuple[str, ...]) -> Any:
+            return next((value for key in keys if (value := item.get(key)) is not None), None)
+
+        def read_item(item: Any) -> None:
             try:
-                if isinstance(item, Mapping):
-                    name = None
-                    for key in ("name", "store", "function", "id", "key"):
-                        if item.get(key) is not None:
-                            name = item.get(key)
-                            break
-                    if name is None:
-                        # e.g. a {"stores": {...}} entry inside a list section.
-                        for key in _NESTED_KEYS:
-                            try:
-                                nested = item.get(key)
-                            except Exception:
-                                continue
-                            if isinstance(nested, Mapping):
-                                for sub_name, sub_value in nested.items():
-                                    _record(sub_name, sub_value)
-                        continue
-                    state_value: Any = None
-                    for key in ("status", "state", "health", "value"):
-                        if item.get(key) is not None:
-                            state_value = item.get(key)
-                            break
-                    _record(name, state_value)
-                else:
+                if not isinstance(item, Mapping):
                     name, state_value = item
                     _record(name, state_value)
+                    return
+                name = first_present(item, ("name", "store", "function", "id", "key"))
+                if name is not None:
+                    _record(name, first_present(item, ("status", "state", "health", "value")))
+                    return
+
+                # e.g. a {"stores": {...}} entry inside a list section.
+                def nested_at(key: str) -> Any:
+                    try:
+                        return item.get(key)
+                    except Exception:
+                        return None
+
+                kernel.each_star(_record, (
+                    pair
+                    for key in _NESTED_KEYS
+                    if isinstance(nested := nested_at(key), Mapping)
+                    for pair in nested.items()
+                ))
             except Exception:
-                continue
+                return
+
+        kernel.each(read_item, items)
         return parsed
     except Exception:
         return {}
@@ -369,15 +362,12 @@ def refresh(env: Any = None, health_reply: Any = None) -> dict[str, str]:
     except Exception:
         parsed_planes = {}
     with _lock:
-        for fn in FUNCTIONS:
-            state = parsed.get(fn, UNKNOWN)
-            _states[fn] = state
-            _fail_streak[fn] = {"up": 0, "degraded": 1, "down": 2}.get(state, 0)
+        streak_of = {"up": 0, "degraded": 1, "down": 2}
+        _states.update({fn: parsed.get(fn, UNKNOWN) for fn in FUNCTIONS})
+        _fail_streak.update({fn: streak_of.get(_states[fn], 0) for fn in FUNCTIONS})
         if parsed_planes:
-            for plane in PLANES:
-                state = parsed_planes.get(plane, UNKNOWN)
-                _plane_states[plane] = state
-                _plane_fail_streak[plane] = {"up": 0, "degraded": 1, "down": 2}.get(state, 0)
+            _plane_states.update({plane: parsed_planes.get(plane, UNKNOWN) for plane in PLANES})
+            _plane_fail_streak.update({plane: streak_of.get(_plane_states[plane], 0) for plane in PLANES})
             # Plane facts outrank the reply's aggregate embeddings
             # state: the reach reporting per-plane states knows more.
             _fold_planes_locked()
@@ -450,12 +440,10 @@ def unavailable() -> dict[str, str]:
 def reset() -> dict[str, str]:
     """Restore every function (and plane) to ``unknown`` (plan start, tests)."""
     with _lock:
-        for fn in FUNCTIONS:
-            _states[fn] = UNKNOWN
-            _fail_streak[fn] = 0
-        for plane in PLANES:
-            _plane_states[plane] = UNKNOWN
-            _plane_fail_streak[plane] = 0
+        _states.update(dict.fromkeys(FUNCTIONS, UNKNOWN))
+        _fail_streak.update(dict.fromkeys(FUNCTIONS, 0))
+        _plane_states.update(dict.fromkeys(PLANES, UNKNOWN))
+        _plane_fail_streak.update(dict.fromkeys(PLANES, 0))
         return dict(_states)
 
 

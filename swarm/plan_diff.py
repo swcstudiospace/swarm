@@ -12,7 +12,10 @@ Pure function, no I/O, no store writes.
 
 from __future__ import annotations
 
+from itertools import combinations, dropwhile
 from typing import Any, Mapping
+
+from .continuum import kernel
 
 __all__ = ["diff_compiled_vs_actual"]
 
@@ -39,6 +42,11 @@ def _row_task_id(row: Mapping[str, Any]) -> str:
     return str(tid) if tid is not None else ""
 
 
+def _first_str(row: Mapping[str, Any], keys: tuple[str, ...]) -> str | None:
+    """The first non-empty string stored under ``keys``, in key order."""
+    return next((value for key in keys if isinstance(value := row.get(key), str) and value), None)
+
+
 def _bound_node(row: Mapping[str, Any], compiled: set[str]) -> str | None:
     """The compiled node a unit belongs to, or None when it has none.
 
@@ -49,12 +57,7 @@ def _bound_node(row: Mapping[str, Any], compiled: set[str]) -> str | None:
     notes = _notes_of(row)
     step = notes.get("gsd_step")
     if not (isinstance(step, str) and step):
-        step = None
-        for field in _STEP_FIELDS:
-            value = row.get(field)
-            if isinstance(value, str) and value:
-                step = value
-                break
+        step = _first_str(row, _STEP_FIELDS)
     if isinstance(step, str) and step:
         return step if step in compiled else None
     tid = _row_task_id(row)
@@ -62,27 +65,22 @@ def _bound_node(row: Mapping[str, Any], compiled: set[str]) -> str | None:
 
 
 def _history_of(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    for key in _HISTORY_KEYS:
-        entries = row.get(key)
-        if isinstance(entries, list) and all(isinstance(e, Mapping) for e in entries):
-            return list(entries)
-    return []
+    return next(
+        (
+            list(entries)
+            for key in _HISTORY_KEYS
+            if isinstance(entries := row.get(key), list) and all(isinstance(e, Mapping) for e in entries)
+        ),
+        [],
+    )
 
 
 def _entry_to(entry: Mapping[str, Any]) -> str | None:
-    for key in ("to_state", "to", "state"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+    return _first_str(entry, ("to_state", "to", "state"))
 
 
 def _entry_from(entry: Mapping[str, Any]) -> str | None:
-    for key in ("from_state", "from"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+    return _first_str(entry, ("from_state", "from"))
 
 
 def _entry_ts(entry: Mapping[str, Any]) -> float | None:
@@ -117,26 +115,16 @@ def _has_rework(row: Mapping[str, Any]) -> bool:
     targets = [_entry_to(e) for e in history]
     if "CHANGES_REQUESTED" in targets:
         return True
-    done_seen = False
-    for entry in history:
-        to_state = _entry_to(entry)
-        if to_state in _DONE_STATES:
-            if done_seen:
-                return True  # DONE more than once
-            done_seen = True
-        elif done_seen and _entry_from(entry) in _DONE_STATES:
-            return True  # transitioned away from DONE: reopen
-    return False
+    # After the first arrival at DONE, another arrival or a departure from DONE is a reopen.
+    after_done = dropwhile(lambda e: _entry_to(e) not in _DONE_STATES, history)
+    next(after_done, None)
+    return any(_entry_to(e) in _DONE_STATES or _entry_from(e) in _DONE_STATES for e in after_done)
 
 
 def _done_ts(row: Mapping[str, Any]) -> float | None:
     """Completion timestamp: latest DONE entry, else ``updated_at`` if DONE now."""
-    latest: float | None = None
-    for entry in _history_of(row):
-        if _entry_to(entry) in _DONE_STATES:
-            ts = _entry_ts(entry)
-            if ts is not None and (latest is None or ts > latest):
-                latest = ts
+    stamps = (_entry_ts(e) for e in _history_of(row) if _entry_to(e) in _DONE_STATES)
+    latest = max((ts for ts in stamps if ts is not None), default=None)
     if latest is not None:
         return latest
     if row.get("state") in _DONE_STATES:
@@ -166,14 +154,17 @@ def diff_compiled_vs_actual(
 
     by_node: dict[str, list[Mapping[str, Any]]] = {node: [] for node in nodes}
     added_mid_run: list[str] = []
-    for row in task_rows:
+
+    def bind_row(row: Mapping[str, Any]) -> None:
         if not isinstance(row, Mapping):
-            continue
+            return
         node = _bound_node(row, compiled)
         if node is None:
             added_mid_run.append(_row_task_id(row))
         else:
             by_node[node].append(row)
+
+    kernel.each(bind_row, task_rows)
 
     skipped = [
         node
@@ -196,14 +187,12 @@ def diff_compiled_vs_actual(
     # order comparison deterministic when several units bind to one node).
     # Nodes with no usable timestamp never enter ``completed``: they sort
     # after every timestamped node and produce no pairs (never crash).
-    completed: dict[str, float] = {}
-    for node, rows in by_node.items():
-        maybe_stamps: list[float | None] = [_done_ts(r) for r in rows]
-        stamps: list[float] = [ts for ts in maybe_stamps if ts is not None]
-        if stamps:
-            completed[node] = min(stamps)
+    completed: dict[str, float] = {
+        node: min(stamps)
+        for node, rows in by_node.items()
+        if (stamps := [ts for r in rows if (ts := _done_ts(r)) is not None])
+    }
 
-    wave_changes: list[dict[str, Any]] = []
     # Chronological completion order: the earliest-completing node comes
     # first, so ``first_completed`` is the node that actually finished
     # first. Nodes without a usable timestamp sort last and are skipped.
@@ -211,19 +200,18 @@ def diff_compiled_vs_actual(
         nodes, key=lambda n: (completed[n] if n in completed else float("inf"), n)
     )
     done_nodes = [n for n in ordered_nodes if n in completed]
-    for i, earlier in enumerate(done_nodes):
-        for later in done_nodes[i + 1 :]:
-            if completed[later] <= completed[earlier]:
-                continue  # tie: completion order is ambiguous, not a change
-            if wave_of.get(earlier, 0) > wave_of.get(later, 0):
-                wave_changes.append(
-                    {
-                        "first_completed": earlier,
-                        "then_completed": later,
-                        "first_wave": wave_of.get(earlier),
-                        "then_wave": wave_of.get(later),
-                    }
-                )
+
+    wave_changes: list[dict[str, Any]] = [
+        {
+            "first_completed": earlier,
+            "then_completed": later,
+            "first_wave": wave_of.get(earlier),
+            "then_wave": wave_of.get(later),
+        }
+        for earlier, later in combinations(done_nodes, 2)
+        # A tie leaves the completion order ambiguous, so it is not a change.
+        if not completed[later] <= completed[earlier] and wave_of.get(earlier, 0) > wave_of.get(later, 0)
+    ]
     wave_changes.sort(
         key=lambda c: (
             completed[str(c["first_completed"])],

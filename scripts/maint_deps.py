@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,6 +22,7 @@ from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 SRC_EXTS = (".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".sh", ".yaml", ".yml")
 DEBT_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|\bdeprecated\b", re.I)
@@ -59,15 +61,14 @@ def _dep(eco, name, spec, path) -> dict:
 
 
 def parse_deps(root: Path) -> list[dict]:
-    deps = []
-    for req in sorted(root.glob("requirements*.txt")) + sorted(root.glob("requirements/*.txt")):
-        for line in req.read_text(errors="ignore").splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line or line.startswith(("-", "git+", "http")):
-                continue
-            m = re.match(r"^([A-Za-z0-9_.\-\[\]]+)\s*(.*)$", line)
-            if m:
-                deps.append(_dep("pypi", m.group(1).split("[")[0], m.group(2).split(";")[0].strip(), str(req.relative_to(root))))
+    deps = [
+        _dep("pypi", m.group(1).split("[")[0], m.group(2).split(";")[0].strip(), str(req.relative_to(root)))
+        for req in sorted(root.glob("requirements*.txt")) + sorted(root.glob("requirements/*.txt"))
+        for raw in req.read_text(errors="ignore").splitlines()
+        for line in (raw.split("#", 1)[0].strip(),)
+        if line and not line.startswith(("-", "git+", "http"))
+        if (m := re.match(r"^([A-Za-z0-9_.\-\[\]]+)\s*(.*)$", line))
+    ]
     pyproj = root / "pyproject.toml"
     if pyproj.exists():
         text, data = pyproj.read_text(errors="ignore"), {}
@@ -77,32 +78,41 @@ def parse_deps(root: Path) -> list[dict]:
         except Exception:  # noqa: BLE001
             pass
         items = list((data.get("project") or {}).get("dependencies", []))
-        for k, v in ((data.get("tool") or {}).get("poetry", {}).get("dependencies", {}) or {}).items():
-            items.append(f"{k}{v if isinstance(v, str) else (v or {}).get('version', '*')}")
+        items.extend(
+            f"{k}{v if isinstance(v, str) else (v or {}).get('version', '*')}"
+            for k, v in ((data.get("tool") or {}).get("poetry", {}).get("dependencies", {}) or {}).items()
+        )
         items = items or re.findall(r'"([A-Za-z0-9_.\-]+[^"]*)"', text.split("dependencies", 1)[-1][:4000])
-        for item in items:
-            m = re.match(r"^([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?\s*(.*)$", item)
-            if m and m.group(1).lower() != "python":
-                deps.append(_dep("pypi", m.group(1), m.group(2).split(";")[0].strip(), "pyproject.toml"))
+        deps.extend(
+            _dep("pypi", m.group(1), m.group(2).split(";")[0].strip(), "pyproject.toml")
+            for item in items
+            if (m := re.match(r"^([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?\s*(.*)$", item)) and m.group(1).lower() != "python"
+        )
     pkg = root / "package.json"
     if pkg.exists():
         try:
             pj = json.loads(pkg.read_text(errors="ignore"))
         except json.JSONDecodeError:
             pj = {}
-        for section in ("dependencies", "devDependencies"):
-            deps += [_dep("npm", k, str(v), "package.json") for k, v in (pj.get(section) or {}).items()]
+        deps.extend(
+            _dep("npm", k, str(v), "package.json")
+            for section in ("dependencies", "devDependencies")
+            for k, v in (pj.get(section) or {}).items()
+        )
     gomod = root / "go.mod"
     if gomod.exists():
-        for m in re.finditer(r"^\s*([\w./\-]+\.[\w/\-]+)\s+(v?[\w.+\-]+)", gomod.read_text(errors="ignore"), re.M):
-            deps.append(_dep("go", m.group(1), m.group(2), "go.mod"))
+        deps.extend(
+            _dep("go", m.group(1), m.group(2), "go.mod")
+            for m in re.finditer(r"^\s*([\w./\-]+\.[\w/\-]+)\s+(v?[\w.+\-]+)", gomod.read_text(errors="ignore"), re.M)
+        )
     cargo = root / "Cargo.toml"
     if cargo.exists():
-        for sect in re.split(r"^(?=\[)", cargo.read_text(errors="ignore"), flags=re.M):
-            if not sect.startswith("[") or "dependencies" not in sect.split("]", 1)[0]:
-                continue
-            for m in re.finditer(r'^\s*([\w\-]+)\s*=\s*(?:"([^"]*)"|\{[^}]*version\s*=\s*"([^"]*)")', sect, re.M):
-                deps.append(_dep("cargo", m.group(1), m.group(2) or m.group(3) or "*", "Cargo.toml"))
+        deps.extend(
+            _dep("cargo", m.group(1), m.group(2) or m.group(3) or "*", "Cargo.toml")
+            for sect in re.split(r"^(?=\[)", cargo.read_text(errors="ignore"), flags=re.M)
+            if sect.startswith("[") and "dependencies" in sect.split("]", 1)[0]
+            for m in re.finditer(r'^\s*([\w\-]+)\s*=\s*(?:"([^"]*)"|\{[^}]*version\s*=\s*"([^"]*)")', sect, re.M)
+        )
     return deps
 
 
@@ -124,26 +134,26 @@ def outdated(root: Path, deps: list[dict]) -> dict:
     return out
 
 
+def _debt_entry(root: Path, path: Path, git: bool) -> tuple[str, dict] | None:
+    """(relative path, marker counts and age) for one source file, or None when it holds no marker."""
+    if path.stat().st_size > 1_000_000:
+        return None
+    counts = Counter((m.group(1) or "DEPRECATED").upper() for m in DEBT_RE.finditer(path.read_text(errors="ignore")))
+    if not counts:
+        return None
+    rel = str(path.relative_to(root))
+    entry = {"counts": dict(counts), "total": counts.total(), "age_days": None}
+    if git:
+        proc = sh(["git", "log", "-1", "--format=%ct", "--", rel], cwd=root, timeout=30)
+        if proc.stdout.strip().isdigit():
+            entry["age_days"] = round((time.time() - int(proc.stdout.strip())) / 86400, 1)
+    return rel, entry
+
+
 def debt_register(root: Path, max_age_days: int) -> dict:
     git = which("git") and sh(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, timeout=30).returncode == 0
-    by_file, total = {}, 0
-    for p in iter_files(root, exts=SRC_EXTS):
-        if p.stat().st_size > 1_000_000:
-            continue
-        counts: dict[str, int] = {}
-        for m in DEBT_RE.finditer(p.read_text(errors="ignore")):
-            tag = (m.group(1) or "DEPRECATED").upper()
-            counts[tag] = counts.get(tag, 0) + 1
-        if not counts:
-            continue
-        rel = str(p.relative_to(root))
-        entry = {"counts": counts, "total": sum(counts.values()), "age_days": None}
-        if git:
-            proc = sh(["git", "log", "-1", "--format=%ct", "--", rel], cwd=root, timeout=30)
-            if proc.stdout.strip().isdigit():
-                entry["age_days"] = round((time.time() - int(proc.stdout.strip())) / 86400, 1)
-        by_file[rel] = entry
-        total += entry["total"]
+    by_file = dict(filter(None, (_debt_entry(root, path, git) for path in iter_files(root, exts=SRC_EXTS))))
+    total = sum(entry["total"] for entry in by_file.values())
     items = [{"item_id": f"TD-{i+1:03d}", "kind": "code", "source": "marker-scan", "location": f,
               "impact": f"{e['total']} debt marker(s)", "est_effort_h": e["total"],
               "priority_score": min(100, e["total"] * 10 + (20 if (e["age_days"] or 0) > max_age_days else 0))}
@@ -152,27 +162,36 @@ def debt_register(root: Path, max_age_days: int) -> dict:
             "files": by_file, "items": items, "git": "ok" if git else "skipped:tool-missing"}
 
 
+def _patch_task(cve: dict, dep: dict, task_id: str, corr, root: Path) -> dict:
+    """The signed patch.task envelope for one CVE that applies to one dependency."""
+    spec = dep["spec"]
+    sev = str(cve.get("severity", "medium")).lower()
+    urgent = sev in ("critical", "kev") or bool(cve.get("kev"))
+    payload = {"task_id": f"{task_id}-{cve.get('cve', 'CVE')}", "kind": "security-patch",
+               "driver": f"{cve.get('cve')} ({sev}{', KEV' if cve.get('kev') else ''})",
+               "targets": [f"{dep['ecosystem']}:{dep['name']}@{spec or '*'}"],
+               "deadline_s": 86400 if urgent else 7 * 86400, "gate_path": "standard",
+               "risk_class": "high" if urgent else "medium", "owner_class": "A05+A14",
+               "confidence": "high" if dep["pin"] == "pinned" else "needs-triage"}
+    return sign_envelope(build_envelope(source="A14@local", target="A01", msg_type="patch.task", payload=payload,
+                                        correlation_id=corr, priority="P0" if urgent else "P1", risk_class=payload["risk_class"]),
+                         root=root)
+
+
+def _pinned_elsewhere(cve: dict, dep: dict) -> bool:
+    """True when the dependency is pinned to a version other than the vulnerable one."""
+    version = str(cve.get("version", ""))
+    return bool(dep["pin"] == "pinned" and version and version not in dep["spec"])
+
+
 def cve_match(cves: list[dict], deps: list[dict], task_id: str, corr, root: Path) -> list[dict]:
     norm = lambda n: n.lower().replace("_", "-")  # noqa: E731
-    tasks = []
-    for c in cves:
-        hits = [d for d in deps if norm(d["name"]) == norm(c.get("package", ""))]
-        for d in hits:
-            ver, spec = str(c.get("version", "")), d["spec"]
-            if d["pin"] == "pinned" and ver and ver not in spec:
-                continue  # pinned to a different version
-            sev = str(c.get("severity", "medium")).lower()
-            urgent = sev in ("critical", "kev") or bool(c.get("kev"))
-            payload = {"task_id": f"{task_id}-{c.get('cve', 'CVE')}", "kind": "security-patch",
-                       "driver": f"{c.get('cve')} ({sev}{', KEV' if c.get('kev') else ''})",
-                       "targets": [f"{d['ecosystem']}:{d['name']}@{spec or '*'}"],
-                       "deadline_s": 86400 if urgent else 7 * 86400, "gate_path": "standard",
-                       "risk_class": "high" if urgent else "medium", "owner_class": "A05+A14",
-                       "confidence": "high" if d["pin"] == "pinned" else "needs-triage"}
-            tasks.append(sign_envelope(build_envelope(source="A14@local", target="A01", msg_type="patch.task", payload=payload,
-                                                      correlation_id=corr, priority="P0" if urgent else "P1", risk_class=payload["risk_class"]),
-                                       root=root))
-    return tasks
+    return [
+        _patch_task(cve, dep, task_id, corr, root)
+        for cve in cves
+        for dep in deps
+        if norm(dep["name"]) == norm(cve.get("package", "")) and not _pinned_elsewhere(cve, dep)
+    ]
 
 
 def run(args, ctx) -> dict:
@@ -183,9 +202,11 @@ def run(args, ctx) -> dict:
     deps = parse_deps(ctx.root)
     findings = []
     unpinned = [d for d in deps if d["pin"] != "pinned"]
-    for i, d in enumerate(unpinned):
-        findings.append(make_finding(f"MF-{i+1:03d}", "major" if d["pin"] == "wildcard" else "minor", "deps",
-                                     f"{d['name']} is {d['pin']} ({d['spec'] or 'no version'})", location=d["file"], owner_suggestion="A14"))
+    findings.extend(
+        make_finding(f"MF-{i+1:03d}", "major" if d["pin"] == "wildcard" else "minor", "deps",
+                     f"{d['name']} is {d['pin']} ({d['spec'] or 'no version'})", location=d["file"], owner_suggestion="A14")
+        for i, d in enumerate(unpinned)
+    )
     out = outdated(ctx.root, deps)
     debt = debt_register(ctx.root, args.max_age_days)
     swarm_dir(ctx.root, create=True)
@@ -197,10 +218,13 @@ def run(args, ctx) -> dict:
                           ctx.correlation_id, ctx.root)
         tdir = swarm_dir(ctx.root) / "patch_tasks"
         tdir.mkdir(exist_ok=True)
-        for t in tasks:
+
+        def open_patch_task(t: dict) -> None:
             (tdir / f"{t['payload']['task_id']}.json").write_text(json.dumps(t, indent=2))
             findings.append(make_finding(f"MF-{len(findings)+1:03d}", "critical" if t["payload"]["deadline_s"] == 86400 else "major",
                                          "cve", t["payload"]["driver"], evidence=t["payload"]["targets"][0], owner_suggestion="A05"))
+
+        kernel.each(open_patch_task, tasks)
     status = "fail" if any(f["severity"] in ("major", "critical", "blocker") for f in findings) else "ok"
     return {"status": status, "deps": deps, "unpinned": unpinned, "outdated": out, "debt": debt,
             "patch_tasks": [t["payload"] for t in tasks], "findings": findings,

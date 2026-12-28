@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, NamedTuple
+from .continuum import kernel
 
 __all__ = [
     "LoopConfig",
@@ -81,6 +82,15 @@ class LoopOutcome(NamedTuple):
         }
 
 
+class _Progress(NamedTuple):
+    """What `drive` carries from one turn to the next."""
+
+    prompt: str
+    previous_digest: str | None = None
+    reprompts: int = 0
+    turns: int = 0
+
+
 def turn_failed(meta: Mapping[str, Any]) -> bool:
     """A session that errored (the runner's own markers), as `_execute_one` reads them."""
     return bool(meta.get("is_error") or meta.get("returncode") or meta.get("yield_error"))
@@ -122,16 +132,13 @@ def drive(
     """Run `prompt`, then re-prompt while the agent is short of `cfg.needed` calls. An exception from `run_turn`
     (timeout, lost lease) propagates: the caller's existing handlers own it."""
     started = clock()
-    current = prompt
-    previous_digest: str | None = None
-    reprompts = 0
-    turns = 0
-    while True:
-        text, meta = run_turn(current)
-        turns += 1
 
-        def end(terminal: Terminal, calls: int) -> LoopOutcome:
-            return LoopOutcome(text, meta, terminal, turns, reprompts, calls, cfg.needed)
+    def take_turn(state: _Progress) -> _Progress | kernel.Land[LoopOutcome]:
+        text, meta = run_turn(state.prompt)
+        turns = state.turns + 1
+
+        def end(terminal: Terminal, calls: int) -> kernel.Land[LoopOutcome]:
+            return kernel.Land(LoopOutcome(text, meta, terminal, turns, state.reprompts, calls, cfg.needed))
 
         if cfg.mode == "off" or cfg.needed <= 0:
             return end(Terminal.COMPLETED, 0)
@@ -143,19 +150,21 @@ def drive(
         if cfg.mode == "warn":
             return end(Terminal.SHORTFALL_WARNED, calls)
         digest = _digest(text)
-        if previous_digest == digest:
+        if state.previous_digest == digest:
             return end(Terminal.STALLED, calls)
-        if reprompts >= cfg.max_reprompts:
+        if state.reprompts >= cfg.max_reprompts:
             return end(Terminal.NO_TOOL_CALL_EXHAUSTED, calls)
         if cancelled():
             return end(Terminal.CANCELLED, calls)
         if cfg.deadline_s is not None and clock() - started >= cfg.deadline_s:
             return end(Terminal.DEADLINE, calls)
-        reprompts += 1
-        previous_digest = digest
+        reprompts = state.reprompts + 1
         if on_reprompt is not None:
             on_reprompt({"turn": turns, "calls": calls, "needed": cfg.needed, "reprompt": reprompts})
-        current = corrective_prompt(
+        correction = corrective_prompt(
             prompt, needed=cfg.needed, have=calls, tools=tools, previous=text, attempt=reprompts,
             limit=cfg.max_reprompts,
         )
+        return _Progress(correction, digest, reprompts, turns)
+
+    return kernel.drive(take_turn, _Progress(prompt))

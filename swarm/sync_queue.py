@@ -33,6 +33,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .continuum import kernel
 from .errors import ErrorCode, SwarmError
 from .state_store import _db_path, _tx
 
@@ -164,9 +165,10 @@ class SyncQueue:
         key = intent.get("idempotency_key", "")
         if not key:
             raise SwarmError(ErrorCode.E_INPUT, "idempotency_key required", field="idempotency_key")
-        for field in ("phase_id", "op", "tracker", "correlation_id"):
-            if not intent.get(field):
-                raise SwarmError(ErrorCode.E_INPUT, f"{field} required", field=field)
+
+        missing = next((f for f in ("phase_id", "op", "tracker", "correlation_id") if not intent.get(f)), None)
+        if missing is not None:
+            raise SwarmError(ErrorCode.E_INPUT, f"{missing} required", field=missing)
         intent_id = intent.get("intent_id") or f"intent-{uuid.uuid4().hex[:12]}"
         conn = self._conn()
         try:
@@ -231,93 +233,102 @@ class SyncQueue:
         if fn is None:
             raise SwarmError(ErrorCode.E_INPUT, "a transport is required to deliver", field="transport")
         results: list[dict[str, Any]] = []
-        for item in self.pending():
-            conn = self._conn()
+
+        def deliver_next(item: dict[str, Any]) -> bool | None:
+            record, halt = self._deliver_intent(fn, item["intent_id"])
+            results.append(record)
+            return True if halt else None
+
+        kernel.first(deliver_next, self.pending())
+        return results
+
+    def _deliver_intent(self, fn: Transport, intent_id: str) -> tuple[dict[str, Any], bool]:
+        """Drive one intent to delivered or dead-lettered.
+
+        Returns its delivery record and whether a permanent error ends the whole pass.
+        """
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT * FROM sync_outbox WHERE intent_id=?",
+                               (intent_id,)).fetchone()
+        finally:
+            conn.close()
+        backoffs: list[float] = []
+
+        def record(outcome: str, attempts: int, waits: list[float]) -> dict[str, Any]:
+            return {"intent_id": intent_id, "outcome": outcome, "attempts": attempts, "backoffs": waits}
+
+        def try_delivery(
+            state: tuple[int, str],
+        ) -> tuple[int, str] | kernel.Land[tuple[dict[str, Any], bool]]:
+            attempt, current = state
             try:
-                row = conn.execute("SELECT * FROM sync_outbox WHERE intent_id=?",
-                                   (item["intent_id"],)).fetchone()
-            finally:
-                conn.close()
-            backoffs: list[float] = []
-            outcome: str | None = None
-            last_error: str | None = None
-            attempt = row["attempt"]
-            current = row["state"]
-            for _ in range(MAX_ATTEMPTS - attempt + 1):
-                try:
-                    fn(self._outbox_row(row))
-                    conn = self._conn()
-                    try:
-                        with _tx(conn):
-                            conn.execute("UPDATE sync_outbox SET state='delivered', attempt=? WHERE intent_id=?",
-                                         (attempt, row["intent_id"]))
-                    finally:
-                        conn.close()
-                    self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
-                               frm=current, to="delivered", correlation_id=row["correlation_id"])
-                    outcome = "delivered"
-                    break
-                except SwarmError as err:
-                    last_error = str(err)
-                    if not _is_transient(err):
-                        conn = self._conn()
-                        try:
-                            with _tx(conn):
-                                self._to_dlq(conn, row, str(err))
-                        finally:
-                            conn.close()
-                        self._emit_dead_lettered(row["intent_id"], current, row["correlation_id"])
-                        outcome = "dead_lettered"
-                        return results + [{"intent_id": item["intent_id"], "outcome": outcome,
-                                           "attempts": 1, "backoffs": []}]
-                    backoffs.append(backoff_seconds(attempt, row["idempotency_key"]))
-                    if attempt >= MAX_ATTEMPTS:
-                        conn = self._conn()
-                        try:
-                            with _tx(conn):
-                                conn.execute("UPDATE sync_outbox SET attempt=? WHERE intent_id=?",
-                                             (attempt, row["intent_id"]))
-                                self._to_dlq(conn, row, str(err))
-                        finally:
-                            conn.close()
-                        self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
-                                   frm=current, to="failed_transient", correlation_id=row["correlation_id"])
-                        self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
-                        outcome = "dead_lettered"
-                        break
-                    conn = self._conn()
-                    try:
-                        with _tx(conn):
-                            conn.execute(
-                                "UPDATE sync_outbox SET state='failed_transient', attempt=?, last_error=?"
-                                " WHERE intent_id=?",
-                                (attempt + 1, str(err), row["intent_id"]))
-                    finally:
-                        conn.close()
-                    self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
-                               frm=current, to="failed_transient", correlation_id=row["correlation_id"])
-                    current = "failed_transient"
-                    attempt += 1
-            if outcome is None:
-                # Loop exhaustion without a success/terminal branch
-                # (e.g. a persisted attempt already past MAX_ATTEMPTS,
-                # so the retry loop runs zero times): dead-letter now,
-                # via failed_transient, instead of falling through as
-                # delivered or emitting dead_lettered from a stale frm.
+                fn(self._outbox_row(row))
                 conn = self._conn()
                 try:
                     with _tx(conn):
-                        self._to_dlq(conn, row, last_error or row["last_error"] or "max attempts exceeded")
+                        conn.execute("UPDATE sync_outbox SET state='delivered', attempt=? WHERE intent_id=?",
+                                     (attempt, row["intent_id"]))
                 finally:
                     conn.close()
-                if current != "failed_transient":
+                self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                           frm=current, to="delivered", correlation_id=row["correlation_id"])
+                return kernel.Land((record("delivered", attempt, backoffs), False))
+            except SwarmError as err:
+                if not _is_transient(err):
+                    conn = self._conn()
+                    try:
+                        with _tx(conn):
+                            self._to_dlq(conn, row, str(err))
+                    finally:
+                        conn.close()
+                    self._emit_dead_lettered(row["intent_id"], current, row["correlation_id"])
+                    return kernel.Land((record("dead_lettered", 1, []), True))
+                backoffs.append(backoff_seconds(attempt, row["idempotency_key"]))
+                if attempt >= MAX_ATTEMPTS:
+                    conn = self._conn()
+                    try:
+                        with _tx(conn):
+                            conn.execute("UPDATE sync_outbox SET attempt=? WHERE intent_id=?",
+                                         (attempt, row["intent_id"]))
+                            self._to_dlq(conn, row, str(err))
+                    finally:
+                        conn.close()
                     self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
                                frm=current, to="failed_transient", correlation_id=row["correlation_id"])
-                self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
-                outcome = "dead_lettered"
-            results.append({"intent_id": item["intent_id"], "outcome": outcome,
-                            "attempts": attempt, "backoffs": backoffs})
-        return results
+                    self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
+                    return kernel.Land((record("dead_lettered", attempt, backoffs), False))
+                conn = self._conn()
+                try:
+                    with _tx(conn):
+                        conn.execute(
+                            "UPDATE sync_outbox SET state='failed_transient', attempt=?, last_error=?"
+                            " WHERE intent_id=?",
+                            (attempt + 1, str(err), row["intent_id"]))
+                finally:
+                    conn.close()
+                self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                           frm=current, to="failed_transient", correlation_id=row["correlation_id"])
+                return attempt + 1, "failed_transient"
+
+        attempt: int = row["attempt"]
+        current: str = row["state"]
+        if attempt <= MAX_ATTEMPTS:
+            return kernel.drive(try_delivery, (attempt, current))
+        # A persisted attempt already past MAX_ATTEMPTS leaves no try to make:
+        # dead-letter now, via failed_transient, instead of falling through as
+        # delivered or emitting dead_lettered from a stale frm.
+        conn = self._conn()
+        try:
+            with _tx(conn):
+                self._to_dlq(conn, row, row["last_error"] or "max attempts exceeded")
+        finally:
+            conn.close()
+        if current != "failed_transient":
+            self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                       frm=current, to="failed_transient", correlation_id=row["correlation_id"])
+        self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
+        return record("dead_lettered", attempt, backoffs), False
 
     def list_dead_letter(self) -> list[dict[str, Any]]:
         conn = self._conn()

@@ -17,17 +17,22 @@ finding, so status is `fail` until every in-scope input is analysed (the shared 
 """
 from __future__ import annotations
 
+import io
 import json
-import os
 import stat
 import sys
+from collections import Counter
 from datetime import date
+from itertools import chain, repeat, starmap, takewhile
 from pathlib import Path
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swarm.continuum import kernel  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
 from swarm.tools.a19_tools import ASYNCAPI_WALK_STOPPED, _safe, asyncapi_lint, cloudevents_check, schema_compat  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -57,16 +62,18 @@ def _yaml_module():
 def _bounded_dumps(document, limit: int = MAX_TEXT_CHARS) -> str | None:
     """JSON text of `document`, or None when it exceeds `limit` characters (guards alias expansion in YAML) or is not
     representable as JSON (circular, non-string keys of unsupported types)."""
-    parts, size = [], 0
+    text = io.StringIO()
+
+    def overflows(chunk: str) -> bool | None:
+        text.write(chunk)
+        return True if text.tell() > limit else None
+
     try:
-        for chunk in json.JSONEncoder(default=str).iterencode(document):
-            size += len(chunk)
-            if size > limit:
-                return None
-            parts.append(chunk)
+        if kernel.first(overflows, json.JSONEncoder(default=str).iterencode(document)):
+            return None
     except (TypeError, ValueError, RecursionError):  # nesting past the encoder's stack is not representable either
         return None
-    return "".join(parts)
+    return text.getvalue()
 
 
 def _read_text(path: Path) -> tuple[str | None, str]:
@@ -115,29 +122,32 @@ def _walk(root: Path, start: Path, stats: dict, reasons: list):
     def unlistable(error: OSError) -> None:  # a directory that cannot be listed is never read: a reason, never a silent pass
         reasons.append(f"{_rel(root, Path(error.filename or start))}: directory could not be listed ({type(error).__name__}); its files were not scanned")
 
-    for dirpath, dirnames, filenames in os.walk(start, followlinks=False, onerror=unlistable):
-        keep = []
-        for name in sorted(dirnames):
-            if name in SKIP_DIRS:
-                continue
-            if (Path(dirpath) / name).is_symlink():
-                stats["skipped_symlink"] += 1
-                reasons.append(f"{_rel(root, Path(dirpath) / name)}: symbolic link not followed")
-                continue
-            keep.append(name)
-        dirnames[:] = keep
-        for name in sorted(filenames):
-            if stats["files_visited"] >= MAX_FILES:
-                stats["truncated"] = True
-                reasons.append(f"scan stopped after {MAX_FILES} files")
-                return
-            stats["files_visited"] += 1
-            path = Path(dirpath) / name
-            if path.is_symlink():
-                stats["skipped_symlink"] += 1
-                reasons.append(f"{_rel(root, path)}: symbolic link not followed")
-            elif path.suffix.lower() in SUFFIXES:
-                yield path
+    def keep_dir(dirpath: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        if (Path(dirpath) / name).is_symlink():
+            stats["skipped_symlink"] += 1
+            reasons.append(f"{_rel(root, Path(dirpath) / name)}: symbolic link not followed")
+            return False
+        return True
+
+    def within_limit(_entry: tuple[str, str]) -> bool:
+        if stats["files_visited"] >= MAX_FILES:
+            stats["truncated"] = True
+            reasons.append(f"scan stopped after {MAX_FILES} files")
+            return False
+        stats["files_visited"] += 1
+        return True
+
+    def candidate(dirpath: str, name: str) -> Path | None:
+        path = Path(dirpath) / name
+        if path.is_symlink():
+            stats["skipped_symlink"] += 1
+            reasons.append(f"{_rel(root, path)}: symbolic link not followed")
+            return None
+        return path if path.suffix.lower() in SUFFIXES else None
+
+    yield from filter(None, starmap(candidate, takewhile(within_limit, walk_files(start, unlistable, keep_dir))))
 
 
 _SUMMARY_MAX = 300  # the summary maxLength the registered A19 tools declare for findings (agents.json)
@@ -158,6 +168,12 @@ def _incomplete_prefix_len() -> int:
     return len(incomplete_findings(["x"], 1)[0]["summary"]) - 1
 
 
+class _LabelSearch(NamedTuple):
+    lo: int
+    hi: int
+    best: str  # the longest label seen to fit
+
+
 def _fit_label(file: str, sentence: str, others: list) -> str:
     """The file label of a stop reason, the longest head-and-tail form of the name for which the shared rule's summary, with this stop
     and `others` in it, stays within _SUMMARY_MAX. A name that fits is kept whole. The search measures the rule, so no offset can drift
@@ -167,18 +183,19 @@ def _fit_label(file: str, sentence: str, others: list) -> str:
 
     if summary_with(file) <= _SUMMARY_MAX:
         return file
-    lo, hi = 0, len(file)
-    best = None
-    while lo <= hi:
+
+    def narrow(search: _LabelSearch) -> _LabelSearch | kernel.Land[str]:
+        lo, hi, best = search
+        if lo > hi:
+            return kernel.Land(best)
         keep = (lo + hi) // 2
         head = (keep + 1) // 2
         label = f"{file[:head]}…{file[len(file) - (keep - head):]}" if keep >= 1 else "…"
         if summary_with(label) <= _SUMMARY_MAX:
-            best = label
-            lo = keep + 1
-        else:
-            hi = keep - 1
-    return best if best is not None else "…"
+            return _LabelSearch(keep + 1, hi, label)
+        return _LabelSearch(lo, keep - 1, best)
+
+    return kernel.drive(narrow, _LabelSearch(0, len(file), "…"))
 
 
 def _joined_length(reasons: list) -> int:
@@ -202,25 +219,30 @@ def _render_stops(stops: list, others: list) -> list:
 
     shown: list = []
     total = len(stops) + len(others)
-    for index, stop in enumerate(stops):
-        reserve = _count_clause(total - len(shown) - 1)
+
+    def reserve_clause() -> list:
+        return _count_clause(total - len(shown) - 1)
+
+    def fitted(entry: str, reserve: list) -> bool:
+        """Show `entry` when the summary still fits with it and the reserved count clause."""
+        if _joined_length([*shown, entry, *reserve]) > _SUMMARY_MAX:
+            return False
+        shown.append(entry)
+        return True
+
+    def stop_overflows(index: int, stop: _Stop) -> bool | None:
+        reserve = reserve_clause()
         next_short = [short(stops[index + 1])] if index + 1 < len(stops) else []
         whole_plain = f"{stop.file}: {stop.sentence}"
         room_for_next = next_short if _joined_length([*shown, whole_plain, *next_short, *reserve]) <= _SUMMARY_MAX else []
         whole = f"{_fit_label(stop.file, stop.sentence, [*shown, *room_for_next, *reserve])}: {stop.sentence}"
-        if _joined_length([*shown, whole, *reserve]) <= _SUMMARY_MAX:
-            shown.append(whole)
-            continue
-        if _joined_length([*shown, short(stop), *reserve]) <= _SUMMARY_MAX:
-            shown.append(short(stop))
-            continue
-        break
-    for reason in others:
-        reserve = _count_clause(total - len(shown) - 1)
-        if _joined_length([*shown, reason, *reserve]) <= _SUMMARY_MAX:
-            shown.append(reason)
-        else:
-            break
+        return None if fitted(whole, reserve) or fitted(short(stop), reserve) else True
+
+    def reason_overflows(reason: str) -> bool | None:
+        return None if fitted(reason, reserve_clause()) else True
+
+    kernel.first_star(stop_overflows, enumerate(stops))
+    kernel.first(reason_overflows, others)
     return [*shown, *_count_clause(total - len(shown))]
 
 
@@ -247,21 +269,21 @@ def _from_handler(result: dict, rule: str, location: str, findings: list) -> boo
 
 
 def _ce_attributes(event: dict, location: str, findings: list, reasons: list) -> list[dict] | None:
-    attributes = []
     if len(event) > 100:
         findings.append(_finding("major", "cloudevents-attribute-count", "more than 100 attributes: not validated", location))
         reasons.append(f"{location}: more than 100 attributes, not validated")
         return None
-    for name in sorted((k for k in event if k not in ("data", "data_base64")), key=str):  # YAML keys need not be strings
+
+    def attribute(name: Any) -> dict | None:
         value = event[name]
         if not isinstance(name, str):
             findings.append(_finding("blocker", "cloudevents-attribute-name",
                                      f"attribute name must be a string, not {type(name).__name__}", location))
-            continue
+            return None
         label = repr(_safe(name, 40))
         if not 0 < len(name) <= 64:
             findings.append(_finding("blocker", "cloudevents-attribute-name", f"attribute name {label} is empty or longer than 64", location))
-            continue
+            return None
         if isinstance(value, bool):
             text = "true" if value else "false"
         elif isinstance(value, date) and name == "time":
@@ -271,15 +293,18 @@ def _ce_attributes(event: dict, location: str, findings: list, reasons: list) ->
         else:
             findings.append(_finding("blocker", "cloudevents-attribute-type",
                                      f"attribute {label} must be a string, boolean or number, not {type(value).__name__}", location))
-            continue
+            return None
         if name in CE_CORE_STRINGS and not isinstance(value, (str, date)):
             findings.append(_finding("major", "cloudevents-attribute-type", f"core attribute {label} must be a string", location))
         if len(text) > 2048:
             findings.append(_finding("minor", "cloudevents-attribute-size", f"attribute {label} longer than 2048 characters: not validated", location))
             reasons.append(f"{location}: attribute {label} longer than 2048 characters, not validated")
-            continue
-        attributes.append({"name": name, "value": text})
-    return attributes or None
+            return None
+        return {"name": name, "value": text}
+
+    # YAML keys need not be strings
+    names = sorted((k for k in event if k not in ("data", "data_base64")), key=str)
+    return [entry for entry in map(attribute, names) if entry is not None] or None
 
 
 _CE_REQUIRED_NAMES = ("id", "source", "specversion", "type")
@@ -395,27 +420,25 @@ def _scan_cloudevents(document, rel: str, stats: dict, findings: list, reasons: 
     """Lint every CloudEvents mapping at any depth, each at its JSON pointer, and every array of them. Nothing below a CloudEvents
     mapping is searched. A child of a JSON Schema keyword map is a schema, never an event, so it is not judged; its own children are
     searched as usual. True when at least one CloudEvent was handed to the CloudEvents check."""
-    analysed = False
-    budget = _CE_NODE_BUDGET
     stack = [("", document, False)]  # (pointer, node, whether the node is a child of a schema keyword map)
-    while stack:
-        pointer, node, schema_child = stack.pop()
-        budget -= 1
-        if budget < 0:
-            reasons.append(f"{rel}: more than {_CE_NODE_BUDGET} nodes, the search for CloudEvents stopped, not analysed")
-            break
+
+    def children(pointer: str, key: Any, value: Any):
+        child = f"{pointer}/{_token(key)}"
+        if key in _SCHEMA_KEYWORD_MAPS and _is_schema_map(value):
+            return ((f"{child}/{_token(name)}", entry, True) for name, entry in value.items())
+        return ((child, value, False),)
+
+    def lint_event(pointer: str, event: Any) -> None:
+        stats["cloudevents"] += 1
+        _lint_cloudevent(event, _where(rel, pointer), findings, reasons)
+
+    def examine(pointer: str, node: Any, schema_child: bool) -> bool:
+        """Lint the events at this node or queue its children; True when an event was linted here."""
         if isinstance(node, dict):
             if not schema_child and _is_cloudevent(node, top=pointer == ""):
-                stats["cloudevents"] += 1
-                _lint_cloudevent(node, _where(rel, pointer), findings, reasons)
-                analysed = True
-            else:
-                for key, value in node.items():
-                    child = f"{pointer}/{_token(key)}"
-                    if key in _SCHEMA_KEYWORD_MAPS and _is_schema_map(value):
-                        stack.extend((f"{child}/{_token(name)}", entry, True) for name, entry in value.items())
-                    else:
-                        stack.append((child, value, False))
+                lint_event(pointer, node)
+                return True
+            stack.extend(chain.from_iterable(children(pointer, key, value) for key, value in node.items()))
         elif isinstance(node, list):
             flags = [_is_cloudevent(entry, top=pointer == "") for entry in node]
             if not any(flags):
@@ -428,11 +451,15 @@ def _scan_cloudevents(document, rel: str, stats: dict, findings: list, reasons: 
                                              _where(rel, pointer)))
                     reasons.append(f"{_where(rel, pointer)}: {len(node)} events in one array, events after the first "
                                    f"{MAX_CLOUDEVENTS_PER_ARRAY} not validated")
-                for index, event in enumerate(node[:MAX_CLOUDEVENTS_PER_ARRAY]):
-                    stats["cloudevents"] += 1
-                    _lint_cloudevent(event, _where(rel, f"{pointer}/{index}"), findings, reasons)
-                analysed = True
-    return analysed
+                kernel.each_star(lint_event, ((f"{pointer}/{index}", event) for index, event in enumerate(node[:MAX_CLOUDEVENTS_PER_ARRAY])))
+                return True
+        return False
+
+    # one node per budget step while any is queued; summing consumes every step, so no linted node is skipped
+    analysed = sum(examine(*stack.pop()) for _ in takewhile(lambda _: stack, repeat(None, _CE_NODE_BUDGET)))
+    if stack:
+        reasons.append(f"{rel}: more than {_CE_NODE_BUDGET} nodes, the search for CloudEvents stopped, not analysed")
+    return analysed > 0
 
 
 def scan(root: Path, start: Path, reasons: list) -> tuple[dict, list, list, int]:
@@ -442,42 +469,43 @@ def scan(root: Path, start: Path, reasons: list) -> tuple[dict, list, list, int]
              "skipped_binary": 0, "skipped_symlink": 0, "unparsable": 0, "truncated": False}
     findings: list[dict] = []
     skipped: list[dict] = []
-    analysed = 0
-    yaml_missing = 0
-    for path in _walk(root, start, stats, reasons):
+
+    def examine(path: Path) -> str | None:
+        """"analysed", "tool-missing" (YAML without PyYAML) or None for any other file."""
         rel = _rel(root, path)
         text, reason = _read_text(path)
         if text is None:
             stats["skipped_large" if reason == "large" else "skipped_binary"] += 1
             reasons.append(f"{rel}: {_UNREAD[reason]}, not analysed")
-            continue
+            return None
         avro = path.suffix.lower() == ".avsc"
         if not avro and "asyncapi" not in text and "specversion" not in text:
-            continue
+            return None
         stats["candidates"] += 1
         document, error = _parse(path, text)
         if error == "tool-missing":
-            yaml_missing += 1
             reasons.append(f"{rel}: PyYAML is not installed, not analysed")
-            continue
+            return "tool-missing"
         if error:
             stats["unparsable"] += 1
             reasons.append(f"{rel}: not parseable, not analysed")
             if avro:
                 findings.append(_finding("blocker", "avro-invalid", "the .avsc file is not valid JSON", rel))
-            continue
-        if avro:
-            stats["avro"] += 1
-            if len(text) > MAX_TEXT_CHARS:
-                findings.append(_finding("minor", "avro-size", f"schema exceeds {MAX_TEXT_CHARS} characters: not validated", rel))
-                reasons.append(f"{rel}: schema exceeds {MAX_TEXT_CHARS} characters, not validated")
-            else:
-                result = schema_compat({"format": "avro", "mode": "backward", "base_schema": text, "head_schema": text})
-                analysed += 1
-                if result.get("state") != "SUCCESS":
-                    findings.append(_finding("blocker", "avro-invalid", f"not a valid Avro schema: {result.get('message')}", rel))
-        elif _scan_document(document, rel, stats, findings, reasons):
-            analysed += 1
+            return None
+        if not avro:
+            return "analysed" if _scan_document(document, rel, stats, findings, reasons) else None
+        stats["avro"] += 1
+        if len(text) > MAX_TEXT_CHARS:
+            findings.append(_finding("minor", "avro-size", f"schema exceeds {MAX_TEXT_CHARS} characters: not validated", rel))
+            reasons.append(f"{rel}: schema exceeds {MAX_TEXT_CHARS} characters, not validated")
+            return None
+        result = schema_compat({"format": "avro", "mode": "backward", "base_schema": text, "head_schema": text})
+        if result.get("state") != "SUCCESS":
+            findings.append(_finding("blocker", "avro-invalid", f"not a valid Avro schema: {result.get('message')}", rel))
+        return "analysed"
+
+    outcomes = Counter(map(examine, _walk(root, start, stats, reasons)))
+    analysed, yaml_missing = outcomes["analysed"], outcomes["tool-missing"]
     if yaml_missing:
         skipped.append({"check": "yaml-descriptors", "reason": "skipped:tool-missing", "tool": "PyYAML", "files": yaml_missing})
         findings.append(_finding("info", "tool-missing", f"skipped:tool-missing: PyYAML is not installed, {yaml_missing} YAML descriptor "
@@ -535,13 +563,15 @@ def compare(root: Path, args, findings: list, skipped: list, reasons: list) -> d
     location = f"{rels[0]} -> {rels[1]}"
     report = {"performed": False, "mode": args.mode, "format": "", "backward_compatible": False, "forward_compatible": False,
               "compatible": False, "base": rels[0], "head": rels[1]}
-    documents = []
-    for path, rel in ((base_path, rels[0]), (head_path, rels[1])):
+    unread = object()
+
+    def document_of(path: Path, rel: str) -> Any:
+        """The parsed schema, or `unread` when this side makes the comparison impossible."""
         if path.is_dir():
             raise SwarmError(ErrorCode.E_INPUT, f"{rel} is not a file")
         if not stat.S_ISREG(path.stat().st_mode):  # a FIFO, device or socket is never opened: it cannot be analysed
             reasons.append(f"{rel}: not a regular file, not analysed")
-            return report
+            return unread
         text, reason = _read_text(path)
         if text is None:
             raise SwarmError(ErrorCode.E_INPUT, f"{rel} cannot be compared: file is {reason}")
@@ -550,12 +580,17 @@ def compare(root: Path, args, findings: list, skipped: list, reasons: list) -> d
             skipped.append({"check": "schema-compat", "reason": "skipped:tool-missing", "tool": "PyYAML", "files": 1})
             findings.append(_finding("info", "tool-missing", f"skipped:tool-missing: PyYAML is needed to read {rel}", rel))
             reasons.append(f"{rel}: PyYAML is needed to read it, schema comparison not performed")
-            return report
+            return unread
         if error:
             findings.append(_finding("blocker", "schema-invalid", f"{rel} is not parseable", rel))
             reasons.append(f"{rel}: not parseable, schema comparison not performed")
-            return report
-        documents.append(document)
+            return unread
+        return document
+
+    # lazy: the head file is not touched when the base cannot be compared
+    documents = list(takewhile(lambda document: document is not unread, map(document_of, (base_path, head_path), rels)))
+    if len(documents) < 2:
+        return report
     fmt = args.format if args.format != "auto" else _detect_format(base_path, documents[0])
     texts = [_bounded_dumps(d) for d in documents]
     if any(t is None for t in texts):
@@ -603,8 +638,11 @@ def run(args, ctx) -> dict:
     findings = findings[:MAX_FINDINGS]
     if dropped:
         findings.append(_finding("info", "findings-truncated", f"{dropped} further findings omitted", "."))
-    for number, finding in enumerate(findings, 1):
+
+    def number_finding(number: int, finding: dict) -> None:
         finding["id"] = f"EV-{number:03d}"
+
+    kernel.each_star(number_finding, enumerate(findings, 1))
     return {"status": scan_status(findings), "scanned": stats, "comparison": comparison, "skipped": skipped, "findings": findings,
             "summary": f"{stats['asyncapi']} AsyncAPI, {stats['cloudevents']} CloudEvents, {stats['avro']} Avro file(s) checked; "
                        f"{len(findings)} finding(s)"

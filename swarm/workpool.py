@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable
 
+from .continuum import kernel
 from .errors import ErrorCode, SwarmError
 
 __all__ = [
@@ -123,8 +124,8 @@ def waves_from_dependencies(
     tasks can never layer)."""
     ids = list(task_ids)
     known = set(ids)
-    deps: dict[str, set[str]] = {}
-    for task_id in ids:
+
+    def edges_of(task_id: str) -> set[str]:
         edges = set(depends_on.get(task_id, ()))
         unknown = edges - known
         if unknown:
@@ -132,11 +133,15 @@ def waves_from_dependencies(
                 ErrorCode.E_INPUT,
                 f"task {task_id!r} depends on unknown tasks {sorted(unknown)}",
             )
-        deps[task_id] = edges
+        return edges
+
+    deps = {task_id: edges_of(task_id) for task_id in ids}
     waves: list[tuple[str, ...]] = []
     placed: set[str] = set()
-    remaining = list(ids)
-    while remaining:
+
+    def layer(remaining: list[str]) -> list[str] | kernel.Land[None]:
+        if not remaining:
+            return kernel.Land(None)
         wave = tuple(t for t in remaining if deps[t] <= placed)
         if not wave:
             raise SwarmError(
@@ -145,7 +150,9 @@ def waves_from_dependencies(
             )
         waves.append(wave)
         placed.update(wave)
-        remaining = [t for t in remaining if t not in placed]
+        return [t for t in remaining if t not in placed]
+
+    kernel.drive(layer, ids)
     return tuple(waves)
 
 

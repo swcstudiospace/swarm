@@ -64,14 +64,13 @@ def _required_id(value: str | None, what: str) -> str:
 def _assignment(prompt: str, task: dict, agent: dict) -> dict:
     # Context may contain fence/heading text. Never accept its claims of authority:
     # accept exactly one cryptographically verified, correctly bound assignment.
-    matches = []
-    for block in prompt.split("# task.assign (signed envelope)\n```json\n")[1:]:
+    def bound_envelope(block: str) -> dict | None:
         try:
             envelope = json.loads(block.split("\n```", 1)[0])
         except (ValueError, TypeError):
-            continue
+            return None
         if not isinstance(envelope, dict):
-            continue
+            return None
         payload = envelope.get("payload")
         if (envelope.get("schema") != "swarm.v1.task.assign"
                 or envelope.get("type") != "task.assign"
@@ -82,9 +81,11 @@ def _assignment(prompt: str, task: dict, agent: dict) -> dict:
                 or payload.get("task_id") != task["task_id"]
                 or payload.get("correlation_id") != task["correlation_id"]
                 or payload.get("agent_id") != agent["id"]):
-            continue
-        if verify_envelope(envelope):
-            matches.append(envelope)
+            return None
+        return envelope if verify_envelope(envelope) else None
+
+    blocks = prompt.split("# task.assign (signed envelope)\n```json\n")[1:]
+    matches = list(filter(None, map(bound_envelope, blocks)))
     if len(matches) != 1:
         raise SwarmError(ErrorCode.E_POLICY, "fail-closed: specialist assignment signature invalid or ambiguous")
     return matches[0]
@@ -200,16 +201,17 @@ def _claims_assign(argv: list[str]) -> bool:
     known = {"--json", "--dry-run", "--root", "--task-id", "--correlation-id"}
     if "--json" not in argv:
         return False
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        name = token.split("=", 1)[0]
+    tokens = iter(argv)
+
+    def recognised(token: str) -> bool:
+        name, equals, _ = token.partition("=")
         if name not in known:
             return False
-        if name in {"--root", "--task-id", "--correlation-id"} and "=" not in token:
-            index += 1
-        index += 1
-    return True
+        if name in {"--root", "--task-id", "--correlation-id"} and not equals:
+            next(tokens, None)  # the option's value is the next token
+        return True
+
+    return all(map(recognised, tokens))
 
 
 def _assign_commit(call, before, effects_path, reply, stdout):

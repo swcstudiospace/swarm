@@ -98,14 +98,18 @@ def measure(
         samples: list[float] = []
         outputs: list[Any] = []
         error: Exception | None = None
-        for _ in range(max(1, repeats)):
+
+        def sample() -> float:
+            nonlocal outputs
             start = time.perf_counter()
-            try:
-                outputs = [fn(case) for case in cases]
-            except Exception as exc:  # noqa: BLE001 - recorded, never raised
-                error = exc
-                break
-            samples.append((time.perf_counter() - start) * 1000.0)
+            outputs = [fn(case) for case in cases]
+            return (time.perf_counter() - start) * 1000.0
+
+        try:
+            # extend keeps the samples taken before a failing repeat
+            samples.extend(sample() for _ in range(max(1, repeats)))
+        except Exception as exc:  # noqa: BLE001 - recorded, never raised
+            error = exc
         return (statistics.median(samples) if samples else 0.0), outputs, error
 
     py_ms, py_out, py_err = timed(py_fn)
@@ -118,12 +122,20 @@ def measure(
         row["divergence"] = _divergence("native-error", f"native leg failed: {type(nat_err).__name__}: {nat_err}")
         return row
     row["latency_native_ms"] = round(nat_ms, 4)
-    for index, (expected, actual) in enumerate(zip(py_out, nat_out)):
-        if _normalize(expected) != _normalize(actual):
-            row["divergence"] = _divergence(
-                "value-mismatch", f"case {index}: python={_short(expected)} native={_short(actual)}"
-            )
-            return row
+    mismatch = next(
+        (
+            (index, expected, actual)
+            for index, (expected, actual) in enumerate(zip(py_out, nat_out))
+            if _normalize(expected) != _normalize(actual)
+        ),
+        None,
+    )
+    if mismatch is not None:
+        index, expected, actual = mismatch
+        row["divergence"] = _divergence(
+            "value-mismatch", f"case {index}: python={_short(expected)} native={_short(actual)}"
+        )
+        return row
     row["equivalent"] = True
     return row
 
@@ -172,15 +184,13 @@ def run_both(*, repeats: int = 5, include: set[str] | None = None) -> dict[str, 
         native = None
         native_available = False
 
-    rows: list[dict[str, Any]] = []
-    for spec in ROUTES:
-        route = str(spec["route"])
-        if include is not None and route not in include:
-            continue
+    def measured(spec: dict[str, Any]) -> dict[str, Any]:
         export = spec["native_export"]
-        row = _measure_route(route, export, native, repeats=repeats)
+        row = _measure_route(str(spec["route"]), export, native, repeats=repeats)
         row["native_export"] = export
-        rows.append(row)
+        return row
+
+    rows = [measured(spec) for spec in ROUTES if include is None or str(spec["route"]) in include]
     return build_report(rows, native_available=native_available)
 
 
@@ -257,12 +267,12 @@ def main(argv: list[str] | None = None) -> int:
     report = run_both(repeats=args.repeats, include=set(args.route) if args.route else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    for row in report["routes"]:
-        print(
-            f"{row['route']}: equivalent={row['equivalent']} "
-            f"python_ms={row['latency_python_ms']} native_ms={row['latency_native_ms']} "
-            f"divergence={(row['divergence'] or {}).get('kind', 'none')}"
-        )
+    sys.stdout.writelines(
+        f"{row['route']}: equivalent={row['equivalent']} "
+        f"python_ms={row['latency_python_ms']} native_ms={row['latency_native_ms']} "
+        f"divergence={(row['divergence'] or {}).get('kind', 'none')}\n"
+        for row in report["routes"]
+    )
     print(f"engine_shadow: wrote {args.out} ({report['summary']['routes']} routes)")
     return 0
 

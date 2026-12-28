@@ -19,10 +19,16 @@ import json
 import os
 import stat
 import sys
+from collections import Counter
+from functools import reduce
+from itertools import accumulate, chain, islice, starmap
+from operator import truediv
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swarm.continuum import kernel  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools import a21_tools  # noqa: E402
 from swarm.scan_status import MAX_REASONS_SHOWN, incomplete_findings, scan_status  # noqa: E402
@@ -65,12 +71,8 @@ def _first_symlink(root: Path, requested: Path) -> str | None:
         parts = requested.relative_to(root).parts
     except ValueError:  # outside the root; the containment check reports it
         return None
-    current = root
-    for part in parts:
-        current = current / part
-        if current.is_symlink():
-            return _relative(current, root)
-    return None
+    components = islice(accumulate(parts, truediv, initial=root), 1, None)  # root/a, root/a/b, ...
+    return next((_relative(path, root) for path in components if path.is_symlink()), None)
 
 
 def _skip(counters: dict, reasons: list[str], key: str, reason: str):
@@ -104,28 +106,31 @@ def _candidates(base: Path, root: Path, counters: dict, reasons: list[str]) -> l
     def unlistable(error: OSError) -> None:  # a directory that cannot be listed is never read: a reason, never a silent pass
         reasons.append(f"{_relative(Path(error.filename or base), root)}: directory could not be listed ({type(error).__name__}); its manifests were not scanned")
 
-    for current, dirs, files in os.walk(base, followlinks=False, onerror=unlistable):
-        kept = []
-        for d in sorted(dirs):
-            if d in SKIP_DIRS:
-                continue
-            if (Path(current) / d).is_symlink():
-                _skip(counters, reasons, "symlink", f"{_relative(Path(current) / d, root)}: symlink directory not followed")
-            else:
-                kept.append(d)
-        dirs[:] = kept
-        for name in sorted(files):
-            path = Path(current) / name
-            if not _manifest_name(name):
-                continue
-            if path.is_symlink():
-                _skip(counters, reasons, "symlink", f"{_relative(path, root)}: symlink not followed")
-            elif len(found) >= MAX_FILES:
-                counters["truncated"] = True
-                reasons.append(f"file limit: stopped after {MAX_FILES} files; narrow --path to scan the rest")
-                return found
-            else:
-                found.append(path)
+    def keep_dir(folder: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        path = Path(folder) / name
+        if path.is_symlink():
+            _skip(counters, reasons, "symlink", f"{_relative(path, root)}: symlink directory not followed")
+            return False
+        return True
+
+    def overflows(folder: str, name: str) -> bool | None:
+        """Collect one candidate; True once the file limit stops the walk."""
+        if not _manifest_name(name):
+            return None
+        path = Path(folder) / name
+        if path.is_symlink():
+            _skip(counters, reasons, "symlink", f"{_relative(path, root)}: symlink not followed")
+        elif len(found) >= MAX_FILES:
+            counters["truncated"] = True
+            reasons.append(f"file limit: stopped after {MAX_FILES} files; narrow --path to scan the rest")
+            return True
+        else:
+            found.append(path)
+        return None
+
+    kernel.first_star(overflows, walk_files(base, unlistable, keep_dir))
     return found
 
 
@@ -183,52 +188,56 @@ def _expand(document, where: str, reasons: list[str], depth: int = 0) -> list[di
     if depth >= MAX_LIST_DEPTH:
         reasons.append(f"{where}: List nested deeper than {MAX_LIST_DEPTH} levels; its items are not analysed")
         return []
-    out: list[dict] = []
-    for item in document["items"]:
+
+    def expanded(item) -> list[dict]:
         if isinstance(item, dict):
-            out.extend(_expand(item, where, reasons, depth + 1))
-        else:
-            reasons.append(f"{where}: List item is not a mapping; not analysed")
-    return out
+            return _expand(item, where, reasons, depth + 1)
+        reasons.append(f"{where}: List item is not a mapping; not analysed")
+        return []
+
+    return [obj for item in document["items"] for obj in expanded(item)]
 
 
 def _dig(node, path: tuple[str, ...]):
-    for key in path:
-        if not isinstance(node, dict):
-            return None
-        node = node.get(key)
-    return node
+    return reduce(lambda parent, key: parent.get(key) if isinstance(parent, dict) else None, path, node)
 
 
 def _present(value) -> bool:
     return value is not None and str(value).strip() != ""
 
 
+def _mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _container_findings(kind: str, name: str, what: str, container: dict) -> list[tuple[str, str, str, str]]:
+    cname = str(container.get("name", "?"))
+    resources = _mapping(container.get("resources"))
+    limits = _mapping(resources.get("limits"))
+    return [
+        (f"{rule}/{kind}/{name}/{cname}/{resource}", rule, severity, f"{kind} {name}: {what} {cname} has no {resource} {bucket[:-1]}")
+        for bucket, rule, severity in (("requests", "missing-request", "major"), ("limits", "missing-limit", "minor"))
+        for values in (_mapping(resources.get(bucket)),)
+        for resource in ("cpu", "memory")
+        # Kubernetes copies an omitted (or null) request from the limit of the same resource; an empty quantity is still a gap
+        if not _present(values.get(resource))
+        and not (bucket == "requests" and values.get(resource) is None and _present(limits.get(resource)))
+    ]
+
+
 def _resource_findings(kind: str, name: str, spec) -> list[tuple[str, str, str, str]]:
     """(id, rule, severity, summary) for every container without requests or limits."""
-    out: list[tuple[str, str, str, str]] = []
     if not isinstance(spec, dict):
-        return out
-    for group in ("initContainers", "containers"):
-        containers = spec.get(group)
-        for container in containers if isinstance(containers, list) else []:
-            if not isinstance(container, dict):
-                continue
-            cname = str(container.get("name", "?"))
-            raw_resources = container.get("resources")
-            resources = raw_resources if isinstance(raw_resources, dict) else {}
-            raw_limits = resources.get("limits")
-            limits = raw_limits if isinstance(raw_limits, dict) else {}
-            for bucket, rule, severity in (("requests", "missing-request", "major"), ("limits", "missing-limit", "minor")):
-                raw_values = resources.get(bucket)
-                values = raw_values if isinstance(raw_values, dict) else {}
-                for resource in ("cpu", "memory"):
-                    # Kubernetes copies an omitted (or null) request from the limit of the same resource; an empty quantity is still a gap
-                    copied = bucket == "requests" and values.get(resource) is None and _present(limits.get(resource))
-                    if not _present(values.get(resource)) and not copied:
-                        what = "container" if group == "containers" else "init container"
-                        out.append((f"{rule}/{kind}/{name}/{cname}/{resource}", rule, severity, f"{kind} {name}: {what} {cname} has no {resource} {bucket[:-1]}"))
-    return out
+        return []
+    return [
+        finding
+        for group, what in (("initContainers", "init container"), ("containers", "container"))
+        for containers in (spec.get(group),)
+        if isinstance(containers, list)
+        for container in containers
+        if isinstance(container, dict)
+        for finding in _container_findings(kind, name, what, container)
+    ]
 
 
 def _non_empty_string(value) -> bool:
@@ -267,13 +276,17 @@ def _scan_object(obj: dict, target_label: str, location: str) -> list[dict]:
         "target_version": target_label,
         "resources": [{"api_version": api_version[:63], "kind": kind[:63], "name": name}],
     })
-    for item in removed.get("findings", []):
-        findings.append({"id": f"removed-api/{api_version}/{kind}/{name}", "rule": "removed-api", "severity": item["severity"],
-                         "summary": item["summary"], "location": location})
+    findings.extend(
+        {"id": f"removed-api/{api_version}/{kind}/{name}", "rule": "removed-api", "severity": item["severity"],
+         "summary": item["summary"], "location": location}
+        for item in removed.get("findings", [])
+    )
     path = WORKLOAD_PODS.get(kind)
     if path is not None and (api_version == "v1" or api_version.startswith(("apps/", "batch/", "extensions/"))):
-        for fid, rule, severity, summary in _resource_findings(kind, name, _dig(obj, path)):
-            findings.append({"id": fid, "rule": rule, "severity": severity, "summary": summary, "location": location})
+        findings.extend(
+            {"id": fid, "rule": rule, "severity": severity, "summary": summary, "location": location}
+            for fid, rule, severity, summary in _resource_findings(kind, name, _dig(obj, path))
+        )
     return findings
 
 
@@ -308,10 +321,10 @@ def run(args, ctx) -> dict:
     target_label = probe["target_version"]
     yaml_module = _load_yaml()
     findings: list[dict] = []
-    manifests = 0
     parsed_paths: list[str] = []  # every file that was read and parsed, whatever it held: named when no Kubernetes object is inspected
-    rejected_candidate = False  # a candidate was rejected as malformed: the files held a Kubernetes object, just not an inspectable one
-    for path in files:
+
+    def objects(path: Path):
+        """(object, location, kind_only, kustomize) for every object of one file, parsed and expanded as it is consumed."""
         relative = _relative(path, ctx.root)
         documents = _documents(path, ctx.root, yaml_module, counters, reasons)
         if documents is not None:
@@ -320,16 +333,24 @@ def run(args, ctx) -> dict:
         kind_only = path.name in KIND_ONLY_FILE_NAMES  # chart and kustomize files are objects only when they carry a kind
         kustomize = path.name in KUSTOMIZE_FILE_NAMES
         doc_list = documents or []
-        for index, document in enumerate(doc_list):
-            where = f"{relative}#{index}" if len(doc_list) > 1 else relative
-            for obj in _expand(document, where, reasons):
-                before = len(reasons)
-                if not _kubernetes_object(obj, where, reasons, kind_only, kustomize):
-                    if len(reasons) > before:  # a malformed candidate records exactly one reason
-                        rejected_candidate = True
-                    continue
-                manifests += 1
-                findings.extend(_scan_object(obj, target_label, where))
+        return (
+            (obj, where, kind_only, kustomize)
+            for index, document in enumerate(doc_list)
+            for where in (f"{relative}#{index}" if len(doc_list) > 1 else relative,)
+            for obj in _expand(document, where, reasons)
+        )
+
+    def inspect(obj: dict, where: str, kind_only: bool, kustomize: bool) -> str | None:
+        before = len(reasons)
+        if not _kubernetes_object(obj, where, reasons, kind_only, kustomize):
+            return "rejected" if len(reasons) > before else None  # a malformed candidate records exactly one reason
+        findings.extend(_scan_object(obj, target_label, where))
+        return "manifest"
+
+    outcomes = Counter(starmap(inspect, chain.from_iterable(map(objects, files))))
+    manifests = outcomes["manifest"]
+    # a candidate was rejected as malformed: the files held a Kubernetes object, just not an inspectable one
+    rejected_candidate = "rejected" in outcomes
     if manifests == 0 and parsed_paths:
         # inserted first, so the MAX_REASONS_SHOWN cap in incomplete_findings can never hide it
         reasons.insert(0, _none_held_reason(parsed_paths, rejected_candidate))

@@ -16,6 +16,8 @@ from decomposition import decompose_task
 import threading
 import queue
 import time
+from collections import deque
+from itertools import repeat, starmap, takewhile
 
 # Optional wave5 validation (enhance without hard fail if absent)
 try:
@@ -119,40 +121,42 @@ class SubagentPool:
 
     def _worker_loop(self) -> None:
         """Worker loop for submitting to parallel executor or Rust."""
-        while self._running:
-            task_id = None
-            try:
-                task_id, subtask = self.task_queue.get(timeout=1)
-                future = self._executor.submit(self._execute_subtask, subtask)
-                with self.lock:
-                    self._futures.append((task_id, future))
-                self.task_queue.task_done()
-            except queue.Empty:
-                self._check_futures()
-                continue
-            except Exception as e:
-                with self.lock:
-                    self.results.append({"id": task_id or "unknown", "error": str(e)})
-                    if "fatal" in str(e).lower() or not self._running:
-                        self.state = PoolState.Error
-                continue
+
+        deque((self._accept_next() for _ in takewhile(lambda _: self._running, repeat(None))), maxlen=0)
+
+    def _accept_next(self) -> None:
+        """Submit the next queued subtask; collect finished futures when the queue stays empty."""
+        task_id = None
+        try:
+            task_id, subtask = self.task_queue.get(timeout=1)
+            future = self._executor.submit(self._execute_subtask, subtask)
+            with self.lock:
+                self._futures.append((task_id, future))
+            self.task_queue.task_done()
+        except queue.Empty:
+            self._check_futures()
+        except Exception as e:
+            with self.lock:
+                self.results.append({"id": task_id or "unknown", "error": str(e)})
+                if "fatal" in str(e).lower() or not self._running:
+                    self.state = PoolState.Error
 
     def _check_futures(self) -> None:
         """Check completed futures and collect results. Called always."""
         with self.lock:
-            done = []
-            for task_id, fut in self._futures:
-                if fut.done():
-                    try:
-                        res = fut.result()
-                        self.results.append({"id": task_id, "result": res})
-                    except Exception as e:
-                        self.results.append({"id": task_id, "error": str(e)})
-                        if "fatal" in str(e).lower():
-                            self.state = PoolState.Error
-                    done.append((task_id, fut))
-            for item in done:
-                self._futures.remove(item)
+            done = [entry for entry in self._futures if entry[1].done()]
+            deque(starmap(self._record_result, done), maxlen=0)
+            deque(map(self._futures.remove, done), maxlen=0)
+
+    def _record_result(self, task_id: str, fut: concurrent.futures.Future) -> None:
+        """Append a finished future's outcome; the caller holds the lock."""
+        try:
+            res = fut.result()
+            self.results.append({"id": task_id, "result": res})
+        except Exception as e:
+            self.results.append({"id": task_id, "error": str(e)})
+            if "fatal" in str(e).lower():
+                self.state = PoolState.Error
 
     def _execute_subtask(self, subtask: Dict[str, Any]) -> Any:
         """Execute subtask. Dispatches to Rust via PyO3 if available (real submit_tasks + ticket wait in worker thread)."""
@@ -188,10 +192,7 @@ def rust_dispatch(subtask: Dict[str, Any], rust_pool=None, rust_mod=None) -> Any
             tasks = [py_task]
             works = [work_fn]
             tickets = rust_pool.submit_tasks(tasks, works)
-            results = []
-            for t in tickets:
-                res = t.wait(5000)
-                results.append(res)
+            results = [t.wait(5000) for t in tickets]
             return {"status": "success", "subtask": subtask.get("description", str(subtask)), "from": "rust_real", "results": results}
         except Exception as e:
             return {"status": "error", "error": str(e)}
@@ -208,11 +209,7 @@ def gsd_submit_task(pool: "SubagentPool", task: Dict[str, Any]) -> List[str]:
     Returns list of subtask ids.
     """
     subtasks = decompose_task(task)
-    ids = []
-    for sub in subtasks:
-        tid = pool.submit(sub)
-        ids.append(tid)
-    return ids
+    return [pool.submit(sub) for sub in subtasks]
 
 
 def gsd_collect_results(pool: "SubagentPool") -> List[Dict[str, Any]]:

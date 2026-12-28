@@ -27,7 +27,10 @@ not the log path).
 
 from __future__ import annotations
 
+from collections import Counter
+from itertools import accumulate, islice
 from typing import Any, Mapping
+from .continuum import kernel
 
 LEDGER_TOOL = "events_query"
 LEDGER_DEPENDENCY = (
@@ -170,17 +173,26 @@ def _verify_chain(events: list[Mapping[str, Any]], source: str) -> dict[str, Any
         ordered = sorted(events, key=lambda e: e["seq"])
     else:
         ordered = list(events)
-    for pos, event in enumerate(ordered):
-        if not isinstance(event, Mapping) or "hash" not in event or "prev" not in event:
-            return {
-                "verdict": "event-mismatch",
-                "source": source,
-                "chain": True,
-                "at_seq": event.get("seq") if isinstance(event, Mapping) else None,
-                "detail": f"{_seq_label(event, pos) if isinstance(event, Mapping) else f'index {pos}'}: "
-                "record is missing hash/prev chain fields",
-                "event_count": len(ordered),
-            }
+
+    malformed = next(
+        (
+            (pos, event)
+            for pos, event in enumerate(ordered)
+            if not isinstance(event, Mapping) or "hash" not in event or "prev" not in event
+        ),
+        None,
+    )
+    if malformed is not None:
+        pos, event = malformed
+        return {
+            "verdict": "event-mismatch",
+            "source": source,
+            "chain": True,
+            "at_seq": event.get("seq") if isinstance(event, Mapping) else None,
+            "detail": f"{_seq_label(event, pos) if isinstance(event, Mapping) else f'index {pos}'}: "
+            "record is missing hash/prev chain fields",
+            "event_count": len(ordered),
+        }
     first_prev = ordered[0]["prev"]
     if first_prev not in _GENESIS_PREVS and first_prev != ordered[0].get("hash"):
         return {
@@ -193,30 +205,30 @@ def _verify_chain(events: list[Mapping[str, Any]], source: str) -> dict[str, Any
         }
     seqs: list[Any] = [e.get("seq") for e in ordered]
     if all(isinstance(s, int) for s in seqs):
-        for pos in range(1, len(seqs)):
-            first_seq: int = seqs[0]
-            expected = first_seq + pos
-            if seqs[pos] != expected:
-                return {
-                    "verdict": f"gap-at-seq-{expected}",
-                    "source": source,
-                    "chain": True,
-                    "at_seq": expected,
-                    "detail": f"seq {expected} is missing between seq {seqs[pos - 1]} and seq {seqs[pos]}",
-                    "event_count": len(ordered),
-                }
-    for pos in range(1, len(ordered)):
-        if ordered[pos]["prev"] != ordered[pos - 1]["hash"]:
+        first_seq: int = seqs[0]
+        gap = next((pos for pos in range(1, len(seqs)) if seqs[pos] != first_seq + pos), None)
+        if gap is not None:
+            expected = first_seq + gap
             return {
-                "verdict": "event-mismatch",
+                "verdict": f"gap-at-seq-{expected}",
                 "source": source,
                 "chain": True,
-                "at_seq": ordered[pos].get("seq"),
-                "detail": f"{_seq_label(ordered[pos], pos)}: prev "
-                f"{ordered[pos]['prev']!r} != hash "
-                f"{ordered[pos - 1]['hash']!r} of {_seq_label(ordered[pos - 1], pos - 1)}",
+                "at_seq": expected,
+                "detail": f"seq {expected} is missing between seq {seqs[gap - 1]} and seq {seqs[gap]}",
                 "event_count": len(ordered),
             }
+    broken = next((pos for pos in range(1, len(ordered)) if ordered[pos]["prev"] != ordered[pos - 1]["hash"]), None)
+    if broken is not None:
+        return {
+            "verdict": "event-mismatch",
+            "source": source,
+            "chain": True,
+            "at_seq": ordered[broken].get("seq"),
+            "detail": f"{_seq_label(ordered[broken], broken)}: prev "
+            f"{ordered[broken]['prev']!r} != hash "
+            f"{ordered[broken - 1]['hash']!r} of {_seq_label(ordered[broken - 1], broken - 1)}",
+            "event_count": len(ordered),
+        }
     cites = [f"seq:{e['seq']}" if isinstance(e.get("seq"), int) else f"index:{pos}" for pos, e in enumerate(ordered)]
     return {
         "verdict": "intact",
@@ -231,30 +243,21 @@ def _verify_local(events: list[Mapping[str, Any]], source: str) -> dict[str, Any
     """Order/gap/coverage proof over chain-less records. Never ``intact``."""
     seen: set[Any] = set()
     duplicates: list[Any] = []
-    for event in events:
-        if not isinstance(event, Mapping):
-            continue
-        msg_id = event.get("msg_id")
-        if msg_id is None:
-            continue
+
+    def note_msg_id(msg_id: Any) -> None:
         if msg_id in seen and msg_id not in duplicates:
             duplicates.append(msg_id)
         seen.add(msg_id)
-    out_of_order = 0
-    high_ts: str | None = None
-    for event in events:
-        ts = event.get("ts") if isinstance(event, Mapping) else None
-        if not isinstance(ts, str):
-            continue
-        if high_ts is not None and ts < high_ts:
-            out_of_order += 1
-        if high_ts is None or ts > high_ts:
-            high_ts = ts
-    inventory: dict[str, int] = {}
-    for event in events:
-        kind = event.get("type") if isinstance(event, Mapping) else None
-        key = kind if isinstance(kind, str) else "<missing>"
-        inventory[key] = inventory.get(key, 0) + 1
+
+    kernel.each(
+        note_msg_id,
+        (msg_id for event in events if isinstance(event, Mapping) and (msg_id := event.get("msg_id")) is not None),
+    )
+    stamps = [ts for event in events if isinstance(event, Mapping) and isinstance(ts := event.get("ts"), str)]
+    # Each stamp against the high-water mark of all stamps before it.
+    out_of_order = sum(ts < high for ts, high in zip(islice(stamps, 1, None), accumulate(stamps, max)))
+    kinds = (event.get("type") if isinstance(event, Mapping) else None for event in events)
+    inventory: dict[str, int] = dict(Counter(kind if isinstance(kind, str) else "<missing>" for kind in kinds))
     cites = [f"msg_id:{event['msg_id']}" for event in events if isinstance(event, Mapping) and event.get("msg_id") is not None]
     complete = not duplicates and out_of_order == 0
     return {

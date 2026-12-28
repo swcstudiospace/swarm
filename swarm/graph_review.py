@@ -39,8 +39,10 @@ import hashlib
 import json
 import sys
 import time
+from collections import deque
+from itertools import starmap
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 REVIEW_NODE_THRESHOLD = 100  # HITL q2: 100 nodes / cross-project blast
 DEFAULT_REVIEWS_PATH = Path(".swarm") / "graph_reviews.json"
@@ -82,33 +84,29 @@ def normalize_graph(raw: Any) -> tuple[list[dict[str, Any]], list[tuple[str, str
     else:
         return [], []
     if isinstance(raw_nodes, list):
-        for item in raw_nodes:
-            if isinstance(item, Mapping) and str(item.get("id", "")).strip():
-                nodes.append(dict(item))
-            elif isinstance(item, str) and item.strip():
-                nodes.append({"id": item.strip()})
+        nodes.extend(
+            dict(item) if isinstance(item, Mapping) else {"id": item.strip()}
+            for item in raw_nodes
+            if (isinstance(item, Mapping) and str(item.get("id", "")).strip())
+            or (isinstance(item, str) and item.strip())
+        )
     node_ids = {n["id"] for n in nodes}
     if isinstance(raw_edges, list):
-        for edge in raw_edges:
-            if not isinstance(edge, Mapping):
-                continue
-            frm, to = edge.get("from", edge.get("source")), edge.get("to", edge.get("target"))
-            if (
-                isinstance(frm, str)
-                and isinstance(to, str)
-                and frm.strip()
-                and to.strip()
-                and frm.strip() in node_ids
-                and to.strip() in node_ids
-            ):
-                edges.append((frm.strip(), to.strip()))
-    for node in nodes:
-        for key in ("depends_on", "next", "successors"):
-            targets = node.get(key)
-            if isinstance(targets, list):
-                for to in targets:
-                    if isinstance(to, str) and to.strip() in node_ids:
-                        edges.append((node["id"], to.strip()))
+        ends = (
+            (edge.get("from", edge.get("source")), edge.get("to", edge.get("target")))
+            for edge in raw_edges
+            if isinstance(edge, Mapping)
+        )
+        stripped = ((frm.strip(), to.strip()) for frm, to in ends if isinstance(frm, str) and isinstance(to, str))
+        edges.extend((frm, to) for frm, to in stripped if frm and to and frm in node_ids and to in node_ids)
+    edges.extend(
+        (node["id"], to.strip())
+        for node in nodes
+        for key in ("depends_on", "next", "successors")
+        if isinstance(targets := node.get(key), list)
+        for to in targets
+        if isinstance(to, str) and to.strip() in node_ids
+    )
     return nodes, edges
 
 
@@ -130,52 +128,61 @@ def _decorated_waiting(node: Mapping[str, Any]) -> bool:
 
 def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> list[list[str]]:
     adjacency: dict[str, list[str]] = {n["id"]: [] for n in nodes}
-    for frm, to in edges:
+
+    def add_edge(frm: str, to: str) -> None:
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
-    index_counter = 0
+
+    deque(starmap(add_edge, edges), maxlen=0)
+
+    # Tarjan's strongly connected components, with an explicit work stack instead of recursion.
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
     on_stack: set[str] = set()
     cycles: list[list[str]] = []
-    for root in adjacency:
-        if root in index:
-            continue
-        work: list[tuple[str, int]] = [(root, 0)]
-        while work:
-            node, child_i = work[-1]
-            if child_i == 0:
-                index[node] = index_counter
-                lowlink[node] = index_counter
-                index_counter += 1
-                stack.append(node)
-                on_stack.add(node)
-            neighbours = adjacency[node]
-            if child_i < len(neighbours):
-                work[-1] = (node, child_i + 1)
-                nxt = neighbours[child_i]
-                if nxt not in index:
-                    work.append((nxt, 0))
-                elif nxt in on_stack:
-                    lowlink[node] = min(lowlink[node], index[nxt])
-            else:
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[node])
-                if lowlink[node] == index[node]:
-                    scc: list[str] = []
-                    while True:
-                        member = stack.pop()
-                        on_stack.discard(member)
-                        scc.append(member)
-                        if member == node:
-                            break
-                    if len(scc) > 1:
-                        cycles.append(sorted(scc))
-                    elif scc and scc[0] in adjacency[scc[0]]:
-                        cycles.append([scc[0]])
+    # Per open node: its id, its position in `stack`, and its unexplored neighbours. The neighbours come as
+    # 1-tuples so that exhaustion (None) cannot be mistaken for a node id.
+    work: list[tuple[str, int, Iterator[tuple[str]]]] = []
+
+    def enter(node: str) -> None:
+        index[node] = lowlink[node] = len(index)
+        work.append((node, len(stack), zip(adjacency[node])))
+        stack.append(node)
+        on_stack.add(node)
+
+    def close(node: str, at: int) -> None:
+        work.pop()
+        if work:
+            parent = work[-1][0]
+            lowlink[parent] = min(lowlink[parent], lowlink[node])
+        if lowlink[node] != index[node]:
+            return
+        component = stack[at:]
+        del stack[at:]
+        on_stack.difference_update(component)
+        if len(component) > 1:
+            cycles.append(sorted(component))
+        elif node in adjacency[node]:
+            cycles.append([node])
+
+    def explore() -> bool:
+        node, at, neighbours = work[-1]
+        found = next(neighbours, None)
+        if found is None:
+            close(node, at)
+        elif found[0] not in index:
+            enter(found[0])
+        elif found[0] in on_stack:
+            lowlink[node] = min(lowlink[node], index[found[0]])
+        return bool(work)
+
+    def search_from(root: str) -> None:
+        if root not in index:
+            enter(root)
+            deque(iter(explore, False), maxlen=0)
+
+    deque(map(search_from, adjacency), maxlen=0)
     return cycles
 
 
@@ -183,18 +190,21 @@ def check_anti_patterns(graph: Any) -> list[dict[str, Any]]:
     """Both anti-pattern detectors (mirror of swarm/archetype — keep in sync)."""
     nodes, edges = normalize_graph(graph)
     by_id = {n["id"]: n for n in nodes}
-    violations: list[dict[str, Any]] = []
-    for cycle in find_cycles(nodes, edges):
-        if any(_is_bounded(by_id[node_id]) for node_id in cycle):
-            continue
-        violations.append({"kind": "unbounded-loop-back", "nodes": cycle})
-    for node in nodes:
+    violations: list[dict[str, Any]] = [
+        {"kind": "unbounded-loop-back", "nodes": cycle}
+        for cycle in find_cycles(nodes, edges)
+        if not any(_is_bounded(by_id[node_id]) for node_id in cycle)
+    ]
+
+    def check_node(node: dict[str, Any]) -> None:
         rework = node.get("rework_loops")
         if isinstance(rework, (int, float)) and not isinstance(rework, bool) and rework > 0 and not _is_bounded(node):
             violations.append({"kind": "unbounded-loop-back", "nodes": [node["id"]]})
         state = node.get("state")
         if isinstance(state, str) and state.strip().lower() in WAITING_STATES and not _decorated_waiting(node):
             violations.append({"kind": "undecorated-waiting", "nodes": [node["id"]]})
+
+    deque(map(check_node, nodes), maxlen=0)
     return violations
 
 
@@ -250,10 +260,7 @@ def save_reviews(path: Path, reviews: list[dict[str, Any]]) -> None:
 
 
 def _find(reviews: list[dict[str, Any]], review_id: str) -> dict[str, Any] | None:
-    for record in reviews:
-        if record.get("id") == review_id:
-            return record
-    return None
+    return next((record for record in reviews if record.get("id") == review_id), None)
 
 
 def request_review(graph: Any, reviews_path: Path = DEFAULT_REVIEWS_PATH) -> dict[str, Any]:
@@ -335,12 +342,10 @@ def check_graph(graph: Any, reviews_path: Path = DEFAULT_REVIEWS_PATH) -> dict[s
     required, reason = needs_review(graph)
     graph_id = graph_id_of(graph)
     violations = check_anti_patterns(graph)
-    recorded = False
-    if required:
-        for record in load_reviews(reviews_path):
-            if record.get("graph_id") == graph_id and record.get("state") == REVIEW_RECORDED:
-                recorded = True
-                break
+    recorded = required and any(
+        record.get("graph_id") == graph_id and record.get("state") == REVIEW_RECORDED
+        for record in load_reviews(reviews_path)
+    )
     review_required = bool(required and not recorded)
     return {
         "gate": "graph-review",
@@ -375,12 +380,15 @@ def main(argv: list[str] | None = None) -> int:
         del argv[i : i + 2]
     parser = argparse.ArgumentParser(prog="python -m swarm.graph_review", description="Graph REVIEW protocol")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "request", "record"):
+
+    def add_command(name: str) -> None:
         sub_parser = sub.add_parser(name)
         sub_parser.add_argument("graph", help="path to a graph JSON file")
         if name == "record":
             sub_parser.add_argument("--reviewer", required=True)
             sub_parser.add_argument("--verdict", required=True, help="approve|reject")
+
+    deque(map(add_command, ("check", "request", "record")), maxlen=0)
     args = parser.parse_args(argv)
     reviews_path = Path(reviews_value) if reviews_value else DEFAULT_REVIEWS_PATH
     try:

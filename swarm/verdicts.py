@@ -9,6 +9,7 @@ the gate script with its keys after the session (WR-12).
 """
 from __future__ import annotations
 from contextlib import closing, nullcontext
+from itertools import accumulate
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -85,11 +86,10 @@ def load_per_target(path: str | None, offset: int, *, prefix: str = "RF", owner:
         raise SwarmError(ErrorCode.E_INPUT, f"{path}: not a readable JSON findings file ({type(exc).__name__})") from exc
     if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
         raise SwarmError(ErrorCode.E_INPUT, f"{path}: expected an object {{target task id: [findings]}}")
-    out: dict[str, list[dict[str, Any]]] = {}
-    for target, items in raw.items():
-        out[target] = [agent_finding(f, i, path, prefix=prefix, owner=owner) for i, f in enumerate(items, offset + 1)]
-        offset += len(items)
-    return out
+    # Finding ids number on from `offset` across all targets, in file order.
+    starts = accumulate(map(len, raw.values()), initial=offset + 1)
+    return {target: [agent_finding(f, i, path, prefix=prefix, owner=owner) for i, f in enumerate(items, start)]
+            for (target, items), start in zip(raw.items(), starts)}
 
 
 def check_per_target_keys(own: dict[str, list[dict[str, Any]]], task_id: str | None, root: str | Path | None = None) -> None:
@@ -129,12 +129,14 @@ def gate_risk_class(task_id: str | None, root: str | Path | None = None) -> str 
         notes = task.get("notes_json") or {}
         if not notes.get("gate"):
             return None
-        risks = [task.get("risk_class")]
-        for target in notes.get("gate_for") or []:
+
+        def target_risk(target: Any) -> Any:
             try:
-                risks.append(store.get(target).get("risk_class"))
+                return store.get(target).get("risk_class")
             except SwarmError:
-                continue
+                return None
+
+        risks = [task.get("risk_class"), *map(target_risk, notes.get("gate_for") or [])]
         known = [r for r in risks if r in RISK_ORDER]
         return max(known, key=RISK_ORDER.index) if known else None
 
@@ -148,17 +150,18 @@ def _advisory_per_target(per_target: dict[str, list[dict[str, Any]]] | None, *, 
                          expires_s: int, correlation_id: str | None, extra: dict[str, Any] | None, reason: str,
                          store: TaskStore | None) -> dict[str, dict[str, Any]]:
     """Unsigned per-target envelopes. Nothing here is written to the Task Store."""
-    out: dict[str, dict[str, Any]] = {}
-    for target, items in (per_target or {}).items():
+
+    def envelope_for(target: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         corr = correlation_id
         if store is not None:
             try:
                 corr = store.get(target)["correlation_id"]
             except SwarmError:
                 pass
-        out[target] = advisory_envelope(gate=gate, task_id=target, agent_id=agent_id, findings=items, runs=runs,
-                                        expires_s=expires_s, correlation_id=corr, extra=extra, reason=reason)
-    return out
+        return advisory_envelope(gate=gate, task_id=target, agent_id=agent_id, findings=items, runs=runs,
+                                 expires_s=expires_s, correlation_id=corr, extra=extra, reason=reason)
+
+    return {target: envelope_for(target, items) for target, items in (per_target or {}).items()}
 
 
 def gate_verdict(env: dict[str, Any], recorded: dict[str, dict[str, Any]]) -> str:
@@ -225,18 +228,20 @@ def record_gate_verdicts(store: TaskStore, *, gate_task_id: str | None, gate: st
     if keyless_advisory():
         emit("gate.verdict.unrecorded", {"task_id": gate_task_id, "gate": gate, "reason": MISSING_KEY_REASON})
         return {}
-    out: dict[str, dict[str, Any]] = {}
+
+    def record(target: str) -> dict[str, Any]:
+        tf = (per_target or {}).get(target, findings)
+        env = make_verdict(gate=gate, task_id=target, agent_id=agent_id, findings=tf, runs=runs,
+                           verdict=None if per_target and target in per_target else verdict,
+                           expires_s=expires_s, correlation_id=store.get(target)["correlation_id"],
+                           extra={**(extra or {}), "gate_task": gate_task_id}, root=root)
+        store.record_verdict(target, env)
+        if env["payload"]["verdict"] == "fail":
+            store.append_feedback(target, {"gate": gate, "source": "script", "findings": tf})
+        return env
+
     with store.transaction():
-        for target in targets:
-            tf = (per_target or {}).get(target, findings)
-            env = make_verdict(gate=gate, task_id=target, agent_id=agent_id, findings=tf, runs=runs,
-                               verdict=None if per_target and target in per_target else verdict,
-                               expires_s=expires_s, correlation_id=store.get(target)["correlation_id"],
-                               extra={**(extra or {}), "gate_task": gate_task_id}, root=root)
-            store.record_verdict(target, env)
-            if env["payload"]["verdict"] == "fail":
-                store.append_feedback(target, {"gate": gate, "source": "script", "findings": tf})
-            out[target] = env
+        out = {target: record(target) for target in targets}
     return out
 
 

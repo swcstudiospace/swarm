@@ -41,17 +41,14 @@ def git_info(root: Path) -> dict:
 def tree_digest(root: Path, tracked: list[str] | None) -> tuple[str, int]:
     """sha256 over '<path>\\0<sha256(file)>\\n' lines, path-sorted — reproducible independent of mtime."""
     paths = [root / f for f in tracked] if tracked is not None else sorted(iter_files(root))
-    h, n = hashlib.sha256(), 0
-    for p in sorted(paths):
-        if not p.is_file():
-            continue
-        fh = hashlib.sha256()
+
+    def line(p: Path) -> bytes:
         with p.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 16), b""):
-                fh.update(chunk)
-        h.update(f"{p.relative_to(root).as_posix()}\0{fh.hexdigest()}\n".encode())
-        n += 1
-    return h.hexdigest(), n
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return f"{p.relative_to(root).as_posix()}\0{digest}\n".encode()
+
+    lines = [line(p) for p in sorted(paths) if p.is_file()]
+    return hashlib.sha256(b"".join(lines)).hexdigest(), len(lines)
 
 
 def detect_build_systems(root: Path) -> list[str]:

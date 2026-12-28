@@ -243,12 +243,11 @@ def _is_epoch_seconds(value: Any) -> bool:
 def _shape_ok(receipt: Mapping[str, Any]) -> bool:
     if receipt.get("receipt_version") != RECEIPT_VERSION:
         return False
-    for name in ("task_id", "source", "operation", "producer"):
-        value = receipt.get(name)
-        if not isinstance(value, str) or not value.strip():
-            return False
-    return _is_epoch_seconds(receipt.get("deadline")) \
-        and _is_epoch_seconds(receipt.get("issued_at"))
+
+    return all(
+        isinstance(value := receipt.get(name), str) and value.strip()
+        for name in ("task_id", "source", "operation", "producer")
+    ) and _is_epoch_seconds(receipt.get("deadline")) and _is_epoch_seconds(receipt.get("issued_at"))
 
 
 def _verify_reason(receipt: Any, key_bytes: bytes, expected_task_id: str | None) -> str:

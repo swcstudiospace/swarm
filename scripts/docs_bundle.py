@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from itertools import accumulate, chain, islice  # noqa: E402
+from typing import Any  # noqa: E402
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEAD_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -44,10 +47,10 @@ def strip_code(text: str) -> str:
     matching, the closing fence must sit at the same quote depth, and the block ends where the quote ends (a line
     with fewer markers, including a blank line). Limit: blockquotes are the only container tracked; a fence inside
     a list item is matched by its indentation alone."""
-    out: list[str] = []
-    fence: str | None = None  # opening run of the fence that is currently open
-    fence_depth = 0  # blockquote depth of that fence
-    for line in text.split("\n"):
+
+    def strip_line(state: tuple[str | None, int, str], line: str) -> tuple[str | None, int, str]:
+        """(opening run of the open fence, its blockquote depth, kept line) after reading `line`."""
+        fence, fence_depth, _ = state
         quote = _QUOTE_RE.match(line)
         depth, inner = (quote.group(0).count(">"), line[quote.end():]) if quote else (0, line)
         if fence is not None and depth < fence_depth:
@@ -57,12 +60,13 @@ def strip_code(text: str) -> str:
             if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):  # a backtick info string may not contain backticks
                 fence, fence_depth = m.group(1), depth
             else:
-                out.append(line)
-                continue
+                return fence, fence_depth, line
         elif depth == fence_depth and m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
             fence = None
-        out.append("")
-    return "\n".join(out)
+        return fence, fence_depth, ""
+
+    states = accumulate(text.split("\n"), strip_line, initial=(None, 0, ""))
+    return "\n".join(kept for _, _, kept in islice(states, 1, None))
 
 
 def decode_link_path(target: str) -> str | None:
@@ -71,12 +75,9 @@ def decode_link_path(target: str) -> str | None:
     separator or NUL (`..%2F..%2Fetc`): an encoded slash is data inside one segment, never a way to
     climb out of the tree, so such a target is unresolvable."""
     path = target.split("#", 1)[0].split("?", 1)[0]
-    segments = []
-    for segment in path.split("/"):
-        decoded = unquote(segment)
-        if "/" in decoded or "\\" in decoded or "\0" in decoded:
-            return None
-        segments.append(decoded)
+    segments = [unquote(segment) for segment in path.split("/")]
+    if any("/" in decoded or "\\" in decoded or "\0" in decoded for decoded in segments):
+        return None
     return "/".join(segments)
 
 
@@ -84,40 +85,37 @@ def analyse_md(path: Path, root: Path) -> tuple[dict, list[dict]]:
     text = path.read_text(errors="ignore")
     rel = str(path.relative_to(root))
     body = strip_code(text)
-    headings, findings, prev = [], [], 0
     title = None
     fm = re.match(r"^---\n(.*?)\n---", text, re.S)
     if fm:
         m = re.search(r"^title:\s*(.+)$", fm.group(1), re.M)
         title = m.group(1).strip().strip("\"'") if m else None
-    for lineno, line in enumerate(body.splitlines(), 1):
-        h = HEAD_RE.match(line)
-        if not h:
-            continue
-        level = len(h.group(1))
-        headings.append({"level": level, "text": h.group(2), "line": lineno})
-        if title is None and level == 1:
-            title = h.group(2)
-        if prev and level > prev + 1:
-            findings.append(make_finding("", "minor", "heading", f"heading level skips h{prev} → h{level}",
-                                         location=f"{rel}:{lineno}", owner_suggestion="A15"))
-        prev = level
+
+    headings = [{"level": len(h.group(1)), "text": h.group(2), "line": lineno}
+                for lineno, line in enumerate(body.splitlines(), 1) if (h := HEAD_RE.match(line))]
+    if title is None:
+        title = next((h["text"] for h in headings if h["level"] == 1), None)
+    findings = [make_finding("", "minor", "heading", f"heading level skips h{prev} → h{h['level']}",
+                             location=f"{rel}:{h['line']}", owner_suggestion="A15")
+                for prev, h in zip(chain((0,), (h["level"] for h in headings)), headings)
+                if prev and h["level"] > prev + 1]
     if title is None:
         findings.append(make_finding("", "minor", "no-title", "file has no H1 or front-matter title", location=rel, owner_suggestion="A15"))
     links, broken = [], []
-    for m in LINK_RE.finditer(body):
+
+    def check_link(m: re.Match[str]) -> None:
         target = m.group(1)
         if re.match(r"^[a-z][a-z0-9+.-]*:", target) or target.startswith(("#", "<")):
-            continue  # external URL, mailto, in-page anchor
+            return  # external URL, mailto, in-page anchor
         clean = decode_link_path(target)
         if clean is None:
             links.append({"target": target, "resolved": False})
             broken.append(target)
             findings.append(make_finding("", "major", "broken-link", f"link target not found: {target}",
                                          location=rel, evidence="percent-encoded path separator in link target", owner_suggestion="A15"))
-            continue
+            return
         if not clean:
-            continue
+            return
         dest = (root / clean.lstrip("/")) if target.startswith("/") else (path.parent / clean)
         ok = dest.exists()
         links.append({"target": target, "resolved": ok})
@@ -125,18 +123,23 @@ def analyse_md(path: Path, root: Path) -> tuple[dict, list[dict]]:
             broken.append(target)
             findings.append(make_finding("", "major", "broken-link", f"link target not found: {target}",
                                          location=rel, evidence=str(dest), owner_suggestion="A15"))
+
+    kernel.each(check_link, LINK_RE.finditer(body))
     return {"path": rel, "title": title, "headings": headings, "links": len(links), "broken_links": broken,
             "words": len(body.split())}, findings
 
 
 def coverage(root: Path, docs: list[dict], all_text: str) -> dict:
     pkgs = {}
-    for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name not in SKIP_DIRS):
+
+    def assess_package(d: Path) -> None:
         if not any(f.suffix in SRC_EXTS for f in d.rglob("*") if f.is_file()):
-            continue
+            return
         has_readme = any(f.name.lower().startswith("readme") for f in d.iterdir())
         referenced = bool(re.search(rf"(?<![\w/]){re.escape(d.name)}/", all_text))
         pkgs[d.name] = {"readme": has_readme, "referenced": referenced, "covered": has_readme or referenced}
+
+    kernel.each(assess_package, sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name not in SKIP_DIRS))
     covered = sum(1 for v in pkgs.values() if v["covered"])
     return {"packages": pkgs, "packages_documented_pct": round(100 * covered / len(pkgs)) if pkgs else 100,
             "docs_with_title_pct": round(100 * sum(1 for d in docs if d["title"]) / len(docs)) if docs else 100}
@@ -150,16 +153,19 @@ def changelog(root: Path, since: str | None) -> str:
     if proc.returncode != 0:
         return "skipped:tool-missing"
     groups: dict[str, list[str]] = {}
-    for line in proc.stdout.splitlines():
+
+    def file_commit(line: str) -> None:
         sha, _, subject = line.partition("\0")
         m = CC_RE.match(subject)
         kind, breaking, desc = (m.group(1).lower(), bool(m.group(3)), m.group(4)) if m else ("other", False, subject)
         group = "Changed" if breaking else CC_GROUPS.get(kind, "Other")
         groups.setdefault(group, []).append(f"- {desc}{' **BREAKING**' if breaking else ''} ({sha})")
-    out = [f"## [Unreleased]{' - since ' + since if since else ''}"]
-    for g in ("Added", "Changed", "Fixed", "Removed", "Security", "Documentation", "Other"):
-        if g in groups:
-            out += [f"### {g}", *groups[g], ""]
+
+    kernel.each(file_commit, proc.stdout.splitlines())
+    sections = chain.from_iterable(
+        (f"### {g}", *groups[g], "")
+        for g in ("Added", "Changed", "Fixed", "Removed", "Security", "Documentation", "Other") if g in groups)
+    out = [f"## [Unreleased]{' - since ' + since if since else ''}", *sections]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -171,18 +177,26 @@ def run(args, ctx) -> dict:
                 "findings": [], "summary": "dry-run: 1 doc indexed, 0 broken links, coverage 100%"}
     scan_root = (ctx.root / args.docs_dir).resolve() if args.docs_dir else ctx.root
     docs, findings, texts = [], [], []
-    for p in sorted(iter_files(scan_root, exts=(".md", ".markdown"))):
+
+    def index_doc(p: Path) -> None:
         entry, f = analyse_md(p, ctx.root)
         docs.append(entry)
         findings.extend(f)
         texts.append(strip_code(p.read_text(errors="ignore")))
+
+    kernel.each(index_doc, sorted(iter_files(scan_root, exts=(".md", ".markdown"))))
     cov = coverage(ctx.root, docs, "\n".join(texts))
-    for name, v in cov["packages"].items():
-        if not v["covered"]:
-            findings.append(make_finding("", "minor", "coverage", f"top-level package '{name}/' has no README and is not referenced by any doc",
-                                         location=f"{name}/", owner_suggestion="A15"))
-    for i, f in enumerate(findings):
-        f["id"] = f"DF-{i+1:03d}"
+    findings.extend(
+        make_finding("", "minor", "coverage", f"top-level package '{name}/' has no README and is not referenced by any doc",
+                     location=f"{name}/", owner_suggestion="A15")
+        for name, v in cov["packages"].items()
+        if not v["covered"]
+    )
+
+    def assign_id(number: int, f: dict[str, Any]) -> None:
+        f["id"] = f"DF-{number:03d}"
+
+    kernel.each_star(assign_id, enumerate(findings, 1))
     log = changelog(ctx.root, args.since) if args.changelog else None
     index = {"root": str(ctx.root), "docs": docs, "coverage": cov, "findings": findings, "changelog_md": log}
     swarm_dir(ctx.root, create=True)

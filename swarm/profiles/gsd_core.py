@@ -41,7 +41,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 
 from .. import runlog
 from ..errors import ErrorCode, SwarmError
@@ -49,6 +49,7 @@ from ..gate_evidence import cite_gate_evidence
 from ..graph_compiler import compile_plan_md
 from ..ledger_gates import citation_for_record
 from ..loop_trace import trace_for_node
+from ..continuum import kernel
 
 __all__ = [
     "STATES",
@@ -87,16 +88,25 @@ def _slug(heading: str) -> str:
 
 def _heading_sections(text: str) -> list[tuple[str, str]]:
     """``(heading, body)`` per ``## `` section, in document order."""
-    sections: list[list[str]] = []
-    current: list[str] | None = None
-    for line in text.splitlines():
-        match = _HEADING_RE.match(line)
-        if match:
-            current = [match.group(1), ""]
-            sections.append(current)
-        elif current is not None:
-            current[1] += line + "\n"
-    return [(heading, body) for heading, body in sections]
+    lines = text.splitlines()
+    heads = [(index, match[1]) for index, line in enumerate(lines) if (match := _HEADING_RE.match(line))]
+    ends = [index for index, _ in heads[1:]] + [len(lines)]
+    return [
+        (heading, "".join(line + "\n" for line in lines[start + 1 : end]))
+        for (start, heading), end in zip(heads, ends)
+    ]
+
+
+def _criterion_line(raw: str) -> str | None:
+    """The criterion a body line states (task box / AC marker), else None."""
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    box = _TASK_BOX_RE.match(stripped)
+    if box:
+        return box.group(1)
+    plain = _PREFIX_STRIP_RE.sub("", raw).strip()
+    return plain if plain and _CRITERION_RE.match(plain) else None
 
 
 def _derived_criteria(body: str) -> tuple[str, str]:
@@ -105,18 +115,7 @@ def _derived_criteria(body: str) -> tuple[str, str]:
     Criteria lines (task boxes / AC markers) win; otherwise the section's
     own stated text is the guard. Returns ``(text, guard_basis)``.
     """
-    lines: list[str] = []
-    for raw in body.splitlines():
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        box = _TASK_BOX_RE.match(stripped)
-        if box:
-            lines.append(box.group(1))
-            continue
-        plain = _PREFIX_STRIP_RE.sub("", raw).strip()
-        if plain and _CRITERION_RE.match(plain):
-            lines.append(plain)
+    lines = list(filter(None, map(_criterion_line, body.splitlines())))
     if lines:
         return "\n".join(lines), "criteria-lines"
     text = "\n".join(line.strip() for line in body.splitlines() if line.strip())
@@ -141,16 +140,18 @@ def compile_plan(plan: str | Path) -> dict[str, Any]:
         sections = _heading_sections(text)
         if not sections:
             raise
-        nodes: list[str] = []
-        criteria: dict[str, Any] = {}
         seen: dict[str, int] = {}
-        for heading, body in sections:
+
+        def step_id(heading: str) -> str:
             base = _slug(heading)
             seen[base] = seen.get(base, 0) + 1
-            sid = base if seen[base] == 1 else f"{base}-{seen[base]}"
-            nodes.append(sid)
-            guard, basis = _derived_criteria(body)
-            criteria[sid] = {"text": guard, "gates": [], "guard_basis": basis}
+            return base if seen[base] == 1 else f"{base}-{seen[base]}"
+
+        nodes = [step_id(heading) for heading, _ in sections]
+        criteria = {
+            sid: {"text": guard, "gates": [], "guard_basis": basis}
+            for sid, (guard, basis) in zip(nodes, (_derived_criteria(body) for _, body in sections))
+        }
         return {
             "origin": "gsd-heading-derived",
             "derived": True,
@@ -158,15 +159,17 @@ def compile_plan(plan: str | Path) -> dict[str, Any]:
             "waves": [[sid] for sid in nodes],
             "criteria": criteria,
         }
-    criteria_out: dict[str, Any] = {}
-    for sid in record["nodes"]:
+
+    def guard_of(sid: Any) -> dict[str, Any]:
         entry = record["criteria"].get(sid, {"text": "", "gates": []})
         text_guard = entry.get("text", "")
-        criteria_out[sid] = {
+        return {
             "text": text_guard,
             "gates": list(entry.get("gates", [])),
             "guard_basis": "criteria-lines" if text_guard else "none",
         }
+
+    criteria_out = {sid: guard_of(sid) for sid in record["nodes"]}
     return {
         "origin": record.get("origin", "gsd"),
         "derived": False,
@@ -215,6 +218,22 @@ def _emit(
     return record, seq, citation_for_record(known, seq)
 
 
+class _Rework(NamedTuple):
+    """Where a unit stands between attempts."""
+
+    attempts: int = 0
+    loop_count: int = 0
+
+
+class _Outcome(NamedTuple):
+    """How a unit's guard/rework loop ended."""
+
+    final_state: str
+    attempts: int
+    loop_count: int
+    findings: list[Any]
+
+
 def run_profile(
     plan: str | Path,
     executor: Callable[[Any, int], Any],
@@ -238,21 +257,23 @@ def run_profile(
         raise SwarmError(ErrorCode.E_INPUT, "executor and checker must be callable")
 
     compiled = compile_plan(plan)
-    units: list[dict[str, Any]] = []
-    for sid in compiled["nodes"]:
+
+    def unit_of(sid: Any) -> dict[str, Any]:
         crit = compiled["criteria"].get(sid, {})
         guard = crit.get("text", "")
-        units.append({
+        return {
             "id": sid,
             "guard_text": guard,
             "guard_basis": crit.get("guard_basis", "none"),
             "gates": list(crit.get("gates", [])),
             "guarded": bool(guard),
-        })
+        }
+
+    units = [unit_of(sid) for sid in compiled["nodes"]]
 
     proof_events: list[dict[str, Any]] = []
-    results: list[dict[str, Any]] = []
-    for unit in units:
+
+    def run_unit(unit: dict[str, Any]) -> dict[str, Any]:
         sid = unit["id"]
         transitions: list[dict[str, Any]] = []
 
@@ -276,12 +297,8 @@ def run_profile(
         transition("STEP_PENDING", loop_count=0, guard_basis=unit["guard_basis"])
         transition("STEP_GUARDED", loop_count=0, guarded=unit["guarded"], guard_text=unit["guard_text"])
 
-        loop_count = 0
-        attempts = 0
-        final = "STEP_FAILED"
-        last_findings: list[Any] = []
-        while True:
-            attempts += 1
+        def run_attempt(rework: _Rework) -> _Rework | kernel.Land[_Outcome]:
+            attempts, loop_count = rework.attempts + 1, rework.loop_count
             transition("STEP_RUNNING", loop_count=loop_count, attempt=attempts)
             try:
                 evidence = executor(unit, attempts)
@@ -305,7 +322,6 @@ def run_profile(
                 findings = list(raw_verdict["findings"])
             elif not passed and evidence.get("error"):
                 findings = [evidence["error"]]
-            last_findings = findings
             if passed:
                 next_state = "STEP_VERIFIED"
             elif loop_count >= max_rework:
@@ -313,13 +329,11 @@ def run_profile(
             else:
                 next_state = "STEP_REWORK_QUEUED"
             transition(next_state, loop_count=loop_count, attempt=attempts, verdict=verdict, findings=findings)
-            if passed:
-                final = "STEP_VERIFIED"
-                break
-            if loop_count >= max_rework:
-                final = "STEP_FAILED"
-                break
-            loop_count += 1
+            if passed or loop_count >= max_rework:
+                return kernel.Land(_Outcome(next_state, attempts, loop_count, findings))
+            return _Rework(attempts, loop_count + 1)
+
+        outcome = kernel.drive(run_attempt, _Rework())
 
         # Per-step trace (swarm layer, seq-ordered) via the X10 trace shape.
         trace_records = [
@@ -327,21 +341,23 @@ def run_profile(
             for t in transitions
         ]
         trace = trace_for_node(correlation_id, sid, swarm=trace_records)
-        results.append({
+        return {
             "step": sid,
             "guard_text": unit["guard_text"],
             "guard_basis": unit["guard_basis"],
             "guarded": unit["guarded"],
             "gates": unit["gates"],
-            "final_state": final,
-            "attempts": attempts,
-            "loop_count": loop_count,
+            "final_state": outcome.final_state,
+            "attempts": outcome.attempts,
+            "loop_count": outcome.loop_count,
             "states": [t["state"] for t in transitions],
             "seqs": [t["seq"] for t in transitions],
             "citations": [t["citation"] for t in transitions],
-            "findings": last_findings,
+            "findings": outcome.findings,
             "trace": trace,
-        })
+        }
+
+    results = [run_unit(unit) for unit in units]
 
     # X6 gate-evidence shape over the whole run's proof bundle (one verdict).
     terminal = all(r["final_state"] == "STEP_VERIFIED" for r in results)
@@ -379,20 +395,26 @@ def archetype_stats(
     from ..graph_library import MISSING_SUBSTRATE_SURFACE, read_archive
 
     local: dict[str, list[float]] = {}
-    durations: list[float] = []
     try:
         events = runlog.read_events(state_dir=state_dir, root=root)
     except Exception:  # noqa: BLE001 - unreadable ledger: no local history
         events = []
-    for ev in events:
-        payload = ev.get("payload")
+
+    def step_duration(event: dict[str, Any]) -> tuple[str, float] | None:
+        payload = event.get("payload")
         if not isinstance(payload, Mapping):
-            continue
+            return None
         elapsed = payload.get("elapsed_s")
         step = payload.get("step")
         if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and isinstance(step, str) and step:
-            local.setdefault(step, []).append(float(elapsed))
-            durations.append(float(elapsed))
+            return step, float(elapsed)
+        return None
+
+    def add_sample(step: str, seconds: float) -> None:
+        local.setdefault(step, []).append(seconds)
+
+    durations = list(filter(None, map(step_duration, events)))
+    kernel.each_star(add_sample, durations)
 
     corpus = fetch_corpus(env)
     unavailable_note = f"store index/corpus unavailable ({MISSING_SUBSTRATE_SURFACE}); local ledger durations used"

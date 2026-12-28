@@ -1,6 +1,7 @@
 """Lane tools for A11–A15. File-disjoint from the other Phase 3 batches."""
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -67,19 +68,8 @@ def heading_order(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         docs = script("docs_bundle")
         body = docs.strip_code(payload["markdown"])
-        previous = 0
-        skips = 0
-        h1 = 0
-        for line in body.splitlines():
-            match = docs.HEAD_RE.match(line)
-            if not match:
-                continue
-            level = len(match.group(1))
-            if level == 1:
-                h1 += 1
-            if previous and level > previous + 1:
-                skips += 1
-            previous = level
-        return {"state": "SUCCESS", "h1": h1, "skips": skips}
+        levels = [len(match.group(1)) for line in body.splitlines() if (match := docs.HEAD_RE.match(line))]
+        skips = sum(level > previous + 1 for previous, level in pairwise(levels))
+        return {"state": "SUCCESS", "h1": levels.count(1), "skips": skips}
 
     return respond(payload, work)

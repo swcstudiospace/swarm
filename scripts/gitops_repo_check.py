@@ -34,6 +34,9 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools import a22_tools as rules  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from itertools import repeat, takewhile  # noqa: E402
+from typing import Any  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 2000
@@ -108,9 +111,11 @@ class Repo:
     def from_tool(self, check: str, file: str, result: dict) -> None:
         """Take a handler's findings (info dropped as noise). A check that did not run is a reason, never a silent pass."""
         if result.get("state") == "SUCCESS":
-            for item in result["findings"]:
+            def visit_item(item: Any) -> None:
                 if item["severity"] != "info":
                     self.add(check, file, item["id"], item["severity"], item["summary"])
+
+            kernel.each(visit_item, result["findings"])
         else:
             self.reasons.append(f"{check} check did not run on {file} ({result.get('state', 'no result')})")
 
@@ -157,55 +162,65 @@ def _scan(repo: Repo, base: Path, yaml_mod) -> None:
         label = os.path.relpath(error.filename or base, repo.real_root)
         repo.reasons.append(f"{label}: directory could not be listed ({type(error).__name__}); its files were not scanned")
 
-    for current, dirnames, filenames in os.walk(base, followlinks=False, onerror=unlistable):
+    name: str
+    def visit_current(current: str, dirnames: list[str], filenames: list[str]) -> bool | None:
+        nonlocal done, name
         kept = []
-        for name in sorted(dirnames):
+
+        def visit_name_2(item: str) -> None:
+            nonlocal name
+            name = item
             if name in SKIP_DIRS:
-                continue
+                return
             if os.path.islink(os.path.join(current, name)):
                 repo.skip("symlink", os.path.join(current, name))
-                continue
+                return
             kept.append(name)
+
+        kernel.each(visit_name_2, sorted(dirnames))
         dirnames[:] = kept
-        for name in sorted(filenames):
+
+        def visit_name(item: str) -> bool | None:
+            nonlocal done, name
+            name = item
             if not (name.endswith(CONFIG_SUFFIXES) or name == "Kustomization"):
-                continue
+                return None
             path = os.path.join(current, name)
             if os.path.islink(path):
                 repo.skip("symlink", path)
-                continue
+                return None
             repo.examined += 1
             if repo.examined > MAX_FILES:
                 repo.truncated = done = True
                 repo.reasons.append(f"scan stopped after {MAX_FILES} files; the rest of the tree was not scanned")
-                break
+                return True
             rel = Path(path).relative_to(repo.root).as_posix()
             try:
                 info = os.stat(path)
                 if not stat.S_ISREG(info.st_mode):  # FIFOs, sockets and devices are never opened: open() on a FIFO blocks forever
                     repo.skip("unreadable", path)
-                    continue
+                    return None
                 if info.st_size > MAX_FILE_BYTES:
                     repo.skip("too-large", path)
-                    continue
+                    return None
                 # O_NONBLOCK stops a FIFO swapped in after the stat from blocking the open; the fstat below rejects it
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
                 with os.fdopen(fd, "rb") as handle:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         repo.skip("unreadable", path)
-                        continue
+                        return None
                     data = handle.read(MAX_FILE_BYTES + 1)
             except OSError:
                 repo.skip("unreadable", path)
-                continue
+                return None
             if b"\0" in data[:8192]:
                 repo.skip("binary", path)
-                continue
+                return None
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
                 repo.skip("binary", path)
-                continue
+                return None
             documents, problem = _parse(text, name, yaml_mod)
             if problem == "yaml-missing":
                 repo.yaml_missing_files += 1
@@ -217,8 +232,14 @@ def _scan(repo: Repo, base: Path, yaml_mod) -> None:
             else:
                 repo.raw[rel] = documents
                 repo.docs[rel] = [d for d in rules._expand_lists(documents) if isinstance(d, dict)]  # a kind: List stands for its items: the objects it holds
+            return None
+
+        kernel.first(visit_name, sorted(filenames))
         if done:
-            break
+            return True
+        return None
+
+    kernel.first_star(visit_current, os.walk(base, followlinks=False, onerror=unlistable))
 
 
 def _is_object(doc) -> bool:
@@ -254,33 +275,50 @@ def _annotated(doc: dict, key: str) -> bool:
 def _defines_a_kind_here(manifests: list[dict]) -> bool:
     """Whether a CustomResourceDefinition of the unit defines the kind of another object in it: their order matters without annotations too."""
     crds = set()
-    for manifest in manifests:
+
+    def visit_manifest(manifest: dict[Any, Any]) -> None:
         spec = manifest.get("spec")
         names = spec.get("names") if isinstance(spec, dict) else None
         if manifest["kind"] == "CustomResourceDefinition" and isinstance(spec, dict) and isinstance(names, dict):
             if isinstance(spec.get("group"), str) and isinstance(names.get("kind"), str):
                 crds.add((spec["group"], names["kind"]))
+
+    kernel.each(visit_manifest, manifests)
     return any(m["kind"] != "CustomResourceDefinition" and (rules._group(m["apiVersion"]), m["kind"]) in crds for m in manifests)
 
 
 def _file_references(kust: dict) -> list[tuple[str, str]]:
     """(field, path) of the files a kustomization loads besides its resources, components and crds: patches, files and envs of generators, openapi."""
     refs: list[tuple[str, str]] = []
-    for entry in kust.get("patches") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-            refs.append(("patches", entry["path"]))
-    for entry in _strings(kust.get("patchesStrategicMerge")):
-        if "\n" not in entry and not entry.lstrip().startswith(("{", "apiVersion", "kind")):
-            refs.append(("patchesStrategicMerge", entry))
-    for entry in kust.get("patchesJson6902") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-            refs.append(("patchesJson6902", entry["path"]))
-    for field in ("configMapGenerator", "secretGenerator"):
-        for generator in kust.get(field) or []:
+    refs.extend(
+        ("patches", entry["path"])
+        for entry in kust.get("patches") or []
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    )
+    refs.extend(
+        ("patchesStrategicMerge", entry)
+        for entry in _strings(kust.get("patchesStrategicMerge"))
+        if "\n" not in entry and not entry.lstrip().startswith(("{", "apiVersion", "kind"))
+    )
+    refs.extend(
+        ("patchesJson6902", entry["path"])
+        for entry in kust.get("patchesJson6902") or []
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    )
+
+    def visit_field(field: str) -> None:
+        nonlocal refs
+
+        def visit_generator(generator: Any) -> None:
+            nonlocal refs
             if isinstance(generator, dict):
                 refs += [(field, item.split("=", 1)[-1]) for item in _strings(generator.get("files")) + _strings(generator.get("envs"))]
                 if isinstance(generator.get("env"), str):
                     refs.append((field, generator["env"]))
+
+        kernel.each(visit_generator, kust.get(field) or [])
+
+    kernel.each(visit_field, ("configMapGenerator", "secretGenerator"))
     openapi = kust.get("openapi")
     if isinstance(openapi, dict) and isinstance(openapi.get("path"), str):
         refs.append(("openapi", openapi["path"]))
@@ -289,22 +327,36 @@ def _file_references(kust: dict) -> list[tuple[str, str]]:
 
 def _kustomizations(repo: Repo) -> dict[str, tuple[str, dict]]:
     found = {}
-    for rel in sorted(repo.raw):
+
+    def visit_rel(rel: str) -> None:
         documents = repo.raw[rel]
         if posixpath.basename(rel) in KUSTOMIZATION_NAMES and documents and isinstance(documents[0], dict):
             found[posixpath.dirname(rel)] = (rel, documents[0])
+
+    kernel.each(visit_rel, sorted(repo.raw))
     return found
 
 
 def _check_references(repo: Repo, kusts: dict) -> dict[str, list[str]]:
     """Reference existence, load restriction and cycles; returns the directory edges of the kustomization graph."""
     edges: dict[str, list[str]] = {}
-    for directory, (rel, kust) in sorted(kusts.items()):
+
+    field: str
+    target: str | None
+    directory: Any
+    def visit_directory_2(entry_3: tuple[Any, Any]) -> None:
+        nonlocal directory, field, target
+        directory, (rel, kust) = entry_3
         edges[directory] = []
-        for field in DIRECTORY_FIELDS + FILE_FIELDS:
-            for entry in _strings(kust.get(field)):
+
+        def visit_field_2(item: str) -> None:
+            nonlocal field, target
+            field = item
+
+            def visit_entry(entry: str) -> None:
+                nonlocal target
                 if _remote(entry):
-                    continue
+                    return
                 target = _join(directory, entry)
                 if target is None:
                     repo.add("kustomize", rel, f"outside-root:{field}:{entry}", "minor", f"{rel}: {field} entry {entry} leaves the scanned root, so it cannot be checked")
@@ -328,9 +380,16 @@ def _check_references(repo: Repo, kusts: dict) -> dict[str, list[str]]:
                              f"{rel}: file {entry} is outside the kustomization directory; kustomize refuses it unless run with --load-restrictor LoadRestrictionsNone")
                 elif field == "components":
                     repo.add("kustomize", rel, f"component-not-directory:{entry}", "blocker", f"{rel}: components entry {entry} is a file, not a directory")
-        for field, entry in _file_references(kust):
+
+            kernel.each(visit_entry, _strings(kust.get(field)))
+
+        kernel.each(visit_field_2, DIRECTORY_FIELDS + FILE_FIELDS)
+
+        def visit_field(entry_2: tuple[str, str]) -> None:
+            nonlocal field, target
+            field, entry = entry_2
             if _remote(entry):
-                continue
+                return
             target = _join(directory, entry)
             if target is None:
                 repo.add("kustomize", rel, f"outside-root:{field}:{entry}", "minor", f"{rel}: {field} file {entry} leaves the scanned root, so it cannot be checked")
@@ -339,12 +398,19 @@ def _check_references(repo: Repo, kusts: dict) -> dict[str, list[str]]:
             elif not _under(target, directory):
                 repo.add("kustomize", rel, f"load-restrictor:{field}:{entry}", "major",
                          f"{rel}: file {entry} is outside the kustomization directory; kustomize refuses it unless run with --load-restrictor LoadRestrictionsNone")
+
+        kernel.each(visit_field, _file_references(kust))
+
+    kernel.each(visit_directory_2, sorted(kusts.items()))
     state: dict[str, int] = {}
 
     def visit(root: str) -> None:  # iterative depth-first walk: a long chain of kustomizations must not exhaust the recursion limit
         state[root] = 1
         stack = [(root, iter(edges.get(root, [])), [root])]
-        while stack:
+
+        def advance() -> bool | None:
+            if not stack:
+                return True
             node, children, trail = stack[-1]
             child = next(children, None)
             if child is None:
@@ -356,10 +422,17 @@ def _check_references(repo: Repo, kusts: dict) -> dict[str, list[str]]:
             elif child not in state:
                 state[child] = 1
                 stack.append((child, iter(edges.get(child, [])), trail + [child]))
+            return None
 
-    for directory in sorted(edges):
+        kernel.unfold(advance)
+
+    def visit_directory(item: str) -> None:
+        nonlocal directory
+        directory = item
         if directory not in state:
             visit(directory)
+
+    kernel.each(visit_directory, sorted(edges))
     return edges
 
 
@@ -407,17 +480,23 @@ def _items_of(repo: Repo, kusts: dict, directory: str, memo: dict, active: froze
     rel, kust = kusts[directory]
     path = active | {directory}
     items: list[dict] = []
-    for field in ("resources", "bases"):
-        for entry in _strings(kust.get(field)):
+
+    namespace: Any
+    def visit_field_2(field: str) -> None:
+        nonlocal namespace
+
+        def visit_entry(entry: str) -> None:
+            nonlocal namespace
             target = None if _remote(entry) else _join(directory, entry)
             if target is None:
-                continue
+                return
             if target in kusts and target not in path and len(active) < RENDER_DEPTH:
                 child_rel, child = kusts[target]
                 prefix, suffix, namespace = (child.get(k) if isinstance(child.get(k), str) else "" for k in ("namePrefix", "nameSuffix", "namespace"))
-                for item in _items_of(repo, kusts, target, memo, path):
+
+                def visit_item(item: dict[Any, Any]) -> bool | None:
                     if len(items) > ITEM_LIMIT:
-                        break
+                        return True
                     cluster = item["kind"] in rules.CLUSTER_SCOPED_KINDS
                     real = item["metadata"].get("name")
                     named = isinstance(real, str) and bool(real)
@@ -429,19 +508,37 @@ def _items_of(repo: Repo, kusts: dict, directory: str, memo: dict, active: froze
                     else:
                         new_name = (prefix + real + suffix if renamed else real) if named else None
                     items.append(_minimal(item, new_name, namespace if namespace and not cluster else None) if changes else item)
+                    return None
+
+                kernel.first(visit_item, _items_of(repo, kusts, target, memo, path))
             elif target in kusts and target not in path:  # the render is cut here: the child is not part of this render
                 _depth_cut(repo, rel, kusts[target][0])
             elif target in repo.docs:
-                for doc in repo.docs[target]:
+                def visit_doc(doc: dict[Any, Any]) -> bool | None:
                     if len(items) > ITEM_LIMIT:
-                        break
+                        return True
                     if _is_object(doc) and not doc["apiVersion"].startswith("kustomize.config.k8s.io/"):
                         items.append(_minimal(doc))
-    for field, kind in (("configMapGenerator", "ConfigMap"), ("secretGenerator", "Secret")):
-        for generator in kust.get(field) or []:
+                    return None
+
+                kernel.first(visit_doc, repo.docs[target])
+
+        kernel.each(visit_entry, _strings(kust.get(field)))
+
+    kernel.each(visit_field_2, ("resources", "bases"))
+
+    def visit_field(field: str, kind: str) -> None:
+        nonlocal namespace
+
+        def visit_generator(generator: Any) -> None:
+            nonlocal namespace
             if isinstance(generator, dict) and isinstance(generator.get("name"), str) and generator["name"]:
                 namespace = generator.get("namespace")
                 items.append({"apiVersion": "v1", "kind": kind, "metadata": {"name": generator["name"], **({"namespace": namespace} if isinstance(namespace, str) and namespace else {})}})
+
+        kernel.each(visit_generator, kust.get(field) or [])
+
+    kernel.each_star(visit_field, (("configMapGenerator", "ConfigMap"), ("secretGenerator", "Secret")))
     del items[ITEM_LIMIT + 1:]
     memo[key if repo.cuts != before else directory] = items
     return items
@@ -458,25 +555,35 @@ def _inline_patches(repo: Repo, directory: str, kust: dict) -> dict:
     inlined = dict(kust)
     if isinstance(kust.get("patches"), list):
         patches = []
-        for entry in kust["patches"]:
+
+        def visit_entry_3(entry: Any) -> None:
             content = _first_document(repo, directory, entry.get("path")) if isinstance(entry, dict) and "patch" not in entry else None
             if isinstance(content, (dict, list)):
                 patches.append({**{k: v for k, v in entry.items() if k != "path"}, "patch": content})
             else:
                 patches.append(entry)
+
+        kernel.each(visit_entry_3, kust["patches"])
         inlined["patches"] = patches
     if isinstance(kust.get("patchesStrategicMerge"), list):
         merged = []
-        for entry in kust["patchesStrategicMerge"]:
+
+        def visit_entry_2(entry: Any) -> None:
+            nonlocal merged
             target = _join(directory, entry) if isinstance(entry, str) and "\n" not in entry else None
             documents = repo.raw.get(target) if target is not None else None
             merged += [d for d in documents if isinstance(d, dict)] if documents else [entry]
+
+        kernel.each(visit_entry_2, kust["patchesStrategicMerge"])
         inlined["patchesStrategicMerge"] = merged
     if isinstance(kust.get("patchesJson6902"), list):
         converted = []
-        for entry in kust["patchesJson6902"]:
+
+        def visit_entry(entry: Any) -> None:
             content = _first_document(repo, directory, entry.get("path")) if isinstance(entry, dict) and "patch" not in entry else None
             converted.append({**{k: v for k, v in entry.items() if k != "path"}, "patch": content} if isinstance(content, list) else entry)
+
+        kernel.each(visit_entry, kust["patchesJson6902"])
         inlined["patchesJson6902"] = converted
     return inlined
 
@@ -494,19 +601,28 @@ def _opaque(repo: Repo, kusts: dict, directory: str, memo: dict, active: frozens
     _, kust = kusts[directory]
     result = bool(kust.get("components") or kust.get("helmCharts") or kust.get("generators") or kust.get("transformers"))
     path = active | {directory}
-    for field in ("resources", "bases"):
-        for entry in _strings(kust.get(field)):
+
+    def visit_field(field: str) -> None:
+        nonlocal result
+
+        def visit_entry(entry: str) -> bool | None:
+            nonlocal result
             if result:
-                break
+                return True
             if _remote(entry):
                 result = True
-                continue
+                return None
             child = _join(directory, entry)
             if child in kusts and child not in path and len(active) >= RENDER_DEPTH:
                 repo.cuts += 1  # beyond the render depth the objects are unseen, so a patch target is unproven rather than missing
                 result = True
             else:
                 result = child in kusts and child not in path and _opaque(repo, kusts, child, memo, path)
+            return None
+
+        kernel.first(visit_entry, _strings(kust.get(field)))
+
+    kernel.each(visit_field, ("resources", "bases"))
     memo[key if repo.cuts != before else directory] = result
     return result
 
@@ -516,7 +632,9 @@ def _check_kustomize(repo: Repo) -> dict[str, tuple[str, dict]]:
     _check_references(repo, kusts)
     rendered: dict[str, list[dict]] = {}  # memo of _items_of: each kustomization is rendered once
     opaque: dict[str, bool] = {}  # memo of _opaque
-    for directory, (rel, kust) in sorted(kusts.items()):
+
+    def visit_directory(directory: str, pair: tuple[str, dict[Any, Any]]) -> None:
+        rel, kust = pair
         every = _items_of(repo, kusts, directory, rendered)
         items = every[:ITEM_LIMIT]
         if len(every) > ITEM_LIMIT:
@@ -534,9 +652,10 @@ def _check_kustomize(repo: Repo) -> dict[str, tuple[str, dict]]:
                     repo.reasons.append(f"{rel}: {len(hidden)} patch target(s) unproven, {' and '.join(causes)}")
                 result["findings"] = [f for f in result["findings"] if not f["id"].startswith("patch-target-not-found")]
         repo.from_tool("kustomize", rel, result)
-        for generator in kust.get("secretGenerator") or []:
+
+        def visit_generator(generator: Any) -> None:
             if not isinstance(generator, dict):
-                continue
+                return
             name = generator.get("name", "?")
             stringdata = {item.split("=", 1)[0]: item.split("=", 1)[1] for item in _strings(generator.get("literals")) if "=" in item}
             probe = rules.secret_scan({"manifests": [{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": str(name) or "?"}, "stringData": stringdata}]}) if stringdata else {}
@@ -547,14 +666,19 @@ def _check_kustomize(repo: Repo) -> dict[str, tuple[str, dict]]:
             if committed:
                 repo.add("secrets", rel, f"secretgenerator-files:{name}", "major",
                          f"{rel}: secretGenerator {name} reads {len(committed)} file(s) that must be committed in clear to be built")
+
+        kernel.each(visit_generator, kust.get("secretGenerator") or [])
+
+    kernel.each_star(visit_directory, sorted(kusts.items()))
     return kusts
 
 
 def _check_apps(repo: Repo) -> None:
-    for rel in sorted(repo.docs):
-        for doc in repo.docs[rel]:
+    def visit_rel(rel: str) -> None:
+
+        def visit_doc(doc: dict[Any, Any]) -> None:
             if not _is_object(doc):
-                continue
+                return
             group, kind = doc["apiVersion"].split("/", 1)[0], doc["kind"]
             environment = "prod" if repo.production(rel) else "nonprod"
             if group == "argoproj.io" and kind == "ApplicationSet":
@@ -562,6 +686,10 @@ def _check_apps(repo: Repo) -> None:
                 repo.from_tool("apps", rel, result)
             elif (group, kind) in (("argoproj.io", "Application"), ("kustomize.toolkit.fluxcd.io", "Kustomization"), ("helm.toolkit.fluxcd.io", "HelmRelease")):
                 repo.from_tool("apps", rel, rules.app_sync_policy({"resource": doc, "environment": environment}))
+
+        kernel.each(visit_doc, repo.docs[rel])
+
+    kernel.each(visit_rel, sorted(repo.docs))
 
 
 def _in_namespace(doc: dict, namespace: str) -> dict:
@@ -599,7 +727,10 @@ def _tree_files(repo: Repo, kusts: dict, directory: str, fields: tuple = DIRECTO
         return node, space, iter([None if _remote(entry) else _join(node, entry) for field in fields for entry in _strings(kusts[node][1].get(field))])
 
     stack = [enter(directory, namespace_under(directory, ""))]
-    while stack:
+
+    def advance() -> bool | None:
+        if not stack:
+            return True
         node, space, targets = stack[-1]
         target = next(targets, end)
         if target is end:
@@ -611,6 +742,9 @@ def _tree_files(repo: Repo, kusts: dict, directory: str, fields: tuple = DIRECTO
                 stack.append(enter(target, child_space))
         elif target in repo.docs:
             files.append((target, space))
+        return None
+
+    kernel.unfold(advance)
     return files
 
 
@@ -618,41 +752,56 @@ def _check_waves(repo: Repo, kusts: dict) -> None:
     referenced = _referenced(kusts)
     units: list[tuple[str, list[tuple[str, str]]]] = []
     covered: set[str] = set()
-    for directory in sorted(kusts):
+
+    def visit_directory(directory: Any) -> None:
         if directory not in referenced:
             files = _tree_files(repo, kusts, directory)
             covered.update(rel for rel, _ in files)
             units.append((kusts[directory][0], files))
+
+    kernel.each(visit_directory, sorted(kusts))
     loose: dict[str, list[str]] = {}
-    for rel in sorted(repo.docs):
+
+    def visit_rel(rel: str) -> None:
         if rel not in covered and any(_is_object(d) for d in repo.docs[rel]):
             loose.setdefault(posixpath.dirname(rel), []).append(rel)
+
+    kernel.each(visit_rel, sorted(repo.docs))
     units += [((directory or ".") + "/", [(rel, "") for rel in files]) for directory, files in sorted(loose.items())]
-    for label, files in units:
+
+    def visit_label(label: str, files: list[tuple[str, str]]) -> None:
         manifests = [_in_namespace(d, space) for rel, space in files for d in repo.docs.get(rel, [])
                      if _is_object(d) and not d["apiVersion"].startswith("kustomize.config.k8s.io/")]
         if not any(_annotated(m, rules.WAVE_ANNOTATION) or _annotated(m, rules.HOOK_ANNOTATION) for m in manifests) and not _defines_a_kind_here(manifests):
-            continue
+            return
         if len(manifests) > UNIT_LIMIT:
             repo.reasons.append(f"{label}: sync order checked for the first {UNIT_LIMIT} of {len(manifests)} objects only")
         repo.from_tool("waves", label, rules.sync_wave_check({"manifests": manifests[:UNIT_LIMIT]}))
 
+    kernel.each_star(visit_label, units)
 
-def _images(node, budget: list[int]):
+
+def _images(node, budget: list[int]) -> list[str]:
     """Image references of every containers / initContainers / ephemeralContainers list inside a document."""
-    stack = [node]
-    while stack and budget[0] < MAX_NODES:
+    stack, images = [node], []
+
+    def visit(_: None) -> None:
         item = stack.pop()
         budget[0] += 1
         if isinstance(item, dict):
-            for key, child in item.items():
-                if key in ("containers", "initContainers", "ephemeralContainers") and isinstance(child, list):
-                    for container in child:
-                        if isinstance(container, dict) and isinstance(container.get("image"), str):
-                            yield container["image"]
-                stack.append(child)
+            images.extend(
+                c["image"]
+                for key, child in item.items()
+                if key in ("containers", "initContainers", "ephemeralContainers") and isinstance(child, list)
+                for c in child
+                if isinstance(c, dict) and isinstance(c.get("image"), str)
+            )
+            stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
+
+    kernel.each(visit, takewhile(lambda _: stack and budget[0] < MAX_NODES, repeat(None)))
+    return images
 
 
 def _image_name(image: str) -> str:
@@ -686,12 +835,17 @@ def _reached(repo: Repo, kusts: dict, roots: list[str], pins: dict[str, frozense
     entered = {root for root in roots if not blocked(root)}
     stack = sorted(entered)
     files: set[str] = set()
-    while stack:
+
+    def advance() -> bool | None:
+        if not stack:
+            return True
         directory = stack.pop()
         rel, kust = kusts[directory]
         files.add(rel)
-        for field in DIRECTORY_FIELDS:
-            for entry in _strings(kust.get(field)):
+
+        def visit_field(field: str) -> None:
+
+            def visit_entry(entry: str) -> None:
                 target = None if _remote(entry) else _join(directory, entry)
                 if target in kusts:
                     if target not in entered and not blocked(target):
@@ -699,6 +853,13 @@ def _reached(repo: Repo, kusts: dict, roots: list[str], pins: dict[str, frozense
                         stack.append(target)
                 elif target in repo.docs:
                     files.add(target)
+
+            kernel.each(visit_entry, _strings(kust.get(field)))
+
+        kernel.each(visit_field, DIRECTORY_FIELDS)
+        return None
+
+    kernel.unfold(advance)
     return files
 
 
@@ -709,51 +870,105 @@ def _check_images(repo: Repo, kusts: dict) -> None:
     rendered = _reached(repo, kusts, roots, pins)
     pinned_names = {name for names in pins.values() for name in names}
     occurrences: dict[str, list[tuple[str, str]]] = {}  # image name -> (file, image reference) of each occurrence
-    for rel in sorted(repo.docs):
-        for doc in repo.docs[rel]:
-            for image in _images(doc, [0]):
+
+    image: Any
+    rel: str
+    def visit_rel_2(item_2: str) -> None:
+        nonlocal image, rel
+        rel = item_2
+
+        def visit_doc(doc: dict[Any, Any]) -> None:
+            nonlocal image
+
+            def visit_image(item: Any) -> None:
+                nonlocal image
+                image = item
                 occurrences.setdefault(_image_name(image), []).append((rel, image))
-    for name in sorted(occurrences):
+
+            kernel.each(visit_image, _images(doc, [0]))
+
+        kernel.each(visit_doc, repo.docs[rel])
+
+    kernel.each(visit_rel_2, sorted(repo.docs))
+
+    def visit_name(name: str) -> None:
+        nonlocal image, rel
         # a name that no kustomization pins blocks nothing, so the plain reach answers for it and no set is built; a pinned name gets its own
         # walk, and that set is dropped once its occurrences are judged. Every render that includes a file is judged, whatever another pins.
         unpinned = _reached(repo, kusts, roots, pins, name) if name in pinned_names else rendered
-        for rel, image in occurrences.pop(name):
+
+        def visit_rel(entry: tuple[str, str]) -> None:
+            nonlocal image, rel
+            rel, image = entry
             if rel not in rendered or rel in unpinned:
                 where.setdefault(image, []).append(rel)
-    for directory, (rel, kust) in sorted(kusts.items()):
-        for entry in kust.get("images") or []:
+
+        kernel.each(visit_rel, occurrences.pop(name))
+
+    kernel.each(visit_name, sorted(occurrences))
+
+    def visit_directory(directory: Any, pair: Any) -> None:
+        nonlocal rel
+        rel, kust = pair
+
+        def visit_entry(entry: Any) -> None:
             if not isinstance(entry, dict):
-                continue
+                return
             name = entry.get("newName") or entry.get("name")
             if isinstance(name, str) and isinstance(entry.get("digest"), str):
                 where.setdefault(f"{name}@{entry['digest']}", []).append(rel)
             elif isinstance(name, str) and isinstance(entry.get("newTag"), (str, int, float)):
                 where.setdefault(f"{name}:{entry['newTag']}", []).append(rel)
-    for image in sorted(where):
+
+        kernel.each(visit_entry, kust.get("images") or [])
+
+    kernel.each_star(visit_directory, sorted(kusts.items()))
+
+    def visit_image_2(item_2: str) -> None:
+        nonlocal image, rel
+        image = item_2
         if any(marker in image for marker in ("{{", "$(", "${")):
             repo.reasons.append(f"{where[image][0]}: an image reference with a template is not analysed; its value is known only at deploy time")
-            continue
+            return
         rel = where[image][0]
         result = rules.image_policy({"image": image, "candidate_tags": [], "require_digest": repo.require_digest})
         if result.get("state") == "SUCCESS":
-            for item in result["findings"]:
+            def visit_item(item: Any) -> None:
                 if item["severity"] != "info":
                     extra = f" (+{len(where[image]) - 1} more file(s))" if len(where[image]) > 1 else ""
                     repo.add("images", rel, f"{item['id']}:{image}", item["severity"], item["summary"] + extra)
+
+            kernel.each(visit_item, result["findings"])
         else:
             repo.add("images", rel, f"image-invalid:{image}", "minor", f"{rel}: {image!r}: {result.get('message')}")
 
+    kernel.each(visit_image_2, sorted(where))
+
 
 def _check_secrets(repo: Repo) -> None:
-    for rel in sorted(repo.raw):
+    start: int
+    def visit_rel(rel: str) -> None:
+        nonlocal start
         expanded = rules._expand_lists(repo.raw[rel])  # kubectl get -o yaml emits a kind: List whose items are the objects
         objects = [d for d in expanded if _is_object(d)]
-        for start in range(0, len(objects), 200):
+
+        def visit_start_2(item: int) -> None:
+            nonlocal start
+            start = item
             repo.from_tool("secrets", rel, rules.secret_scan({"manifests": objects[start:start + 200]}))
+
+        kernel.each(visit_start_2, range(0, len(objects), 200))
         # kustomization.yaml, Helm values and every other document that is not a Kubernetes object: credential formats and URL passwords only
         others = [{"apiVersion": "v1", "kind": "Document", "metadata": {"name": rel}, "content": doc} for doc in expanded if not _is_object(doc)]
-        for start in range(0, len(others), 200):
+
+        def visit_start(item: int) -> None:
+            nonlocal start
+            start = item
             repo.from_tool("secrets", rel, rules.secret_scan({"manifests": others[start:start + 200]}))
+
+        kernel.each(visit_start, range(0, len(others), 200))
+
+    kernel.each(visit_rel, sorted(repo.raw))
 
 
 def _result(repo: Repo, scanned: int) -> dict:

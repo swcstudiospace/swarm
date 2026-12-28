@@ -7,6 +7,8 @@ the N shards cover every file exactly once even if their collected tests differ.
 from __future__ import annotations
 
 import zlib
+from itertools import compress
+from operator import not_
 
 import pytest
 
@@ -27,10 +29,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if spec is None:
         return
     index, total = parse_shard(spec)
-    kept: list[pytest.Item] = []
-    dropped: list[pytest.Item] = []
-    for item in items:
-        path = item.nodeid.partition("::")[0]
-        (kept if zlib.crc32(path.encode()) % total == index - 1 else dropped).append(item)
-    items[:] = kept
+    mine = [zlib.crc32(item.nodeid.partition("::")[0].encode()) % total == index - 1 for item in items]
+    dropped = list(compress(items, map(not_, mine)))
+    items[:] = list(compress(items, mine))
     config.hook.pytest_deselected(items=dropped)

@@ -40,6 +40,7 @@ import json
 import subprocess
 import sys
 import tomllib
+from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +97,15 @@ def _metadata(root: Path) -> dict:
     return meta
 
 
+def _shipped_door(name: str, stub_text: str, nif_text: str) -> tuple[str, str] | None:
+    """(door, via) when the native stub or the NIF loader names the crate."""
+    if name in stub_text:
+        return "native", str(NATIVE_STUB)
+    if nif_text and f"crate: :{name.replace('-', '_')}" in nif_text:
+        return "nif", str(NIF_LOADER)
+    return None
+
+
 def reachability(root: Path) -> dict:
     """The reachability document for the workspace rooted at ``root``."""
     meta = _metadata(root)
@@ -117,20 +127,18 @@ def reachability(root: Path) -> dict:
         nif_text = ""
 
     # Workspace-internal, non-dev dependencies: crate -> its dependencies,
-    # and the reverse map crate -> the crates that depend on it.
-    deps: dict[str, list[str]] = {}
-    dependents: dict[str, list[str]] = {name: [] for name in names}
-    for pkg in packages:
-        own = sorted(
+    # and the reverse map crate -> the crates that depend on it (sorted).
+    deps: dict[str, list[str]] = {
+        pkg["name"]: sorted(
             {
                 dep["name"]
                 for dep in pkg.get("dependencies", [])
                 if isinstance(dep, dict) and dep.get("name") in names and dep.get("kind") != "dev"
             }
         )
-        deps[pkg["name"]] = own
-        for dep_name in own:
-            dependents[dep_name].append(pkg["name"])
+        for pkg in packages
+    }
+    dependents = {name: sorted(parent for parent, used in deps.items() if name in used) for name in names}
 
     engine = next((pkg for pkg in packages if pkg["name"] == ENGINE_CRATE), None)
     if engine is None or not any(
@@ -140,34 +148,35 @@ def reachability(root: Path) -> dict:
     ):
         raise ReachabilityError(f"{ENGINE_CRATE} with binary {ENGINE_BINARY} not in workspace members")
 
-    door: dict[str, str] = {}
-    via: dict[str, str] = {}
-    for name in sorted(names):
-        if name in stub_text:
-            door[name], via[name] = "native", str(NATIVE_STUB)
-        elif nif_text and f"crate: :{name.replace('-', '_')}" in nif_text:
-            door[name], via[name] = "nif", str(NIF_LOADER)
-    door[ENGINE_CRATE], via[ENGINE_CRATE] = "engine", ENGINE_BINARY
-    for dep_name in deps[ENGINE_CRATE]:
-        if dep_name not in door:
-            door[dep_name], via[dep_name] = "engine", ENGINE_BINARY
+    # crate -> (door, via)
+    doors: dict[str, tuple[str, str]] = {
+        name: door for name in names if (door := _shipped_door(name, stub_text, nif_text))
+    }
+    engine_door = ("engine", ENGINE_BINARY)
+    doors[ENGINE_CRATE] = engine_door
+    doors.update((dep, engine_door) for dep in deps[ENGINE_CRATE] if dep not in doors)
+
     # Library: a still-unclassified dependency of an already-classified
     # crate, repeated until no new crate is reached.
-    changed = True
-    while changed:
-        changed = False
-        for name in sorted(names):
-            if name in door:
-                continue
-            parents = sorted(parent for parent in dependents[name] if parent in door)
-            if parents:
-                door[name], via[name] = "library", parents[0]
-                changed = True
-    for name in sorted(names):
-        if name not in door:
-            door[name], via[name] = "none", ""
+    def reach_libraries() -> bool:
+        before = len(doors)
+        # update() stores each entry before pulling the next, so a crate
+        # classified in this sweep is already a parent for later names.
+        doors.update(
+            (name, ("library", parent))
+            for name in sorted(names)
+            if name not in doors
+            and (parent := next((p for p in dependents[name] if p in doors), None)) is not None
+        )
+        return len(doors) > before
 
-    crates = [{"crate": name, "door": door[name], "via": via[name]} for name in sorted(names)]
+    deque(iter(reach_libraries, False), maxlen=0)
+
+    crates = [
+        {"crate": name, "door": door, "via": via}
+        for name in sorted(names)
+        for door, via in (doors.get(name, ("none", "")),)
+    ]
     excluded = [
         {"crate": name, "door": "excluded", "via": "Cargo.toml workspace.exclude"}
         for name in _exclude_names(root)

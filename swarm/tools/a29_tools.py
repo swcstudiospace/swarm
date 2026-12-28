@@ -39,11 +39,16 @@ import ipaddress
 import json
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from functools import reduce
+from itertools import accumulate, chain, islice, pairwise, takewhile
+from operator import xor
 from typing import Any, NoReturn, TypeGuard
 
+from swarm.continuum import kernel
 from swarm.tools import support
 from swarm.tools.support import respond
 
@@ -114,6 +119,11 @@ _KECCAK_RC = (
 )
 _KECCAK_ROT = ((0, 36, 3, 41, 18), (1, 44, 10, 45, 2), (62, 6, 43, 15, 61), (28, 55, 25, 21, 56), (27, 20, 39, 8, 14))
 _MASK64 = (1 << 64) - 1
+# rho and pi as one table: entry i is the (source lane, rotation) that lands in lane i
+_KECCAK_RHO_PI = tuple(
+    (source, shift)
+    for _, source, shift in sorted((y + 5 * ((2 * x + 3 * y) % 5), x + 5 * y, _KECCAK_ROT[x][y]) for x in range(5) for y in range(5))
+)
 
 
 def _rol(value: int, shift: int) -> int:
@@ -121,18 +131,18 @@ def _rol(value: int, shift: int) -> int:
     return ((value << shift) | (value >> (64 - shift))) & _MASK64 if shift else value
 
 
-def _keccak_f(lanes: list[int]) -> list[int]:
-    for rc in _KECCAK_RC:
-        c = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
-        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
-        lanes = [lanes[i] ^ d[i % 5] for i in range(25)]
-        b = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol(lanes[x + 5 * y], _KECCAK_ROT[x][y])
-        lanes = [b[x + 5 * y] ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]) for y in range(5) for x in range(5)]
-        lanes[0] ^= rc
+def _keccak_round(lanes: list[int], rc: int) -> list[int]:
+    c = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
+    d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
+    lanes = [lanes[i] ^ d[i % 5] for i in range(25)]
+    b = [_rol(lanes[source], shift) for source, shift in _KECCAK_RHO_PI]
+    lanes = [b[x + 5 * y] ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]) for y in range(5) for x in range(5)]
+    lanes[0] ^= rc
     return lanes
+
+
+def _keccak_f(lanes: list[int]) -> list[int]:
+    return reduce(_keccak_round, _KECCAK_RC, lanes)
 
 
 def _keccak256(data: bytes) -> bytes:
@@ -141,12 +151,12 @@ def _keccak256(data: bytes) -> bytes:
     padded = bytearray(data) + b"\x01"
     padded += b"\x00" * (-len(padded) % rate)
     padded[-1] |= 0x80
-    lanes = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset:offset + rate]
-        for i in range(rate // 8):
-            lanes[i] ^= int.from_bytes(block[8 * i:8 * i + 8], "little")
-        lanes = _keccak_f(lanes)
+
+    def absorb(lanes: list[int], offset: int) -> list[int]:
+        words = [int.from_bytes(padded[at:at + 8], "little") for at in range(offset, offset + rate, 8)]
+        return _keccak_f([*map(xor, lanes, words), *lanes[len(words):]])
+
+    lanes = reduce(absorb, range(0, len(padded), rate), [0] * 25)
     return b"".join(lane.to_bytes(8, "little") for lane in lanes[:4])
 
 
@@ -157,10 +167,8 @@ def _selector(signature: str) -> str:
 
 def _namehash(name: str) -> str:
     """EIP-137 namehash of an already-normalized name, as 0x-prefixed hex."""
-    node = b"\x00" * 32
-    if name:
-        for label in reversed(name.split(".")):
-            node = _keccak256(node + _keccak256(label.encode("utf-8")))
+    labels = reversed(name.split(".")) if name else ()
+    node = reduce(lambda node, label: _keccak256(node + _keccak256(label.encode("utf-8"))), labels, b"\x00" * 32)
     return "0x" + node.hex()
 
 
@@ -300,25 +308,26 @@ def _atomic_kind(type_name: str) -> str:
     """`ok` for a valid EIP-712 atomic type, `alias` for bare uint/int, `` when it is not an atomic type."""
     if type_name in ("bool", "address", "string", "bytes"):
         return "ok"
-    for prefix in ("bytes", "uint", "int"):
-        if type_name.startswith(prefix):
-            rest = type_name[len(prefix):]
-            if rest == "" and prefix != "bytes":
-                return "alias"
-            if rest.isascii() and rest.isdigit() and len(rest) <= 3 and str(int(rest)) == rest:
-                size = int(rest)
-                if prefix == "bytes":
-                    return "ok" if 1 <= size <= 32 else ""
-                return "ok" if 8 <= size <= 256 and size % 8 == 0 else ""
+    prefix = next((p for p in ("bytes", "uint", "int") if type_name.startswith(p)), None)
+    if prefix is None:
+        return ""
+    rest = type_name[len(prefix):]
+    if rest == "" and prefix != "bytes":
+        return "alias"
+    if rest.isascii() and rest.isdigit() and len(rest) <= 3 and str(int(rest)) == rest:
+        size = int(rest)
+        if prefix == "bytes":
+            return "ok" if 1 <= size <= 32 else ""
+        return "ok" if 8 <= size <= 256 and size % 8 == 0 else ""
     return ""
 
 
 def _base_type(type_name: str) -> str:
-    while True:
-        match = _ARRAY_SUFFIX.match(type_name)
-        if not match:
-            return type_name
-        type_name = match.group(1)
+    def peel(current: str) -> str | kernel.Land[str]:
+        match = _ARRAY_SUFFIX.match(current)
+        return match.group(1) if match else kernel.Land(current)
+
+    return kernel.drive(peel, type_name)
 
 
 def _walk_value(types: dict[str, Any], type_name: str, value: object, path: str, findings: list[dict[str, str]], depth: int) -> None:
@@ -334,21 +343,29 @@ def _walk_value(types: dict[str, Any], type_name: str, value: object, path: str,
             return
         if size and (len(size) > 9 or len(value) != int(size)):
             findings.append(_f("TD-ARRAY-LENGTH", "major", f"{path}: fixed array {type_name} has {len(value)} elements"))
-        for index, element in enumerate(value):
+
+        def walk_element(index: int, element: object) -> None:
             _walk_value(types, inner, element, f"{path}[{index}]", findings, depth + 1)
+
+        kernel.each_star(walk_element, enumerate(value))
         return
     if type_name in types:
         if not isinstance(value, dict):
             findings.append(_f("TD-VALUE-TYPE", "major", f"{path}: struct {type_name} needs a JSON object"))
             return
         declared = {field["name"]: field["type"] for field in types[type_name]}
-        for name, field_type in declared.items():
+
+        def walk_field(name: str, field_type: str) -> None:
             if name not in value:
                 findings.append(_f("TD-FIELD-MISSING", "major", f"{path}.{name} is declared in {type_name} but absent from the message"))
             else:
                 _walk_value(types, field_type, value[name], f"{path}.{name}", findings, depth + 1)
-        for name in sorted(k for k in value if k not in declared):
-            findings.append(_f("TD-FIELD-EXTRA", "minor", f"{path}.{name} is not declared in {type_name}: signers ignore it, so it is not covered by the signature"))
+
+        kernel.each_star(walk_field, declared.items())
+        findings.extend(
+            _f("TD-FIELD-EXTRA", "minor", f"{path}.{name} is not declared in {type_name}: signers ignore it, so it is not covered by the signature")
+            for name in sorted(k for k in value if k not in declared)
+        )
         return
     if not _atomic_kind(type_name):
         return
@@ -377,29 +394,31 @@ def _walk_value(types: dict[str, Any], type_name: str, value: object, path: str,
             findings.append(_f("TD-VALUE-RANGE", "blocker", f"{path}: value does not fit {type_name}"))
 
 
+_Level = list[tuple[str, dict[str, Any]]]  # (path, struct) pairs found at one nesting depth
+
+
 def _find_member(message: dict[str, Any], names: tuple[str, ...]) -> tuple[str, Any] | None:
     """First (path, value) of any of `names` in `message`, shallowest first, names in the given order. Descends into nested structs and
     into arrays of structs (Permit2 PermitBatch keeps one nonce per `details[]` entry)."""
 
-    def children(prefix: str, value: object) -> Iterator[tuple[str, dict[str, Any]]]:
-        stack = [(prefix, value, 0)]
-        while stack:  # iterative and depth-capped: array nesting inside a 64 KiB document can exceed the recursion limit
-            path, node, depth = stack.pop()
-            if isinstance(node, dict):
-                yield path, node
-            elif isinstance(node, list) and depth < MAX_DEPTH:
-                stack.extend((f"{path}[{index}]", element, depth + 1) for index, element in reversed(list(enumerate(node))))
+    def children(prefix: str, node: object, depth: int = 0) -> Iterator[tuple[str, dict[str, Any]]]:
+        if isinstance(node, dict):
+            yield prefix, node
+        elif isinstance(node, list) and depth < MAX_DEPTH:  # depth-capped: array nesting inside a 64 KiB document can exceed the recursion limit
+            yield from chain.from_iterable(children(f"{prefix}[{index}]", element, depth + 1) for index, element in enumerate(node))
 
-    level = [("", message)]
-    for _ in range(MAX_DEPTH):
-        for name in names:
-            for prefix, node in level:
-                if name in node:
-                    return (f"{prefix}.{name}" if prefix else name), node[name]
-        level = [pair for prefix, node in level for k, v in sorted(node.items()) for pair in children(f"{prefix}.{k}" if prefix else k, v)]
-        if not level:
-            break
-    return None
+    def search(state: tuple[_Level, int]) -> tuple[_Level, int] | kernel.Land[tuple[str, Any] | None]:
+        level, depth = state
+        hit = next(((f"{prefix}.{name}" if prefix else name, node[name]) for name in names for prefix, node in level if name in node), None)
+        if hit is not None:
+            return kernel.Land(hit)
+        below = [pair for prefix, node in level for k, v in sorted(node.items()) for pair in children(f"{prefix}.{k}" if prefix else k, v)]
+        if below and depth + 1 < MAX_DEPTH:
+            return below, depth + 1
+        return kernel.Land(None)
+
+    start: _Level = [("", message)]
+    return kernel.drive(search, (start, 0))
 
 
 def typed_data_check(payload: dict[str, Any]) -> dict[str, Any]:
@@ -420,21 +439,29 @@ def typed_data_check(payload: dict[str, Any]) -> dict[str, Any]:
         domain = doc.get("domain", {})
         if not isinstance(types, dict) or not isinstance(primary, str) or not isinstance(message, dict) or not isinstance(domain, dict):
             return _invalid("typed_data_json", "typed data needs object `types`, string `primaryType`, object `message` and object `domain`")
-        for name, fields in types.items():
-            if not isinstance(fields, list) or not all(isinstance(f, dict) and isinstance(f.get("name"), str) and isinstance(f.get("type"), str) for f in fields):
-                return _invalid("typed_data_json", f"types.{name} must be a list of {{name, type}} string pairs")
+        malformed = next(
+            (
+                name
+                for name, fields in types.items()
+                if not isinstance(fields, list) or not all(isinstance(f, dict) and isinstance(f.get("name"), str) and isinstance(f.get("type"), str) for f in fields)
+            ),
+            None,
+        )
+        if malformed is not None:
+            return _invalid("typed_data_json", f"types.{malformed} must be a list of {{name, type}} string pairs")
         findings: list[dict[str, str]] = []
 
         # type closure
-        for name in sorted(types):
-            seen = set()
-            for field in types[name]:
+        def check_type(name: str) -> None:
+            seen: set[str] = set()
+
+            def check_field(field: dict[str, str]) -> None:
                 if field["name"] in seen:
                     findings.append(_f("TD-FIELD-DUPLICATE", "major", f"type {name} declares field {field['name']} twice"))
                 seen.add(field["name"])
                 if len(field["type"]) > MAX_TYPE_CHARS:
                     findings.append(_f("TD-TYPE-UNDEFINED", "blocker", f"{name}.{field['name']} has a type name longer than {MAX_TYPE_CHARS} characters"))
-                    continue
+                    return
                 base = _base_type(field["type"])
                 kind = _atomic_kind(base)
                 if base not in types and not kind:
@@ -443,16 +470,22 @@ def typed_data_check(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("TD-TYPE-ALIAS", "minor", f"{name}.{field['name']} uses the alias {base}; write {base}256 (signers differ on aliases)"))
                 if field["type"] != base and ARRAY_ZERO.search(field["type"]):
                     findings.append(_f("TD-TYPE-UNDEFINED", "blocker", f"{name}.{field['name']} declares a zero-length fixed array"))
+
+            kernel.each(check_field, types[name])
+
+        kernel.each(check_type, sorted(types))
         if primary not in types:
             findings.append(_f("TD-PRIMARY-UNDEFINED", "blocker", f"primaryType {primary} is not defined in types"))
         else:
-            reachable, stack = set(), [primary]
-            while stack:
-                current = stack.pop()
-                if current in reachable or current not in types:
-                    continue
-                reachable.add(current)
-                stack.extend(_base_type(field["type"]) for field in types[current] if len(field["type"]) <= MAX_TYPE_CHARS)
+            reachable, queue = {primary}, [primary]
+
+            def follow(current: str) -> None:
+                bases = dict.fromkeys(_base_type(field["type"]) for field in types[current] if len(field["type"]) <= MAX_TYPE_CHARS)
+                fresh = [base for base in bases if base in types and base not in reachable]
+                reachable.update(fresh)
+                queue.extend(fresh)
+
+            kernel.each(follow, queue)  # `queue` grows while it is walked
             unused = sorted(name for name in types if name not in reachable and name != "EIP712Domain")
             if unused:
                 findings.append(_f("TD-TYPE-UNREACHABLE", "minor", f"types not reachable from {primary}: {', '.join(unused)}"))
@@ -466,9 +499,11 @@ def typed_data_check(payload: dict[str, Any]) -> dict[str, Any]:
             declared = {f["name"]: f["type"] for f in types["EIP712Domain"]}
             if set(declared) != set(present):
                 findings.append(_f("TD-DOMAIN-TYPE-MISMATCH", "major", "types.EIP712Domain fields differ from the domain object members (the domain hash would not match what is shown)"))
-            for member in present:
-                if member in declared and declared[member] != DOMAIN_TYPES[member]:
-                    findings.append(_f("TD-DOMAIN-TYPE-MISMATCH", "major", f"types.EIP712Domain declares {member} as {declared[member]}, EIP-712 defines {DOMAIN_TYPES[member]}"))
+            findings.extend(
+                _f("TD-DOMAIN-TYPE-MISMATCH", "major", f"types.EIP712Domain declares {member} as {declared[member]}, EIP-712 defines {DOMAIN_TYPES[member]}")
+                for member in present
+                if member in declared and declared[member] != DOMAIN_TYPES[member]
+            )
         else:
             findings.append(_f("TD-DOMAIN-TYPE-OMITTED", "info", "types.EIP712Domain is omitted; the eth_signTypedData_v4 JSON-RPC payload normally includes it"))
         chain_id = -1
@@ -553,20 +588,26 @@ def permit_check(payload: dict[str, Any]) -> dict[str, Any]:
         if now is None:
             return _invalid("now", "now must be an ISO-8601 timestamp with an explicit offset")
         kind = payload["kind"]
-        values = {}
-        for field in ("value", "nonce", "current_nonce", "deadline"):
+        values: dict[str, int] = {}
+
+        def read_amount(field: str) -> dict[str, Any] | None:
             number = _digits(payload[field])
             if number is None:
                 return _invalid(field, f"{field} must be a decimal digit string")
             if number > MAX_UINT256:
                 return _invalid(field, f"{field} exceeds uint256")
             values[field] = number
-        for field in ("owner", "spender", "token", "connected_account", "domain_verifying_contract"):
-            if not _is_address(payload[field]):
-                return _invalid(field, f"{field} must be a 0x-prefixed 20-byte hex address")
-        for index, entry in enumerate(payload["known_spenders"]):
-            if not _is_address(entry):
-                return _invalid("known_spenders", f"known_spenders[{index}] is not a 0x-prefixed 20-byte hex address")
+            return None
+
+        if (error := kernel.first(read_amount, ("value", "nonce", "current_nonce", "deadline"))) is not None:
+            return error
+        address_fields = ("owner", "spender", "token", "connected_account", "domain_verifying_contract")
+        bad_field = next((field for field in address_fields if not _is_address(payload[field])), None)
+        if bad_field is not None:
+            return _invalid(bad_field, f"{bad_field} must be a 0x-prefixed 20-byte hex address")
+        bad_spender = next((index for index, entry in enumerate(payload["known_spenders"]) if not _is_address(entry)), None)
+        if bad_spender is not None:
+            return _invalid("known_spenders", f"known_spenders[{bad_spender}] is not a 0x-prefixed 20-byte hex address")
         requested = None
         if "requested_amount" in payload:
             requested = _digits(payload["requested_amount"])
@@ -584,15 +625,17 @@ def permit_check(payload: dict[str, Any]) -> dict[str, Any]:
         if kind == "permit2" and values["value"] > MAX_UINT160:
             return _invalid("value", "a Permit2 amount is a uint160")
         if kind == "permit2":
-            for field in ("nonce", "current_nonce"):
-                if values[field] > MAX_UINT48:
-                    return _invalid(field, "a Permit2 nonce is a uint48")
+            wide = next((field for field in ("nonce", "current_nonce") if values[field] > MAX_UINT48), None)
+            if wide is not None:
+                return _invalid(wide, "a Permit2 nonce is a uint48")
         max_ttl = payload.get("max_ttl_seconds", DEFAULT_MAX_TTL_S)
         owner, spender = payload["owner"], payload["spender"]
         findings: list[dict[str, str]] = []
-        for label, address in (("owner", owner), ("spender", spender), ("token", payload["token"])):
-            if _checksum_state(address) == "invalid":
-                findings.append(_f("PERMIT-ADDRESS-CHECKSUM", "major", f"{label} has mixed case that fails its EIP-55 checksum"))
+        findings.extend(
+            _f("PERMIT-ADDRESS-CHECKSUM", "major", f"{label} has mixed case that fails its EIP-55 checksum")
+            for label, address in (("owner", owner), ("spender", spender), ("token", payload["token"]))
+            if _checksum_state(address) == "invalid"
+        )
         if not _same_address(owner, payload["connected_account"]):
             findings.append(_f("PERMIT-OWNER-MISMATCH", "blocker", "permit owner is not the connected account"))
         if _same_address(spender, ZERO_ADDRESS):
@@ -686,20 +729,26 @@ def siwe_check(payload: dict[str, Any]) -> dict[str, Any]:
             if len(lines) <= 5 or lines[4] != "":
                 return _invalid("message", "a statement must be followed by an empty line")
         fields: dict[str, str] = {}
-        for label, required in (("URI", True), ("Version", True), ("Chain ID", True), ("Nonce", True), ("Issued At", True),
-                                ("Expiration Time", False), ("Not Before", False), ("Request ID", False)):
+
+        def read_field(label: str, required: bool) -> dict[str, Any] | None:
+            at = index + len(fields)  # every field read so far consumed one line
             prefix = f"{label}: "
-            if index < len(lines) and lines[index].startswith(prefix):
-                fields[label] = lines[index][len(prefix):]
-                index += 1
+            if at < len(lines) and lines[at].startswith(prefix):
+                fields[label] = lines[at][len(prefix):]
             elif required:
-                return _invalid("message", f"expected the line '{label}: ...' at line {index + 1}")
+                return _invalid("message", f"expected the line '{label}: ...' at line {at + 1}")
+            return None
+
+        labels = (("URI", True), ("Version", True), ("Chain ID", True), ("Nonce", True), ("Issued At", True),
+                  ("Expiration Time", False), ("Not Before", False), ("Request ID", False))
+        if (error := kernel.first_star(read_field, labels)) is not None:
+            return error
+        index += len(fields)
         resources: list[str] = []
         if index < len(lines) and lines[index] == "Resources:":
             index += 1
-            while index < len(lines) and lines[index].startswith("- "):
-                resources.append(lines[index][2:])
-                index += 1
+            resources = [line[2:] for line in takewhile(lambda line: line.startswith("- "), islice(lines, index, None))]
+            index += len(resources)
         if index != len(lines):
             return _invalid("message", f"unexpected content at line {index + 1} (a trailing newline also fails EIP-4361)")
 
@@ -776,9 +825,11 @@ def siwe_check(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("SIWE-NOT-YET-VALID", "blocker", "Not Before is in the future: the message is not valid yet"))
                 if expiration is not None and not_before >= expiration:
                     findings.append(_f("SIWE-NOT-BEFORE-ORDER", "major", "Not Before is not before Expiration Time"))
-        for position, resource in enumerate(resources, start=1):
-            if ":" not in resource or resource.startswith(":") or " " in resource:
-                findings.append(_f("SIWE-RESOURCE-MALFORMED", "major", f"resource {position} is not a URI"))
+        findings.extend(
+            _f("SIWE-RESOURCE-MALFORMED", "major", f"resource {position} is not a URI")
+            for position, resource in enumerate(resources, start=1)
+            if ":" not in resource or resource.startswith(":") or " " in resource
+        )
         ordered, blockers, majors, minors, verdict = _finish(findings)
         return {"state": "SUCCESS", "verdict": verdict, "findings": ordered, "blocker_count": blockers, "major_count": majors, "minor_count": minors,
                 "domain": _clip(bare_domain, 255), "address_checksum": checksum, "resource_count": len(resources), "has_expiration": "Expiration Time" in fields,
@@ -866,22 +917,29 @@ def chain_config_check(payload: dict[str, Any]) -> dict[str, Any]:
             findings.append(_f("CHAIN-RPC-NONE", "blocker", "no RPC URL: the wallet cannot talk to the chain"))
         if len(set(rpc_urls)) != len(rpc_urls):
             findings.append(_f("CHAIN-RPC-DUPLICATE", "minor", "rpc_urls lists the same URL twice"))
-        for position, url in enumerate(rpc_urls, start=1):
+
+        def check_rpc(position: int, url: str) -> None:
             info = inspect(url)
             _url_findings(f"CHAIN-RPC-{position}", f"rpc_urls[{position}]", info, chain_id in (1337, 31337), findings)
             if info["valid"] and info["scheme"] in ("ws", "wss"):
                 findings.append(_f(f"CHAIN-RPC-{position}-WEBSOCKET", "minor", f"rpc_urls[{position}]: wallet_addEthereumChain expects http(s) RPC URLs"))
+
+        kernel.each_star(check_rpc, enumerate(rpc_urls, start=1))
         explorers = payload["explorer_urls"]
         if not explorers:
             findings.append(_f("CHAIN-EXPLORER-NONE", "minor", "no block explorer URL: transaction links cannot be shown"))
-        for position, url in enumerate(explorers, start=1):
+
+        def check_explorer(position: int, url: str) -> None:
             if _scheme_of(url) in DANGEROUS_SCHEMES:
                 findings.append(_f(f"CHAIN-EXPLORER-{position}-DANGEROUS-SCHEME", "blocker", f"explorer_urls[{position}] uses a script or embedded-content scheme; explorer links are shown to users as clickable links"))
-                continue
-            info = inspect(url)
-            for issue in info["issues"]:
-                if issue["code"] in ("insecure-scheme", "credentials", "malformed", "scheme"):
-                    findings.append(_f(f"CHAIN-EXPLORER-{position}", "major", f"explorer_urls[{position}]: {issue['detail']}"))
+                return
+            findings.extend(
+                _f(f"CHAIN-EXPLORER-{position}", "major", f"explorer_urls[{position}]: {issue['detail']}")
+                for issue in inspect(url)["issues"]
+                if issue["code"] in ("insecure-scheme", "credentials", "malformed", "scheme")
+            )
+
+        kernel.each_star(check_explorer, enumerate(explorers, start=1))
         ordered, blockers, majors, minors, verdict = _finish(findings)
         return {"state": "SUCCESS", "verdict": verdict, "findings": ordered, "blocker_count": blockers, "major_count": majors, "minor_count": minors,
                 "chain_id": chain_id, "chain_id_hex": hex(chain_id), "network_class": network_class, "mainnet_enable_requires_approval": mainnet,
@@ -893,7 +951,8 @@ def chain_config_check(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _url_findings(prefix: str, label: str, info: dict[str, Any], allow_local: bool, findings: list[dict[str, str]]) -> None:
     """Findings for one inspected RPC URL (see scripts/dapp_wallet_check.py rpc_url_inspect)."""
-    for issue in info["issues"]:
+
+    def add_issue(issue: dict[str, str]) -> None:
         code, detail = issue["code"], issue["detail"]
         if code == "malformed":
             findings.append(_f(f"{prefix}-MALFORMED", "blocker", f"{label}: {detail}"))
@@ -908,6 +967,8 @@ def _url_findings(prefix: str, label: str, info: dict[str, Any], allow_local: bo
         elif code in ("path-key", "query-key"):
             findings.append(_f(f"{prefix}-KEY", "major", f"{label}: {detail}; every user can read it, proxy the endpoint server-side"))
 
+    kernel.each(add_issue, info["issues"])
+
 
 # ---- 5. token approval risk ------------------------------------------------------------------------------------------
 
@@ -916,14 +977,14 @@ def approval_risk(payload: dict[str, Any]) -> dict[str, Any]:
     """Risk of the token approvals a flow asks the user to grant: unlimited allowances, blanket NFT approvals, unknown spenders."""
 
     def work() -> dict[str, Any]:
-        known = []
-        for index, entry in enumerate(payload["known_spenders"]):
-            if not _is_address(entry):
-                return _invalid("known_spenders", f"known_spenders[{index}] is not a 0x-prefixed 20-byte hex address")
-            known.append(entry.lower())
+        bad_spender = next((index for index, entry in enumerate(payload["known_spenders"]) if not _is_address(entry)), None)
+        if bad_spender is not None:
+            return _invalid("known_spenders", f"known_spenders[{bad_spender}] is not a 0x-prefixed 20-byte hex address")
+        known = {entry.lower() for entry in payload["known_spenders"]}
         findings: list[dict[str, str]] = []
-        unlimited = unknown = blanket = revokes = 0
-        for index, item in enumerate(payload["approvals"]):
+        tally: Counter[str] = Counter()
+
+        def assess(index: int, item: dict[str, Any]) -> dict[str, Any] | None:
             kind = item["kind"]
             if not _is_address(item["token"]):
                 return _invalid("approvals", f"approvals[{index}].token is not a 0x-prefixed 20-byte hex address")
@@ -941,31 +1002,33 @@ def approval_risk(payload: dict[str, Any]) -> dict[str, Any]:
                     return _invalid("approvals", f"approvals[{index}].requested_amount must be a decimal digit string within uint256")
             tag = f"approvals[{index}]"
             spender, token = item["spender"], item["token"]
-            for label, address in (("token", token), ("spender", spender)):
-                if _checksum_state(address) == "invalid":
-                    findings.append(_f("APPROVAL-ADDRESS-CHECKSUM", "major", f"{tag}.{label} has mixed case that fails its EIP-55 checksum"))
+            findings.extend(
+                _f("APPROVAL-ADDRESS-CHECKSUM", "major", f"{tag}.{label} has mixed case that fails its EIP-55 checksum")
+                for label, address in (("token", token), ("spender", spender))
+                if _checksum_state(address) == "invalid"
+            )
             if _same_address(token, ZERO_ADDRESS):
                 findings.append(_f("APPROVAL-TOKEN-ZERO", "major", f"{tag}.token is the zero address"))
             is_revoke = amount == 0 if amount is not None else (item.get("approved", True) is False or (kind == "erc721_approve" and _same_address(spender, ZERO_ADDRESS)))
             if is_revoke:
-                revokes += 1
+                tally["revoke"] += 1
                 findings.append(_f("APPROVAL-REVOKE", "info", f"{tag} revokes an approval"))
-                continue
+                return None
             if _same_address(spender, ZERO_ADDRESS):
                 findings.append(_f("APPROVAL-SPENDER-ZERO", "blocker", f"{tag}.spender is the zero address"))
-                continue
+                return None
             is_known = spender.lower() in known
             if not is_known:
-                unknown += 1
+                tally["unknown"] += 1
             if amount is None:
-                blanket += kind == "nft_set_approval_for_all"
+                tally["blanket"] += kind == "nft_set_approval_for_all"
                 findings.append(_f("APPROVAL-NFT-BLANKET" if kind == "nft_set_approval_for_all" else "APPROVAL-NFT-SINGLE",
                                    "blocker" if not is_known else "major" if kind == "nft_set_approval_for_all" else "info",
                                    f"{tag} {'approves every token of the collection' if kind == 'nft_set_approval_for_all' else 'approves one NFT'} for "
                                    f"{'an unknown' if not is_known else 'a known'} spender"))
-                continue
+                return None
             if amount >= UNLIMITED_THRESHOLD:
-                unlimited += 1
+                tally["unlimited"] += 1
                 findings.append(_f("APPROVAL-UNLIMITED", "blocker" if not is_known else "major",
                                    f"{tag} grants an effectively unlimited allowance to {'an unknown' if not is_known else 'a known'} spender; approve the exact amount"))
             else:
@@ -973,10 +1036,14 @@ def approval_risk(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("APPROVAL-SPENDER-UNKNOWN", "blocker", f"{tag} grants an allowance to a spender that is not in the known spender list"))
                 if requested is not None and amount > requested:
                     findings.append(_f("APPROVAL-EXCESS", "minor", f"{tag} allowance exceeds the {requested} the action needs"))
+            return None
+
+        if (error := kernel.first_star(assess, enumerate(payload["approvals"]))) is not None:
+            return error
         ordered, blockers, majors, minors, verdict = _finish(findings)
         return {"state": "SUCCESS", "verdict": verdict, "findings": ordered, "blocker_count": blockers, "major_count": majors, "minor_count": minors,
-                "approval_count": len(payload["approvals"]), "unlimited_count": unlimited, "unknown_spender_count": unknown,
-                "nft_blanket_count": blanket, "revoke_count": revokes}
+                "approval_count": len(payload["approvals"]), "unlimited_count": tally["unlimited"], "unknown_spender_count": tally["unknown"],
+                "nft_blanket_count": tally["blanket"], "revoke_count": tally["revoke"]}
 
     result: dict[str, Any] = respond(payload, work)
     return result
@@ -1015,39 +1082,49 @@ def tx_state_machine(payload: dict[str, Any]) -> dict[str, Any]:
         stuck_after = payload.get("stuck_after_seconds", DEFAULT_STUCK_AFTER_S)
         required = payload.get("required_confirmations", DEFAULT_REQUIRED_CONFIRMATIONS)
         events = payload["events"]
-        stamps = []
-        for index, event in enumerate(events):
+        stamps: list[datetime] = []
+
+        def read_stamp(index: int, event: dict[str, Any]) -> dict[str, Any] | None:
             stamp = _parse_iso(event["at"])
             if stamp is None:
                 return _invalid("events", f"events[{index}].at must be an ISO-8601 timestamp with an explicit offset")
             stamps.append(stamp)
+            return None
+
+        if (error := kernel.first_star(read_stamp, enumerate(events))) is not None:
+            return error
         if _epoch(now) < max(_epoch(s) for s in stamps):
             return _invalid("now", "now precedes the latest event timestamp")
         findings: list[dict[str, str]] = []
-        invalid_transitions = 0
-        seen_simulated = seen_confirmed = False
-        policy_breach = False
-        first_hash = ""
+        invalid_transitions = sum(after["state"] not in TX_TRANSITIONS[before["state"]] for before, after in pairwise(events))
+        first_hash = next(
+            (
+                tx_hash.lower()
+                for event in events
+                if event["state"] in TX_NEEDS_HASH and (tx_hash := event.get("tx_hash", "")) and _TX_HASH.fullmatch(tx_hash)
+            ),
+            "",
+        )
+        gates: set[str] = set()  # the signing preconditions seen since the last draft
+        breaches: list[int] = []  # only the first policy breach is reported
         if events[0]["state"] != "draft":
             findings.append(_f("TX-HISTORY-INCOMPLETE", "major", f"history starts at {events[0]['state']}, not draft: earlier steps are not evidenced"))
-        for index, event in enumerate(events):
+
+        def check_event(index: int, event: dict[str, Any]) -> None:
             state = event["state"]
             if index:
                 before = events[index - 1]["state"]
                 if state not in TX_TRANSITIONS[before]:
-                    invalid_transitions += 1
                     findings.append(_f("TX-TRANSITION-INVALID", "blocker",
                                        f"events[{index}]: {before} -> {state} is not allowed" + (" (after a terminal state)" if before in TX_TERMINAL else "")))
                 if _epoch(stamps[index]) < _epoch(stamps[index - 1]):
                     findings.append(_f("TX-TIME-ORDER", "major", f"events[{index}] is dated before events[{index - 1}]"))
             if state == "draft":
-                seen_simulated = seen_confirmed = False
-            elif state == "simulated":
-                seen_simulated = True
-            elif state == "user_confirmed":
-                seen_confirmed = True
-            if state in TX_SIGNING and not (seen_simulated and seen_confirmed) and not policy_breach:
-                policy_breach = True
+                gates.clear()
+            elif state in ("simulated", "user_confirmed"):
+                gates.add(state)
+            if state in TX_SIGNING and len(gates) < 2 and not breaches:
+                breaches.append(index)
                 findings.append(_f("TX-POLICY-NO-SIMULATION-CONFIRMATION", "blocker",
                                    f"events[{index}] ({state}) is reached without both a simulation and an explicit user confirmation"))
             tx_hash = event.get("tx_hash", "")
@@ -1056,8 +1133,6 @@ def tx_state_machine(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("TX-HASH-MISSING", "major", f"events[{index}] ({state}) carries no tx_hash"))
                 elif not _TX_HASH.fullmatch(tx_hash):
                     findings.append(_f("TX-HASH-MALFORMED", "major", f"events[{index}].tx_hash is not a 0x-prefixed 32-byte hash"))
-                elif not first_hash:
-                    first_hash = tx_hash.lower()
                 elif tx_hash.lower() != first_hash:
                     findings.append(_f("TX-HASH-CHANGED", "major", f"events[{index}].tx_hash differs from the submitted hash without a replacement"))
             if state == "replaced":
@@ -1072,6 +1147,8 @@ def tx_state_machine(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("TX-CONFIRMATIONS-MISSING", "minor", f"events[{index}] is finalized without a confirmation count"))
                 elif state == "finalized" and confirmations < required:
                     findings.append(_f("TX-FINALIZED-EARLY", "major", f"events[{index}] is finalized with {confirmations} confirmations, below the required {required}"))
+
+        kernel.each_star(check_event, enumerate(events))
         last = events[-1]["state"]
         pending_seconds = -1
         if last in ("submitted", "reorged"):
@@ -1113,18 +1190,28 @@ def userop_check(payload: dict[str, Any]) -> dict[str, Any]:
         version = payload["entry_point_version"]
         if not _is_address(payload["sender"]):
             return _invalid("sender", "sender must be a 0x-prefixed 20-byte hex address")
-        quantities = {}
-        for field in ("nonce", "call_gas_limit", "verification_gas_limit", "pre_verification_gas", "max_fee_per_gas", "max_priority_fee_per_gas"):
+        quantities: dict[str, int] = {}
+        blobs: dict[str, bytes] = {}
+
+        def read_quantity(field: str) -> dict[str, Any] | None:
             number = _hex_quantity(payload[field])
             if number is None or number > MAX_UINT256:
                 return _invalid(field, f"{field} must be a 0x-prefixed hex quantity within uint256")
             quantities[field] = number
-        blobs = {}
-        for field in ("init_code", "call_data", "paymaster_and_data", "signature"):
+            return None
+
+        def read_blob(field: str) -> dict[str, Any] | None:
             data = _hex_bytes(payload[field])
             if data is None:
                 return _invalid(field, f"{field} must be an even-length 0x-prefixed hex string")
             blobs[field] = data
+            return None
+
+        quantity_fields = ("nonce", "call_gas_limit", "verification_gas_limit", "pre_verification_gas", "max_fee_per_gas", "max_priority_fee_per_gas")
+        if (error := kernel.first(read_quantity, quantity_fields)) is not None:
+            return error
+        if (error := kernel.first(read_blob, ("init_code", "call_data", "paymaster_and_data", "signature"))) is not None:
+            return error
         available = None
         if "prefund_available_wei" in payload:
             available = _digits(payload["prefund_available_wei"])
@@ -1170,9 +1257,11 @@ def userop_check(payload: dict[str, Any]) -> dict[str, Any]:
         gas_values = {name: value for name, value in quantities.items() if name != "nonce"}
         if version == "0.7":
             gas_values.update(paymaster_verification_gas_limit=pm_verification, paymaster_post_op_gas_limit=pm_post_op)
-        for field in sorted(gas_values):
-            if gas_values[field] >= GAS_VALUE_LIMIT:
-                findings.append(_f("UOP-GAS-OVERFLOW", "blocker", f"{field} is at or above 2^120: EntryPoint v{version} rejects the operation with AA94 (gas values overflow)"))
+        findings.extend(
+            _f("UOP-GAS-OVERFLOW", "blocker", f"{field} is at or above 2^120: EntryPoint v{version} rejects the operation with AA94 (gas values overflow)")
+            for field in sorted(gas_values)
+            if gas_values[field] >= GAS_VALUE_LIMIT
+        )
         floor = sum(4 if byte == 0 else 16 for key in ("init_code", "call_data", "paymaster_and_data", "signature") for byte in blobs[key])
         if quantities["pre_verification_gas"] < floor:
             findings.append(_f("UOP-PRE-VERIFICATION-GAS", "blocker",
@@ -1305,12 +1394,11 @@ def provider_error_map(payload: dict[str, Any]) -> dict[str, Any]:
         matched = "code" if row else "none"
         if (row is None or code in GENERIC_CODES or row[0] == "server_error") and message:
             lowered = message.lower()
-            for fragment, (cat, cls, retry, act) in MESSAGE_PATTERNS:
-                if _has_fragment(lowered, fragment):
-                    if cat != category:
-                        matched = "message"
-                    category, klass, retryable, action = cat, cls, retry, act
-                    break
+            hit = next((outcome for fragment, outcome in MESSAGE_PATTERNS if _has_fragment(lowered, fragment)), None)
+            if hit is not None:
+                if hit[0] != category:
+                    matched = "message"
+                category, klass, retryable, action = hit
         return {"state": "SUCCESS", "category": category, "standard": standard, "message_class": klass, "retryable": retryable,
                 "suggested_action": action, "show_error_toast": klass in ("warning", "error"), "matched_by": matched,
                 "revert_kind": revert_kind, "revert_reason": revert_reason}
@@ -1335,15 +1423,12 @@ def rpc_fallback_check(payload: dict[str, Any]) -> dict[str, Any]:
         inspect = support.script("dapp_wallet_check").rpc_url_inspect
         findings: list[dict[str, str]] = []
         hosts: list[str] = []
-        total_weight = 0
-        worst = 0
-        for position, provider in enumerate(providers, start=1):
+
+        def check_provider(position: int, provider: dict[str, Any]) -> dict[str, Any] | None:
             info = inspect(provider["url"])
             if not info["valid"]:
                 return _invalid("providers", f"providers[{position - 1}].url is not an absolute URL with a host")
             hosts.append(info["host"])
-            total_weight += provider.get("weight", 1)
-            worst += provider["timeout_ms"] * (provider["retries"] + 1) + backoff * provider["retries"]
             _url_findings(f"RPC-{position}", f"providers[{position - 1}].url", info, False, findings)
             if provider["timeout_ms"] < MIN_TIMEOUT_MS:
                 findings.append(_f("RPC-TIMEOUT-SHORT", "minor", f"providers[{position - 1}] timeout {provider['timeout_ms']}ms is under {MIN_TIMEOUT_MS}ms: healthy but slow responses (eth_getLogs) will fail over"))
@@ -1351,6 +1436,12 @@ def rpc_fallback_check(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_f("RPC-TIMEOUT-LONG", "major", f"providers[{position - 1}] timeout {provider['timeout_ms']}ms is over {MAX_TIMEOUT_MS}ms: the UI hangs on a dead provider"))
             if provider["retries"] > MAX_RETRIES:
                 findings.append(_f("RPC-RETRIES-HIGH", "minor", f"providers[{position - 1}] retries {provider['retries']} (more than {MAX_RETRIES}): fail over instead of hammering one provider"))
+            return None
+
+        if (error := kernel.first_star(check_provider, enumerate(providers, start=1))) is not None:
+            return error
+        total_weight = sum(provider.get("weight", 1) for provider in providers)
+        worst = sum(provider["timeout_ms"] * (provider["retries"] + 1) + backoff * provider["retries"] for provider in providers)
         distinct = len(set(hosts))
         if len(providers) == 1:
             findings.append(_f("RPC-NO-FALLBACK", "major", "a single provider is a single point of failure"))
@@ -1387,6 +1478,11 @@ DISCOURAGED_METHODS = {"eth_sign": ("blocker", "signs an arbitrary hash blind an
                        "eth_signTypedData_v3": ("minor", "lacks array and recursive-struct support of v4")}
 
 
+def _announced(value: str, pattern: re.Pattern[str]) -> str:
+    """Only a well-formed announced identifier is echoed: free text can be a secret."""
+    return value if pattern.fullmatch(value) else f"of {len(value)} characters"
+
+
 def wallet_matrix(payload: dict[str, Any]) -> dict[str, Any]:
     """Capability matrix of candidate wallets against required RPC methods and chains, with EIP-6963 announcement validation."""
 
@@ -1394,25 +1490,28 @@ def wallet_matrix(payload: dict[str, Any]) -> dict[str, Any]:
         wallets = payload["wallets"]
         required_methods, required_chains = payload["required_methods"], payload["required_chain_ids"]
         findings: list[dict[str, str]] = []
-        for method in sorted(set(required_methods)):
-            if method in DISCOURAGED_METHODS:
-                severity, why = DISCOURAGED_METHODS[method]
-                findings.append(_f("WALLET-METHOD-DISCOURAGED", severity, f"required method {method} {why}"))
-        names = [w["name"] for w in wallets]
-        for name in sorted({n for n in names if names.count(n) > 1}):
-            findings.append(_f("WALLET-NAME-DUPLICATE", "minor", f"wallet name {name!r} appears more than once"))
-        uuids = [w["uuid"] for w in wallets if w.get("uuid")]
-        rdns = [w["rdns"] for w in wallets if w.get("rdns")]
-        for value in sorted({u for u in uuids if uuids.count(u) > 1}):
-            shown = value if _UUID_V4.fullmatch(value) else f"of {len(value)} characters"  # only a well-formed uuid is echoed: free text can be a secret
-            findings.append(_f("WALLET-6963-UUID-DUPLICATE", "major", f"EIP-6963 uuid {shown} is announced by more than one wallet"))
-        for value in sorted({r for r in rdns if rdns.count(r) > 1}):
-            shown = value if _RDNS.fullmatch(value) else f"of {len(value)} characters"
-            findings.append(_f("WALLET-6963-RDNS-DUPLICATE", "minor", f"EIP-6963 rdns {shown} is announced by more than one wallet"))
+        findings.extend(
+            _f("WALLET-METHOD-DISCOURAGED", severity, f"required method {method} {why}")
+            for method in sorted(set(required_methods))
+            if method in DISCOURAGED_METHODS
+            for severity, why in (DISCOURAGED_METHODS[method],)
+        )
+        names = Counter(w["name"] for w in wallets)
+        findings.extend(_f("WALLET-NAME-DUPLICATE", "minor", f"wallet name {name!r} appears more than once") for name in sorted(n for n, seen in names.items() if seen > 1))
+        uuids = Counter(w["uuid"] for w in wallets if w.get("uuid"))
+        rdns = Counter(w["rdns"] for w in wallets if w.get("rdns"))
+        findings.extend(
+            _f("WALLET-6963-UUID-DUPLICATE", "major", f"EIP-6963 uuid {_announced(value, _UUID_V4)} is announced by more than one wallet")
+            for value in sorted(u for u, seen in uuids.items() if seen > 1)
+        )
+        findings.extend(
+            _f("WALLET-6963-RDNS-DUPLICATE", "minor", f"EIP-6963 rdns {_announced(value, _RDNS)} is announced by more than one wallet")
+            for value in sorted(r for r, seen in rdns.items() if seen > 1)
+        )
         compatible: list[str] = []
-        method_count = {m: 0 for m in sorted(set(required_methods))}
-        chain_count = {c: 0 for c in sorted(set(required_chains))}
-        for wallet in sorted(wallets, key=lambda w: w["name"]):
+        methods, chains = sorted(set(required_methods)), sorted(set(required_chains))
+
+        def check_wallet(wallet: dict[str, Any]) -> None:
             name = wallet["name"]
             wc = wallet["walletconnect"]
             reachable = wallet["eip1193"] or wc != "none"
@@ -1433,26 +1532,26 @@ def wallet_matrix(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("WALLET-6963-RDNS", "major", f"{name}: EIP-6963 rdns must be a reverse-DNS name with at least two labels, such as io.metamask"))
                 if not wallet.get("icon", "").startswith("data:image/"):
                     findings.append(_f("WALLET-6963-ICON", "major", f"{name}: EIP-6963 icon must be an RFC 2397 image data URI"))
-            supported = set(wallet["methods"])
-            missing = sorted(m for m in method_count if m not in supported)
-            for method in method_count:
-                method_count[method] += method in supported
-            missing_chains = sorted(c for c in chain_count if c not in set(wallet["chain_ids"]))
-            for chain in chain_count:
-                chain_count[chain] += chain in set(wallet["chain_ids"])
+            supported, supported_chains = set(wallet["methods"]), set(wallet["chain_ids"])
+            missing = [m for m in methods if m not in supported]
+            missing_chains = [c for c in chains if c not in supported_chains]
             if missing:
                 findings.append(_f("WALLET-METHODS-MISSING", "major", f"{name} lacks required methods: {', '.join(missing)}"))
             if missing_chains:
                 findings.append(_f("WALLET-CHAINS-MISSING", "major", f"{name} lacks required chains: {', '.join(str(c) for c in missing_chains)}"))
             if usable and not missing and not missing_chains:
                 compatible.append(name)
+
+        kernel.each(check_wallet, sorted(wallets, key=lambda w: w["name"]))
+        method_sets = [set(wallet["methods"]) for wallet in wallets]
+        chain_sets = [set(wallet["chain_ids"]) for wallet in wallets]
         if wallets and not compatible:
             findings.append(_f("WALLET-NONE-COMPATIBLE", "major", "no listed wallet satisfies every required method and chain"))
         ordered, blockers, majors, minors, verdict = _finish(findings)
         return {"state": "SUCCESS", "verdict": verdict, "findings": ordered, "blocker_count": blockers, "major_count": majors, "minor_count": minors,
                 "wallet_count": len(wallets), "compatible_count": len(compatible), "compatible_wallets": compatible,
-                "method_coverage": [{"method": m, "wallet_count": n} for m, n in method_count.items()],
-                "chain_coverage": [{"chain_id": c, "wallet_count": n} for c, n in chain_count.items()]}
+                "method_coverage": [{"method": m, "wallet_count": sum(m in supported for supported in method_sets)} for m in methods],
+                "chain_coverage": [{"chain_id": c, "wallet_count": sum(c in supported for supported in chain_sets)} for c in chains]}
 
     result: dict[str, Any] = respond(payload, work)
     return result
@@ -1470,14 +1569,14 @@ _SCRIPT_ALIASES = {"CJK": "HAN", "IDEOGRAPHIC": "HAN"}
 _SCRIPT_GROUPS = (frozenset({"HAN", "HIRAGANA", "KATAKANA"}), frozenset({"HAN", "HANGUL"}), frozenset({"HAN", "BOPOMOFO"}))
 
 
+def _script_of(ch: str) -> str:
+    words = unicodedata.name(ch, "").split(" ")
+    first = words[1] if words[0] in ("FULLWIDTH", "HALFWIDTH") and len(words) > 1 else words[0]
+    return _SCRIPT_ALIASES.get(first, first or "UNKNOWN")
+
+
 def _scripts_of(label: str) -> set[str]:
-    found = set()
-    for ch in label:
-        if ch.isalpha():
-            words = unicodedata.name(ch, "").split(" ")
-            first = words[1] if words[0] in ("FULLWIDTH", "HALFWIDTH") and len(words) > 1 else words[0]
-            found.add(_SCRIPT_ALIASES.get(first, first or "UNKNOWN"))
-    return found
+    return {_script_of(ch) for ch in label if ch.isalpha()}
 
 
 def _mixed_scripts(scripts: set[str]) -> bool:
@@ -1498,9 +1597,10 @@ def ens_name_check(payload: dict[str, Any]) -> dict[str, Any]:
         name = payload["name"]
         address = payload.get("address")
         forward = payload.get("forward_address")
-        for field, value in (("address", address), ("forward_address", forward)):
-            if value is not None and not _is_address(value):
-                return _invalid(field, f"{field} must be a 0x-prefixed 20-byte hex address")
+        supplied = (("address", address), ("forward_address", forward))
+        bad = next((field for field, value in supplied if value is not None and not _is_address(value)), None)
+        if bad is not None:
+            return _invalid(bad, f"{bad} must be a 0x-prefixed 20-byte hex address")
         findings: list[dict[str, str]] = []
         labels = name.split(".")
         ascii_only = name.isascii()
@@ -1510,7 +1610,8 @@ def ens_name_check(payload: dict[str, Any]) -> dict[str, Any]:
         if ascii_only:
             if name != name.lower():
                 findings.append(_f("ENS-NOT-NORMALIZED", "major", f"name has uppercase letters; normalize to {name.lower()!r} before hashing, or it resolves a different node"))
-            for label in labels:
+
+            def check_ascii_label(label: str) -> None:
                 lowered = label.lower()
                 if lowered and not _ASCII_LABEL.fullmatch(lowered):
                     findings.append(_f("ENS-FORBIDDEN-CHARACTER", "blocker", f"label {lowered!r} contains characters outside a-z, 0-9, '-' and '_'"))
@@ -1520,6 +1621,8 @@ def ens_name_check(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_f("ENS-PUNYCODE", "major", f"label {lowered!r} is punycode; ENS names are normalized Unicode, not punycode"))
                 elif len(lowered) >= 4 and lowered[2:4] == "--":
                     findings.append(_f("ENS-LABEL-EXTENSION", "major", f"label {lowered!r} has hyphens at positions 3 and 4 (reserved, ENSIP-15)"))
+
+            kernel.each(check_ascii_label, labels)
             if len(labels) >= 2 and labels[-1].lower() == "eth" and labels[-2] and len(labels[-2]) < MIN_ETH_LABEL:
                 findings.append(_f("ENS-ETH-SHORT-LABEL", "major", f".eth names need at least {MIN_ETH_LABEL} characters in the second-level label"))
             normalization = "ascii-verified"
@@ -1528,13 +1631,18 @@ def ens_name_check(payload: dict[str, Any]) -> dict[str, Any]:
             findings.append(_f("ENS-NON-ASCII", "major", "name contains non-ASCII characters: normalize and confusable-check with an ENSIP-15 library (for example @adraffy/ens-normalize) before resolving; this tool only verifies ASCII names"))
             if normalized != name:
                 findings.append(_f("ENS-NOT-NFC", "major", "name is not in Unicode NFC form"))
-            for label in labels:
-                for index, ch in enumerate(label):
-                    if unicodedata.category(ch) in _INVISIBLE_CATEGORIES and not _joins_emoji(label, index):
-                        findings.append(_f("ENS-INVISIBLE-CHARACTER", "blocker", f"label contains invisible or control character U+{ord(ch):04X} at index {index}"))
+
+            def check_unicode_label(label: str) -> None:
+                findings.extend(
+                    _f("ENS-INVISIBLE-CHARACTER", "blocker", f"label contains invisible or control character U+{ord(ch):04X} at index {index}")
+                    for index, ch in enumerate(label)
+                    if unicodedata.category(ch) in _INVISIBLE_CATEGORIES and not _joins_emoji(label, index)
+                )
                 scripts = _scripts_of(label)
                 if _mixed_scripts(scripts):
                     findings.append(_f("ENS-MIXED-SCRIPT", "blocker", f"label mixes scripts {', '.join(sorted(scripts))}: classic homograph spoofing"))
+
+            kernel.each(check_unicode_label, labels)
         node = _namehash(normalized) if ascii_only and not any(label == "" for label in labels) else ""
         reverse_name = reverse_node = ""
         verified = False
@@ -1632,13 +1740,16 @@ def _userinfo_findings(prefix: str, tag: str, url: str, findings: list[dict[str,
 
 
 def _edit_distance(left: str, right: str) -> int:
-    previous = list(range(len(right) + 1))
-    for i, a in enumerate(left, start=1):
-        current = [i]
-        for j, b in enumerate(right, start=1):
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a != b)))
-        previous = current
-    return previous[-1]
+    def next_row(previous: list[int], numbered: tuple[int, str]) -> list[int]:
+        i, a = numbered
+        cells = accumulate(
+            range(1, len(right) + 1),
+            lambda cost, j: min(previous[j] + 1, cost + 1, previous[j - 1] + (a != right[j - 1])),
+            initial=i,
+        )
+        return list(cells)
+
+    return reduce(next_row, enumerate(left, start=1), list(range(len(right) + 1)))[-1]
 
 
 def _squash(name: str) -> str:
@@ -1653,20 +1764,25 @@ def _domain_findings(label: str, host: str, expected: list[str], findings: list[
         findings.append(_f(f"{kind}-PUNYCODE", "major", f"{label} host {host} uses punycode (IDN homograph risk)"))
     if not host.isascii():
         findings.append(_f(f"{kind}-NON-ASCII", "major", f"{label} host {host} contains non-ASCII characters"))
-    for e in expected:
-        if host.startswith(e + ".") or ("." + e + ".") in host:
-            findings.append(_f(f"{kind}-SPOOF", "blocker", f"{label} host {host} embeds the trusted domain {e} inside a different registrable domain"))
-            return
+    embedded = next((e for e in expected if host.startswith(e + ".") or ("." + e + ".") in host), None)
+    if embedded is not None:
+        findings.append(_f(f"{kind}-SPOOF", "blocker", f"{label} host {host} embeds the trusted domain {embedded} inside a different registrable domain"))
+        return
     reg = _registrable(host)
-    for e in expected:
+
+    def lookalike(e: str) -> str | None:
         target = _registrable(e)
         limit = 2 if len(target) >= 8 else 1
         if reg != target and len(reg) <= 64 and abs(len(reg) - len(target)) <= limit and _edit_distance(reg, target) <= limit:
-            findings.append(_f(f"{kind}-LOOKALIKE", "blocker", f"{label} host {host} is within {limit} edit(s) of the trusted domain {e}"))
-            return
+            return f"{label} host {host} is within {limit} edit(s) of the trusted domain {e}"
         if _squash(host) == _squash(e) or re.search(r"(?:^|\.)" + re.escape(e) + "-", host):
-            findings.append(_f(f"{kind}-LOOKALIKE", "blocker", f"{label} host {host} merges or hyphenates the trusted domain {e}"))
-            return
+            return f"{label} host {host} merges or hyphenates the trusted domain {e}"
+        return None
+
+    summary = kernel.first(lookalike, expected)
+    if summary is not None:
+        findings.append(_f(f"{kind}-LOOKALIKE", "blocker", summary))
+        return
     findings.append(_f(f"{kind}-UNEXPECTED", "major" if kind == "ORIGIN" else "minor", f"{label} host {host} is not one of the expected domains"))
 
 
@@ -1674,21 +1790,21 @@ def signing_request_scan(payload: dict[str, Any]) -> dict[str, Any]:
     """Phishing indicators in pending signing/transaction requests, hard-coded addresses and displayed links."""
 
     def work() -> dict[str, Any]:
-        known = []
-        for index, entry in enumerate(payload["known_contracts"]):
-            if not _is_address(entry):
-                return _invalid("known_contracts", f"known_contracts[{index}] is not a 0x-prefixed 20-byte hex address")
-            known.append(entry.lower())
-        for index, entry in enumerate(payload["hardcoded_addresses"]):
-            if not _is_address(entry):
-                return _invalid("hardcoded_addresses", f"hardcoded_addresses[{index}] is not a 0x-prefixed 20-byte hex address")
+        bad_contract = next((index for index, entry in enumerate(payload["known_contracts"]) if not _is_address(entry)), None)
+        if bad_contract is not None:
+            return _invalid("known_contracts", f"known_contracts[{bad_contract}] is not a 0x-prefixed 20-byte hex address")
+        known = {entry.lower() for entry in payload["known_contracts"]}
+        bad_literal = next((index for index, entry in enumerate(payload["hardcoded_addresses"]) if not _is_address(entry)), None)
+        if bad_literal is not None:
+            return _invalid("hardcoded_addresses", f"hardcoded_addresses[{bad_literal}] is not a 0x-prefixed 20-byte hex address")
         expected = [e.lower().strip(".") for e in payload["expected_domains"]]
         if any(not e or " " in e or "/" in e for e in expected):
             return _invalid("expected_domains", "expected_domains entries must be bare host names such as app.example.com")
         inspect = support.script("dapp_wallet_check").rpc_url_inspect
         findings: list[dict[str, str]] = []
         decoded: list[dict[str, Any]] = []
-        for index, request in enumerate(payload["requests"]):
+
+        def scan_request(index: int, request: dict[str, Any]) -> dict[str, Any] | None:
             method, tag = request["method"], f"requests[{index}]"
             if method in BLIND_METHODS:
                 severity, why = BLIND_METHODS[method]
@@ -1724,14 +1840,14 @@ def signing_request_scan(payload: dict[str, Any]) -> dict[str, Any]:
             if len(raw) >= 4:
                 entry = CALL_TABLE.get(raw[:4].hex())
                 if entry is None:
-                    continue
+                    return None
                 signature, kind = entry
                 decoded.append({"index": index, "selector": "0x" + raw[:4].hex(), "signature": signature})
                 words = [raw[4 + 32 * i:36 + 32 * i] for i in range((len(raw) - 4) // 32)]
                 need = {"approval": 2, "approval_for_all": 2, "permit": 7, "permit2_approval": 4, "dai_permit": 8, "transfer": 2, "transfer_from": 3}[kind]
                 if len(words) < need:
                     findings.append(_f("SIGN-CALLDATA-TRUNCATED", "major", f"{tag}: {signature} calldata has {len(words)} argument words, needs at least {need}"))
-                    continue
+                    return None
                 if kind in ("approval", "approval_for_all", "permit", "permit2_approval", "dai_permit"):
                     spender = "0x" + words[0 if kind in ("approval", "approval_for_all") else 1][12:].hex()
                     unknown = spender not in known
@@ -1760,7 +1876,12 @@ def signing_request_scan(payload: dict[str, Any]) -> dict[str, Any]:
                                 findings.append(_f("SIGN-UNLIMITED", "blocker" if unknown else "major", f"{tag}: {signature} grants an effectively unlimited allowance"))
                 elif kind in ("transfer", "transfer_from"):
                     findings.append(_f("SIGN-ASSET-MOVEMENT", "info", f"{tag}: {signature} moves assets out of the connected account"))
-        for index, link in enumerate(payload["link_urls"]):
+            return None
+
+        if (error := kernel.first_star(scan_request, enumerate(payload["requests"]))) is not None:
+            return error
+
+        def scan_link(index: int, link: str) -> None:
             tag = f"link_urls[{index}]"
             link, control = _whatwg_strip(link)
             if control:
@@ -1768,11 +1889,11 @@ def signing_request_scan(payload: dict[str, Any]) -> dict[str, Any]:
             scheme = _scheme_of(link)
             if scheme in DANGEROUS_SCHEMES:
                 findings.append(_f("LINK-DANGEROUS-SCHEME", "blocker", f"{tag} uses the {scheme}: scheme, which runs or embeds content instead of opening a page"))
-                continue
+                return
             info = inspect(link)
             if not info["valid"]:
                 findings.append(_f("LINK-MALFORMED", "minor", f"{tag} is not a valid URL"))
-                continue
+                return
             if info["scheme"] not in ("http", "https"):
                 findings.append(_f("LINK-SCHEME", "major", f"{tag} uses a {len(info['scheme'])}-char scheme that is not http or https; a displayed link must be http or https"))
             elif info["scheme"] == "http":
@@ -1780,11 +1901,16 @@ def signing_request_scan(payload: dict[str, Any]) -> dict[str, Any]:
             _userinfo_findings("LINK", tag, link, findings)
             if expected:
                 _domain_findings(tag, info["host"], expected, findings, kind="LINK")
-        for index, address in enumerate(payload["hardcoded_addresses"]):
+
+        kernel.each_star(scan_link, enumerate(payload["link_urls"]))
+
+        def check_literal(index: int, address: str) -> None:
             if _checksum_state(address) == "invalid":
                 findings.append(_f("ADDRESS-CHECKSUM", "major", f"hardcoded_addresses[{index}] fails its EIP-55 checksum (typo or spoofed literal)"))
             if address.lower() not in known:
                 findings.append(_f("ADDRESS-NOT-IN-REGISTRY", "minor", f"hardcoded_addresses[{index}] {address} is not in the deployment registry: source the address from a verified deployment list"))
+
+        kernel.each_star(check_literal, enumerate(payload["hardcoded_addresses"]))
         ordered, blockers, majors, minors, verdict = _finish(findings)
         return {"state": "SUCCESS", "verdict": verdict, "findings": ordered, "blocker_count": blockers, "major_count": majors, "minor_count": minors,
                 "request_count": len(payload["requests"]), "link_count": len(payload["link_urls"]), "decoded_calls": decoded}

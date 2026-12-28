@@ -47,10 +47,8 @@ def _resolve(root: Path, explicit: str | None) -> Path:
         or ([Path(os.environ["GSD_ENGINE_BIN"])] if os.environ.get("GSD_ENGINE_BIN") else [])
         or [root / "target" / "release" / "gsd_engine", root / "target" / "debug" / "gsd_engine"]
     )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return candidates[0] if candidates else root / "target" / "release" / "gsd_engine"
+    fallback = candidates[0] if candidates else root / "target" / "release" / "gsd_engine"
+    return next((candidate for candidate in candidates if candidate.is_file()), fallback)
 
 
 def _newest_rust_source(root: Path) -> tuple[Path, float] | None:

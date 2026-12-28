@@ -41,8 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     elif result.ok:
         print("config: ok")
     else:
-        for problem in result.problems:
-            print(f"config: {problem}", file=sys.stderr)
+        sys.stderr.writelines(f"config: {problem}\n" for problem in result.problems)
     return 0 if result.ok else 2
 
 

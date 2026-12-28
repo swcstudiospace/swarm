@@ -14,6 +14,8 @@ import json
 import subprocess
 import sys
 import time
+from collections import deque
+from itertools import repeat, starmap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,10 +56,10 @@ def measure(iterations: int = 1000) -> dict[str, object]:
         fn = getattr(module, call_name)
         fn()  # warm one call outside the timing loop
         start = time.perf_counter()
-        for _ in range(iterations):
-            fn()
-            calls += 1
+        # C-level driver: no Python frame of our own inside the timed region.
+        deque(starmap(fn, repeat((), iterations)), maxlen=0)
         call_ms = (time.perf_counter() - start) * 1000.0
+        calls = max(iterations, 0)
     report.update(
         {
             "import_ms": round(import_ms, 3),

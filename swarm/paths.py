@@ -10,6 +10,7 @@ import functools
 import os
 import subprocess
 from pathlib import Path
+from .continuum import kernel
 
 
 @functools.lru_cache(maxsize=64)
@@ -87,8 +88,10 @@ def append_text(path: str | os.PathLike[str], text: str) -> None:
     UnicodeEncodeError after the file was opened and created, as before."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
     try:
-        view = memoryview(text.encode("utf-8"))
-        while view:  # a regular file takes the whole record in one call; only a signal or a full device splits it
-            view = view[os.write(fd, view):]
+        def write_rest(view: memoryview) -> memoryview | kernel.Land[None]:
+            return view[os.write(fd, view):] if view else kernel.Land(None)
+
+        # a regular file takes the whole record in one call; only a signal or a full device splits it
+        kernel.drive(write_rest, memoryview(text.encode("utf-8")))
     finally:
         os.close(fd)

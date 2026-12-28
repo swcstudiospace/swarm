@@ -36,9 +36,9 @@ def runner_detect(payload: dict[str, Any]) -> dict[str, Any]:
 
 def diff_size(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        for field in ("added", "deleted", "max_lines"):
-            if payload[field] < 0:
-                return {"state": "INVALID_INPUT", "field": field, "message": f"{field} must be >= 0"}
+        negative = next((field for field in ("added", "deleted", "max_lines") if payload[field] < 0), None)
+        if negative is not None:
+            return {"state": "INVALID_INPUT", "field": negative, "message": f"{negative} must be >= 0"}
         over = payload["added"] + payload["deleted"] > payload["max_lines"]
         return {"state": "SUCCESS", "over_budget": over}
 

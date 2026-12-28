@@ -115,23 +115,22 @@ def extract_uplift(session_doc: Any) -> dict[str, Any]:
         raise _bad("session document names no graph id (plan.graphId)")
     if not isinstance(nodes, list) or not nodes:
         raise _bad("session document carries no graph nodes")
-    out_nodes: list[dict[str, Any]] = []
-    for node in nodes:
+
+    def normalise(node: Any) -> dict[str, Any]:
         if not isinstance(node, dict):
             raise _bad(f"graph node is not a mapping: {node!r}")
         raw_id = node.get("id") or node.get("node_id")
         if raw_id is None or not str(raw_id).strip():
             raise _bad(f"graph node names no id: {node!r}")
         node_id = str(raw_id)
-        deps: list[str] = []
-        for key in _DEP_KEYS:
-            if key in node:
-                deps = _parse_deps(node.get(key), node_id)
-                break
+        dep_key = next((key for key in _DEP_KEYS if key in node), None)
+        deps: list[str] = [] if dep_key is None else _parse_deps(node.get(dep_key), node_id)
         normalised = dict(node)
         normalised["id"] = node_id
         normalised["depends_on"] = deps
-        out_nodes.append(normalised)
+        return normalised
+
+    out_nodes = [normalise(node) for node in nodes]
     return {
         "contract": UPLIFT_SCHEMA,
         "contract_version": CONTRACT_VERSION,

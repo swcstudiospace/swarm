@@ -47,8 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         problems = check_catalog(ROOT)
         if problems:
-            for problem in problems:
-                print(problem, file=sys.stderr)
+            print(*problems, sep="\n", file=sys.stderr)
             return 1
         print("capability-scopes: up-to-date")
         return 0

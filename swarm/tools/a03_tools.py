@@ -16,8 +16,10 @@ Tools:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 _CORE_VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
@@ -79,11 +81,15 @@ def semver_bump(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _index(fields: list[dict[str, Any]], label: str) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
     index: dict[str, dict[str, Any]] = {}
-    for field in fields:
+
+    def add(field: dict[str, Any]) -> str | None:
         if field["name"] in index:
-            return None, f"duplicate field name {field['name']} in {label}"
+            return f"duplicate field name {field['name']} in {label}"
         index[field["name"]] = field
-    return index, None
+        return None
+
+    problem = kernel.first(add, fields)
+    return (index, None) if problem is None else (None, problem)
 
 
 def field_breaks(payload: dict[str, Any]) -> dict[str, Any]:
@@ -104,10 +110,11 @@ def field_breaks(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("head_fields", problem or "")
         breaking: list[str] = []
         additive: list[str] = []
-        for name in sorted(base):
+
+        def compare(name: str) -> None:
             if name not in head:
                 breaking.append(f"removed field {name}")
-                continue
+                return
             before, after = base[name], head[name]
             if before["type"] != after["type"]:
                 breaking.append(f"type of {name} changed {before['type']} -> {after['type']}")
@@ -115,13 +122,15 @@ def field_breaks(payload: dict[str, Any]) -> dict[str, Any]:
                 (breaking if side == "response" else additive).append(f"field {name} became optional")
             elif after["required"] and not before["required"]:
                 (breaking if side == "request" else additive).append(f"field {name} became required")
-        for name in sorted(head):
-            if name in base:
-                continue
+
+        def add_new(name: str) -> None:
             if head[name]["required"] and side == "request":
                 breaking.append(f"new required field {name}")
             else:
                 additive.append(f"added field {name}")
+
+        kernel.each(compare, sorted(base))
+        kernel.each(add_new, sorted(head.keys() - base.keys()))
         return {"state": "SUCCESS", "breaking_change": bool(breaking), "breaking": breaking, "additive": additive}
 
     return respond(payload, work)
@@ -140,30 +149,32 @@ def layer_violations(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("layer_order", "layer names must be unique")
         rank = {layer: index for index, layer in enumerate(order)}
         layer_of: dict[str, str] = {}
-        for item in payload["assignments"]:
+
+        def assign(item: Any) -> str | None:
             module, layer = item["module"], item["layer"]
             if module in layer_of:
-                return _invalid("assignments", f"module {module} is assigned twice")
+                return f"module {module} is assigned twice"
             if layer not in rank:
-                return _invalid("assignments", f"layer {layer} is not in layer_order")
+                return f"layer {layer} is not in layer_order"
             layer_of[module] = layer
-        violations: list[str] = []
-        unassigned: set[str] = set()
-        checked = 0
-        for edge in payload["edges"]:
-            src, dst = edge["from"], edge["to"]
-            if src not in layer_of or dst not in layer_of:
-                unassigned.update(module for module in (src, dst) if module not in layer_of)
-                continue
-            checked += 1
-            if rank[layer_of[dst]] < rank[layer_of[src]]:
-                violations.append(f"{src} ({layer_of[src]}) -> {dst} ({layer_of[dst]})")
+            return None
+
+        problem = kernel.first(assign, payload["assignments"])
+        if problem is not None:
+            return _invalid("assignments", problem)
+        edges = [(edge["from"], edge["to"]) for edge in payload["edges"]]
+        judged = [(src, dst) for src, dst in edges if src in layer_of and dst in layer_of]
+        violations = [
+            f"{src} ({layer_of[src]}) -> {dst} ({layer_of[dst]})"
+            for src, dst in judged
+            if rank[layer_of[dst]] < rank[layer_of[src]]
+        ]
         return {
             "state": "SUCCESS",
             "violation_count": len(violations),
-            "checked_edges": checked,
+            "checked_edges": len(judged),
             "violations": violations,
-            "unassigned": sorted(unassigned),
+            "unassigned": sorted({module for edge in edges for module in edge if module not in layer_of}),
         }
 
     return respond(payload, work)
@@ -172,40 +183,41 @@ def layer_violations(payload: dict[str, Any]) -> dict[str, Any]:
 def _strongly_connected(adj: dict[str, set[str]], radj: dict[str, set[str]]) -> list[list[str]]:
     """Kosaraju's algorithm, iterative so deep graphs cannot exhaust the recursion limit."""
     seen: set[str] = set()
-    finished: list[str] = []
-    for root in sorted(adj):
-        if root in seen:
-            continue
+
+    def postorder(root: str) -> Iterator[str]:
+        """Depth-first from root, yielding each node once all its unseen descendants are finished."""
         seen.add(root)
         stack = [(root, iter(sorted(adj[root])))]
-        while stack:
+
+        def descend() -> tuple[str, ...]:
             node, children = stack[-1]
-            for child in children:
-                if child not in seen:
-                    seen.add(child)
-                    stack.append((child, iter(sorted(adj[child]))))
-                    break
-            else:
+            child = next((child for child in children if child not in seen), None)
+            if child is None:
                 stack.pop()
-                finished.append(node)
-    group_of: dict[str, int] = {}
-    groups: list[list[str]] = []
-    for root in reversed(finished):
-        if root in group_of:
-            continue
-        index = len(groups)
-        group_of[root] = index
-        members: list[str] = []
+                return (node,)
+            seen.add(child)
+            stack.append((child, iter(sorted(adj[child]))))
+            return ()
+
+        return kernel.emit_while(lambda: stack, descend)
+
+    finished = [node for root in sorted(adj) if root not in seen for node in postorder(root)]
+    grouped: set[str] = set()
+
+    def component(root: str) -> list[str]:
+        grouped.add(root)
         todo = [root]
-        while todo:
+
+        def take() -> tuple[str]:
             node = todo.pop()
-            members.append(node)
-            for parent in radj[node]:
-                if parent not in group_of:
-                    group_of[parent] = index
-                    todo.append(parent)
-        groups.append(sorted(members))
-    return groups
+            parents = [parent for parent in radj[node] if parent not in grouped]
+            grouped.update(parents)
+            todo.extend(parents)
+            return (node,)
+
+        return sorted(kernel.emit_while(lambda: todo, take))
+
+    return [component(root) for root in reversed(finished) if root not in grouped]
 
 
 def cycle_check(payload: dict[str, Any]) -> dict[str, Any]:
@@ -214,12 +226,15 @@ def cycle_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         adj: dict[str, set[str]] = {}
         radj: dict[str, set[str]] = {}
-        for edge in payload["edges"]:
+
+        def link(edge: Any) -> None:
             src, dst = edge["from"], edge["to"]
             adj.setdefault(src, set()).add(dst)
             adj.setdefault(dst, set())
             radj.setdefault(dst, set()).add(src)
             radj.setdefault(src, set())
+
+        kernel.each(link, payload["edges"])
         cyclic = [
             members
             for members in _strongly_connected(adj, radj)
@@ -250,13 +265,19 @@ def c4_fanout(payload: dict[str, Any]) -> dict[str, Any]:
         if len(known) != len(containers):
             return _invalid("containers", "container names must be unique")
         targets: dict[str, set[str]] = {name: set() for name in containers}
-        for rel in payload["relations"]:
+
+        def relate(rel: Any) -> str | None:
             src, dst = rel["from"], rel["to"]
             if src not in known or dst not in known:
-                return _invalid("relations", f"unknown container in {src} -> {dst}")
+                return f"unknown container in {src} -> {dst}"
             if src == dst:
-                return _invalid("relations", f"container {src} relates to itself")
+                return f"container {src} relates to itself"
             targets[src].add(dst)
+            return None
+
+        problem = kernel.first(relate, payload["relations"])
+        if problem is not None:
+            return _invalid("relations", problem)
         incoming = {dst for out in targets.values() for dst in out}
         fan_out = {name: len(out) for name, out in targets.items()}
         budget = payload["fan_out_budget"]
@@ -319,27 +340,33 @@ def nfr_budget(payload: dict[str, Any]) -> dict[str, Any]:
         if len(set(names)) != len(names):
             return _invalid("budgets", "budget metrics must be unique")
         measured: dict[str, float] = {}
-        for item in payload["measurements"]:
+
+        def record(item: Any) -> str | None:
             if item["metric"] in measured:
-                return _invalid("measurements", f"metric {item['metric']} is measured twice")
+                return f"metric {item['metric']} is measured twice"
             measured[item["metric"]] = item["value"]
-        breaches: list[str] = []
-        unmeasured: list[str] = []
-        checked = 0
-        for item in budgets:
+            return None
+
+        problem = kernel.first(record, payload["measurements"])
+        if problem is not None:
+            return _invalid("measurements", problem)
+
+        def breach(item: Any) -> str | None:
             metric, limit, direction = item["metric"], item["limit"], item["direction"]
             if metric not in measured:
-                unmeasured.append(metric)
-                continue
+                return None
             value = measured[metric]
-            checked += 1
             if direction == "max" and value > limit:
-                breaches.append(f"{metric} {value} > {limit} (max)")
-            elif direction == "min" and value < limit:
-                breaches.append(f"{metric} {value} < {limit} (min)")
+                return f"{metric} {value} > {limit} (max)"
+            if direction == "min" and value < limit:
+                return f"{metric} {value} < {limit} (min)"
+            return None
+
+        breaches = [found for item in budgets if (found := breach(item)) is not None]
+        unmeasured = [name for name in names if name not in measured]
         return {
             "state": "SUCCESS",
-            "checked": checked,
+            "checked": len(names) - len(unmeasured),
             "within_budget": not breaches and not unmeasured,
             "breaches": breaches,
             "unmeasured": unmeasured,
@@ -368,21 +395,28 @@ def nfr_allocation(payload: dict[str, Any]) -> dict[str, Any]:
         bound: dict[str, list[dict[str, Any]]] = {}
         unknown: set[str] = set()
         seen: set[tuple[str, str, str]] = set()
-        for binding in payload["bindings"]:
+
+        def bind(binding: Any) -> str | None:
             if not binding["target_ref"].strip():
-                return _invalid("bindings", "target_ref must not be blank")
+                return "target_ref must not be blank"
             key = (binding["nfr_id"], binding["target_kind"], binding["target_ref"])
             if key in seen:
-                return _invalid("bindings", f"binding {binding['nfr_id']} -> {binding['target_ref']} is listed twice")
+                return f"binding {binding['nfr_id']} -> {binding['target_ref']} is listed twice"
             seen.add(key)
             if binding["nfr_id"] in kind_of:
                 bound.setdefault(binding["nfr_id"], []).append(binding)
             else:
                 unknown.add(binding["nfr_id"])
+            return None
+
+        problem = kernel.first(bind, payload["bindings"])
+        if problem is not None:
+            return _invalid("bindings", problem)
         allocated: list[str] = []
         unallocated: list[str] = []
         unmeasurable: list[str] = []
-        for nfr_id in ids:
+
+        def classify(nfr_id: str) -> None:
             bindings = bound.get(nfr_id)
             if not bindings:
                 unallocated.append(nfr_id)
@@ -392,6 +426,8 @@ def nfr_allocation(payload: dict[str, Any]) -> dict[str, Any]:
                 unmeasurable.append(nfr_id)
             else:
                 allocated.append(nfr_id)
+
+        kernel.each(classify, ids)
         return {
             "state": "SUCCESS",
             "nfr_count": len(ids),
@@ -471,37 +507,52 @@ def adr_supersession(payload: dict[str, Any]) -> dict[str, Any]:
         link = {item["adr_id"]: item["supersedes"] for item in adrs if item.get("supersedes")}
         successors: dict[str, list[str]] = {}
         dangling: list[str] = []
-        for src in ids:
+
+        def follow(src: str) -> None:
             dst = link.get(src)
             if dst is None:
-                continue
+                return
             if dst in status:
                 successors.setdefault(dst, []).append(src)
             else:
                 dangling.append(f"{src} -> {dst}")
-        mismatches: list[str] = []
-        for dst in ids:
+
+        kernel.each(follow, ids)
+
+        def link_mismatch(dst: str, src: str) -> str | None:
+            if status[src] == "rejected":
+                return f"{dst} is superseded by {src}, which is rejected"
+            if status[src] == "proposed" and status[dst] == "superseded":
+                return f"{dst} is superseded by {src}, which is only proposed"
+            if status[src] != "proposed" and status[dst] != "superseded":
+                return f"{dst} is {status[dst]} although {src} ({status[src]}) supersedes it"
+            return None
+
+        def status_mismatches(dst: str) -> list[str]:
             by = successors.get(dst, [])
             if status[dst] == "superseded" and not by:
-                mismatches.append(f"{dst} is superseded but no ADR supersedes it")
-            for src in by:
-                if status[src] == "rejected":
-                    mismatches.append(f"{dst} is superseded by {src}, which is rejected")
-                elif status[src] == "proposed" and status[dst] == "superseded":
-                    mismatches.append(f"{dst} is superseded by {src}, which is only proposed")
-                elif status[src] != "proposed" and status[dst] != "superseded":
-                    mismatches.append(f"{dst} is {status[dst]} although {src} ({status[src]}) supersedes it")
+                return [f"{dst} is superseded but no ADR supersedes it"]
+            return [found for src in by if (found := link_mismatch(dst, src)) is not None]
+
+        mismatches = [found for dst in ids for found in status_mismatches(dst)]
         forks = sorted(f"{dst} <- {', '.join(sorted(by))}" for dst, by in successors.items() if len(by) > 1)
         cycles = _supersession_cycles(ids, link)
         heads = sorted(adr for adr in ids if adr not in successors)
-        chains: list[str] = []
-        for head in heads:
+
+        def lineage(head: str) -> list[str]:
             walk, seen = [head], {head}
-            while walk[-1] in link and link[walk[-1]] in status and link[walk[-1]] not in seen:
-                walk.append(link[walk[-1]])
-                seen.add(walk[-1])
-            if len(walk) > 1:
-                chains.append(" -> ".join(walk))
+
+            def extend() -> list[str] | None:
+                older = link.get(walk[-1])
+                if older is None or older not in status or older in seen:
+                    return walk
+                walk.append(older)
+                seen.add(older)
+                return None
+
+            return kernel.unfold(extend)
+
+        chains = [" -> ".join(walk) for head in heads if len(walk := lineage(head)) > 1]
         return {
             "state": "SUCCESS",
             "dangling": dangling,
@@ -519,13 +570,24 @@ def adr_supersession(payload: dict[str, Any]) -> dict[str, Any]:
 def _supersession_cycles(ids: list[str], link: dict[str, str]) -> list[str]:
     """Each loop of single-successor links once, members sorted and joined by ', '."""
     cycles: dict[str, str] = {}
-    for start in ids:
-        path: list[str] = []
-        node: str | None = start
-        while node is not None and node not in path:
-            path.append(node)
-            node = link.get(node)
-        if node is not None:
-            loop = sorted(path[path.index(node):])
+
+    def record_loop(start: str) -> None:
+        path: dict[str, None] = {}
+
+        def follow(node: str) -> str | kernel.Land[str | None]:
+            if node in path:
+                return kernel.Land(node)
+            path[node] = None
+            older = link.get(node)
+            if older is None:
+                return kernel.Land(None)
+            return older
+
+        repeated = kernel.drive(follow, start)
+        if repeated is not None:
+            walk = list(path)
+            loop = sorted(walk[walk.index(repeated):])
             cycles[loop[0]] = ", ".join(loop)
+
+    kernel.each(record_loop, ids)
     return [cycles[key] for key in sorted(cycles)]

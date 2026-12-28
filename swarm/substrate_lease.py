@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from . import substrate_client, substrate_tee, workspace as workspace_mod
+from .continuum import kernel
 from .taskstore import TaskStore, TaskState as S
 
 DEFAULT_TTL_S = 900  # the substrate's own default (SUBSTRATE_LEASE_TTL_SECONDS)
@@ -447,14 +448,14 @@ class LeaseBridge:
                 return []
         except substrate_tee.GraphLookupRefused:
             pass  # acquire records the refusal for each review task; none may run unleased
-        held = []
-        for t in self._store().list(correlation_id=self.correlation_id):
+
+        def hold_again(t: dict[str, Any]) -> bool:
             if t["state"] not in REVIEW or self.held(t["task_id"]) is not None:
-                continue
+                return False
             agent = _agent_of(t)
-            if agent is not None and self.acquire(t, agent).status == HELD:
-                held.append(t["task_id"])
-        return held
+            return agent is not None and self.acquire(t, agent).status == HELD
+
+        return [t["task_id"] for t in self._store().list(correlation_id=self.correlation_id) if hold_again(t)]
 
     # -- while a dispatch runs
     def watch(self, task_id: str, stop: Callable[[str], None] | None) -> None:
@@ -563,9 +564,14 @@ class LeaseBridge:
     def _keep(self) -> None:
         pool = ThreadPoolExecutor(max_workers=HEARTBEAT_WORKERS, thread_name_prefix="swarm-lease-beat")
         try:
-            while not self._halt.is_set():
+            def keeper_round() -> kernel.Land[None] | None:
+                if self._halt.is_set():
+                    return kernel.Land(None)
                 self._wake.clear()  # before looking: a beat that ends after this wakes the wait below at once
                 self._wake.wait(self.beat_due(pool))
+                return None
+
+            kernel.unfold(keeper_round)
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
@@ -577,11 +583,11 @@ class LeaseBridge:
         with self._lock:
             due = [tid for tid, lease in self._held.items() if lease.due <= now and tid not in self._inflight]
             self._inflight.update(due)
-        for tid in due:
-            if pool is None:
-                self._beat_one(tid)
-            else:
-                pool.submit(self._beat_one, tid)
+
+        if pool is None:
+            kernel.each(self._beat_one, due)
+        else:
+            kernel.each(lambda tid: pool.submit(self._beat_one, tid), due)
         with self._lock:
             nxt = min((lease.due for tid, lease in self._held.items() if tid not in self._inflight), default=None)
         wait = IDLE_POLL_S if nxt is None else nxt - self._clock()

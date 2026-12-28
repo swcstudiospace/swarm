@@ -50,6 +50,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from swarm.manifest import load_manifest  # noqa: E402
 from _install_omp import UnsafeDestination, unsafe_destinations  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from typing import Any  # noqa: E402
 
 STAMP_REL = ".cursor/.agent-swarm-cursor.json"
 STAMP_INSTALLER = "agent-swarm-cursor"
@@ -78,13 +80,16 @@ def export_sources(source: Path | None = None) -> dict[str, str]:
     root = source or ROOT
     files: dict[str, str] = {}
     missing: list[str] = []
-    for agent in load_manifest(root / "agents.json"):
+
+    def visit_agent(agent: dict[str, Any]) -> None:
         rel = f".cursor/agents/{agent['slug']}.md"
         path = root / rel
         if not path.is_file() or path.is_symlink():
             missing.append(rel)
-            continue
+            return
         files[rel] = path.read_text(encoding="utf-8")
+
+    kernel.each(visit_agent, load_manifest(root / "agents.json"))
     rule = root / RULE_REL
     if not rule.is_file() or rule.is_symlink():
         missing.append(RULE_REL)
@@ -106,10 +111,14 @@ def logical_target(raw: str) -> Path:
     if ".." in p.parts:
         raise CursorInstallError(f"error: refusing target {raw}: the path contains '..'. Nothing was written.")
     cur = Path(p.parts[0])
-    for part in p.parts[1:]:
+
+    def visit_part(part: str) -> None:
+        nonlocal cur
         cur = cur / part
         if cur.is_symlink():
             raise UnsafeDestination(f"{cur} is a symlink")
+
+    kernel.each(visit_part, p.parts[1:])
     if not cur.is_dir():
         raise CursorInstallError(f"error: target {cur} is not an existing directory. Nothing was written.")
     home = Path.home()
@@ -143,21 +152,29 @@ def dir_refusal(root: Path, directory: Path) -> str | None:
     non-directory, or a path outside ``root``. A missing component is fine: nothing below it exists yet. Every
     component is ``lstat``-ed, so a symlink anywhere on the chain is seen, not only the parent of a leaf. Reads only."""
     cur = directory
-    while cur != root:
+
+    def advance() -> tuple[()] | tuple[str | None] | None:
+        nonlocal cur
+        if not (cur != root):
+            return ()
         if cur == cur.parent or not cur.is_relative_to(root):
-            return f"{directory} is outside {root}"
+            return (f"{directory} is outside {root}",)
         try:
             st = os.lstat(cur)
         except (FileNotFoundError, NotADirectoryError):
             cur = cur.parent
-            continue
+            return None
         except OSError as exc:
-            return f"{cur} is unreadable ({exc.strerror})"
+            return (f"{cur} is unreadable ({exc.strerror})",)
         if stat.S_ISLNK(st.st_mode):
-            return f"{cur} is a symlink"
+            return (f"{cur} is a symlink",)
         if not stat.S_ISDIR(st.st_mode):
-            return f"{cur} is not a directory"
+            return (f"{cur} is not a directory",)
         cur = cur.parent
+        return None
+
+    if hit := kernel.unfold(advance):
+        return hit[0]
     return None
 
 
@@ -186,8 +203,14 @@ def _open_nofollow_read(path: Path, root: Path) -> bytes | None:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise UnsafeDestination(f"{path} is not a regular file")
         parts: list[bytes] = []
-        while chunk := os.read(fd, 1 << 16):
+
+        def advance() -> bool | None:
+            if not (chunk := os.read(fd, 1 << 16)):
+                return True
             parts.append(chunk)
+            return None
+
+        kernel.unfold(advance)
         return b"".join(parts)
     except OSError as exc:
         raise UnsafeDestination(f"{path} cannot be read ({exc.strerror})") from None
@@ -213,17 +236,22 @@ def _stamp_is_ours(stamp: dict | None, target: Path, sources: dict[str, str]) ->
     recorded = stamp.get("files")
     if not isinstance(recorded, dict):
         return False
-    for rel in sources:
+
+    def visit_rel(rel: str) -> tuple[bool] | None:
         dest = _dest(target, rel)
         require_real_dirs(target, dest.parent)
         if dest.is_symlink():
             raise UnsafeDestination(f"{dest} is a symlink")
         blob = _open_nofollow_read(dest, target)
         if blob is None:
-            continue
+            return None
         prev = recorded.get(rel)
         if not isinstance(prev, str) or prev != _sha(blob.decode("utf-8")):
-            return False
+            return (False,)
+        return None
+
+    if (hit := kernel.first(visit_rel, sources)) is not None:
+        return hit[0]
     return True
 
 
@@ -250,7 +278,8 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
     recorded = stamp.get("files") if ours and isinstance(stamp, dict) else {}
     writes: dict[str, str] = {}
     refusals: list[str] = []
-    for rel, content in sources.items():
+
+    def visit_rel_2(rel: str, content: str) -> None:
         dest = _dest(target, rel)
         require_real_dirs(target, dest.parent)
         if dest.is_symlink():
@@ -258,15 +287,17 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
         blob = _open_nofollow_read(dest, target)
         if blob is None:
             writes[rel] = content
-            continue
+            return
         current = blob.decode("utf-8")
         if current == content:
-            continue
+            return
         prev = recorded.get(rel) if isinstance(recorded, dict) else None
         if isinstance(prev, str) and prev == _sha(current):
             writes[rel] = content
         else:
             refusals.append(rel)
+
+    kernel.each_star(visit_rel_2, sources.items())
     if raw is None:
         writes[STAMP_REL] = expected
     elif raw != expected:
@@ -277,27 +308,29 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
     removals: list[str] = []
     kept: list[str] = []
     if ours and isinstance(recorded, dict) and not refusals:
-        for rel in sorted(recorded):
+        def visit_rel(rel: Any) -> None:
             if rel in sources or not _agents_rel(rel):
-                continue
+                return
             prev = recorded.get(rel)
             if not isinstance(prev, str):
-                continue
+                return
             dest = _dest(target, rel)
             require_real_dirs(target, dest.parent)
             if dest.is_symlink():
                 kept.append(rel)
-                continue
+                return
             if not dest.is_file():
-                continue
+                return
             # byte hash: matches _sha() for unchanged UTF-8, and treats non-UTF-8 as a local edit
             blob = _open_nofollow_read(dest, target)
             if blob is None:
-                continue
+                return
             if hashlib.sha256(blob).hexdigest() == prev:
                 removals.append(rel)
             else:
                 kept.append(rel)
+
+        kernel.each(visit_rel, sorted(recorded))
     if refusals:
         return {}, refusals, [], []
     return writes, [], removals, kept
@@ -456,14 +489,20 @@ def _restore_one(path: Path, data: bytes | None, root: Path) -> Path | None:
 def _rollback(replaced: list[tuple[Path, bytes | None]], removed: list[tuple[Path, bytes]], root: Path) -> list[tuple[Path, Path]]:
     """Restore every file. A failure is recorded and the remaining files are still restored."""
     unrestored: list[tuple[Path, Path]] = []
-    for path, data in reversed(removed):
+
+    def visit_path_2(path: Path, data: bytes) -> None:
         failed = _restore_one(path, data, root)
         if failed is not None:
             unrestored.append((path, failed))
-    for path, prev in reversed(replaced):
+
+    kernel.each_star(visit_path_2, reversed(removed))
+
+    def visit_path(path: Path, prev: bytes | None) -> None:
         failed = _restore_one(path, prev, root)
         if failed is not None:
             unrestored.append((path, failed))
+
+    kernel.each_star(visit_path, reversed(replaced))
     return unrestored
 
 
@@ -474,15 +513,18 @@ def _backup_conflicts(dest_root: Path, writes: dict[str, str], removals: list[st
     if STAMP_REL in writes:
         dests.append(_dest(dest_root, STAMP_REL))
     found: list[Path] = []
-    for dest in dests:
+
+    def visit_dest(dest: Path) -> None:
         require_real_dirs(dest_root, dest.parent)
         if not (dest.is_file() and not dest.is_symlink()):
-            continue
+            return
         bak = _backup_path(dest)
         if bak.is_symlink():
             raise UnsafeDestination(f"{bak} is a symlink")
         if bak.exists():
             found.append(bak)
+
+    kernel.each(visit_dest, dests)
     return found
 
 
@@ -500,18 +542,21 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
     replaced: list[tuple[Path, bytes | None]] = []
     removed: list[tuple[Path, bytes]] = []
     try:
-        for rel in sorted(r for r in writes if r != STAMP_REL):
+        def visit_rel_2(rel: str) -> None:
             _publish(_dest(dest_root, rel), writes[rel], replaced, dest_root)
-        for rel in removals:
+
+        kernel.each(visit_rel_2, sorted(r for r in writes if r != STAMP_REL))
+
+        def visit_rel(rel: str) -> None:
             if not _agents_rel(rel):
-                continue
+                return
             path = _dest(dest_root, rel)
             require_real_dirs(dest_root, path.parent)
             if path.is_symlink() or not path.is_file():
-                continue
+                return
             data = _open_nofollow_read(path, dest_root)
             if data is None:
-                continue
+                return
             _save_backup(path, data, dest_root)
             try:
                 path.unlink()
@@ -524,6 +569,8 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
                     pass
                 raise
             removed.append((path, data))
+
+        kernel.each(visit_rel, removals)
         if STAMP_REL in writes:
             _publish(_dest(dest_root, STAMP_REL), writes[STAMP_REL], replaced, dest_root)
     except (OSError, UnsafeDestination, ExistingBackup) as exc:
@@ -533,20 +580,26 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
         raise
     else:
         left: list[Path] = []
-        for path, prev in replaced:
+
+        def visit_path_2(path: Path, prev: bytes | None) -> None:
             if prev is None:
-                continue
+                return
             try:
                 require_real_dirs(dest_root, path.parent)
                 _drop_backup(path)
             except (OSError, UnsafeDestination):
                 left.append(_backup_path(path))
-        for path, _data in removed:
+
+        kernel.each_star(visit_path_2, replaced)
+
+        def visit_path(path: Path, _data: bytes) -> None:
             try:
                 require_real_dirs(dest_root, path.parent)
                 _drop_backup(path)
             except (OSError, UnsafeDestination):
                 left.append(_backup_path(path))
+
+        kernel.each_star(visit_path, removed)
         if left:
             raise BackupCleanupIncomplete(left)
 
@@ -620,22 +673,33 @@ def install_cursor(
         )
         return 2
     paths = sorted(writes)
-    for rel in kept:
+
+    def visit_rel_4(rel: str) -> None:
         why = "symlink" if _dest(dest_root, rel).is_symlink() else "local edits"
         print(f"kept: {rel} ({why}; left in place)", file=stderr)
+
+    kernel.each(visit_rel_4, kept)
     if check:
         if paths or removals:
             print("stale:", ", ".join(paths), file=stdout)
         else:
             print("up-to-date", ", ".join(paths), file=stdout)
-        for rel in removals:
+
+        def visit_rel_3(rel: str) -> None:
             print(f"remove: {rel}", file=stdout)
+
+        kernel.each(visit_rel_3, removals)
         return 1 if paths or removals else 0
     if dry_run:
-        for rel in paths:
+        def visit_rel_2(rel: str) -> None:
             print(rel, file=stdout)
-        for rel in removals:
+
+        kernel.each(visit_rel_2, paths)
+
+        def visit_rel(rel: str) -> None:
             print(f"remove: {rel}", file=stdout)
+
+        kernel.each(visit_rel, removals)
         if not paths and not removals:
             print("up-to-date", file=stderr)
         return 0

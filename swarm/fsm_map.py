@@ -155,10 +155,7 @@ WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
 
 
 def _derivable_kind(task_name: str) -> str | None:
-    for kind, tasks in WAIT_KIND_TASK_EQUIVALENTS.items():
-        if task_name in tasks:
-            return kind
-    return None
+    return next((kind for kind, tasks in WAIT_KIND_TASK_EQUIVALENTS.items() if task_name in tasks), None)
 
 
 def _snapshot_digest(task_name: str, kind: str | None, task_id: str | None = None, run_id: str | None = None) -> str:
@@ -224,13 +221,10 @@ def _canon(value: Any, candidates: Iterable[str]) -> str | None:
         value_hash = hash(value)
     except Exception:  # noqa: BLE001 - _plain already refused raising hashes; belt
         return None
-    for cand in cands:
-        if cand != plain and value_hash == hash(cand):
-            return None
-    for cand in cands:
-        if cand == plain:
-            return cand
-    return None
+
+    if any(cand != plain and value_hash == hash(cand) for cand in cands):
+        return None
+    return next((cand for cand in cands if cand == plain), None)
 
 
 def is_possible(combo: Any) -> bool:

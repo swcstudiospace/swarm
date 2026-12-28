@@ -29,8 +29,9 @@ from __future__ import annotations
 import json
 import os
 import socket
-from typing import Any, Iterator, Mapping, MutableMapping
+from typing import Any, Callable, Iterator, Mapping, MutableMapping
 from urllib.parse import unquote, urlparse
+from .continuum import kernel
 
 __all__ = [
     "ENV_VARS",
@@ -120,21 +121,27 @@ class _RespTransport:
         except Exception:
             pass
 
-    def _read_exact(self, n: int) -> bytes:
-        while len(self._buf) < n:
+    def _receive_until(self, ready: Callable[[bytes], bool]) -> None:
+        """Buffer socket reads until ``ready(buffer)`` holds."""
+
+        def receive(buffered: bytes) -> bytes | kernel.Land[None]:
+            if ready(buffered):
+                return kernel.Land(None)
             chunk = self._sock.recv(65536)
             if not chunk:
                 raise FabricCacheUnavailable("cache plane closed the connection")
-            self._buf += chunk
+            self._buf = buffered + chunk
+            return self._buf
+
+        kernel.drive(receive, self._buf)
+
+    def _read_exact(self, n: int) -> bytes:
+        self._receive_until(lambda buffered: len(buffered) >= n)
         out, self._buf = self._buf[:n], self._buf[n:]
         return out
 
     def _read_line(self) -> bytes:
-        while b"\r\n" not in self._buf:
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                raise FabricCacheUnavailable("cache plane closed the connection")
-            self._buf += chunk
+        self._receive_until(lambda buffered: b"\r\n" in buffered)
         line, self._buf = self._buf.split(b"\r\n", 1)
         return line
 
@@ -161,13 +168,10 @@ class _RespTransport:
         raise FabricCacheUnavailable(f"bad RESP prefix: {prefix!r}")
 
     def command(self, *args: str) -> Any:
-        payload = [f"*{len(args)}\r\n".encode()]
-        for arg in args:
-            raw = str(arg).encode("utf-8")
-            payload.append(f"${len(raw)}\r\n".encode())
-            payload.append(raw + b"\r\n")
+        raws = (str(arg).encode("utf-8") for arg in args)
+        payload = b"".join([f"*{len(args)}\r\n".encode(), *(b"$%d\r\n%s\r\n" % (len(raw), raw) for raw in raws)])
         try:
-            self._sock.sendall(b"".join(payload))
+            self._sock.sendall(payload)
             return self._read_reply()
         except FabricCacheUnavailable:
             raise
@@ -246,18 +250,20 @@ class FabricCacheClient:
         self.set(key, json.dumps(value, sort_keys=True, separators=(",", ":"), default=str))
 
     def scan_keys(self, pattern: str = "*") -> list[str]:
-        cursor = "0"
         found: list[str] = []
         prefix = f"{self.namespace}:"
-        while True:
+
+        def scan_page(cursor: str) -> str | kernel.Land[list[str]]:
             reply = self.command("SCAN", cursor, "MATCH", f"{prefix}{pattern}", "COUNT", "200")
             cursor_raw, batch = reply[0], reply[1]
-            cursor = cursor_raw.decode() if isinstance(cursor_raw, bytes) else str(cursor_raw)
-            for item in batch or []:
-                text = item.decode() if isinstance(item, bytes) else str(item)
-                found.append(text[len(prefix):] if text.startswith(prefix) else text)
-            if cursor == "0":
-                return found
+            following = cursor_raw.decode() if isinstance(cursor_raw, bytes) else str(cursor_raw)
+            found.extend(
+                (item.decode() if isinstance(item, bytes) else str(item)).removeprefix(prefix)
+                for item in batch or []
+            )
+            return kernel.Land(found) if following == "0" else following
+
+        return kernel.drive(scan_page, "0")
 
     def clear_namespace(self) -> int:
         keys = self.scan_keys("*")
@@ -328,8 +334,7 @@ def connect_from_env(env: Mapping[str, str] | None = None, *, timeout: float = 2
 
 def configured_url(env: Mapping[str, str] | None = None) -> str | None:
     source = os.environ if env is None else env
-    for name in ENV_VARS:
-        value = source.get(name)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+    return next(
+        (value.strip() for value in map(source.get, ENV_VARS) if isinstance(value, str) and value.strip()),
+        None,
+    )
