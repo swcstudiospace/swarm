@@ -86,6 +86,38 @@ def session_id(agent: str, graph_id: str, env: Mapping[str, str] | None = None) 
 # An unmapped type is never tee'd and never silently downgraded to `note`. The swarm type always rides in
 # payload.swarm_type, so the mapping loses no information.
 TYPE_KINDS: dict[str, str] = {
+    # continuum data plane (swarm.dataplane): refused, drifted or quarantined work -> warning, the rest -> note
+    "swarm.actor.restore_refused": "warning",
+    "swarm.budget.exhausted": "warning",
+    "swarm.budget.warning": "warning",
+    "swarm.contract.drift": "warning",
+    "swarm.merge.ejected": "warning",
+    "swarm.merge.refused": "warning",
+    "swarm.plan.amend_rejected": "warning",
+    "swarm.pool.escalated": "warning",
+    "swarm.subagent.orphaned": "warning",
+    "swarm.task.diverged": "warning",
+    "swarm.task.quarantined": "warning",
+    "swarm.transition.overflow": "warning",
+    "swarm.actor.restored": "note",
+    "swarm.bid.awarded": "note",
+    "swarm.bid.requested": "note",
+    "swarm.hedge.settled": "note",
+    "swarm.hedge.started": "note",
+    "swarm.lane.offered": "note",
+    "swarm.lane.stolen": "note",
+    "swarm.merge.batched": "note",
+    "swarm.phase.held": "note",
+    "swarm.phase.resumed": "note",
+    "swarm.plan.amended": "note",
+    "swarm.pool.child_restarted": "note",
+    "swarm.realm.offered": "note",
+    "swarm.realm.returned": "note",
+    "swarm.run.forked": "note",
+    "swarm.run.replayed": "note",
+    "swarm.subagent.adopted": "note",
+    "swarm.task.released": "note",
+    "swarm.task.transitioned": "note",
     # plan / lifecycle bookkeeping -> note
     "plan.updated": "note",  # A01 wrote a plan snapshot (orch_plan)
     "wave.predicted": "note",  # W1 per-wave prediction record (orch_plan)

@@ -1709,6 +1709,12 @@ class TaskStore:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
                 ) from None
+            from .dataplane.schema import record_state  # lazy: taskstore import cost unchanged
+
+            if record_state(self.conn, "CF-SWARM-01", "chart") == "authoritative":
+                from .dataplane import statechart
+
+                statechart.guard(self, task, to_state.value)
             extra = {}
             # U9: RETRY-edge budget, counted per (task, edge) from the existing
             # U3-stamped transition rows (no new store). Exhaustion escalates

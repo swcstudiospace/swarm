@@ -95,6 +95,11 @@ from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
 from swarm import loop_guard, tool_usage  # noqa: E402
 from swarm import scheduler_delegate  # noqa: E402
+from swarm.dataplane import hooks as dataplane  # noqa: E402
+from swarm.dataplane import runner as dataplane_runner  # noqa: E402
+from swarm.dataplane.config import controller_secret, settings as dataplane_settings  # noqa: E402
+from swarm.dataplane.hedge import adopt_branch  # noqa: E402
+from swarm.dataplane.schema import record_state as dataplane_record_state  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
@@ -807,7 +812,8 @@ def headless_command(
     controller_env = dict(os.environ)
     deny_metadata = signer_deny_metadata(controller_env) if runtime == "omp" else None
     env, _source, _problem = workspace.child_env(
-        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k not in CONTROL_SECRET_ENV and k != SIGNER_DENY_PATHS}, repo, agent["id"]
+        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k not in CONTROL_SECRET_ENV
+         and not controller_secret(k) and k != SIGNER_DENY_PATHS}, repo, agent["id"]
     )
     if deny_metadata is not None:
         env[SIGNER_DENY_PATHS] = deny_metadata
@@ -1413,6 +1419,7 @@ def dry_run_invocation(task: dict, agent: dict, repo: Path, sdir: Path, args) ->
     stripped = [
         *AGENT_SESSION_STRIPPED,
         *CONTROL_SECRET_ENV,
+        *sorted(filter(controller_secret, os.environ)),
         *sorted(k for k in os.environ if workspace.carries_token(k) and (token is not None and k != workspace.TOKEN or token is None)),
     ]
     unset = " ".join(f"-u {k}" for k in stripped)
@@ -1657,6 +1664,7 @@ def dispatchable(
     `stop_requested`, when given, is asked before each next task and before a FAILED task's retry or escalation is
     admitted. An admitted task finishes its transition, emit, packet and settlement; on a stop, the tasks gathered so
     far are returned and nothing more is admitted."""
+    dataplane.sweep(store)
     ready = [t for t in store.ready(corr) if t["task_id"] not in skip]
     # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
     for t in store.list(correlation_id=corr, state=S.IN_PROGRESS.value):
@@ -1667,8 +1675,9 @@ def dispatchable(
     for t in store.list(correlation_id=corr, state=S.FAILED.value):
         if stop_requested is not None and stop_requested():
             return ready
-        if t["task_id"] in skip:
+        if t["task_id"] in skip or dataplane.holds_retry(store, t):
             continue
+        t = store.get(t["task_id"])  # a released quarantine raises the ceiling
         if t["attempt"] < t["max_attempts"]:
             store.transition(t["task_id"], S.RETRY, reason="auto-retry")
             ready.append(store.get(t["task_id"]))
@@ -1930,7 +1939,8 @@ def select_batch(
                 skip.setdefault(tid, "no-free-slot")
                 continue
             try:
-                agent = resolve_agent(t)
+                owner = dataplane.assignee(store, t)
+                agent = get_agent(owner) if owner else resolve_agent(t)
             except (KeyError, IndexError):
                 store.transition(tid, S.BLOCKED, reason="no agent for capability")
                 slots -= 1
@@ -1965,6 +1975,15 @@ def select_batch(
                     skip[tid] = f"lease:{claim.status}"
                     open_tid = None
                     continue
+            deferred = dataplane.admit(store, t)
+            if deferred:
+                if claims is not None:
+                    claims.release(tid)
+                if leases is not None:
+                    leases.settle(tid)
+                skip[tid] = deferred
+                open_tid = None
+                continue
             if not take_agent_slot(replicas, agent["id"], ceiling):
                 if claims is not None:
                     claims.release(tid)
@@ -2128,8 +2147,16 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
     try:
         return _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs)
     finally:
-        if leases is not None:
-            leases.settle(task["task_id"])
+        fleet = getattr(args, "_dataplane", None)
+        try:
+            if fleet is not None:
+                with TaskStore(store_path) as done:
+                    row = done.get(task["task_id"])
+                    note = str(row["notes_json"].get("feedback") or "") or last_failure(done, task["task_id"])
+                fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
+        finally:
+            if leases is not None:
+                leases.settle(task["task_id"])
 
 
 def _fail_attempt(store: TaskStore, tid: str, attempt: int, token: str, reason: str) -> str:
@@ -2288,6 +2315,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     watch = DispatchWatch()
     if leases is not None:
         leases.watch(tid, watch.stop)
+    fleet = getattr(args, "_dataplane", None)
+    if fleet is not None:
+        fleet.watching(tid, watch)
     text, meta, raw_recorded = "", {}, False
     handle = current_run()  # the scheduler's RunHandle for this dispatch (None outside a scheduler)
     try:
@@ -2295,11 +2325,15 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         workspace = repo
         if task["notes_json"].get("isolate") == "worktree" and not args.dry_run:
             # same-agent lanes edit disjoint paths; each gets a worktree so they do not share the index
-            workspace = prepare_slice_worktree(repo, sdir / "worktrees" / tid, str(task["notes_json"].get("branch") or ""))
+            # a winning hedge leaves the task's branch checked out in its own worktree
+            tree = Path(task["notes_json"].get("worktree") or sdir / "worktrees" / tid)
+            workspace = prepare_slice_worktree(repo, tree, str(task["notes_json"].get("branch") or ""))
         context = ""
         if handoffs is not None:  # sent before the session starts, so its own context already holds them
             handoffs.dispatched(task, agent["id"])
             context = handoffs.context(tid, agent["id"])
+        if fleet is not None:
+            context += fleet.context(tid, agent["id"])
         prompt = assignment_prompt(
             store, task, agent, workspace, lease_s=leases.lease_s(tid) if leases is not None else None, handoffs=context
         )
@@ -2397,7 +2431,17 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": meta})
         store.set_notes(tid, meta=meta)
         state = store.get(tid)["state"]
-        if state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
+        # only a stop the hedge asked for: a lost lease found first stands, whatever the hedge finished (LEASE-06)
+        win = fleet.take_hedge(tid) if fleet is not None and e.reason.startswith("hedge: ") else None
+        if win is not None and state == S.IN_PROGRESS.value:
+            # the hedge attempt finished first and stopped this one: its result is the task's, from its own branch
+            write_evidence(sdir, tid, task["attempt"], win.text)
+            with store.transaction():
+                adopt_branch(store, task, win.branch, win.worktree)
+                store.set_notes(tid, meta=win.meta, attempt_id=win.attempt_id)
+                outcome = apply_result(store, task, agent_id=agent["id"], result=win.result, meta=win.meta,
+                                       emit=ctx.emit, mode="headless")
+        elif state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
             outcome = state
         else:
             outcome = _fail_attempt(store, tid, attempt, token, e.reason[:500])
@@ -2427,6 +2471,23 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         except Exception:  # noqa: BLE001 - child observation never gates unit close
             pass
     return tid, agent["id"], outcome
+
+
+def hedge_session(store_path: Path, args, ctx) -> dataplane_runner.RunSession:
+    """A second attempt at a stalled task in its own worktree (CF-SWARM-16). It writes no task state: the primary's
+    thread applies its result if it wins."""
+    def run_one(task: dict, agent: dict, workspace: Path, watch) -> tuple[str, dict, dict | None]:
+        with TaskStore(store_path) as store:
+            prompt = assignment_prompt(store, task, agent, workspace)
+            text, meta = run_guarded_session(store, task, agent, prompt, workspace, args, ctx, watch)
+        if meta.get("is_error") or meta.get("returncode") or meta.get("yield_error") or meta.get("extension_error"):
+            return text, meta, None
+        try:
+            return text, meta, validate_result(parse_result(text), task_id=task["task_id"])
+        except SwarmError:
+            return text, meta, None
+
+    return run_one
 
 
 def lease_bridge(args, store_path: Path, corr: str, repo: Path, ctx):
@@ -3306,6 +3367,9 @@ class Scheduler:
             self.handoffs.flush(stop_requested=stop)
         if stop():
             return Pass(0, 0, [], None)
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None:
+            fleet.tick()
         ready = dispatchable(store, corr, ctx.emit, handoffs=self.handoffs, skip=frozenset(self.inflight), stop_requested=stop)
         # Host admission (opt-in): probe once for this whole cycle and drop refused tasks before any
         # claim/lease is taken for them; off = `ready` unchanged and no probe call at all.
@@ -3347,6 +3411,14 @@ class Scheduler:
         batch, waiting = select_batch(
             store, eligible, free, self.leases, running=per_class, claims=self.claims, skipped=skipped, stop_requested=stop
         )
+        if fleet is not None:
+            refused = {t["task_id"]: (t, a, why) for t, a in batch if (why := fleet.admit(t, a["id"]))}
+            if refused:
+                self._release_unsubmitted([(t, a) for t, a, _why in refused.values()])
+                skipped.update({tid: why for tid, (_t, _a, why) in refused.items()})
+                batch = [(t, a) for t, a in batch if t["task_id"] not in refused]
+                retry_at = now + dataplane_runner.SYNC_S  # the fleet frees capacity on its own time: wait, not spin
+                backoff_wall = retry_at if backoff_wall is None else min(backoff_wall, retry_at)
         self.error_handler.detect_parallel(len(batch), self.mgr.max_concurrent)
         submitted = 0
         admitted: list[tuple[dict, dict]] = []
@@ -3452,6 +3524,9 @@ class Scheduler:
         item = Inflight(task, agent, run.sid, run, future)
         self.inflight[tid] = item
         self.dispatched += 1
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None and failure is None:
+            fleet.dispatched(task, agent["id"])
         return OpenRun(item, failure)
 
     def _submit(self, task: dict, agent: dict) -> None:
@@ -3485,6 +3560,9 @@ class Scheduler:
             self.claims.release(tid)
             if self.leases is not None:
                 self.leases.settle(tid)
+            fleet = getattr(self.args, "_dataplane", None)
+            if fleet is not None:
+                fleet.unsubmitted(tid, _agent["id"])
 
     # ---- the worker (runs on a pool thread) ------------------------------------------------------------------------
     def _worker(self, task: dict, agent: dict, sid: str, run: RunHandle) -> Done:
@@ -3598,6 +3676,9 @@ class Scheduler:
         aid, outcome = done.agent_id, done.outcome
         failed = done.error is not None or outcome == S.FAILED.value
         reason = (done.error or last_failure(self.store, tid)) if failed else ""
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None:
+            fleet.finished(tid, aid, outcome, reason)
         verdict = self._run_outcome(done, reason)
         if verdict == "ok":
             run.started(None)  # a stubbed or in-process session that never reported a spawn still ran
@@ -3879,6 +3960,12 @@ def run(args, ctx) -> dict:
             f"GSD_ENGINE=rust does not implement {scheduler_delegate.ENV_FLAG}=gsd-server or SWARM_HOST_ADMISSION=1; "
             "use GSD_ENGINE=python or unset them",
         )
+    if engine == "rust" and (dataplane_settings() or dataplane_record_state(store.conn, "CF-SWARM-14", corr) is not None):
+        # nor does it ask for budget, routing or fleet admission, or tick the triggers
+        raise SwarmError(
+            ErrorCode.E_POLICY,
+            "GSD_ENGINE=rust does not implement the data plane (SWARM_DATAPLANE_*) or a run budget; use GSD_ENGINE=python",
+        )
     native = _native_scheduler() if engine == "rust" else None  # before any claim: an incomplete extension refuses here
     swarm_timeout = non_negative_seconds(getattr(args, "swarm_timeout", 0), "--swarm-timeout")
     args.swarm_timeout = swarm_timeout
@@ -3964,6 +4051,10 @@ def run(args, ctx) -> dict:
         fail_streak=fail_streak,
         delegate=delegate,
     )
+    fleet = None if args.dry_run else dataplane_runner.from_env(
+        repo=repo, store_path=store_path, correlation_id=corr, task_timeout_s=args.task_timeout, runtime=args.runtime,
+        run_session=hedge_session(store_path, args, ctx), new_watch=DispatchWatch)
+    setattr(args, "_dataplane", fleet)
     # the native loop composed around this controller; None keeps the Python Scheduler's own start and loop
     rust = _native_execution(sched, native) if native is not None else None
     clear_cancel_flag(sdir, corr)  # a flag left by an earlier run of this plan must not cancel this one
@@ -3976,6 +4067,8 @@ def run(args, ctx) -> dict:
         if leases is not None:
             leases.resume()
             leases.start()
+        if fleet is not None:
+            fleet.start()
         if not args.dry_run:
             recovered = recover_stranded(store, corr, emit=ctx.emit)
             if recovered:
@@ -4019,6 +4112,8 @@ def run(args, ctx) -> dict:
     for t in tasks:
         counts[t["state"]] = counts.get(t["state"], 0) + 1
     complete = all(t["state"] in (S.DONE.value, S.CANCELLED.value) for t in tasks)
+    if fleet is not None:
+        log += [f"data plane {name}: {what}" for name, what in fleet.close(complete=complete).items()]
     escalated = [t["task_id"] for t in tasks if t["state"] == S.ESCALATED.value]
     if cancel.exit_signum is not None:  # the signal's exit status, once the sessions are gone and the records are final
         raise SystemExit(128 + cancel.exit_signum)

@@ -935,6 +935,9 @@ class PhaseStateStore:
                     # F4: no fresh-row bypass — a missing predecessor is
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
+                    from .dataplane.schema import refuse_held_phase
+
+                    refuse_held_phase(conn, phase_id)
                     from_state = _canonical_stage(current["stage"])
                     if (from_state, target) not in LEGAL_TRANSITIONS:
                         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -1154,6 +1157,9 @@ class PhaseStateStore:
                 # F25: canonicalise a legacy alias-seated stage so the
                 # legal-edge and hold checks see the same stage as
                 # apply_verdict/_check_put_fence.
+                from .dataplane.schema import refuse_held_phase
+
+                refuse_held_phase(conn, phase_id)
                 from_state = _canonical_stage(current["stage"])
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
