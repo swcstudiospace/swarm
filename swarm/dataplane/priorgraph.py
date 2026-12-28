@@ -28,8 +28,11 @@ def query(remote: Remote, *, goal: str, repo: str, head: str) -> dict[str, Any]:
     if record.get("state") != "served":
         why = (record.get("data") or {}).get("reason") or made.detail or "the prior-graph read did not answer"
         return {"degraded": True, "reason": str(why)[:300], "hits": []}
+    raw = (record.get("data") or {}).get("hits")
+    if not isinstance(raw, list):  # a served record without hits is a server fault, not bad arguments
+        return {"degraded": True, "reason": "the prior-graph read served no hits", "hits": []}
     hits = [{"graph": h.get("graphId"), "outcome": h.get("outcome"), "similarity": h.get("similarity"),
-             "lessons": list(h.get("lessonRefs", []))} for h in record["data"]["hits"]]
+             "lessons": list(h.get("lessonRefs", []))} for h in raw if isinstance(h, dict)]
     return {"degraded": False, "reason": None, "hits": hits}
 
 

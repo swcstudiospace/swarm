@@ -256,9 +256,12 @@ def test_the_merge_gate_runs_without_keys_or_tokens(tmp_path, monkeypatch):
     assert gate("HEAD")
 
 
-def test_an_agent_session_slug_acts_under_its_agent_id(monkeypatch):
+def test_an_agent_session_slug_is_not_an_authenticated_principal(monkeypatch):
     monkeypatch.setenv("SWARM_AGENT", "a01-orchestrator")
-    assert cli.current_actor() == Actor("A01")
+    monkeypatch.setenv("SWARM_CHILD", "0")  # even the controller-spawned marker is caller-settable
+    assert cli.current_actor() == Actor("", False)
+    monkeypatch.setenv("SWARM_AGENT", "a05-backend")
+    assert cli.current_actor() == Actor("", False)
 
 
 def test_a_terminal_is_a_human_only_with_a_key_this_account_cannot_vouch_for(tmp_path, monkeypatch):
@@ -272,6 +275,16 @@ def test_a_terminal_is_a_human_only_with_a_key_this_account_cannot_vouch_for(tmp
     assert not cli.current_actor().human  # the caller owns the file, so could have written it
     monkeypatch.setattr(cli.os, "getuid", lambda: digest.stat().st_uid + 1)
     assert cli.current_actor().human
+
+
+def test_a_reused_snapshot_sequence_with_different_state_is_refused(tmp_path):
+    plane = open_plane(tmp_path)
+    snap = snapshots.SwarmActorSnapshot("coord", 1, snapshots.CHART_VERSION, ("c1",), ())
+    snapshots.save_snapshot(plane, snap, actor=A01)
+    snapshots.save_snapshot(plane, snap, actor=A01)  # identical re-save is a no-op
+    with pytest.raises(SwarmError, match="different state"):
+        snapshots.save_snapshot(plane, snapshots.SwarmActorSnapshot("coord", 1, snapshots.CHART_VERSION, ("c2",), ()),
+                                actor=A01)
 
 
 def test_only_the_coordinator_writes_an_actors_mailbox(tmp_path):

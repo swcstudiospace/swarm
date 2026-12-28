@@ -113,6 +113,14 @@ def test_a_contended_region_defers_the_task_and_a_held_one_heartbeats_with_its_s
     assert server.events[0]["session_id"] == "A05@h1:g"
 
 
+def test_more_than_fifty_write_prefixes_are_refused_not_partially_leased(tmp_path):
+    server = Server(tmp_path, lambda tool, args: {"ok": True, "record": {"key": "lease-1", "state": "held"}})
+    regions = fleet.Regions(server.remote, "h1", "o/r")
+    task = {"task_id": "t", "notes_json": {"claims": [f"d{i}/*.py" for i in range(51)]}}
+    assert regions.admit(task, "A05@h1:g", "A05") == "region:too-many-prefixes:51"
+    assert "t" not in regions.leases and not server.calls
+
+
 def test_an_authoritative_chart_refuses_a_write_that_bypasses_the_task_store(tmp_path):
     plane = open_plane(tmp_path)
     statechart.start(plane, actor=HUMAN, min_transitions=1)
@@ -219,6 +227,12 @@ def test_given_a_finished_run_when_the_server_cannot_seal_it_then_the_proof_stay
 def test_given_the_plane_is_down_when_planning_then_a_plan_is_still_produced_and_marked_degraded(tmp_path):
     server = Server(tmp_path)
     server.down = True
+    got = priorgraph.query(server.remote, goal="add export", repo="o/r", head="a" * 40)
+    assert got["degraded"] is True and got["hits"] == []
+
+
+def test_a_served_prior_graph_record_without_hits_is_degraded_not_an_error(tmp_path):
+    server = Server(tmp_path, lambda tool, args: {"ok": True, "record": {"key": "k1", "state": "served"}})
     got = priorgraph.query(server.remote, goal="add export", repo="o/r", head="a" * 40)
     assert got["degraded"] is True and got["hits"] == []
 

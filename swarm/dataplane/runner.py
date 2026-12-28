@@ -327,8 +327,16 @@ class RunnerPlane:
             win = self.won.pop(task_id, None)
         flight = self.flights.get(task_id)
         if win is not None and flight is not None:
-            self._safe("hedge win", lambda: hedge.superseded(
-                self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent)))
+            def settle() -> None:
+                # Only a task still in progress can take the hedge result (the caller applies it
+                # only then); a task that moved on discards the win, so the hedge is settled as
+                # failed (racing -> single) rather than recorded as the winner that blocks merging.
+                if self.plane().store.get(task_id)["state"] == "IN_PROGRESS":
+                    hedge.superseded(self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent))
+                else:
+                    hedge.failed(self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent))
+
+            self._safe("hedge win", settle)
             flight.hedge = None
         return win
 

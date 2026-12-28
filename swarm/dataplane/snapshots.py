@@ -69,11 +69,18 @@ def save_snapshot(plane: Plane, snapshot: SwarmActorSnapshot, *, actor: Actor) -
         elif not (actor.human or actor.principal == "A01"):
             raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator: "
                                                  "the first snapshot must be written by the orchestrator or a human")
-        plane.create(FEATURE, f"snap:{snapshot.actor_id}@{snapshot.mailbox_seq}", {
+        data = {
             "actor_id": snapshot.actor_id, "owner": ident(actor.principal, "principal"), "seq": snapshot.mailbox_seq,
             "version": snapshot.chart_version,
-            "state": {"pending_joins": list(snapshot.pending_joins), "timers": timers},
-        })
+            "state": {"pending_joins": list(snapshot.pending_joins), "timers": [list(t) for t in timers]},
+        }
+        key = f"snap:{snapshot.actor_id}@{snapshot.mailbox_seq}"
+        prior = plane.get(FEATURE, key)
+        if prior is not None:
+            if prior.data != data:  # create() would silently keep the stale snapshot; refuse instead
+                raise SwarmError(ErrorCode.E_CONTRACT, f"snapshot {key} already exists with different state")
+            return  # the identical snapshot was already saved
+        plane.create(FEATURE, key, data)
 
 
 def _snapshots(plane: Plane, actor_id: str) -> list[Record]:

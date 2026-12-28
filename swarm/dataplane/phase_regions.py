@@ -72,6 +72,12 @@ def hold(plane: Plane, phase_id: str, *, actor: Actor, delivery_id: str, reason:
         stage, _ = _stored(plane, phase_id)
         record = plane.create(FEATURE, phase_id, {})
         if not _seen(record, delivery_id):
+            if record.state == "held":  # a fresh delivery of a hold already placed: idempotent no-op
+                _mark(record, delivery_id)
+                plane.save(record)
+                return regions(plane, phase_id)
+            if record.state != "running":
+                raise SwarmError(ErrorCode.E_CONTRACT, f"phase {phase_id} is {record.state}; only a running phase can be held")
             _mark(record, delivery_id)
             record.data["history"] = vars(SwarmPhaseHistory(stage, ident(actor.principal, "principal"), reason))
             record.data["needs_human"] = False

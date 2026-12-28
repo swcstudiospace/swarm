@@ -1,6 +1,7 @@
 """Command surface of the data plane: `python3 -m swarm.dataplane <operation> --args '<json>'`.
 
-The caller's identity is taken from the process, never from the arguments: an agent session is its `SWARM_AGENT`. A human
+The caller's identity is taken from the process, never from the arguments, and no agent principal is credited
+from the environment alone (`SWARM_AGENT` is caller-settable). A human
 is an interactive terminal outside any agent session that also presents the operator key (`SWARM_OPERATOR_KEY`), checked
 against a digest file another account owns (`/etc/agent-swarm/operator.sha256`, or `SWARM_OPERATOR_DIGEST_FILE`).
 """
@@ -20,7 +21,6 @@ from typing import Any
 from ..errors import ErrorCode, SwarmError
 from ..hitl_ledger_store import AnswerRequest, HitlLedgerClient, HitlLedgerStore, answer_approval_token
 from ..hitl_queue_answer import queue_idempotency_key
-from ..manifest import get_agent
 from ..taskstore import TaskStore
 from . import (amendments, bids, budget, hedge, lanes, merge_queue, phase_regions, priorgraph, quarantine, realm, relay,
                replay, snapshots, statechart, subagents, supervision)
@@ -51,19 +51,13 @@ def _operator() -> bool:
 
 def current_actor() -> Actor:
     human = not any(os.environ.get(name) for name in _AGENT_MARKERS) and sys.stdin.isatty() and _operator()
-    name = os.environ.get("SWARM_AGENT")
-    if not name:
-        return Actor("operator" if human else "", human)
-    try:  # sessions export the slug; records and checks use agent ids
-        principal = str(get_agent(name)["id"])
-    except KeyError:
-        principal = name
-    # SWARM_AGENT is agent-controlled: the privileged A01 identity is credited only to a
-    # controller-spawned (SWARM_CHILD=0) session or a verified human operator, never to a
-    # worker session that merely sets the variable.
-    if principal == "A01" and not human and os.environ.get("SWARM_CHILD") != "0":
-        return Actor(name, human)
-    return Actor(principal, human)
+    if human:
+        return Actor("operator", True)
+    # SWARM_AGENT/SWARM_CHILD are settable by whoever holds an agent shell, so no agent
+    # principal (A01 included) is ever credited from the environment alone: the caller is
+    # unauthenticated, which no per-agent fence may resolve to a manifest agent. Trusted
+    # in-process callers (the runner) construct their Actor from their own dispatch state.
+    return Actor("", False)
 
 
 Operation = Callable[[Plane, Actor, dict[str, Any]], object]
