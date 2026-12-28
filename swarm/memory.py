@@ -106,6 +106,26 @@ def idempotency_key(correlation_id: str, task_id: str, attempt: int, kind: str, 
     return hashlib.sha256(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _token(value: str) -> str:
+    """``value`` percent-encoded (UTF-8) down to ASCII letters, digits and ``._:-``, so it stays one token with no ``/``."""
+    return "".join(c if c.isascii() and (c.isalnum() or c in "._:-") else "".join(f"%{b:02X}" for b in c.encode("utf-8")) for c in value)
+
+
+def session_source(correlation_id: str, task_id: str) -> str:
+    """The ``source_event`` of every swarm write: a session reference to the run and task.
+
+    ``session:`` marks it as a reference rather than a ledger event id, and it is not proof: the entry keeps its trust level.
+    It is built from the write's own ids only, so a caller cannot name another source and every retry of one logical write
+    names the same one. Each id is percent-encoded into one ASCII token. A reference over the 256 characters the substrate
+    accepts is replaced by its sha256.
+    """
+    ids = (_text(correlation_id, "correlation_id"), _text(task_id, "task_id"))
+    source = "session:swarm/" + "/".join(_token(value) for value in ids)
+    if len(source) > 256:
+        return "session:swarm/sha256:" + hashlib.sha256(source.encode("ascii")).hexdigest()
+    return source
+
+
 def resolve_scope(scope: str, *, graph_id: str | None = None, repo: str | None = None, surface: str | None = None) -> str:
     """Swarm scope -> substrate scope: graph -> ``graph:<id>``, repo -> ``repo:<owner/name>``, agent -> ``agent:<surface>``, global."""
     if scope not in SCOPES:
@@ -218,7 +238,12 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     """One governed swarm memory write. Raises ``SwarmError`` E-INPUT (bad kind/scope/ids) or E-POLICY (the server denied it).
 
     ``subject`` names what a ``decision`` is about: only a decision with a subject is versioned (replacing one needs
-    ``expected_version``). On a version conflict the client re-submits with the version in force that the server reports as
+    ``expected_version``).
+
+    Every write names a ``source_event``, without which the substrate keeps the entry but refuses to forward it to the memory
+    bank: :func:`session_source` of this run and task.
+
+    On a version conflict the client re-submits with the version in force that the server reports as
     ``current_version`` (null: none in force, so without ``expected_version``); an older server that does not report it gets
     the :func:`_current_version` re-read instead. Twice at most. The same ``idempotency_key`` is sent on every POST of this write.
 
@@ -231,7 +256,8 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
         raise SwarmError(ErrorCode.E_INPUT, f"unknown memory kind {kind!r}; expected one of {', '.join(KIND_MAP)}", field="kind")
     target = resolve_scope(scope, graph_id=graph_id, repo=repo, surface=surface)
     key = idempotency_key(correlation_id, task_id, attempt, KIND_MAP[kind], target, text, subject=subject)
-    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key}
+    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key,
+                            "source_event": session_source(correlation_id, task_id)}
     if subject and subject.strip():
         body["subject"] = subject
     if graph_id:
