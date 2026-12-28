@@ -287,9 +287,11 @@ impl PyClaimTable {
     /// A snapshot `{owner: [(pattern, mode), ...]}`, owners in the order they first acquired, claims in acquisition order.
     fn held<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
-        for (owner, claims) in self.inner.held().map_err(PyValueError::new_err)? {
-            dict.set_item(owner, claims)?;
-        }
+        self.inner
+            .held()
+            .map_err(PyValueError::new_err)?
+            .into_iter()
+            .try_for_each(|(owner, claims)| dict.set_item(owner, claims))?;
         Ok(dict)
     }
 }

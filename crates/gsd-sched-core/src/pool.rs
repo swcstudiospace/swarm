@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
@@ -246,20 +247,19 @@ impl<R: Send + 'static> Pool<R> {
     /// `timeout` too large to add to the clock waits without a bound.
     pub fn next_completion(&self, timeout: Duration) -> Option<Completion<R>> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut state = self.shared.lock();
-        loop {
+        gsd_continuum::fold_until(self.shared.lock(), |mut state| {
             if let Some(completion) = state.completions.pop_front() {
-                return Some(completion);
+                return ControlFlow::Break(Some(completion));
             }
             let left = match deadline {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()),
                 None => Duration::MAX,
             };
             if left.is_zero() {
-                return None;
+                return ControlFlow::Break(None);
             }
-            state = self.shared.wait(&self.shared.completed, state, left);
-        }
+            ControlFlow::Continue(self.shared.wait(&self.shared.completed, state, left))
+        })
     }
 
     /// Returns the oldest unread completion without waiting.
@@ -292,17 +292,16 @@ impl<R: Send + 'static> Pool<R> {
             std::mem::take(&mut state.queue)
         };
         let dropped: Vec<String> = queued.into_iter().map(|queued| queued.task_id).collect();
-        let mut state = self.shared.lock();
-        while !state.running.is_empty() {
+        let state = gsd_continuum::fold_until(self.shared.lock(), |state| {
             let left = match deadline {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()),
                 None => Duration::MAX,
             };
-            if left.is_zero() {
-                break;
+            if state.running.is_empty() || left.is_zero() {
+                return ControlFlow::Break(state);
             }
-            state = self.shared.wait(&self.shared.drained, state, left);
-        }
+            ControlFlow::Continue(self.shared.wait(&self.shared.drained, state, left))
+        });
         let mut abandoned: Vec<String> = state.running.values().cloned().collect();
         drop(state);
         abandoned.sort();
@@ -320,40 +319,47 @@ impl<R: Send + 'static> Drop for Pool<R> {
 /// The state lock is taken only to publish and to take the next job, never around a job.
 fn run_worker<R: Send + 'static>(
     shared: &Shared<R>,
-    mut seq: u64,
-    mut task_id: String,
-    mut job: Job<R>,
-    mut native_context: bool,
+    seq: u64,
+    task_id: String,
+    job: Job<R>,
+    native_context: bool,
 ) {
-    loop {
-        let native_scope = native_context.then(NativeSchedulerScope::enter);
-        let outcome = match catch_unwind(AssertUnwindSafe(job)) {
-            Ok(value) => Outcome::Done(value),
-            Err(payload) => {
-                // A payload whose own drop panics must not unwind out of the worker.
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
-                Outcome::Crashed
+    gsd_continuum::fold_until(
+        (seq, task_id, job, native_context),
+        |(seq, task_id, job, native_context)| {
+            let native_scope = native_context.then(NativeSchedulerScope::enter);
+            let outcome = match catch_unwind(AssertUnwindSafe(job)) {
+                Ok(value) => Outcome::Done(value),
+                Err(payload) => {
+                    // A payload whose own drop panics must not unwind out of the worker.
+                    let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+                    Outcome::Crashed
+                }
+            };
+            // Keep the mark through catch/unwind AND both caught payload drops, but never carry it into the next queued job.
+            drop(native_scope);
+            let mut state = shared.lock();
+            state.running.remove(&seq);
+            state.completions.push_back(Completion { task_id, outcome });
+            let next = state.queue.pop_front();
+            if let Some(queued) = &next {
+                state.running.insert(queued.seq, queued.task_id.clone());
             }
-        };
-        // Keep the mark through catch/unwind AND both caught payload drops, but never carry it into the next queued job.
-        drop(native_scope);
-        let mut state = shared.lock();
-        state.running.remove(&seq);
-        state.completions.push_back(Completion { task_id, outcome });
-        let next = state.queue.pop_front();
-        if let Some(queued) = &next {
-            state.running.insert(queued.seq, queued.task_id.clone());
-        }
-        let drained = state.running.is_empty();
-        drop(state);
-        shared.completed.notify_all();
-        if drained {
-            shared.drained.notify_all();
-        }
-        let Some(queued) = next else { return };
-        seq = queued.seq;
-        task_id = queued.task_id;
-        job = queued.job;
-        native_context = queued.native_context;
-    }
+            let drained = state.running.is_empty();
+            drop(state);
+            shared.completed.notify_all();
+            if drained {
+                shared.drained.notify_all();
+            }
+            match next {
+                Some(queued) => ControlFlow::Continue((
+                    queued.seq,
+                    queued.task_id,
+                    queued.job,
+                    queued.native_context,
+                )),
+                None => ControlFlow::Break(()),
+            }
+        },
+    )
 }

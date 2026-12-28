@@ -53,12 +53,18 @@ pub fn plan(
     kill_settle_s: f64,
 ) -> DrainPlan {
     // Python `min(a, b, c)` keeps the first argument unless a later one is strictly smaller.
-    let mut kill_grace = kill_grace_max_s;
-    for bound in [stop_grace_s, shutdown_budget_s - kill_settle_s] {
-        if bound < kill_grace {
-            kill_grace = bound;
-        }
-    }
+    let kill_grace = [stop_grace_s, shutdown_budget_s - kill_settle_s]
+        .into_iter()
+        .fold(
+            kill_grace_max_s,
+            |least, bound| {
+                if bound < least {
+                    bound
+                } else {
+                    least
+                }
+            },
+        );
     // Python `max(0.5, kill_grace)`: the floor wins unless the value is strictly greater.
     let kill_grace_s = if kill_grace > KILL_GRACE_FLOOR_S {
         kill_grace

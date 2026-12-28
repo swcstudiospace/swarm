@@ -7,6 +7,7 @@
 //! ([`crate::error_taxonomy_map::backoff_for`]).
 
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use crate::error_taxonomy_map::backoff_for;
@@ -252,22 +253,19 @@ impl FailureIsolation {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, FailureError>>,
     {
-        let mut attempt: u32 = 0;
-        loop {
-            attempt += 1;
-            match op().await {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    let code = error.code();
-                    if attempt >= Self::attempts_allowed(policy, code) || !policy.is_retryable(code)
-                    {
-                        return Err(error);
-                    }
-                    let delay = retry_delay(policy, code, attempt, jitter_draw());
-                    tokio::time::sleep(delay).await;
-                }
+        gsd_continuum::drive((&mut op, 1u32), move |(op, attempt)| async move {
+            let error = match op().await {
+                Ok(value) => return ControlFlow::Break(Ok(value)),
+                Err(error) => error,
+            };
+            let code = error.code();
+            if attempt >= Self::attempts_allowed(policy, code) || !policy.is_retryable(code) {
+                return ControlFlow::Break(Err(error));
             }
-        }
+            tokio::time::sleep(retry_delay(policy, code, attempt, jitter_draw())).await;
+            ControlFlow::Continue((op, attempt + 1))
+        })
+        .await
     }
 
     /// The attempt budget for `code` under `policy`: the policy's budget, capped by the deadline

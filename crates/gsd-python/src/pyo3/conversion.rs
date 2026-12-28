@@ -55,13 +55,12 @@ pub fn validate_id(value: &str) -> Result<(), String> {
     if value.chars().count() > MAX_ID_LEN {
         return Err(format!("id exceeds {MAX_ID_LEN} characters"));
     }
-    for ch in value.chars() {
-        let ok = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '@');
-        if !ok {
-            return Err(format!("id contains forbidden character {ch:?}"));
-        }
+    match value.chars().find(|&ch| {
+        !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '@'))
+    }) {
+        Some(ch) => Err(format!("id contains forbidden character {ch:?}")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Pure count check.
@@ -258,20 +257,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for CheckedIdList {
         check_count(len, MAX_NODES, "node list").map_err(|detail| capacity_err(op, detail))?;
         if let Ok(list) = obj.cast::<PyList>() {
             let mut out = Vec::with_capacity(len);
-            for item in list.iter() {
-                let id: CheckedId = item.extract()?;
-                out.push(id.0);
-            }
+            list.iter()
+                .try_for_each(|item| item.extract().map(|id: CheckedId| out.push(id.0)))?;
             return Ok(CheckedIdList(out));
         }
         let tuple = obj
             .cast::<PyTuple>()
             .map_err(|_| type_err(op, "sequence", &type_name(&obj)))?;
         let mut out = Vec::with_capacity(len);
-        for item in tuple.iter() {
-            let id: CheckedId = item.extract()?;
-            out.push(id.0);
-        }
+        tuple
+            .iter()
+            .try_for_each(|item| item.extract().map(|id: CheckedId| out.push(id.0)))?;
         Ok(CheckedIdList(out))
     }
 }
@@ -289,20 +285,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for CheckedEdgeList {
         check_count(len, MAX_EDGES, "edge list").map_err(|detail| capacity_err(op, detail))?;
         if let Ok(list) = obj.cast::<PyList>() {
             let mut out = Vec::with_capacity(len);
-            for item in list.iter() {
-                let edge: CheckedEdge = item.extract()?;
-                out.push(edge);
-            }
+            list.iter()
+                .try_for_each(|item| item.extract().map(|edge: CheckedEdge| out.push(edge)))?;
             return Ok(CheckedEdgeList(out));
         }
         let tuple = obj
             .cast::<PyTuple>()
             .map_err(|_| type_err(op, "sequence", &type_name(&obj)))?;
         let mut out = Vec::with_capacity(len);
-        for item in tuple.iter() {
-            let edge: CheckedEdge = item.extract()?;
-            out.push(edge);
-        }
+        tuple
+            .iter()
+            .try_for_each(|item| item.extract().map(|edge: CheckedEdge| out.push(edge)))?;
         Ok(CheckedEdgeList(out))
     }
 }
@@ -411,30 +404,32 @@ fn extract_checked(obj: &Bound<'_, PyAny>, depth: usize) -> Result<CheckedValue,
             .map_err(|detail| capacity_err(op, detail))?;
         let mut out = Vec::with_capacity(len);
         if let Ok(list) = obj.cast::<PyList>() {
-            for item in list.iter() {
-                out.push(extract_checked(&item, depth + 1)?);
-            }
+            list.iter().try_for_each(|item| {
+                extract_checked(&item, depth + 1).map(|value| out.push(value))
+            })?;
             return Ok(CheckedValue::List(out));
         }
         let tuple = obj
             .cast::<PyTuple>()
             .map_err(|_| type_err(op, "sequence", &type_name(obj)))?;
-        for item in tuple.iter() {
-            out.push(extract_checked(&item, depth + 1)?);
-        }
+        tuple
+            .iter()
+            .try_for_each(|item| extract_checked(&item, depth + 1).map(|value| out.push(value)))?;
         return Ok(CheckedValue::List(out));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         check_count(dict.len(), MAX_VALUE_ITEMS, "value map")
             .map_err(|detail| capacity_err(op, detail))?;
         let mut out = Vec::with_capacity(dict.len());
-        for (key, value) in dict.iter() {
-            let name: String = key
-                .extract()
-                .map_err(|_| input_err(op, "map key is not valid UTF-8"))?;
-            validate_id(&name).map_err(|detail| input_err(op, detail))?;
-            out.push((name, extract_checked(&value, depth + 1)?));
-        }
+        dict.iter()
+            .try_for_each(|(key, value)| -> Result<(), PyErr> {
+                let name: String = key
+                    .extract()
+                    .map_err(|_| input_err(op, "map key is not valid UTF-8"))?;
+                validate_id(&name).map_err(|detail| input_err(op, detail))?;
+                out.push((name, extract_checked(&value, depth + 1)?));
+                Ok(())
+            })?;
         return Ok(CheckedValue::Map(out));
     }
     Err(type_err(
@@ -473,24 +468,24 @@ impl<'py> IntoPyObject<'py> for CheckedValue {
             CheckedValue::Str(s) => PyString::new(py, &s).into_any(),
             CheckedValue::List(values) => {
                 let list = PyList::empty(py);
-                for value in values {
+                values.into_iter().for_each(|value| {
                     let item = match value.into_pyobject(py) {
                         Ok(item) => item,
                         Err(never) => match never {},
                     };
                     let _ = list.append(item);
-                }
+                });
                 list.into_any()
             }
             CheckedValue::Map(entries) => {
                 let dict = PyDict::new(py);
-                for (key, value) in entries {
+                entries.into_iter().for_each(|(key, value)| {
                     let item = match value.into_pyobject(py) {
                         Ok(item) => item,
                         Err(never) => match never {},
                     };
                     let _ = dict.set_item(key, item);
-                }
+                });
                 dict.into_any()
             }
         })

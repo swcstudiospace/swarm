@@ -94,25 +94,32 @@ fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
     // rather than being silently pruned, so encode's duplicate check does
     // not mask a depth fault behind ``ensure_finite_at`` running later.
     let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
-    while let Some((item, depth)) = stack.pop() {
+    gsd_continuum::unfold(|| {
+        let Some((item, depth)) = stack.pop() else {
+            return Some(false);
+        };
         if depth > MAX_JSON_DEPTH {
-            return true;
+            return Some(true);
         }
         match item {
             Json::Obj(fields) => {
                 let mut seen = std::collections::HashSet::new();
-                for (key, child) in fields {
-                    if !seen.insert(key.as_str()) {
-                        return true;
+                let duplicated = fields.iter().any(|(key, child)| {
+                    let duplicate = !seen.insert(key.as_str());
+                    if !duplicate {
+                        stack.push((child, depth + 1));
                     }
-                    stack.push((child, depth + 1));
+                    duplicate
+                });
+                if duplicated {
+                    return Some(true);
                 }
             }
             Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
             _ => {}
         }
-    }
-    false
+        None
+    })
 }
 
 const KNOWN_REQUEST_FIELDS: [&str; 12] = [
@@ -137,7 +144,7 @@ fn reject_known_fields(request: &Json) -> Result<(), SeamError> {
     match request {
         Json::Obj(fields) => {
             let mut seen = std::collections::HashSet::new();
-            for (key, value) in fields {
+            fields.iter().try_for_each(|(key, value)| {
                 if KNOWN_REQUEST_FIELDS.contains(&key.as_str()) {
                     if !seen.insert(key.as_str()) {
                         reject_duplicate_keys_at(value, 1)?;
@@ -146,8 +153,8 @@ fn reject_known_fields(request: &Json) -> Result<(), SeamError> {
                     reject_deep_or_nonfinite_at(value, 1)?;
                     reject_duplicate_keys_at(value, 1)?;
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         }
         _ => {
             reject_deep_or_nonfinite_at(request, 0)?;
@@ -167,18 +174,21 @@ fn reject_deep_or_nonfinite(value: &Json) -> Result<(), SeamError> {
 fn reject_deep_or_nonfinite_at(value: &Json, depth: usize) -> Result<(), SeamError> {
     let invalid = || SeamError::new(ErrorCode::Input, "invalid JSON");
     let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
-    while let Some((item, depth)) = stack.pop() {
+    gsd_continuum::unfold(|| {
+        let Some((item, depth)) = stack.pop() else {
+            return Some(Ok(()));
+        };
         if depth > MAX_JSON_DEPTH {
-            return Err(invalid());
+            return Some(Err(invalid()));
         }
         match item {
-            Json::Float(number) if !number.is_finite() => return Err(invalid()),
+            Json::Float(number) if !number.is_finite() => return Some(Err(invalid())),
             Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
             Json::Obj(fields) => stack.extend(fields.iter().map(|(_, item)| (item, depth + 1))),
             _ => {}
         }
-    }
-    Ok(())
+        None
+    })
 }
 
 fn reject_duplicate_keys_at(value: &Json, depth: usize) -> Result<(), SeamError> {
@@ -236,25 +246,27 @@ fn event_walls_value(fields: &[(String, Json)]) -> Result<EventWalls, SeamError>
     let mut walls = Vec::with_capacity(entries.len());
     let mut was_int = Vec::with_capacity(entries.len());
     let mut ints = Vec::with_capacity(entries.len());
-    for (lane, values) in entries {
+    entries.iter().try_for_each(|(lane, values)| {
         let Json::Arr(values) = values else {
             return Err(bad_field("event_walls"));
         };
         let mut lane_walls = Vec::with_capacity(values.len());
         let mut lane_flags = Vec::with_capacity(values.len());
         let mut lane_ints = Vec::with_capacity(values.len());
-        for value in values {
+        values.iter().try_for_each(|value| {
             let Some((wall, is_int, original)) = wall_number(value) else {
                 return Err(bad_field("event_walls"));
             };
             lane_walls.push(wall);
             lane_flags.push(is_int);
             lane_ints.push(original);
-        }
+            Ok(())
+        })?;
         walls.push((lane.clone(), lane_walls));
         was_int.push((lane.clone(), lane_flags));
         ints.push((lane.clone(), lane_ints));
-    }
+        Ok(())
+    })?;
     Ok((walls, was_int, ints))
 }
 
@@ -268,7 +280,7 @@ fn row_fields(row: &Json, name: &str) -> Result<Fields, SeamError> {
 /// Groups the `verdicts` entries by task id; a task id may appear once.
 fn verdicts_of(entries: &[Json]) -> Result<Verdicts<'_>, SeamError> {
     let mut grouped: Verdicts<'_> = HashMap::new();
-    for entry in entries {
+    entries.iter().try_for_each(|entry| {
         let fields = object_of(entry, "verdicts")?;
         let task_id = str_of(fields, "task_id")?;
         let rows = list_of(fields, "rows")?;
@@ -278,7 +290,8 @@ fn verdicts_of(entries: &[Json]) -> Result<Verdicts<'_>, SeamError> {
                 "request field verdicts has a duplicate task entry",
             ));
         }
-    }
+        Ok(())
+    })?;
     Ok(grouped)
 }
 
@@ -286,9 +299,8 @@ fn verdicts_of(entries: &[Json]) -> Result<Verdicts<'_>, SeamError> {
 fn latest_for(verdicts: &Verdicts<'_>, task_id: &str) -> Result<Vec<LatestRow>, SeamError> {
     let mut latest: Vec<LatestRow> = Vec::new();
     if let Some(rows) = verdicts.get(task_id) {
-        for row in rows.iter() {
-            push_latest(&mut latest, row_fields(row, "verdicts rows")?)?;
-        }
+        rows.iter()
+            .try_for_each(|row| push_latest(&mut latest, row_fields(row, "verdicts rows")?))?;
     }
     Ok(latest)
 }
@@ -350,22 +362,24 @@ fn list_reply(
     if let Some(id) = header.correlation.filter(|id| !id.is_empty()) {
         check_safe_id(id, "correlation id")?;
     }
-    let mut tasks: Vec<Task> = Vec::new();
-    for row in list_of(fields, "tasks")? {
-        tasks.push(Task::from_row(row_fields(row, "tasks")?)?);
-    }
+    let tasks = list_of(fields, "tasks")?
+        .iter()
+        .map(|row| Task::from_row(row_fields(row, "tasks")?))
+        .collect::<Result<Vec<_>, _>>()?;
     if tasks.is_empty() {
         let answer = empty_status(header.correlation, header.db_path, header.swarm_dir);
         return Ok(finish(answer, header.agent, header.script));
     }
     let satisfied = satisfied_ids(&tasks);
     let mut counts: Vec<(String, i64)> = Vec::new();
-    let mut rows: Vec<StatusRow> = Vec::with_capacity(tasks.len());
-    for task in &tasks {
-        count_state(&mut counts, &task.state);
-        let latest = latest_for(verdicts, &task.task_id)?;
-        rows.push(status_row(task, &latest, &satisfied)?);
-    }
+    let rows = tasks
+        .iter()
+        .map(|task| {
+            count_state(&mut counts, &task.state);
+            let latest = latest_for(verdicts, &task.task_id)?;
+            status_row(task, &latest, &satisfied)
+        })
+        .collect::<Result<Vec<StatusRow>, SeamError>>()?;
     let presence = presence_for(&tasks, &header.event_walls, header.now_wall);
     let answer = status_list(
         header.correlation,
@@ -399,10 +413,10 @@ fn history_reply(
     let row = task_row
         .ok_or_else(|| SeamError::new(ErrorCode::Input, "unknown task for history.task_id"))?;
     let task = Task::from_row(row)?;
-    let mut transitions: Vec<Json> = Vec::new();
-    for row in list_of_named(history, "transitions", "history.transitions")? {
-        transitions.push(Json::Obj(row_fields(row, "history.transitions")?));
-    }
+    let transitions = list_of_named(history, "transitions", "history.transitions")?
+        .iter()
+        .map(|row| row_fields(row, "history.transitions").map(Json::Obj))
+        .collect::<Result<Vec<_>, _>>()?;
     let latest = latest_for(verdicts, task_id)?;
     let answer = history_fields(task_id, transitions, latest, &task)?;
     Ok(finish(answer, header.agent, header.script))
@@ -553,13 +567,12 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
     let (now_wall, now_wall_is_int, now_wall_int) = now_wall_value(fields)?;
     let (event_walls, event_walls_is_int, event_walls_int) = event_walls_value(fields)?;
     let mut verdicts: Vec<VerdictEntry<'_>> = Vec::new();
-    for entry in list_of(fields, "verdicts")? {
+    list_of(fields, "verdicts")?.iter().try_for_each(|entry| {
         let entry_fields = object_of(entry, "verdicts")?;
         let task_id = str_of(entry_fields, "task_id")?;
         let rows = list_of(entry_fields, "rows")?;
-        for row in rows {
-            object_of(row, "verdicts rows")?;
-        }
+        rows.iter()
+            .try_for_each(|row| object_of(row, "verdicts rows").map(drop))?;
         if verdicts
             .iter()
             .any(|seen: &VerdictEntry<'_>| seen.task_id == task_id)
@@ -570,7 +583,8 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
             ));
         }
         verdicts.push(VerdictEntry { task_id, rows });
-    }
+        Ok(())
+    })?;
     let (mode, tasks, history) = match mode {
         "list" => {
             // The opposite-mode field carries no data in a canonical request;
@@ -580,9 +594,9 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
                 Some(_) => return Err(bad_field("history")),
             }
             let tasks = list_of(fields, "tasks")?;
-            for row in tasks {
-                object_of(row, "tasks")?;
-            }
+            tasks
+                .iter()
+                .try_for_each(|row| object_of(row, "tasks").map(drop))?;
             (OrchStatusMode::List, tasks, None)
         }
         "history" => {
@@ -602,9 +616,9 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
                 _ => return Err(bad_field("history.task")),
             };
             let transitions = list_of_named(history, "transitions", "history.transitions")?;
-            for row in transitions {
-                object_of(row, "history.transitions")?;
-            }
+            transitions
+                .iter()
+                .try_for_each(|row| object_of(row, "history.transitions").map(drop))?;
             (
                 OrchStatusMode::History,
                 &[] as &[Json],
@@ -654,21 +668,23 @@ fn nonfinite_error() -> SeamError {
 /// overflowing the stack.
 fn ensure_finite_at(root: &Json, depth: usize) -> Result<(), SeamError> {
     let mut stack: Vec<(&Json, usize)> = vec![(root, depth)];
-    while let Some((value, depth)) = stack.pop() {
+    gsd_continuum::unfold(|| {
+        let Some((value, depth)) = stack.pop() else {
+            return Some(Ok(()));
+        };
         if matches!(value, Json::Float(number) if !number.is_finite()) {
-            return Err(nonfinite_error());
+            return Some(Err(nonfinite_error()));
         }
         if depth > MAX_JSON_DEPTH {
-            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+            return Some(Err(SeamError::new(ErrorCode::Input, "invalid JSON")));
         }
         match value {
-            Json::Float(number) if !number.is_finite() => return Err(nonfinite_error()),
             Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
             Json::Obj(fields) => stack.extend(fields.iter().map(|(_, item)| (item, depth + 1))),
             _ => {}
         }
-    }
-    Ok(())
+        None
+    })
 }
 
 fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<String, SeamError> {
@@ -722,14 +738,14 @@ fn write_array(values: &[Json], level: usize, out: &mut String) {
         return;
     }
     out.push('[');
-    for (index, item) in values.iter().enumerate() {
+    values.iter().enumerate().for_each(|(index, item)| {
         if index > 0 {
             out.push(',');
         }
         out.push('\n');
         push_indent(out, level + 1);
         write_value(item, level + 1, out);
-    }
+    });
     out.push('\n');
     push_indent(out, level);
     out.push(']');
@@ -741,7 +757,7 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
         return;
     }
     out.push('{');
-    for (index, (key, item)) in fields.iter().enumerate() {
+    fields.iter().enumerate().for_each(|(index, (key, item))| {
         if index > 0 {
             out.push(',');
         }
@@ -750,7 +766,7 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
         write_str(key, out);
         out.push_str(": ");
         write_value(item, level + 1, out);
-    }
+    });
     out.push('\n');
     push_indent(out, level);
     out.push('}');
@@ -774,18 +790,19 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     // field, then the mode's own rows.
     {
         let mut seen = std::collections::HashSet::new();
-        for entry in &request.verdicts {
-            for row in entry.rows {
+        request.verdicts.iter().try_for_each(|entry| {
+            entry.rows.iter().try_for_each(|row| {
                 object_of(row, "verdicts rows")?;
-                reject_duplicate_keys_at(row, 4)?;
-            }
+                reject_duplicate_keys_at(row, 4)
+            })?;
             if !seen.insert(entry.task_id) {
                 return Err(SeamError::new(
                     ErrorCode::Input,
                     "request field verdicts has a duplicate task entry",
                 ));
             }
-        }
+            Ok(())
+        })?;
     }
     match request.mode {
         OrchStatusMode::List if request.history.is_some() => return Err(bad_field("history")),
@@ -795,46 +812,47 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     }
     match request.mode {
         OrchStatusMode::List => {
-            for row in request.tasks {
+            request.tasks.iter().try_for_each(|row| {
                 object_of(row, "tasks")?;
-                reject_duplicate_keys_at(row, 2)?;
-            }
+                reject_duplicate_keys_at(row, 2)
+            })?;
         }
         OrchStatusMode::History => {
             if let Some(history) = &request.history {
                 if let Some(task) = history.task {
                     let mut seen = std::collections::HashSet::new();
-                    for (key, _) in task {
-                        if !seen.insert(key.as_str()) {
-                            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
-                        }
+                    if !task.iter().all(|(key, _)| seen.insert(key.as_str())) {
+                        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
                     }
-                    for (_, value) in task {
-                        reject_duplicate_keys_at(value, 3)?;
-                    }
+                    task.iter()
+                        .try_for_each(|(_, value)| reject_duplicate_keys_at(value, 3))?;
                 }
-                for row in history.transitions {
+                history.transitions.iter().try_for_each(|row| {
                     object_of(row, "history.transitions")?;
-                    reject_duplicate_keys_at(row, 3)?;
-                }
+                    reject_duplicate_keys_at(row, 3)
+                })?;
             }
         }
     }
     {
         let mut seen = std::collections::HashSet::new();
-        for (lane, _) in &request.event_walls {
-            if !seen.insert(lane.as_str()) {
-                return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
-            }
+        if !request
+            .event_walls
+            .iter()
+            .all(|(lane, _)| seen.insert(lane.as_str()))
+        {
+            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
         }
     }
     if !request.now_wall.is_finite() {
         return Err(nonfinite_error());
     }
-    for (_, walls) in &request.event_walls {
-        if walls.iter().any(|wall| !wall.is_finite()) {
-            return Err(nonfinite_error());
-        }
+    if request
+        .event_walls
+        .iter()
+        .any(|(_, walls)| walls.iter().any(|wall| !wall.is_finite()))
+    {
+        return Err(nonfinite_error());
     }
     // Parallel int vectors must match event_walls exactly (lanes in order,
     // per-lane lengths), and every wall triple must agree, both before the
@@ -863,33 +881,40 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         request.now_wall_is_int,
         request.now_wall_int,
     )?;
-    for (((_lane, walls), (_flag_lane, flags)), (_int_lane, ints)) in request
+    request
         .event_walls
         .iter()
         .zip(&request.event_walls_is_int)
         .zip(&request.event_walls_int)
-    {
-        for ((wall, was_int), int_value) in walls.iter().zip(flags.iter()).zip(ints.iter()) {
-            wall_text_int(*wall, *was_int, *int_value)?;
-        }
-    }
-    for row in request.tasks {
-        ensure_finite_at(row, 2)?;
-    }
-    for entry in &request.verdicts {
-        for row in entry.rows {
-            ensure_finite_at(row, 4)?;
-        }
-    }
+        .try_for_each(
+            |(((_lane, walls), (_flag_lane, flags)), (_int_lane, ints))| {
+                walls
+                    .iter()
+                    .zip(flags)
+                    .zip(ints)
+                    .try_for_each(|((wall, was_int), int_value)| {
+                        wall_text_int(*wall, *was_int, *int_value).map(drop)
+                    })
+            },
+        )?;
+    request
+        .tasks
+        .iter()
+        .try_for_each(|row| ensure_finite_at(row, 2))?;
+    request
+        .verdicts
+        .iter()
+        .flat_map(|entry| entry.rows)
+        .try_for_each(|row| ensure_finite_at(row, 4))?;
     if let Some(history) = &request.history {
         if let Some(task) = history.task {
-            for (_, value) in task {
-                ensure_finite_at(value, 3)?;
-            }
+            task.iter()
+                .try_for_each(|(_, value)| ensure_finite_at(value, 3))?;
         }
-        for row in history.transitions {
-            ensure_finite_at(row, 3)?;
-        }
+        history
+            .transitions
+            .iter()
+            .try_for_each(|row| ensure_finite_at(row, 3))?;
     }
     let mut out = String::from("{");
     let mut first = true;
@@ -926,26 +951,30 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         out.push_str("[]");
     } else {
         out.push('[');
-        for (index, entry) in request.verdicts.iter().enumerate() {
-            if index > 0 {
+        request
+            .verdicts
+            .iter()
+            .enumerate()
+            .for_each(|(index, entry)| {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                push_indent(&mut out, 2);
+                out.push('{');
+                out.push('\n');
+                push_indent(&mut out, 3);
+                out.push_str("\"task_id\": ");
+                write_str(entry.task_id, &mut out);
                 out.push(',');
-            }
-            out.push('\n');
-            push_indent(&mut out, 2);
-            out.push('{');
-            out.push('\n');
-            push_indent(&mut out, 3);
-            out.push_str("\"task_id\": ");
-            write_str(entry.task_id, &mut out);
-            out.push(',');
-            out.push('\n');
-            push_indent(&mut out, 3);
-            out.push_str("\"rows\": ");
-            write_array(entry.rows, 3, &mut out);
-            out.push('\n');
-            push_indent(&mut out, 2);
-            out.push('}');
-        }
+                out.push('\n');
+                push_indent(&mut out, 3);
+                out.push_str("\"rows\": ");
+                write_array(entry.rows, 3, &mut out);
+                out.push('\n');
+                push_indent(&mut out, 2);
+                out.push('}');
+            });
         out.push('\n');
         push_indent(&mut out, 1);
         out.push(']');
@@ -993,49 +1022,55 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         out.push('{');
         // Indexed access, not ``zip``: a length/lane mismatch is invalid
         // JSON here too, never a silently truncated rendering.
-        for (index, (lane, walls)) in request.event_walls.iter().enumerate() {
-            let flags = request
-                .event_walls_is_int
-                .get(index)
-                .map(|(_, flags)| flags)
-                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
-            let ints = request
-                .event_walls_int
-                .get(index)
-                .map(|(_, ints)| ints)
-                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
-            if index > 0 {
-                out.push(',');
-            }
-            out.push('\n');
-            push_indent(&mut out, 2);
-            write_str(lane, &mut out);
-            out.push_str(": ");
-            if walls.is_empty() {
-                out.push_str("[]");
-            } else {
-                out.push('[');
-                for (j, wall) in walls.iter().enumerate() {
-                    let was_int = flags
-                        .get(j)
-                        .copied()
-                        .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
-                    let original = ints
-                        .get(j)
-                        .copied()
-                        .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
-                    if j > 0 {
-                        out.push(',');
-                    }
-                    out.push('\n');
-                    push_indent(&mut out, 3);
-                    out.push_str(&wall_text_int(*wall, was_int, original)?);
+        request.event_walls.iter().enumerate().try_for_each(
+            |(index, (lane, walls))| -> Result<(), SeamError> {
+                let flags = request
+                    .event_walls_is_int
+                    .get(index)
+                    .map(|(_, flags)| flags)
+                    .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+                let ints = request
+                    .event_walls_int
+                    .get(index)
+                    .map(|(_, ints)| ints)
+                    .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+                if index > 0 {
+                    out.push(',');
                 }
                 out.push('\n');
                 push_indent(&mut out, 2);
-                out.push(']');
-            }
-        }
+                write_str(lane, &mut out);
+                out.push_str(": ");
+                if walls.is_empty() {
+                    out.push_str("[]");
+                } else {
+                    out.push('[');
+                    walls.iter().enumerate().try_for_each(
+                        |(j, wall)| -> Result<(), SeamError> {
+                            let was_int = flags
+                                .get(j)
+                                .copied()
+                                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+                            let original = ints
+                                .get(j)
+                                .copied()
+                                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+                            if j > 0 {
+                                out.push(',');
+                            }
+                            out.push('\n');
+                            push_indent(&mut out, 3);
+                            out.push_str(&wall_text_int(*wall, was_int, original)?);
+                            Ok(())
+                        },
+                    )?;
+                    out.push('\n');
+                    push_indent(&mut out, 2);
+                    out.push(']');
+                }
+                Ok(())
+            },
+        )?;
         out.push('\n');
         push_indent(&mut out, 1);
         out.push('}');

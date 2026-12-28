@@ -12,7 +12,9 @@ rust_library(
     name = "gsd-route",
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
-    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//:swarm/continuum/charts/task.chart.json",
+    ],
     crate_features = ["default", "host-routes", "write-routes", "write-routes-2"],
     edition = "2021",
     rustc_env = {
@@ -22,6 +24,7 @@ rust_library(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
     ],
     visibility = ["//visibility:public"],
 )
@@ -37,6 +40,7 @@ rust_test(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
     ],
     visibility = ["//visibility:private"],
 )
@@ -60,6 +64,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-route",
     ],
     visibility = ["//visibility:private"],
@@ -84,6 +89,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-route",
     ],
     visibility = ["//visibility:private"],
@@ -108,6 +114,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-route",
     ],
     visibility = ["//visibility:private"],

@@ -242,58 +242,45 @@ pub fn serialize_batch<M: prost::Message>(messages: &[M]) -> SerdeResult<Vec<u8>
     let serializer = Serializer::new();
     let mut results = Vec::with_capacity(messages.len());
 
-    for msg in messages {
+    messages.iter().try_for_each(|msg| -> SerdeResult<()> {
         let encoded = serializer.serialize(msg)?;
         // Prefix with length for framing
         let len = frame_len(encoded.len())?.to_le_bytes();
         results.extend_from_slice(&len);
         results.extend_from_slice(&encoded);
-    }
+        Ok(())
+    })?;
 
     Ok(results)
 }
 
 /// Deserialize batch of messages
 pub fn deserialize_batch<M: prost::Message + Default>(bytes: &[u8]) -> SerdeResult<Vec<M>> {
-    let mut offset = 0;
-    let mut results = Vec::new();
+    let truncated = |reason: &str| {
+        SerdeError::from(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            reason,
+        ))
+    };
+    let mut rest = bytes;
 
-    while offset < bytes.len() {
-        // Each record is a 4-byte little-endian length followed by that many bytes.
-        // Bytes that cannot form a whole record are truncated input, not a clean end.
-        if bytes.len() - offset < 4 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated batch: incomplete length prefix",
-            )
-            .into());
-        }
-
-        let len = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-
-        offset += 4;
-
-        if bytes.len() - offset < len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated batch: record body shorter than its length prefix",
-            )
-            .into());
-        }
-
-        let msg_bytes = &bytes[offset..offset + len];
-        let msg = deserialize_from_storage(msg_bytes)?;
-        results.push(msg);
-
-        offset += len;
-    }
-
-    Ok(results)
+    // Each record is a 4-byte little-endian length followed by that many bytes.
+    // Bytes that cannot form a whole record are truncated input, not a clean end.
+    std::iter::from_fn(|| {
+        (!rest.is_empty()).then(|| -> SerdeResult<M> {
+            let (prefix, tail) = rest
+                .split_first_chunk::<4>()
+                .ok_or_else(|| truncated("truncated batch: incomplete length prefix"))?;
+            let (record, next) = tail
+                .split_at_checked(u32::from_le_bytes(*prefix) as usize)
+                .ok_or_else(|| {
+                    truncated("truncated batch: record body shorter than its length prefix")
+                })?;
+            rest = next;
+            deserialize_from_storage(record)
+        })
+    })
+    .collect()
 }
 
 /// Registry for message descriptors (for dynamic serialization)
@@ -328,12 +315,12 @@ impl DescriptorRegistry {
     ) -> Result<(), SerdeError> {
         let bytes = prost::Message::encode_to_vec(file_descriptor_set);
         let pool = prost_reflect::DescriptorPool::decode(bytes.as_slice())?;
-        for file_desc in pool.files() {
-            for msg_desc in file_desc.messages() {
+        pool.files().for_each(|file_desc| {
+            file_desc.messages().for_each(|msg_desc| {
                 let type_url = msg_desc.full_name().to_string();
                 self.register(type_url, msg_desc);
-            }
-        }
+            });
+        });
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ categories = ["concurrency", "development-tools"]
 keywords = ["scheduler", "aimd", "claims", "orchestration"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

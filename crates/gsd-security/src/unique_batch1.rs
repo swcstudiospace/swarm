@@ -258,17 +258,19 @@ pub fn register_a01_batch(dispatcher: &mut Dispatcher) {
 /// caller can flip one tool's flag independently afterwards.
 pub fn a01_batch_dispatcher(legacy_fallback_enabled: bool) -> Dispatcher {
     let mut registry = Registry::new();
-    for tool in [
+    [
         orch_dag_blocked_tool(legacy_fallback_enabled),
         orch_gate_coverage_tool(legacy_fallback_enabled),
         orch_rework_bound_tool(legacy_fallback_enabled),
         orch_dispatch_batch_tool(legacy_fallback_enabled),
         orch_budget_guard_tool(legacy_fallback_enabled),
-    ] {
+    ]
+    .into_iter()
+    .for_each(|tool| {
         registry
             .register(tool)
             .expect("A01 batch tools are well-formed");
-    }
+    });
     let mut dispatcher = Dispatcher::new(registry);
     register_a01_batch(&mut dispatcher);
     dispatcher
@@ -467,28 +469,30 @@ fn unresolved_of(deps: &[(&str, BTreeSet<String>)]) -> BTreeSet<String> {
     let known: BTreeSet<String> = deps.iter().map(|(id, _)| (*id).to_string()).collect();
     let mut pending: HashMap<&str, usize> = HashMap::new();
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (id, needs) in deps {
+    deps.iter().for_each(|(id, needs)| {
         pending.insert(id, needs.intersection(&known).count());
-        for need in needs.intersection(&known) {
+        needs.intersection(&known).for_each(|need| {
             dependents.entry(need.as_str()).or_default().push(id);
-        }
-    }
+        });
+    });
     let mut ready: Vec<&str> = deps
         .iter()
         .map(|(id, _)| *id)
         .filter(|id| pending[id] == 0)
         .collect();
-    while let Some(done) = ready.pop() {
+    gsd_continuum::unfold(|| {
+        let Some(done) = ready.pop() else {
+            return Some(());
+        };
         if let Some(nexts) = dependents.get(done) {
-            for next in nexts {
+            ready.extend(nexts.iter().copied().filter(|next| {
                 let count = pending.get_mut(next).expect("dependent pending tracked");
                 *count -= 1;
-                if *count == 0 {
-                    ready.push(next);
-                }
-            }
+                *count == 0
+            }));
         }
-    }
+        None
+    });
     deps.iter()
         .map(|(id, _)| *id)
         .filter(|id| pending[id] > 0)
@@ -509,7 +513,7 @@ fn dag_blocked_impl(payload: &Value) -> Result<Value, DispatchError> {
     let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
     let mut state: Vec<(String, Value)> = Vec::with_capacity(tasks.len());
     let mut deps_owned: Vec<BTreeSet<String>> = Vec::with_capacity(tasks.len());
-    for entry in tasks {
+    tasks.iter().try_for_each(|entry| -> Result<(), DispatchError> {
         let entry = entry.as_object().ok_or_else(|| {
             invalid(
                 tool,
@@ -537,24 +541,19 @@ fn dag_blocked_impl(payload: &Value) -> Result<Value, DispatchError> {
                 "each task must carry a \"depends_on\" array of strings".to_string(),
             )
         })?;
-        let mut set = BTreeSet::new();
-        for dep in depends {
-            match dep.as_str() {
-                Some(dep) => {
-                    set.insert(dep.to_string());
-                }
-                None => {
-                    return Err(invalid(
-                        tool,
-                        "depends_on entries must be strings".to_string(),
-                    ));
-                }
-            }
-        }
+        let set = depends
+            .iter()
+            .map(|dep| {
+                dep.as_str().map(str::to_string).ok_or_else(|| {
+                    invalid(tool, "depends_on entries must be strings".to_string())
+                })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
         ids.push(id.to_string());
         state.push((id.to_string(), task_state));
         deps_owned.push(set);
-    }
+        Ok(())
+    })?;
     let deps: Vec<(&str, BTreeSet<String>)> = ids
         .iter()
         .zip(deps_owned)
@@ -562,15 +561,14 @@ fn dag_blocked_impl(payload: &Value) -> Result<Value, DispatchError> {
         .collect();
 
     // Contract check: duplicate task ids (sorted for the message).
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut dupes: BTreeSet<String> = BTreeSet::new();
-    for id in &ids {
-        if !seen.insert(id.clone()) {
-            dupes.insert(id.clone());
-        }
-    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let dupes: BTreeSet<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !seen.insert(*id))
+        .collect();
     if !dupes.is_empty() {
-        let dupes: Vec<String> = dupes.into_iter().collect();
+        let dupes: Vec<&str> = dupes.into_iter().collect();
         return Ok(invalid_dict(
             "tasks",
             format!("duplicate task ids: {}", dupes.join(", ")),
@@ -599,11 +597,10 @@ fn dag_blocked_impl(payload: &Value) -> Result<Value, DispatchError> {
     // Python iterates `sorted(state)` — ids in lexicographic order.
     let mut ordered_ids: Vec<&str> = state_map.keys().copied().collect();
     ordered_ids.sort_unstable();
-    for tid in ordered_ids {
-        let tid_state = state_map[tid];
-        if !is_dispatchable(tid_state) {
-            continue;
-        }
+    let dispatchable = ordered_ids
+        .into_iter()
+        .filter(|tid| is_dispatchable(state_map[*tid]));
+    dispatchable.for_each(|tid| {
         let needs = deps_map[tid];
         let missing: Vec<String> = needs
             .iter()
@@ -639,7 +636,7 @@ fn dag_blocked_impl(payload: &Value) -> Result<Value, DispatchError> {
         } else {
             waiting.push(tid.to_string());
         }
-    }
+    });
 
     Ok(json!({
         "state": "SUCCESS",
@@ -679,30 +676,24 @@ fn gate_coverage_impl(payload: &Value) -> Result<Value, DispatchError> {
 
     // Structural parse: risk of every rule first, exactly as Python
     // collects `risks` before anything else.
-    let mut rule_risks: Vec<String> = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let rule = rule.as_object().ok_or_else(|| {
-            invalid(
-                tool,
-                "each rule must be an object with a \"risk\" and a \"gates\" array of strings"
-                    .to_string(),
-            )
-        })?;
-        let rule_risk = rule
-            .get("risk")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(tool, "each rule must carry a string \"risk\"".to_string()))?;
-        rule_risks.push(rule_risk.to_string());
-    }
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut has_dups = false;
-    for risk in &rule_risks {
-        if !seen.insert(risk.clone()) {
-            has_dups = true;
-            break;
-        }
-    }
-    if has_dups {
+    let rule_risks = rules
+        .iter()
+        .map(|rule| {
+            let rule = rule.as_object().ok_or_else(|| {
+                invalid(
+                    tool,
+                    "each rule must be an object with a \"risk\" and a \"gates\" array of strings"
+                        .to_string(),
+                )
+            })?;
+            rule.get("risk")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| invalid(tool, "each rule must carry a string \"risk\"".to_string()))
+        })
+        .collect::<Result<Vec<String>, DispatchError>>()?;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    if !rule_risks.iter().all(|risk| seen.insert(risk)) {
         return Ok(invalid_dict("rules", "duplicate risk class".to_string()));
     }
 
@@ -725,41 +716,42 @@ fn gate_coverage_impl(payload: &Value) -> Result<Value, DispatchError> {
             )
         })?;
     let mut required: Vec<String> = Vec::new();
-    for gate in gates {
-        match gate.as_str() {
-            Some(gate) => {
-                if !required.iter().any(|seen| seen == gate) {
-                    required.push(gate.to_string());
-                }
+    gates
+        .iter()
+        .try_for_each(|gate| -> Result<(), DispatchError> {
+            let gate = gate
+                .as_str()
+                .ok_or_else(|| invalid(tool, "gates entries must be strings".to_string()))?;
+            if !required.iter().any(|seen| seen == gate) {
+                required.push(gate.to_string());
             }
-            None => {
-                return Err(invalid(tool, "gates entries must be strings".to_string()));
-            }
-        }
-    }
+            Ok(())
+        })?;
 
     // Latest verdict per gate (results are chronological; last wins).
     let mut last: BTreeMap<String, String> = BTreeMap::new();
-    for row in results {
-        let row = row.as_object().ok_or_else(|| {
-            invalid(
-                tool,
-                "each result must be an object with a string \"gate\" and a string \"verdict\""
-                    .to_string(),
-            )
+    results
+        .iter()
+        .try_for_each(|row| -> Result<(), DispatchError> {
+            let row = row.as_object().ok_or_else(|| {
+                invalid(
+                    tool,
+                    "each result must be an object with a string \"gate\" and a string \"verdict\""
+                        .to_string(),
+                )
+            })?;
+            let gate = row.get("gate").and_then(Value::as_str).ok_or_else(|| {
+                invalid(tool, "each result must carry a string \"gate\"".to_string())
+            })?;
+            let verdict = row.get("verdict").and_then(Value::as_str).ok_or_else(|| {
+                invalid(
+                    tool,
+                    "each result must carry a string \"verdict\"".to_string(),
+                )
+            })?;
+            last.insert(gate.to_string(), verdict.to_string());
+            Ok(())
         })?;
-        let gate = row
-            .get("gate")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(tool, "each result must carry a string \"gate\"".to_string()))?;
-        let verdict = row.get("verdict").and_then(Value::as_str).ok_or_else(|| {
-            invalid(
-                tool,
-                "each result must carry a string \"verdict\"".to_string(),
-            )
-        })?;
-        last.insert(gate.to_string(), verdict.to_string());
-    }
 
     let covered = required.iter().all(|gate| {
         matches!(
@@ -898,27 +890,23 @@ fn dispatch_batch_impl(payload: &Value) -> Result<Value, DispatchError> {
         }
     };
 
-    for (agent, count) in running.iter() {
-        match count.as_i64() {
-            Some(count) if count >= 0 => {}
-            _ => {
-                return Ok(invalid_dict(
-                    "running",
-                    format!("running['{agent}'] must be an integer >= 0"),
-                ));
-            }
-        }
+    if let Some((agent, _)) = running
+        .iter()
+        .find(|(_, count)| !count.as_i64().is_some_and(|count| count >= 0))
+    {
+        return Ok(invalid_dict(
+            "running",
+            format!("running['{agent}'] must be an integer >= 0"),
+        ));
     }
-    for (agent, ceiling) in ceilings.iter() {
-        match ceiling.as_i64() {
-            Some(ceiling) if ceiling >= 1 => {}
-            _ => {
-                return Ok(invalid_dict(
-                    "ceilings",
-                    format!("ceilings['{agent}'] must be an integer >= 1"),
-                ));
-            }
-        }
+    if let Some((agent, _)) = ceilings
+        .iter()
+        .find(|(_, ceiling)| !ceiling.as_i64().is_some_and(|ceiling| ceiling >= 1))
+    {
+        return Ok(invalid_dict(
+            "ceilings",
+            format!("ceilings['{agent}'] must be an integer >= 1"),
+        ));
     }
 
     // Ready-entry checks first (Python returns the duplicate/ceiling
@@ -931,50 +919,63 @@ fn dispatch_batch_impl(payload: &Value) -> Result<Value, DispatchError> {
     }
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut tasks: Vec<ReadyTask> = Vec::with_capacity(ready.len());
-    for (index, entry) in ready.iter().enumerate() {
-        let entry = entry.as_object().ok_or_else(|| {
-            invalid(
-                tool,
-                "each ready entry must be an object with a string \"id\" and a string \"agent_id\""
-                    .to_string(),
-            )
-        })?;
-        let id = entry.get("id").and_then(Value::as_str).ok_or_else(|| {
-            invalid(
-                tool,
-                "each ready entry must carry a string \"id\"".to_string(),
-            )
-        })?;
-        if !seen.insert(id.to_string()) {
-            return Ok(invalid_dict("ready", format!("duplicate task id '{id}'")));
-        }
-        let agent = entry
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
+    // Each entry yields `Some(invalid-input value)` to reject the payload.
+    let rejection = ready
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| -> Result<Option<Value>, DispatchError> {
+            let entry = entry.as_object().ok_or_else(|| {
                 invalid(
                     tool,
-                    "each ready entry must carry a string \"agent_id\"".to_string(),
+                    "each ready entry must be an object with a string \"id\" and a string \"agent_id\""
+                        .to_string(),
                 )
             })?;
-        if !ceilings.contains_key(agent) {
-            return Ok(invalid_dict(
-                "ceilings",
-                format!("no ceiling for agent '{agent}' (task '{id}'); pass its max_parallel"),
-            ));
-        }
-        let priority = match entry.get("priority") {
-            None => 0.0,
-            Some(value) => value
-                .as_f64()
-                .ok_or_else(|| invalid(tool, "ready priorities must be numbers".to_string()))?,
-        };
-        tasks.push(ReadyTask {
-            id: id.to_string(),
-            agent: agent.to_string(),
-            priority,
-            index,
-        });
+            let id = entry.get("id").and_then(Value::as_str).ok_or_else(|| {
+                invalid(
+                    tool,
+                    "each ready entry must carry a string \"id\"".to_string(),
+                )
+            })?;
+            if !seen.insert(id.to_string()) {
+                return Ok(Some(invalid_dict(
+                    "ready",
+                    format!("duplicate task id '{id}'"),
+                )));
+            }
+            let agent = entry
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    invalid(
+                        tool,
+                        "each ready entry must carry a string \"agent_id\"".to_string(),
+                    )
+                })?;
+            if !ceilings.contains_key(agent) {
+                return Ok(Some(invalid_dict(
+                    "ceilings",
+                    format!("no ceiling for agent '{agent}' (task '{id}'); pass its max_parallel"),
+                )));
+            }
+            let priority = match entry.get("priority") {
+                None => 0.0,
+                Some(value) => value
+                    .as_f64()
+                    .ok_or_else(|| invalid(tool, "ready priorities must be numbers".to_string()))?,
+            };
+            tasks.push(ReadyTask {
+                id: id.to_string(),
+                agent: agent.to_string(),
+                priority,
+                index,
+            });
+            Ok(None)
+        })
+        .find_map(Result::transpose)
+        .transpose()?;
+    if let Some(value) = rejection {
+        return Ok(value);
     }
 
     let cap = field_number(tool, obj, "global_cap")?;
@@ -997,7 +998,7 @@ fn dispatch_batch_impl(payload: &Value) -> Result<Value, DispatchError> {
 
     let mut start: Vec<String> = Vec::new();
     let mut deferred: Vec<Value> = Vec::new();
-    for task in &tasks {
+    tasks.iter().for_each(|task| {
         let ceiling = ceilings[task.agent.as_str()]
             .as_i64()
             .expect("validated above");
@@ -1010,7 +1011,7 @@ fn dispatch_batch_impl(payload: &Value) -> Result<Value, DispatchError> {
             *counts.entry(task.agent.clone()).or_insert(0) += 1;
             start.push(task.id.clone());
         }
-    }
+    });
 
     let slots: BTreeMap<&str, i64> = ceilings
         .iter()
@@ -1145,19 +1146,19 @@ fn budget_guard_impl(payload: &Value) -> Result<Value, DispatchError> {
     const DIMS: [&str; 3] = ["tokens", "wall_s", "cost_usd"];
     const EPSILON: f64 = 1e-9;
     let mut ratios: Vec<(String, f64)> = Vec::with_capacity(3);
-    for dim in DIMS {
+    let rejection = DIMS.into_iter().find_map(|dim| {
         let limit_key = format!("max_{dim}");
         let limit = match budget.get(limit_key.as_str()) {
             Some(value) if is_number(value) => value.as_f64().expect("numbers convert"),
             _ => {
-                return Ok(invalid_dict(
+                return Some(invalid_dict(
                     "budget",
                     format!("{limit_key} must be a number above 0"),
                 ));
             }
         };
         if limit <= 0.0 {
-            return Ok(invalid_dict(
+            return Some(invalid_dict(
                 "budget",
                 format!("{limit_key} must be a number above 0"),
             ));
@@ -1165,26 +1166,30 @@ fn budget_guard_impl(payload: &Value) -> Result<Value, DispatchError> {
         let used = match usage.get(dim) {
             Some(value) if is_number(value) => value.as_f64().expect("numbers convert"),
             _ => {
-                return Ok(invalid_dict(
+                return Some(invalid_dict(
                     "usage",
                     format!("{dim} must be a number >= 0"),
                 ));
             }
         };
         if used < 0.0 {
-            return Ok(invalid_dict(
+            return Some(invalid_dict(
                 "usage",
                 format!("{dim} must be a number >= 0"),
             ));
         }
         let ratio = used / limit;
         if !ratio.is_finite() {
-            return Ok(invalid_dict(
+            return Some(invalid_dict(
                 "usage",
                 format!("{dim} is too large relative to {limit_key} to compare"),
             ));
         }
         ratios.push((dim.to_string(), ratio));
+        None
+    });
+    if let Some(value) = rejection {
+        return Ok(value);
     }
 
     let breached: Vec<String> = ratios

@@ -52,27 +52,42 @@ pub async fn read_plan_rows(
     candidate_ids: &[String],
 ) -> Result<PlanRows, WriterError> {
     let mut correlations = vec![correlation.to_string()];
-    for id in candidate_ids {
-        if let Some(owner) = tx.correlation_of(id).await? {
-            if !correlations.contains(&owner) {
-                correlations.push(owner);
+    let _ = gsd_continuum::try_fold_async(
+        candidate_ids,
+        (&mut correlations, &mut *tx),
+        move |(correlations, tx), id| async move {
+            if let Some(owner) = tx.correlation_of(id).await? {
+                if !correlations.contains(&owner) {
+                    correlations.push(owner);
+                }
             }
-        }
-    }
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue((correlations, tx)))
+        },
+    )
+    .await?;
     let mut correlation_tasks = Vec::new();
-    let mut prefix_tasks = Vec::new();
-    for owner in &correlations {
-        for row in tx.task_rows_of_correlation(owner).await? {
-            let is_candidate = matches!(
-                obj_get(&row, "task_id"),
+    let _ = gsd_continuum::try_fold_async(
+        &correlations,
+        (&mut correlation_tasks, &mut *tx),
+        move |(correlation_tasks, tx), owner| async move {
+            correlation_tasks.extend(tx.task_rows_of_correlation(owner).await?);
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue((
+                correlation_tasks,
+                tx,
+            )))
+        },
+    )
+    .await?;
+    let prefix_tasks = correlation_tasks
+        .iter()
+        .filter(|row| {
+            matches!(
+                obj_get(row, "task_id"),
                 Some(Json::Str(id)) if candidate_ids.contains(id)
-            );
-            if is_candidate {
-                prefix_tasks.push(row.clone());
-            }
-            correlation_tasks.push(row);
-        }
-    }
+            )
+        })
+        .cloned()
+        .collect();
     Ok(PlanRows {
         prefix_tasks,
         correlation_tasks,
@@ -209,7 +224,7 @@ fn unsupported(message: String) -> WriterError {
 ///
 /// A not-started [`ErrorKind::Unsupported`] error for the first op that cannot be written.
 pub fn check_plan_ops(ops: &[PlanOp]) -> Result<(), WriterError> {
-    for op in ops {
+    ops.iter().try_for_each(|op| {
         match op {
             PlanOp::Create(task) => {
                 StoredTask::of(task)?;
@@ -229,8 +244,8 @@ pub fn check_plan_ops(ops: &[PlanOp]) -> Result<(), WriterError> {
                 }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Writes the derived ops in order inside the caller's transaction: `store.create` as [`Tx::insert_task`], `store.transition` as
@@ -247,29 +262,35 @@ pub async fn write_plan_ops(
 ) -> Result<PlanWritten, WriterError> {
     check_plan_ops(ops)?;
     let mut written = PlanWritten::default();
-    for op in ops {
-        match op {
-            PlanOp::Create(task) => {
-                let stored = StoredTask::of(task)?;
-                tx.insert_task(&stored.row()).await?;
-                written.created += 1;
+    let _ = gsd_continuum::try_fold_async(
+        ops,
+        (&mut written, &mut *tx),
+        move |(written, tx), op| async move {
+            match op {
+                PlanOp::Create(task) => {
+                    let stored = StoredTask::of(task)?;
+                    tx.insert_task(&stored.row()).await?;
+                    written.created += 1;
+                }
+                PlanOp::Transition(step) => {
+                    tx.apply_state(&StateChange {
+                        task_id: &step.task_id,
+                        from: step.from,
+                        to: step.to,
+                        columns: &[],
+                        actor: step.actor,
+                        reason: &step.reason,
+                        updated_at: now,
+                        ts: now,
+                    })
+                    .await?;
+                    written.transitions += 1;
+                }
             }
-            PlanOp::Transition(step) => {
-                tx.apply_state(&StateChange {
-                    task_id: &step.task_id,
-                    from: step.from,
-                    to: step.to,
-                    columns: &[],
-                    actor: step.actor,
-                    reason: &step.reason,
-                    updated_at: now,
-                    ts: now,
-                })
-                .await?;
-                written.transitions += 1;
-            }
-        }
-    }
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue((written, tx)))
+        },
+    )
+    .await?;
     Ok(written)
 }
 

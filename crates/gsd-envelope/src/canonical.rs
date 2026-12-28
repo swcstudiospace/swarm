@@ -127,12 +127,12 @@ fn write_value(value: &Json, out: &mut String) {
         Json::Str(text) => write_string(text, out),
         Json::Arr(items) => {
             out.push('[');
-            for (index, item) in items.iter().enumerate() {
+            items.iter().enumerate().for_each(|(index, item)| {
                 if index > 0 {
                     out.push(',');
                 }
                 write_value(item, out);
-            }
+            });
             out.push(']');
         }
         Json::Obj(fields) => write_object(fields, false, out),
@@ -147,37 +147,38 @@ fn write_object(fields: &[(String, Json)], skip_sig: bool, out: &mut String) {
     // `String` orders by UTF-8 bytes, which is Python's code point order for `str`.
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     out.push('{');
-    for (index, (key, item)) in sorted.into_iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        write_string(key, out);
-        out.push(':');
-        write_value(item, out);
-    }
+    sorted
+        .into_iter()
+        .enumerate()
+        .for_each(|(index, (key, item))| {
+            if index > 0 {
+                out.push(',');
+            }
+            write_string(key, out);
+            out.push(':');
+            write_value(item, out);
+        });
     out.push('}');
 }
 
 fn write_string(text: &str, out: &mut String) {
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            control if u32::from(control) < 0x20 => {
-                let code = u32::from(control) as usize;
-                out.push_str("\\u00");
-                out.push(char::from(HEX[code >> 4]));
-                out.push(char::from(HEX[code & 15]));
-            }
-            other => out.push(other),
+    text.chars().for_each(|ch| match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{08}' => out.push_str("\\b"),
+        '\u{0c}' => out.push_str("\\f"),
+        control if u32::from(control) < 0x20 => {
+            let code = u32::from(control) as usize;
+            out.push_str("\\u00");
+            out.push(char::from(HEX[code >> 4]));
+            out.push(char::from(HEX[code & 15]));
         }
-    }
+        other => out.push(other),
+    });
     out.push('"');
 }
 
@@ -194,8 +195,10 @@ fn hex4(bytes: &[u8]) -> Option<u32> {
 fn has_lone_surrogate_escape(bytes: &[u8]) -> bool {
     let mut in_string = false;
     let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
+    gsd_continuum::unfold(|| {
+        let Some(&byte) = bytes.get(at) else {
+            return Some(false);
+        };
         if !in_string {
             in_string = byte == b'"';
             at += 1;
@@ -204,7 +207,7 @@ fn has_lone_surrogate_escape(bytes: &[u8]) -> bool {
             at += 1;
         } else if byte == b'\\' && bytes.get(at + 1) == Some(&b'u') {
             let Some(unit) = hex4(&bytes[at + 2..]) else {
-                return false;
+                return Some(false);
             };
             at += 6;
             if (0xD800..0xDC00).contains(&unit) {
@@ -212,19 +215,19 @@ fn has_lone_surrogate_escape(bytes: &[u8]) -> bool {
                     .then(|| hex4(&bytes[at + 2..]))
                     .flatten();
                 if !low.is_some_and(|second| (0xDC00..0xE000).contains(&second)) {
-                    return true;
+                    return Some(true);
                 }
                 at += 6;
             } else if (0xDC00..0xE000).contains(&unit) {
-                return true;
+                return Some(true);
             }
         } else if byte == b'\\' {
             at += 2;
         } else {
             at += 1;
         }
-    }
-    false
+        None
+    })
 }
 
 #[cfg(test)]

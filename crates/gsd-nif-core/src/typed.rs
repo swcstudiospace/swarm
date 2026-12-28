@@ -123,33 +123,30 @@ pub(crate) fn echo_for_error(value: &str) -> String {
     const MARKER: &str = "...(truncated)";
     // Collect escaped units only until the cap is exceeded (bounded work/memory):
     // each unit is at least 1 byte, so at most MAX_ECHO_BYTES + 1 units are kept.
-    let mut units: Vec<String> = Vec::new();
     let mut total = 0usize;
-    let mut truncated = false;
-    for c in value.chars() {
-        let escaped: String = match c {
-            '\u{2028}' => "\\u{2028}".to_string(),
-            '\u{2029}' => "\\u{2029}".to_string(),
-            '\u{85}' => "\\u{85}".to_string(),
-            _ => c.escape_debug().collect(),
-        };
-        total += escaped.len();
-        if total > MAX_ECHO_BYTES {
-            truncated = true;
-            break;
-        }
-        units.push(escaped);
-    }
-    if !truncated {
+    let units: Vec<String> = value
+        .chars()
+        .map(|c| -> String {
+            match c {
+                '\u{2028}' => "\\u{2028}".to_string(),
+                '\u{2029}' => "\\u{2029}".to_string(),
+                '\u{85}' => "\\u{85}".to_string(),
+                _ => c.escape_debug().collect(),
+            }
+        })
+        .map_while(|escaped| {
+            total += escaped.len();
+            (total <= MAX_ECHO_BYTES).then_some(escaped)
+        })
+        .collect();
+    if total <= MAX_ECHO_BYTES {
         return units.concat();
     }
     let mut out = String::with_capacity(MAX_ECHO_BYTES);
-    for unit in &units {
-        if out.len() + unit.len() > MAX_ECHO_BYTES - MARKER.len() {
-            break;
-        }
-        out.push_str(unit);
-    }
+    out.extend(units.iter().scan(0_usize, |len, unit| {
+        *len += unit.len();
+        (*len <= MAX_ECHO_BYTES - MARKER.len()).then_some(unit.as_str())
+    }));
     out.push_str(MARKER);
     out
 }
@@ -215,13 +212,11 @@ impl VersionPayload {
         let obj = value
             .as_object()
             .ok_or_else(|| NifError::Input("version payload must be a JSON object".to_string()))?;
-        for key in obj.keys() {
-            if key != "api" && key != "crate" {
-                return Err(NifError::Input(format!(
-                    "unknown key in version payload: {}",
-                    echo_for_error(key)
-                )));
-            }
+        if let Some(key) = obj.keys().find(|key| *key != "api" && *key != "crate") {
+            return Err(NifError::Input(format!(
+                "unknown key in version payload: {}",
+                echo_for_error(key)
+            )));
         }
         let api = required_string(obj, "api")?;
         let crate_version = required_string(obj, "crate")?;

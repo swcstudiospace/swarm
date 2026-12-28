@@ -213,47 +213,51 @@ impl<'a> PlanValidator<'a> {
     fn validate_columns(&self, plan: &TransitionPlan) -> Result<Columns, PlanViolation> {
         let mut state_seen = false;
         let mut columns = Columns::default();
-        for (index, (name, value)) in plan.columns.iter().enumerate() {
-            if !ALLOWED_COLUMNS.contains(&name.as_str()) {
-                return Err(PlanViolation::UnknownColumn {
-                    column: name.clone(),
-                });
-            }
-            if plan.columns[..index]
-                .iter()
-                .any(|(earlier, _)| earlier == name)
-            {
-                return Err(PlanViolation::DuplicateColumn {
-                    column: name.clone(),
-                });
-            }
-            let wrong = |expected| PlanViolation::ColumnType {
-                column: name.clone(),
-                expected,
-            };
-            match (name.as_str(), value) {
-                ("state", Json::Str(state)) => {
-                    if *state != plan.to {
-                        return Err(PlanViolation::StateColumnMismatch {
-                            plan: plan.to.clone(),
-                        });
-                    }
-                    state_seen = true;
+        plan.columns
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, (name, value))| {
+                if !ALLOWED_COLUMNS.contains(&name.as_str()) {
+                    return Err(PlanViolation::UnknownColumn {
+                        column: name.clone(),
+                    });
                 }
-                ("state", _) => return Err(wrong("text")),
-                ("attempt", Json::Int(number)) => columns.attempt = Some(*number),
-                ("attempt", _) => return Err(wrong("an integer")),
-                ("rework_loops", Json::Int(number)) => columns.rework_loops = Some(*number),
-                ("rework_loops", _) => return Err(wrong("an integer")),
-                ("notes", object @ Json::Obj(_)) => {
-                    if has_non_finite(object) {
-                        return Err(PlanViolation::NonFiniteNotes);
-                    }
-                    columns.notes = Some(to_python_dumps(object));
+                if plan.columns[..index]
+                    .iter()
+                    .any(|(earlier, _)| earlier == name)
+                {
+                    return Err(PlanViolation::DuplicateColumn {
+                        column: name.clone(),
+                    });
                 }
-                _ => return Err(wrong("an object")),
-            }
-        }
+                let wrong = |expected| PlanViolation::ColumnType {
+                    column: name.clone(),
+                    expected,
+                };
+                match (name.as_str(), value) {
+                    ("state", Json::Str(state)) => {
+                        if *state != plan.to {
+                            return Err(PlanViolation::StateColumnMismatch {
+                                plan: plan.to.clone(),
+                            });
+                        }
+                        state_seen = true;
+                    }
+                    ("state", _) => return Err(wrong("text")),
+                    ("attempt", Json::Int(number)) => columns.attempt = Some(*number),
+                    ("attempt", _) => return Err(wrong("an integer")),
+                    ("rework_loops", Json::Int(number)) => columns.rework_loops = Some(*number),
+                    ("rework_loops", _) => return Err(wrong("an integer")),
+                    ("notes", object @ Json::Obj(_)) => {
+                        if has_non_finite(object) {
+                            return Err(PlanViolation::NonFiniteNotes);
+                        }
+                        columns.notes = Some(to_python_dumps(object));
+                    }
+                    _ => return Err(wrong("an object")),
+                }
+                Ok(())
+            })?;
         if !state_seen {
             return Err(PlanViolation::MissingStateColumn);
         }
@@ -267,26 +271,30 @@ impl<'a> PlanValidator<'a> {
                 count: plan.audit.len(),
             });
         }
-        let mut at = plan.from.as_str();
-        for (index, step) in plan.audit.iter().enumerate() {
-            if step.from != at {
-                return Err(PlanViolation::Unchained {
-                    index,
-                    expected: at.to_string(),
-                    found: step.from.clone(),
-                });
-            }
-            if !legal_targets(at).is_some_and(|targets| targets.contains(&step.to.as_str())) {
-                return Err(PlanViolation::IllegalStep {
-                    from: step.from.clone(),
-                    to: step.to.clone(),
-                });
-            }
-            if step.actor != self.actor {
-                return Err(PlanViolation::ActorMismatch { index });
-            }
-            at = &step.to;
-        }
+        let at =
+            plan.audit
+                .iter()
+                .enumerate()
+                .try_fold(plan.from.as_str(), |at, (index, step)| {
+                    if step.from != at {
+                        return Err(PlanViolation::Unchained {
+                            index,
+                            expected: at.to_string(),
+                            found: step.from.clone(),
+                        });
+                    }
+                    if !legal_targets(at).is_some_and(|targets| targets.contains(&step.to.as_str()))
+                    {
+                        return Err(PlanViolation::IllegalStep {
+                            from: step.from.clone(),
+                            to: step.to.clone(),
+                        });
+                    }
+                    if step.actor != self.actor {
+                        return Err(PlanViolation::ActorMismatch { index });
+                    }
+                    Ok(step.to.as_str())
+                })?;
         if at != plan.to {
             return Err(PlanViolation::AuditEnd {
                 found: at.to_string(),

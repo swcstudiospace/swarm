@@ -390,37 +390,31 @@ pub fn dir_size_bytes(path: &Path) -> DirSizeOutcome {
     let mut bytes = 0u64;
     let mut errors = 0u64;
     let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let read = match std::fs::read_dir(&dir) {
-            Ok(read) => read,
-            Err(_) => {
-                errors = errors.saturating_add(1);
-                continue;
-            }
+    gsd_continuum::unfold(|| {
+        let Some(dir) = stack.pop() else {
+            return Some(());
         };
-        for entry in read {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => {
-                    errors = errors.saturating_add(1);
-                    continue;
-                }
-            };
-            let candidate = entry.path();
-            let meta = match std::fs::symlink_metadata(&candidate) {
-                Ok(meta) => meta,
-                Err(_) => {
-                    errors = errors.saturating_add(1);
-                    continue;
-                }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            errors = errors.saturating_add(1);
+            return None;
+        };
+        read.for_each(|entry| {
+            let described = entry.and_then(|entry| {
+                let candidate = entry.path();
+                std::fs::symlink_metadata(&candidate).map(|meta| (candidate, meta))
+            });
+            let Ok((candidate, meta)) = described else {
+                errors = errors.saturating_add(1);
+                return;
             };
             if meta.is_dir() && !meta.is_symlink() {
                 stack.push(candidate);
             } else if meta.is_file() {
                 bytes = bytes.saturating_add(meta.len());
             }
-        }
-    }
+        });
+        None
+    });
     DirSizeOutcome { bytes, errors }
 }
 

@@ -579,15 +579,19 @@ impl GraphTelemetry {
         let mut out = String::from("{\"dump\":");
         out.push_str(&dump);
         out.push_str(",\"counters\":{");
-        for (i, (name, value)) in self.registry.snapshot().iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "\"{}\":{value}",
-                crate::logging::json_escape(name)
-            ));
-        }
+        self.registry
+            .snapshot()
+            .iter()
+            .enumerate()
+            .for_each(|(i, (name, value))| {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "\"{}\":{value}",
+                    crate::logging::json_escape(name)
+                ));
+            });
         out.push_str("}}");
         out
     }

@@ -17,6 +17,9 @@ rust_library(
         "CARGO_PKG_NAME": "gsd-redact",
         "CARGO_PKG_VERSION": "0.1.0",
     },
+    deps = [
+        "//crates/gsd-continuum:gsd-continuum",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -30,6 +33,7 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
     },
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "@crates//:serde_json",
     ],
     visibility = ["//visibility:private"],
@@ -53,6 +57,7 @@ rust_test(
     ],
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-redact",
         "@crates//:serde_json",
     ],
@@ -77,6 +82,7 @@ rust_test(
     ],
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-redact",
         "@crates//:serde_json",
     ],

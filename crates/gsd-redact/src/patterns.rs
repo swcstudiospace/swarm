@@ -83,7 +83,7 @@ fn at(s: &[char], i: usize) -> Option<char> {
 }
 
 /// Number of consecutive characters from `i` that satisfy `f`, looking at no more than `cap` of them.
-fn run_len(s: &[char], i: usize, cap: usize, f: fn(char) -> bool) -> usize {
+pub(crate) fn run_len(s: &[char], i: usize, cap: usize, f: fn(char) -> bool) -> usize {
     s.iter().skip(i).take(cap).take_while(|&&c| f(c)).count()
 }
 
@@ -117,20 +117,20 @@ pub fn name_sep(s: &[char], pos: usize) -> Option<NameSep> {
     // Every candidate inside one run shares both, so a long run is read once.
     let mut run_end = 0;
     let mut tail: Option<(usize, bool)> = None;
-    for i in pos..s.len() {
-        let Some(c) = at(s, i) else { break };
+    (pos..s.len()).find_map(|i| {
+        let c = s[i];
         if !(is_alpha(c) || c == '_') {
-            continue;
+            return None;
         }
         // (?<![A-Za-z0-9_]) and (?<![A-Za-z0-9_][.-])
         if i > 0 && at(s, i - 1).is_some_and(is_word) {
-            continue;
+            return None;
         }
         if i > 1
             && at(s, i - 1).is_some_and(|p| p == '.' || p == '-')
             && at(s, i - 2).is_some_and(is_word)
         {
-            continue;
+            return None;
         }
         if i >= run_end {
             run_end = i + run_len(s, i, usize::MAX, is_name_char);
@@ -146,8 +146,8 @@ pub fn name_sep(s: &[char], pos: usize) -> Option<NameSep> {
                 });
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// What `[ \t]{0,32}[=:][ \t]{0,32}` matches at `e`: `(end, separator is '=')`.
@@ -171,39 +171,38 @@ fn name_sep_tail(s: &[char], e: usize) -> Option<(usize, bool)> {
 /// 1 to 8 blanks, then neither `-` nor ASCII whitespace; each of those is the only way to match (a shorter flag or fewer blanks
 /// would leave a flag character or a blank at the place where the pattern needs something else).
 pub fn flag_sep(s: &[char], pos: usize) -> Option<FlagSep> {
-    for i in pos..s.len() {
+    (pos..s.len()).find_map(|i| {
         if at(s, i) != Some('-') || (i > 0 && at(s, i - 1).is_some_and(is_flag_char)) {
-            continue;
+            return None;
         }
         let mut j = i + 1;
         if at(s, j) == Some('-') {
             j += 1;
         }
         if !at(s, j).is_some_and(is_alpha) {
-            continue;
+            return None;
         }
         j += 1;
         let tail = run_len(s, j, 64, is_flag_char);
         if tail > 63 {
-            continue;
+            return None;
         }
         let name_end = j + tail;
         let blanks = run_len(s, name_end, 9, is_blank);
         if !(1..=8).contains(&blanks) {
-            continue;
+            return None;
         }
         let end = name_end + blanks;
         // (?![-\s]): the end of the string passes.
         if at(s, end).is_some_and(|c| c == '-' || is_space(c)) {
-            continue;
+            return None;
         }
-        return Some(FlagSep {
+        Some(FlagSep {
             start: i,
             name_end,
             end,
-        });
-    }
-    None
+        })
+    })
 }
 
 /// Python `_NAME_BARE_RE.match(s, pos)` (`re.ASCII`): `(?:[^\s&;"'\\]|\\[ \t]|\\(?!"))+`. Returns the end of the match.
@@ -224,21 +223,19 @@ pub fn flag_bare(s: &[char], pos: usize) -> Option<usize> {
 /// alternative takes ends the match. A backslash takes the blank after it (second alternative) before it takes itself (third),
 /// and takes itself only when no `"` follows (a following end of string passes the negative lookahead).
 fn bare(s: &[char], pos: usize, stop_joiners: bool) -> Option<usize> {
-    let mut i = pos;
-    while let Some(c) = at(s, i) {
-        if c == '\\' {
-            match at(s, i + 1) {
-                Some(d) if is_blank(d) => i += 2,
-                Some('"') => break,
-                _ => i += 1,
-            }
-        } else if is_space(c) || c == '"' || c == '\'' || (stop_joiners && (c == '&' || c == ';')) {
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    (i > pos).then_some(i)
+    // Each step is the position after the character (or the escaped blank) at `i`; `None` stops the value before `i`.
+    let end = std::iter::successors(Some(pos), |&i| match at(s, i)? {
+        '\\' => match at(s, i + 1) {
+            Some(d) if is_blank(d) => Some(i + 2),
+            Some('"') => None,
+            _ => Some(i + 1),
+        },
+        '"' | '\'' => None,
+        '&' | ';' if stop_joiners => None,
+        c => (!is_space(c)).then_some(i + 1),
+    })
+    .last()?;
+    (end > pos).then_some(end)
 }
 
 /// Python `_EOL_RE.search(s, pos)` (`[\r\n]`): the index of the first CR or LF at or after `pos`.
@@ -274,38 +271,35 @@ fn is_pair_name_char(c: char) -> bool {
 /// followed by a name character, not by the closing quote). The blank runs are capped at 8, and after the colon the blanks
 /// must be followed by a quote, so a ninth blank fails the match.
 pub fn pair(s: &[char], pos: usize) -> Option<Pair> {
-    for i in pos..s.len() {
-        let Some(q) = at(s, i).filter(|&c| c == '"' || c == '\'') else {
-            continue;
-        };
+    (pos..s.len()).find_map(|i| {
+        let q = at(s, i).filter(|&c| c == '"' || c == '\'')?;
         let name_len = run_len(s, i + 1, 81, is_pair_name_char);
         if !(1..=80).contains(&name_len) {
-            continue;
+            return None;
         }
         let name_end = i + 1 + name_len;
         if at(s, name_end) != Some(q) {
-            continue;
+            return None;
         }
         let mut k = name_end + 1;
         let blanks = run_len(s, k, 9, is_blank);
         k += blanks;
         if blanks > 8 || at(s, k) != Some(':') {
-            continue;
+            return None;
         }
         k += 1;
         let blanks = run_len(s, k, 9, is_blank);
         k += blanks;
         if blanks > 8 || !at(s, k).is_some_and(|c| c == '"' || c == '\'') {
-            continue;
+            return None;
         }
-        return Some(Pair {
+        Some(Pair {
             start: i,
             name_start: i + 1,
             name_end,
             end: k,
-        });
-    }
-    None
+        })
+    })
 }
 
 /// A `["name"] =` match of [`subscript`] (`_SUBSCRIPT_RE`).
@@ -368,44 +362,43 @@ pub fn subscript(s: &[char], pos: usize) -> Option<Subscript> {
 /// The name is the whole run of name characters (1 to 80). The name is then followed by exactly `bs_len` backslashes and a
 /// quote, and the value by exactly `bs_len` backslashes and a quote that the pattern only looks at.
 pub fn esc_pair(s: &[char], pos: usize) -> Option<EscPair> {
-    for i in pos..s.len() {
+    (pos..s.len()).find_map(|i| {
         if at(s, i) != Some('\\') || (i > 0 && at(s, i - 1) == Some('\\')) {
-            continue;
+            return None;
         }
         let bs_len = run_len(s, i, 32, |c| c == '\\');
         if bs_len > 31 || at(s, i + bs_len) != Some('"') {
-            continue;
+            return None;
         }
         let name_start = i + bs_len + 1;
         let name_len = run_len(s, name_start, 81, is_pair_name_char);
         if !(1..=80).contains(&name_len) {
-            continue;
+            return None;
         }
         let name_end = name_start + name_len;
         if !esc_quote_at(s, name_end, bs_len) {
-            continue;
+            return None;
         }
         let mut k = name_end + bs_len + 1;
         let blanks = run_len(s, k, 9, is_blank);
         k += blanks;
         if blanks > 8 || at(s, k) != Some(':') {
-            continue;
+            return None;
         }
         k += 1;
         let blanks = run_len(s, k, 9, is_blank);
         k += blanks;
         if blanks > 8 || !esc_quote_at(s, k, bs_len) {
-            continue;
+            return None;
         }
-        return Some(EscPair {
+        Some(EscPair {
             start: i,
             bs_len,
             name_start,
             name_end,
             end: k,
-        });
-    }
-    None
+        })
+    })
 }
 
 #[cfg(test)]

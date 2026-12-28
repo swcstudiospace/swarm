@@ -211,18 +211,19 @@ pub fn plan_advisory(
             .cmp(&b.last_use_epoch_secs)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut entries = Vec::new();
     let mut reclaimed = 0u64;
-    for candidate in candidates {
-        if free_bytes.saturating_add(reclaimed) > warn_free_bytes {
-            break;
-        }
-        reclaimed = reclaimed.saturating_add(candidate.size_bytes);
-        entries.push(EvictItem {
-            path: candidate.path.clone(),
-            bytes: candidate.size_bytes,
-        });
-    }
+    let entries: Vec<EvictItem> = candidates
+        .into_iter()
+        .map_while(|candidate| {
+            (free_bytes.saturating_add(reclaimed) <= warn_free_bytes).then(|| {
+                reclaimed = reclaimed.saturating_add(candidate.size_bytes);
+                EvictItem {
+                    path: candidate.path.clone(),
+                    bytes: candidate.size_bytes,
+                }
+            })
+        })
+        .collect();
     EvictionAdvisory {
         count: entries.len(),
         total_bytes: reclaimed,

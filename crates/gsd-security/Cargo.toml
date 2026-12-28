@@ -9,6 +9,7 @@ categories = ["security", "sandbox", "audit", "encryption"]
 keywords = ["security", "sandbox", "audit", "pii", "capability", "isolation"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-failure = { path = "../gsd-failure" }
 regex = { workspace = true }
 jsonwebtoken = { workspace = true }

@@ -19,6 +19,7 @@ rust_library(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-route:gsd-route",
         "@crates//:ed25519-dalek",
         "@crates//:hmac",
@@ -40,6 +41,7 @@ rust_test(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-route:gsd-route",
         "@crates//:ed25519-dalek",
         "@crates//:hex",
@@ -67,6 +69,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-route:gsd-route",
         ":gsd-envelope",
         "@crates//:ed25519-dalek",
@@ -95,6 +98,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-route:gsd-route",
         ":gsd-envelope",
         "@crates//:ed25519-dalek",
@@ -123,6 +127,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-route:gsd-route",
         ":gsd-envelope",
         "@crates//:ed25519-dalek",

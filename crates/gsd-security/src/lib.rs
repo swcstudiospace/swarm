@@ -411,7 +411,7 @@ impl Redactor {
 
         let mut kept: Vec<PendingRedaction> = Vec::with_capacity(pending.len());
         let mut covered_until = 0;
-        for candidate in pending {
+        pending.into_iter().for_each(|candidate| {
             if candidate.start >= covered_until {
                 covered_until = candidate.end;
                 kept.push(candidate);
@@ -422,12 +422,12 @@ impl Redactor {
                     last.end = candidate.end;
                 }
             }
-        }
+        });
 
         let mut output = String::with_capacity(input.len());
         let mut redactions = Vec::with_capacity(kept.len());
         let mut cursor = 0;
-        for found in kept {
+        kept.into_iter().for_each(|found| {
             let rule = &self.rules[found.rule];
             output.push_str(&input[cursor..found.start]);
             output.push_str(&rule.replacement);
@@ -438,7 +438,7 @@ impl Redactor {
                 reason: "PII redaction".to_string(),
             });
             cursor = found.end;
-        }
+        });
         output.push_str(&input[cursor..]);
 
         RedactionResult { output, redactions }

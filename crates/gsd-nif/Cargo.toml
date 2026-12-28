@@ -15,6 +15,7 @@ test = false
 doctest = false
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 rustler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -100,14 +100,15 @@ impl PathClaim {
         }
         let directory = normalized.ends_with('/');
         let mut segments: Vec<Segment> = Vec::new();
-        for text in normalized.split('/') {
+        normalized.split('/').try_for_each(|text| {
             match text {
                 "" | "." => {}
                 ".." => return Err(invalid()),
                 "**" if segments.last().is_some_and(|last| last.double_star) => {}
                 other => segments.push(Segment::new(other)),
             }
-        }
+            Ok(())
+        })?;
         if segments.is_empty() {
             return Err(invalid());
         }
@@ -124,15 +125,17 @@ impl PathClaim {
 
     /// The normalized pattern: the segments joined by `/` (`src/**` for `src/`).
     pub fn pattern(&self) -> String {
-        let mut joined =
-            String::with_capacity(self.segments.iter().map(|s| s.text.len() + 1).sum());
-        for (index, segment) in self.segments.iter().enumerate() {
-            if index > 0 {
-                joined.push('/');
-            }
-            joined.push_str(&segment.text);
-        }
-        joined
+        let capacity = self.segments.iter().map(|s| s.text.len() + 1).sum();
+        self.segments
+            .iter()
+            .fold(String::with_capacity(capacity), |mut joined, segment| {
+                // Segments are never empty, so only the first one finds nothing before it.
+                if !joined.is_empty() {
+                    joined.push('/');
+                }
+                joined.push_str(&segment.text);
+                joined
+            })
     }
 
     /// Whether the claim reserves everything below its path too: an exclusive claim whose last segment has no glob character
@@ -230,16 +233,15 @@ pub fn claims_overlap(a: &PathClaim, b: &PathClaim) -> bool {
 /// table only covers what follows the paired prefix.
 fn paths_overlap(a: Footprint<'_>, b: Footprint<'_>) -> bool {
     let (n, m) = (a.len(), b.len());
-    let mut prefix = 0;
-    while prefix < n && prefix < m && !a.is_double_star(prefix) && !b.is_double_star(prefix) {
-        let (Some(x), Some(y)) = (a.segment(prefix), b.segment(prefix)) else {
-            return false;
-        };
-        if !segment_overlap(x, y) {
-            return false;
-        }
-        prefix += 1;
-    }
+    let paired = (0..n.min(m))
+        .take_while(|&i| !a.is_double_star(i) && !b.is_double_star(i))
+        .try_fold(0, |_, i| match (a.segment(i), b.segment(i)) {
+            (Some(x), Some(y)) if segment_overlap(x, y) => Some(i + 1),
+            _ => None,
+        });
+    let Some(prefix) = paired else {
+        return false;
+    };
     glob_overlap(
         n - prefix,
         m - prefix,
@@ -256,26 +258,25 @@ fn tokenize(segment: &str) -> Vec<Token> {
     let chars: Vec<char> = segment.chars().collect();
     let mut tokens = Vec::with_capacity(chars.len());
     let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                if tokens.last() != Some(&Token::Star) {
-                    tokens.push(Token::Star);
-                }
-            }
-            '?' => tokens.push(Token::Any),
-            '[' => {
-                if let Some(end) = class_end(&chars, i) {
-                    tokens.push(Token::Any);
-                    i = end;
-                    continue;
-                }
-                tokens.push(Token::Literal('['));
-            }
-            other => tokens.push(Token::Literal(other)),
+    std::iter::from_fn(|| {
+        let (token, next) = match *chars.get(i)? {
+            '*' => (Token::Star, i + 1),
+            '?' => (Token::Any, i + 1),
+            '[' => match class_end(&chars, i) {
+                Some(end) => (Token::Any, end),
+                None => (Token::Literal('['), i + 1),
+            },
+            other => (Token::Literal(other), i + 1),
+        };
+        i = next;
+        Some(token)
+    })
+    .for_each(|token| {
+        // a run of stars is one star
+        if token != Token::Star || tokens.last() != Some(&Token::Star) {
+            tokens.push(token);
         }
-        i += 1;
-    }
+    });
     tokens
 }
 
@@ -286,15 +287,9 @@ fn tokenize(segment: &str) -> Vec<Token> {
 /// not directly follow a `[`; when the text ends first, it ends at the last `]` that has at least one body character before it.
 /// `[]` is therefore no class, and `[]a]` is one.
 fn class_end(chars: &[char], start: usize) -> Option<usize> {
-    for (offset, &c) in chars[start + 1..].iter().enumerate() {
-        let at = start + 1 + offset;
-        if c == ']' && chars[at - 1] != '[' {
-            return Some(at + 1);
-        }
-    }
-    (start + 2..chars.len())
-        .rev()
-        .find(|&at| chars[at] == ']')
+    (start + 1..chars.len())
+        .find(|&at| chars[at] == ']' && chars[at - 1] != '[')
+        .or_else(|| (start + 2..chars.len()).rev().find(|&at| chars[at] == ']'))
         .map(|at| at + 1)
 }
 
@@ -345,10 +340,10 @@ fn glob_overlap(
         &mut heap
     };
     ok[n * width + m] = true;
-    for i in (0..=n).rev() {
-        for j in (0..=m).rev() {
+    (0..=n).rev().for_each(|i| {
+        (0..=m).rev().for_each(|j| {
             if i == n && j == m {
-                continue;
+                return;
             }
             let a_is_star = i < n && a_star(i);
             let b_is_star = j < m && b_star(j);
@@ -363,8 +358,8 @@ fn glob_overlap(
                 hit |= ok[(i + 1) * width + j + 1];
             }
             ok[i * width + j] = hit;
-        }
-    }
+        });
+    });
     ok[0]
 }
 

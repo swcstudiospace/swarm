@@ -5,6 +5,8 @@
 //! `--dry-run`, `--transition`, `--history`, `--reason`, an abbreviation, an unknown flag, a positional, a missing value, a
 //! `--` separator and `-h` are outside the grammar: argparse accepts some of them, and this route does not model them.
 
+use std::ops::ControlFlow;
+
 /// The values of one served `orch_status --ingest` call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IngestArgs {
@@ -24,12 +26,14 @@ pub struct IngestArgs {
 pub fn parse_ingest_args(argv: &[String]) -> Option<IngestArgs> {
     let mut out = IngestArgs::default();
     let (mut json, mut ingest) = (false, None);
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
+    let mut args = argv.iter();
+    gsd_continuum::try_unfold(|| -> Option<ControlFlow<()>> {
+        let Some(token) = args.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         let (name, inline) = match token.split_once('=') {
             Some((head, value)) if head.starts_with("--") => (head, Some(value)),
-            _ => (token, None),
+            _ => (token.as_str(), None),
         };
         match name {
             "--json" | "--advisory" => {
@@ -45,14 +49,10 @@ pub fn parse_ingest_args(argv: &[String]) -> Option<IngestArgs> {
             "--ingest" | "--root" | "--repo" | "--task-id" | "--correlation-id" => {
                 let value = match inline {
                     Some(value) => value.to_string(),
-                    None => {
-                        let next = argv.get(index + 1)?;
-                        if next.is_empty() || next.starts_with('-') {
-                            return None;
-                        }
-                        index += 1;
-                        next.clone()
-                    }
+                    None => args
+                        .next()
+                        .filter(|next| !next.is_empty() && !next.starts_with('-'))?
+                        .clone(),
                 };
                 if value.is_empty() {
                     return None;
@@ -70,8 +70,8 @@ pub fn parse_ingest_args(argv: &[String]) -> Option<IngestArgs> {
             }
             _ => return None,
         }
-        index += 1;
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     if !json {
         return None;
     }

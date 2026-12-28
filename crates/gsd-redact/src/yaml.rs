@@ -51,12 +51,19 @@ fn at_line_start(s: &[char], p: usize) -> bool {
     p == 0 || s.get(p - 1) == Some(&'\n')
 }
 
+/// End of the run of characters satisfying `pred` that starts at `i`.
+fn run_end(s: &[char], i: usize, pred: impl Fn(char) -> bool) -> usize {
+    i + s.iter().skip(i).take_while(|&&c| pred(c)).count()
+}
+
 /// End of the run of `[ \t]` starting at `i`.
-fn skip_blanks(s: &[char], mut i: usize) -> usize {
-    while s.get(i).is_some_and(|&c| is_blank(c)) {
-        i += 1;
-    }
-    i
+fn skip_blanks(s: &[char], i: usize) -> usize {
+    run_end(s, i, is_blank)
+}
+
+/// `[^\r\n]`, the text of a comment.
+fn is_comment_text(c: char) -> bool {
+    c != '\r' && c != '\n'
 }
 
 /// `-[ \t]+` when it matches at `i`, as the end of its match; otherwise `i` (the optional group `(?:-[ \t]+)?` is skipped).
@@ -83,10 +90,7 @@ fn name_end(s: &[char], i: usize) -> Option<usize> {
     if !s.get(i).is_some_and(|&c| is_name_start(c)) {
         return None;
     }
-    let mut j = i + 1;
-    while s.get(j).is_some_and(|&c| is_name_char(c)) {
-        j += 1;
-    }
+    let j = run_end(s, i + 1, is_name_char);
     (j - i <= 128).then_some(j)
 }
 
@@ -94,9 +98,7 @@ fn name_end(s: &[char], i: usize) -> Option<usize> {
 /// be neither `\r` nor `\n`).
 fn comment_newline(s: &[char], mut i: usize) -> Option<usize> {
     if s.get(i) == Some(&'#') {
-        while s.get(i).is_some_and(|&c| c != '\r' && c != '\n') {
-            i += 1;
-        }
+        i = run_end(s, i, is_comment_text);
     }
     if s.get(i) == Some(&'\r') {
         i += 1;
@@ -186,19 +188,15 @@ fn block_key_at(s: &[char], p: usize) -> Option<YamlMatch> {
 
 /// `finditer` over `attempt`: matches are never empty, so the search resumes at each match end.
 fn find_all(s: &[char], attempt: fn(&[char], usize) -> Option<YamlMatch>) -> Vec<YamlMatch> {
-    let mut out = Vec::new();
     let mut p = 0;
-    while p < s.len() {
-        if at_line_start(s, p) {
-            if let Some(m) = attempt(s, p) {
-                p = m.end;
-                out.push(m);
-                continue;
-            }
-        }
-        p += 1;
-    }
-    out
+    std::iter::from_fn(|| {
+        let m = (p..s.len())
+            .filter(|&start| at_line_start(s, start))
+            .find_map(|start| attempt(s, start))?;
+        p = m.end;
+        Some(m)
+    })
+    .collect()
 }
 
 /// `_YAML_NAME_RE.finditer(s)`: `name: KEY` (optionally `- name:`, quoted, with a trailing comment) on one line and `value: X` on the
@@ -233,9 +231,7 @@ pub fn indicator_end(s: &[char], start: usize) -> Option<usize> {
     }
     i = skip_blanks(s, i);
     if s.get(i) == Some(&'#') {
-        while s.get(i).is_some_and(|&c| c != '\r' && c != '\n') {
-            i += 1;
-        }
+        i = run_end(s, i, is_comment_text);
     }
     // `(?=\r?\n|\Z)`: no shorter prefix can satisfy it, the next character would be a blank, `#`, sign, digit or comment text.
     let at_eol = match s.get(i) {
@@ -266,27 +262,28 @@ pub fn value_end(s: &[char], start: usize, indent: usize) -> usize {
             eol
         };
     };
-    let mut end = end;
-    let mut pos = find_newline(s, end);
-    while let Some(p) = pos {
-        let ls = p + 1;
-        let le = find_newline(s, ls).unwrap_or(s.len());
-        let line = &s[ls..le];
+    let Some(newline) = find_newline(s, end) else {
+        return end;
+    };
+    s[newline + 1..]
+        .split(|&c| c == '\n')
+        // Each line with the offset of its end.
+        .scan(newline + 1, |ls, line| {
+            let le = *ls + line.len();
+            *ls = le + 1;
+            Some((le, line))
+        })
         // `line.strip(" \t\r")` is non-empty.
-        if line.iter().any(|&c| !matches!(c, ' ' | '\t' | '\r')) {
-            let lead = line.iter().take_while(|&&c| is_blank(c)).count();
-            if lead <= indent {
-                break;
-            }
-            end = if line.last() == Some(&'\r') {
+        .filter(|(_, line)| line.iter().any(|&c| !matches!(c, ' ' | '\t' | '\r')))
+        .take_while(|(_, line)| line.iter().take_while(|&&c| is_blank(c)).count() > indent)
+        .last()
+        .map_or(end, |(le, line)| {
+            if line.last() == Some(&'\r') {
                 le - 1
             } else {
                 le
-            };
-        }
-        pos = (le < s.len()).then_some(le);
-    }
-    end
+            }
+        })
 }
 
 /// `_yaml_spans` (redact.py 938-953): appends to `spans`, in Python's `add` order, the value of every sensitive YAML key: first the
@@ -299,24 +296,26 @@ pub fn yaml_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &crate::reade
     if !s.contains(&'\n') || !s.contains(&':') {
         return;
     }
-    for matches in [name_matches(s), block_key_matches(s)] {
-        let mut last = 0;
-        for m in matches {
-            if m.start < last || !crate::keys::is_sensitive_key(&s[m.name_start..m.name_end]) {
-                continue;
-            }
-            let start = m.end;
-            let mut end = value_end(s, start, m.indent_len());
-            // Both patterns end in a lookahead that guarantees `s[start]` exists; `get` keeps the port panic-free regardless.
-            if let Some(&q @ ('"' | '\'')) = s.get(start) {
-                end = end.max(rd.quoted(start, q, 1, 0).0); // a quoted scalar runs to its closing quote, across lines
-            }
-            if end > start {
-                spans.push((start, end));
-                last = end;
-            }
-        }
-    }
+    [name_matches(s), block_key_matches(s)]
+        .into_iter()
+        .for_each(|matches| {
+            let mut last = 0;
+            matches.into_iter().for_each(|m| {
+                if m.start < last || !crate::keys::is_sensitive_key(&s[m.name_start..m.name_end]) {
+                    return;
+                }
+                let start = m.end;
+                let mut end = value_end(s, start, m.indent_len());
+                // Both patterns end in a lookahead that guarantees `s[start]` exists; `get` keeps the port panic-free regardless.
+                if let Some(&q @ ('"' | '\'')) = s.get(start) {
+                    end = end.max(rd.quoted(start, q, 1, 0).0); // a quoted scalar runs to its closing quote, across lines
+                }
+                if end > start {
+                    spans.push((start, end));
+                    last = end;
+                }
+            });
+        });
 }
 
 #[cfg(test)]

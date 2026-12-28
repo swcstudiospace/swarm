@@ -11,7 +11,9 @@
 //! [`replay_matrix_join`] runs that recorded order again and rebuilds the same log.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use gsd_proto::gsd::v1::Task;
@@ -196,13 +198,16 @@ where
     };
     let report = run_force_parallel(built, config, gated).await?;
 
-    let mut records = Vec::with_capacity(report.outcomes.len());
-    for (id, outcome) in &report.outcomes {
-        let meta = metas
-            .get(id)
-            .ok_or_else(|| SchedulerError::TaskNotFound(id.clone()))?;
-        records.push(completion_record(batch.stage, id, outcome.clone(), meta));
-    }
+    let records = report
+        .outcomes
+        .iter()
+        .map(|(id, outcome)| {
+            let meta = metas
+                .get(id)
+                .ok_or_else(|| SchedulerError::TaskNotFound(id.clone()))?;
+            Ok(completion_record(batch.stage, id, outcome.clone(), meta))
+        })
+        .collect::<SchedulerResult<Vec<_>>>()?;
     let arrival_order: Vec<String> = report.outcomes.iter().map(|(id, _)| id.clone()).collect();
     Ok(MatrixJoinReport {
         dispatch_order: report.dispatch_order,
@@ -257,52 +262,61 @@ where
         .collect();
 
     let mut seen: HashSet<String> = HashSet::with_capacity(recorded_order.len());
-    for id in recorded_order {
-        let Some(task) = pool.get(id) else {
-            return Err(SchedulerError::TaskNotFound(id.clone()));
-        };
-        if seen.contains(id) {
-            return Err(SchedulerError::InvalidDag(format!(
-                "replay order repeats {id}"
-            )));
-        }
-        if let Some(dep) = task
-            .dependencies
-            .iter()
-            .find(|dep| pool.contains_key(&dep.value) && !seen.contains(&dep.value))
-        {
-            return Err(SchedulerError::InvalidDag(format!(
-                "replay runs {id} before its dependency {}",
-                dep.value
-            )));
-        }
-        seen.insert(id.clone());
-    }
+    recorded_order
+        .iter()
+        .try_for_each(|id| -> SchedulerResult<()> {
+            let Some(task) = pool.get(id) else {
+                return Err(SchedulerError::TaskNotFound(id.clone()));
+            };
+            if seen.contains(id) {
+                return Err(SchedulerError::InvalidDag(format!(
+                    "replay order repeats {id}"
+                )));
+            }
+            if let Some(dep) = task
+                .dependencies
+                .iter()
+                .find(|dep| pool.contains_key(&dep.value) && !seen.contains(&dep.value))
+            {
+                return Err(SchedulerError::InvalidDag(format!(
+                    "replay runs {id} before its dependency {}",
+                    dep.value
+                )));
+            }
+            seen.insert(id.clone());
+            Ok(())
+        })?;
 
     let worker = Arc::new(worker);
-
-    let mut records = Vec::with_capacity(recorded_order.len());
-    let mut arrival_order = Vec::with_capacity(recorded_order.len());
-    for id in recorded_order {
-        let Some(task) = pool.get(id).cloned() else {
-            return Err(SchedulerError::TaskNotFound(id.clone()));
-        };
-        let attempt_worker = Arc::clone(&worker);
-        let attempt = async move { (*attempt_worker)(task).await };
-        let outcome = outcome_of(run_isolated(attempt).await);
-        let meta = metas
-            .get(id)
-            .ok_or_else(|| SchedulerError::TaskNotFound(id.clone()))?;
-        records.push(completion_record(batch.stage, id, outcome, meta));
-        arrival_order.push(id.clone());
-    }
+    let stage = batch.stage;
+    let (pool, metas, worker) = (&pool, &metas, &worker);
+    let ControlFlow::Continue(records) = gsd_continuum::try_fold_async(
+        recorded_order,
+        Vec::with_capacity(recorded_order.len()),
+        move |mut records, id| async move {
+            let task = pool
+                .get(id)
+                .cloned()
+                .ok_or_else(|| SchedulerError::TaskNotFound(id.clone()))?;
+            let attempt_worker = Arc::clone(worker);
+            let attempt = async move { (*attempt_worker)(task).await };
+            let outcome = outcome_of(run_isolated(attempt).await);
+            let meta = metas
+                .get(id)
+                .ok_or_else(|| SchedulerError::TaskNotFound(id.clone()))?;
+            records.push(completion_record(stage, id, outcome, meta));
+            Ok::<_, SchedulerError>(ControlFlow::<Infallible, _>::Continue(records))
+        },
+    )
+    .await?;
     let undispatched: Vec<String> = creation_order
         .into_iter()
         .filter(|id| !seen.contains(id))
         .collect();
     Ok(MatrixJoinReport {
         dispatch_order: recorded_order.to_vec(),
-        arrival_order,
+        // Replay is serial, so results arrive in the order the tasks were run.
+        arrival_order: recorded_order.to_vec(),
         undispatched,
         max_in_flight: usize::from(!recorded_order.is_empty()),
         log: CompletionLog::from_records(records),
@@ -332,34 +346,37 @@ fn join_metadata(
     built: &BuiltDag,
 ) -> SchedulerResult<HashMap<String, TaskMeta>> {
     let ids: HashSet<&str> = built.tasks.iter().map(task_id_of).collect();
-    for (id, attempt) in &batch.attempts {
-        if *attempt == 0 || !ids.contains(id.as_str()) {
-            return Err(SchedulerError::Other(format!(
-                "attempt entry {id:?} must name a batch task with attempt >= 1"
-            )));
-        }
+    if let Some((id, _)) = batch
+        .attempts
+        .iter()
+        .find(|(id, attempt)| **attempt == 0 || !ids.contains(id.as_str()))
+    {
+        return Err(SchedulerError::Other(format!(
+            "attempt entry {id:?} must name a batch task with attempt >= 1"
+        )));
     }
     let depths = dependency_depths(&built.tasks);
-    let mut metas = HashMap::with_capacity(built.tasks.len());
-    for (creation, task) in built.tasks.iter().enumerate() {
-        let id = task_id_of(task).to_string();
-        let producer = agent_of(task).to_string();
-        if producer.is_empty() {
-            return Err(SchedulerError::InvalidDag(format!(
-                "task {id} has no subagent type, so it has no producer"
-            )));
-        }
-        metas.insert(
-            id.clone(),
-            TaskMeta {
+    built
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(creation, task)| {
+            let id = task_id_of(task).to_string();
+            let producer = agent_of(task).to_string();
+            if producer.is_empty() {
+                return Err(SchedulerError::InvalidDag(format!(
+                    "task {id} has no subagent type, so it has no producer"
+                )));
+            }
+            let meta = TaskMeta {
                 depth: depths.get(&id).copied().unwrap_or(0),
                 creation,
                 producer,
                 attempt: batch.attempts.get(&id).copied().unwrap_or(1),
-            },
-        );
-    }
-    Ok(metas)
+            };
+            Ok((id, meta))
+        })
+        .collect()
 }
 
 /// Longest dependency chain below each task: roots are 0, a dependent is its deepest dependency + 1.
@@ -371,9 +388,10 @@ fn dependency_depths(tasks: &[Task]) -> HashMap<String, usize> {
         .iter()
         .map(|task| (task_id_of(task).to_string(), 0))
         .collect();
-    for _ in 0..tasks.len() {
+    // `None` ends the passes early, at the first one that changes nothing.
+    let _ = (0..tasks.len()).try_for_each(|_| {
         let mut changed = false;
-        for task in tasks {
+        tasks.iter().for_each(|task| {
             let depth = task
                 .dependencies
                 .iter()
@@ -387,11 +405,9 @@ fn dependency_depths(tasks: &[Task]) -> HashMap<String, usize> {
                     changed = true;
                 }
             }
-        }
-        if !changed {
-            break;
-        }
-    }
+        });
+        changed.then_some(())
+    });
     depths
 }
 

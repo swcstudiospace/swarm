@@ -9,4 +9,5 @@ license = "MIT OR Apache-2.0"
 name = "gsd_nif_core"
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 serde_json = { workspace = true }

@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,16 +107,17 @@ fn parse(argv: &[String]) -> Option<Args> {
     let mut out = Args::default();
     let mut json = false;
     let mut seen: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
+    let mut tokens = argv.iter().map(String::as_str);
+    gsd_continuum::try_unfold(|| {
+        let Some(token) = tokens.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         if token == "--json" {
             if json {
                 return None;
             }
             json = true;
-            continue;
+            return Some(ControlFlow::Continue(()));
         }
         let (flag, inline) = match token.split_once('=') {
             Some((flag, value)) => (flag, Some(value.to_string())),
@@ -137,11 +139,7 @@ fn parse(argv: &[String]) -> Option<Args> {
         seen.push(flag);
         let value = match inline {
             Some(value) => value,
-            None => {
-                let next = argv.get(index)?;
-                index += 1;
-                next.clone()
-            }
+            None => tokens.next()?.to_string(),
         };
         if value.is_empty() || value.starts_with('-') {
             return None;
@@ -161,7 +159,8 @@ fn parse(argv: &[String]) -> Option<Args> {
             }
             _ => return None,
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     json.then_some(out)
 }
 
@@ -246,12 +245,12 @@ fn py_splitlines(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
+    bytes.iter().enumerate().for_each(|(index, &byte)| {
         if matches!(byte, 0x0a..=0x0d | 0x1c..=0x1e) {
             out.push(&text[start..index]);
             start = index + 1;
         }
-    }
+    });
     if start < bytes.len() {
         out.push(&text[start..]);
     }
@@ -289,13 +288,10 @@ fn py_suffix(rel: &str) -> &str {
 fn test_path(rel: &str) -> bool {
     let bytes = rel.as_bytes();
     // (^|/)(tests?|__tests__|spec)/
-    let component_starts = (0..bytes.len()).filter(|&p| p == 0 || bytes[p - 1] == b'/');
-    for start in component_starts {
-        let rest = &bytes[start..];
-        let words: [&[u8]; 4] = [b"test/", b"tests/", b"__tests__/", b"spec/"];
-        if words.iter().any(|word| rest.starts_with(word)) {
-            return true;
-        }
+    let mut component_starts = (0..bytes.len()).filter(|&p| p == 0 || bytes[p - 1] == b'/');
+    let words: [&[u8]; 4] = [b"test/", b"tests/", b"__tests__/", b"spec/"];
+    if component_starts.any(|start| words.iter().any(|word| bytes[start..].starts_with(word))) {
+        return true;
     }
     // (_test|\.test|\.spec|_spec)\.[a-z]+$
     if let Some(dot) = rel.rfind('.') {
@@ -438,17 +434,17 @@ fn placeholder(text: &str) -> bool {
 fn entropy(value: &[u8]) -> f64 {
     let total = value.len() as f64;
     let mut order: Vec<(u8, usize)> = Vec::new();
-    for &byte in value {
-        match order.iter_mut().find(|(seen, _)| *seen == byte) {
+    value.iter().for_each(
+        |&byte| match order.iter_mut().find(|(seen, _)| *seen == byte) {
             Some(slot) => slot.1 += 1,
             None => order.push((byte, 1)),
-        }
-    }
-    let mut sum = 0.0_f64;
-    for (_, count) in order {
+        },
+    );
+    // Folded from +0.0 so an empty value keeps the sign Python's sum gives it.
+    let sum = order.into_iter().fold(0.0_f64, |sum, (_, count)| {
         let probability = count as f64 / total;
-        sum += probability * probability.log2();
-    }
+        sum + probability * probability.log2()
+    });
     -sum
 }
 
@@ -594,22 +590,20 @@ fn keyword_end(lower: &[u8], start: usize) -> Option<usize> {
 /// `(?i)\b(api[_-]?key|...|passwd)\b\s*[:=]\s*['"]([^'"\s]{16,})['"]`: the captured value of the leftmost match.
 fn key_value_secret(bytes: &[u8]) -> Option<&[u8]> {
     let lower = bytes.to_ascii_lowercase();
-    for start in 0..bytes.len() {
+    (0..bytes.len()).find_map(|start| {
         if start > 0 && is_word(bytes[start - 1]) {
-            continue;
+            return None;
         }
-        let Some(end) = keyword_end(&lower, start) else {
-            continue;
-        };
+        let end = keyword_end(&lower, start)?;
         let mut at = end + usize::from(matches!(bytes.get(end), Some(b'\'' | b'"')));
         at += bytes[at..].iter().take_while(|&&b| is_py_space(b)).count();
         if !matches!(bytes.get(at), Some(b':' | b'=')) {
-            continue;
+            return None;
         }
         at += 1;
         at += bytes[at..].iter().take_while(|&&b| is_py_space(b)).count();
         if !matches!(bytes.get(at), Some(b'\'' | b'"')) {
-            continue;
+            return None;
         }
         let value_start = at + 1;
         let run = bytes[value_start..]
@@ -617,14 +611,11 @@ fn key_value_secret(bytes: &[u8]) -> Option<&[u8]> {
             .take_while(|&&b| !matches!(b, b'\'' | b'"') && !is_py_space(b))
             .count();
         let value_end = value_start + run;
-        if run >= 16
+        (run >= 16
             && matches!(bytes.get(value_end), Some(b'\'' | b'"'))
-            && !placeholder_value(&bytes[value_start..value_end])
-        {
-            return Some(&bytes[value_start..value_end]);
-        }
-    }
-    None
+            && !placeholder_value(&bytes[value_start..value_end]))
+        .then(|| &bytes[value_start..value_end])
+    })
 }
 
 /// The evidence string of a redacted secret: its length, never the value (P4-04; `scripts/rev_gate.py` `mechanical_checks`).
@@ -668,7 +659,7 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
     let mut out: Vec<Finding> = Vec::new();
     let mut src_changed = false;
     let mut tests_changed = false;
-    for (rel, change) in changes {
+    changes.iter().for_each(|(rel, change)| {
         let ext = py_suffix(rel);
         let is_code = CODE_EXTS.contains(&ext);
         let is_test = test_path(rel);
@@ -683,7 +674,7 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
                 reason,
                 rel,
             );
-            continue;
+            return;
         }
         if change.binary {
             add(
@@ -694,7 +685,7 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
                 "",
                 rel,
             );
-            continue;
+            return;
         }
         let total = change.added + change.deleted;
         if total > max_lines as i64 {
@@ -713,7 +704,7 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
                 .iter()
                 .any(|(_, text)| text.contains("__main__") || text.contains("argparse"));
         let mut run = 0_usize;
-        for (number, text) in &change.lines {
+        change.lines.iter().for_each(|(number, text)| {
             let location = format!("{rel}:{number}");
             if control_hit(text) {
                 add(
@@ -760,7 +751,7 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
                     &location,
                 );
             }
-            for evidence in secret_evidence(text) {
+            secret_evidence(text).into_iter().for_each(|evidence| {
                 add(
                     &mut out,
                     "major",
@@ -769,9 +760,9 @@ fn mechanical_checks(changes: &BTreeMap<String, Change>, max_lines: usize) -> Ve
                     &evidence,
                     &location,
                 );
-            }
-        }
-    }
+            });
+        });
+    });
     if src_changed && !tests_changed {
         add(
             &mut out,
@@ -887,68 +878,74 @@ fn parse_diff(diff: &str, changes: &mut BTreeMap<String, Change>) -> Result<(), 
     let mut current: Option<String> = None;
     let mut new_no = 0_usize;
     let mut is_code = false;
-    for line in diff.split('\n') {
-        if let Some(header) = line.strip_prefix("+++ ") {
-            let rel = py_strip(header.strip_prefix("b/").unwrap_or(header));
-            is_code = CODE_EXTS.contains(&py_suffix(rel));
-            current = if rel == "/dev/null" {
-                None
-            } else {
-                changes.entry(rel.to_string()).or_default();
-                Some(rel.to_string())
-            };
-            continue;
-        }
-        let Some(key) = current.as_ref() else {
-            continue;
-        };
-        let Some(change) = changes.get_mut(key) else {
-            continue;
-        };
-        if line.starts_with("@@") {
-            new_no = hunk_start(line)?;
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            change.binary |= !is_code && line.contains('\0');
-            change.added += 1;
-            let mut parts = py_splitlines(&line[1..]);
-            if parts.is_empty() {
-                parts.push("");
+    diff.split('\n')
+        .try_for_each(|line| -> Result<(), SeamError> {
+            if let Some(header) = line.strip_prefix("+++ ") {
+                let rel = py_strip(header.strip_prefix("b/").unwrap_or(header));
+                is_code = CODE_EXTS.contains(&py_suffix(rel));
+                current = if rel == "/dev/null" {
+                    None
+                } else {
+                    changes.entry(rel.to_string()).or_default();
+                    Some(rel.to_string())
+                };
+                return Ok(());
             }
-            change
-                .lines
-                .extend(parts.into_iter().map(|part| (new_no, part.to_string())));
-            new_no += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            change.binary |= !is_code && line.contains('\0');
-            change.deleted += 1;
-        }
-    }
-    for change in changes.values_mut().filter(|change| change.binary) {
-        change.added = 0;
-        change.deleted = 0;
-        change.lines.clear();
-    }
+            let Some(key) = current.as_ref() else {
+                return Ok(());
+            };
+            let Some(change) = changes.get_mut(key) else {
+                return Ok(());
+            };
+            if line.starts_with("@@") {
+                new_no = hunk_start(line)?;
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                change.binary |= !is_code && line.contains('\0');
+                change.added += 1;
+                let mut parts = py_splitlines(&line[1..]);
+                if parts.is_empty() {
+                    parts.push("");
+                }
+                change
+                    .lines
+                    .extend(parts.into_iter().map(|part| (new_no, part.to_string())));
+                new_no += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                change.binary |= !is_code && line.contains('\0');
+                change.deleted += 1;
+            }
+            Ok(())
+        })?;
+    changes
+        .values_mut()
+        .filter(|change| change.binary)
+        .for_each(|change| {
+            change.added = 0;
+            change.deleted = 0;
+            change.lines.clear();
+        });
     Ok(())
 }
 
 /// `re.search(r"\+(\d+)", line)` as `int(...)`, or 0 when there is no match.
 fn hunk_start(line: &str) -> Result<usize, SeamError> {
     let bytes = line.as_bytes();
-    for index in 0..bytes.len().saturating_sub(1) {
-        if bytes[index] == b'+' && bytes[index + 1].is_ascii_digit() {
-            let digits = bytes[index + 1..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            if digits > 15 {
-                return Err(decline("a hunk number beyond 15 digits; Python answers"));
-            }
-            return Ok(line[index + 1..index + 1 + digits]
-                .parse()
-                .unwrap_or_default());
-        }
+    let Some(plus) = bytes
+        .windows(2)
+        .position(|pair| pair[0] == b'+' && pair[1].is_ascii_digit())
+    else {
+        return Ok(0);
+    };
+    let digits = bytes[plus + 1..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits > 15 {
+        return Err(decline("a hunk number beyond 15 digits; Python answers"));
     }
-    Ok(0)
+    Ok(line[plus + 1..plus + 1 + digits]
+        .parse()
+        .unwrap_or_default())
 }
 
 /// `iter_files(root)` for the base-less mode: regular files reached without a symbolic link, with the `iter_files` skip
@@ -957,10 +954,13 @@ fn hunk_start(line: &str) -> Result<usize, SeamError> {
 fn walk_files(root: &Path) -> Result<Vec<(String, PathBuf)>, SeamError> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let entries = fs::read_dir(&dir)
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, SeamError> {
+        let Some((dir, prefix)) = stack.pop() else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let mut entries = fs::read_dir(&dir)
             .map_err(|_| decline("a directory of the tree could not be listed; Python answers"))?;
-        for entry in entries {
+        entries.try_for_each(|entry| -> Result<(), SeamError> {
             let entry = entry.map_err(|_| decline("a directory entry could not be read"))?;
             let name = entry
                 .file_name()
@@ -979,14 +979,16 @@ fn walk_files(root: &Path) -> Result<Vec<(String, PathBuf)>, SeamError> {
             };
             if file_type.is_dir() {
                 if WALK_SKIP.contains(&name.as_str()) {
-                    continue;
+                    return Ok(());
                 }
                 stack.push((entry.path(), rel));
             } else if file_type.is_file() && !has_part(&rel, &WALK_SKIP) {
                 out.push((rel, entry.path()));
             }
-        }
-    }
+            Ok(())
+        })?;
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(out)
 }
 
@@ -1011,14 +1013,16 @@ fn resolve_base(root: &Path, requested: Option<&str>) -> Result<Option<String>, 
         Some(name) => vec![name],
         None => vec!["HEAD~1", "origin/main"],
     };
-    for candidate in candidates {
-        let spec = format!("{candidate}^{{commit}}");
-        let (found, _) = git(root, &["rev-parse", "--verify", "-q", &spec])?;
-        if found {
-            return Ok(Some(candidate.to_string()));
-        }
-    }
-    Ok(None)
+    candidates
+        .into_iter()
+        .find_map(|candidate| {
+            let spec = format!("{candidate}^{{commit}}");
+            match git(root, &["rev-parse", "--verify", "-q", &spec]) {
+                Ok((found, _)) => found.then(|| Ok(candidate.to_string())),
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .transpose()
 }
 
 /// `GIT_DIFF` of `rev_gate.py`: repository config and `.gitattributes` do not choose what the gate reads.
@@ -1048,13 +1052,13 @@ fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, SeamError> {
 
 /// `collect_changes(root, base)`: the diff parse and the untracked files, or the walk of the tree when there is no base.
 fn collect_changes(root: &Path, base: Option<&str>) -> Result<BTreeMap<String, Change>, SeamError> {
-    let mut changes = BTreeMap::new();
     let Some(base) = base else {
-        for (rel, path) in walk_files(root)? {
-            changes.insert(rel, whole(&path)?);
-        }
-        return Ok(changes);
+        return walk_files(root)?
+            .into_iter()
+            .map(|(rel, path)| Ok((rel, whole(&path)?)))
+            .collect();
     };
+    let mut changes = BTreeMap::new();
     let mut args = GIT_DIFF.to_vec();
     args.extend([base, "--", "."]);
     let diff = git_output(root, &args)?;
@@ -1074,20 +1078,23 @@ fn collect_changes(root: &Path, base: Option<&str>) -> Result<BTreeMap<String, C
             ".",
         ],
     )?;
-    for raw in others.split(|&byte| byte == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let name = String::from_utf8_lossy(raw).into_owned();
-        if has_part(&name, &DIFF_SKIP) {
-            continue;
-        }
-        let change = match std::str::from_utf8(raw) {
-            Ok(rel) => scanned(&root.join(rel))?,
-            Err(_) => unscanned("the name is not UTF-8; not read".to_string(), false),
-        };
-        changes.insert(name, change);
-    }
+    others
+        .split(|&byte| byte == 0)
+        .try_for_each(|raw| -> Result<(), SeamError> {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            let name = String::from_utf8_lossy(raw).into_owned();
+            if has_part(&name, &DIFF_SKIP) {
+                return Ok(());
+            }
+            let change = match std::str::from_utf8(raw) {
+                Ok(rel) => scanned(&root.join(rel))?,
+                Err(_) => unscanned("the name is not UTF-8; not read".to_string(), false),
+            };
+            changes.insert(name, change);
+            Ok(())
+        })?;
     Ok(changes)
 }
 
@@ -1108,13 +1115,13 @@ fn normalize(value: Json) -> Json {
         Json::Arr(items) => Json::Arr(items.into_iter().map(normalize).collect()),
         Json::Obj(fields) => {
             let mut out: Fields = Vec::new();
-            for (key, value) in fields {
+            fields.into_iter().for_each(|(key, value)| {
                 let value = normalize(value);
                 match out.iter_mut().find(|(seen, _)| *seen == key) {
                     Some(slot) => slot.1 = value,
                     None => out.push((key, value)),
                 }
-            }
+            });
             Json::Obj(out)
         }
         other => other,
@@ -1188,14 +1195,16 @@ fn load_extra(base: &Path, path: &str, offset: usize) -> Result<Vec<Finding>, Se
         other => iterable(other),
     }
     .ok_or_else(|| decline("the findings file is not a list of findings; Python answers"))?;
-    let mut out = Vec::new();
-    for (position, item) in items.iter().enumerate() {
-        let Json::Obj(fields) = item else {
-            return Err(decline("a finding is not an object; Python answers"));
-        };
-        out.push(agent_finding(fields, offset + 1 + position, "A05")?);
-    }
-    Ok(out)
+    items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let Json::Obj(fields) = item else {
+                return Err(decline("a finding is not an object; Python answers"));
+            };
+            agent_finding(fields, offset + 1 + position, "A05")
+        })
+        .collect()
 }
 
 /// `load_per_target(path, offset)`: `{target: [findings]}`, numbered across the targets in order.
@@ -1209,23 +1218,26 @@ fn load_per_target(
             "the per-target findings are not an object; Python answers",
         ));
     };
-    let mut out = Vec::new();
     let mut index = offset;
-    for (target, items) in fields {
-        let Json::Arr(list) = items else {
-            return Err(decline("a per-target value is not a list; Python answers"));
-        };
-        let mut parsed = Vec::new();
-        for item in &list {
-            index += 1;
-            let Json::Obj(fields) = item else {
-                return Err(decline("a finding is not an object; Python answers"));
+    fields
+        .into_iter()
+        .map(|(target, items)| {
+            let Json::Arr(list) = items else {
+                return Err(decline("a per-target value is not a list; Python answers"));
             };
-            parsed.push(agent_finding(fields, index, "A05")?);
-        }
-        out.push((target, parsed));
-    }
-    Ok(out)
+            let parsed = list
+                .iter()
+                .map(|item| {
+                    index += 1;
+                    let Json::Obj(fields) = item else {
+                        return Err(decline("a finding is not an object; Python answers"));
+                    };
+                    agent_finding(fields, index, "A05")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((target, parsed))
+        })
+        .collect()
 }
 
 /// `check_per_target_keys`: a per-target id outside the gate task's `gate_for` is Python's `E-INPUT`. Reads the Task Store
@@ -1398,15 +1410,14 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
     let base = resolve_base(&root, args.diff_base.as_deref())?;
     let changes = collect_changes(&root, base.as_deref())?;
     // Python exempts its own script (`self_path`) from three checks; the port declines any changed file that could be it.
-    for rel in changes.keys() {
-        let named = rel.rsplit('/').next() == Some("rev_gate.py");
-        let linked =
-            fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.file_type().is_symlink());
-        if named || linked {
-            return Err(decline(
-                "a changed file may be rev_gate.py itself; Python answers",
-            ));
-        }
+    let may_be_own_script = changes.keys().any(|rel| {
+        rel.rsplit('/').next() == Some("rev_gate.py")
+            || fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.file_type().is_symlink())
+    });
+    if may_be_own_script {
+        return Err(decline(
+            "a changed file may be rev_gate.py itself; Python answers",
+        ));
     }
     let max_lines = args.max_lines.unwrap_or(DEFAULT_MAX_LINES);
     let mechanical = mechanical_checks(&changes, max_lines);

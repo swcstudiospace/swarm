@@ -426,16 +426,16 @@ impl MatrixScheduler {
             Err(err) => {
                 // The release refusal is the error returned. A refund or settle failure that
                 // comes with it is logged, not dropped.
-                for failure in [refund.as_ref().err(), settled.as_ref().err()]
+                [refund.as_ref().err(), settled.as_ref().err()]
                     .into_iter()
                     .flatten()
-                {
-                    tracing::error!(
-                        task = %task_id.value,
-                        error = %failure,
-                        "companion failure of a refused chat-thread release"
-                    );
-                }
+                    .for_each(|failure| {
+                        tracing::error!(
+                            task = %task_id.value,
+                            error = %failure,
+                            "companion failure of a refused chat-thread release"
+                        );
+                    });
                 return Err(SchedulerError::Other(err.to_string()));
             }
         };

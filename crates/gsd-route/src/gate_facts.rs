@@ -378,11 +378,10 @@ fn py_truthy(value: &Json) -> bool {
 }
 
 /// Index just past the ASCII digits of `bytes` that start at `at`.
-fn skip_digits(bytes: &[u8], mut at: usize) -> usize {
-    while bytes.get(at).is_some_and(u8::is_ascii_digit) {
-        at += 1;
-    }
-    at
+fn skip_digits(bytes: &[u8], at: usize) -> usize {
+    at + bytes.get(at..).map_or(0, |rest| {
+        rest.iter().take_while(|byte| byte.is_ascii_digit()).count()
+    })
 }
 
 /// Whether `body` is `digits[.digits][e[sign]digits]` or `.digits[...]` with at least one mantissa digit and nothing else.
@@ -463,11 +462,11 @@ fn ambiguous_json_text(text: &str) -> bool {
     let mut digits = 0usize;
     let mut longest = 0usize;
     let mut nesting = 0usize;
-    for byte in text.bytes() {
+    text.bytes().for_each(|byte| {
         digits = if byte.is_ascii_digit() { digits + 1 } else { 0 };
         longest = longest.max(digits);
         nesting += usize::from(matches!(byte, b'[' | b'{'));
-    }
+    });
     text.contains("NaN") || text.contains("Infinity") || longest >= 19 || nesting > MAX_JSON_DEPTH
 }
 
@@ -559,12 +558,12 @@ pub fn latest_rows<'a>(
         .collect();
     mine.sort_by_key(|facts| facts.row.id);
     let mut out: Vec<(&str, &VerdictFacts)> = Vec::new();
-    for facts in mine {
+    mine.into_iter().for_each(|facts| {
         match out.iter().position(|(gate, _)| *gate == facts.row.gate) {
             Some(at) => out[at].1 = facts,
             None => out.push((facts.row.gate.as_str(), facts)),
         }
-    }
+    });
     out
 }
 
@@ -661,12 +660,15 @@ pub fn missing_gate_reasons(
 ) -> Result<Vec<(String, CheckOutcome)>, Unsupported> {
     let latest = latest_rows(task, rows, false);
     let mut out: Vec<(String, CheckOutcome)> = Vec::new();
-    for gate in &task.required_gates {
-        let outcome = check_row(task, gate, row_of(&latest, gate), now)?;
-        if outcome != CheckOutcome::Ok && !out.iter().any(|(seen, _)| seen == gate) {
-            out.push((gate.clone(), outcome));
-        }
-    }
+    task.required_gates
+        .iter()
+        .try_for_each(|gate| -> Result<(), Unsupported> {
+            let outcome = check_row(task, gate, row_of(&latest, gate), now)?;
+            if outcome != CheckOutcome::Ok && !out.iter().any(|(seen, _)| seen == gate) {
+                out.push((gate.clone(), outcome));
+            }
+            Ok(())
+        })?;
     if let Some(gate) = owned_target_fail(task, rows, now)? {
         if !out.iter().any(|(seen, _)| seen == &gate) {
             out.push((gate, CheckOutcome::Fail));
@@ -737,13 +739,14 @@ pub fn verified_latest_rows<'a>(
     include_stale: bool,
     now: f64,
 ) -> Result<Vec<(&'a str, &'a VerdictFacts)>, Unsupported> {
-    let mut out = Vec::new();
-    for (gate, facts) in latest_rows(task, rows, include_stale) {
-        if check_row(task, gate, Some(facts), now)?.is_verified() {
-            out.push((gate, facts));
-        }
-    }
-    Ok(out)
+    latest_rows(task, rows, include_stale)
+        .into_iter()
+        .filter_map(|(gate, facts)| {
+            check_row(task, gate, Some(facts), now)
+                .map(|outcome| outcome.is_verified().then_some((gate, facts)))
+                .transpose()
+        })
+        .collect()
 }
 
 /// `unaccepted_gates`: the required gates not in `reasons` whose current row was issued by a gate task whose result was never
@@ -758,35 +761,40 @@ pub fn unaccepted_gates(
 ) -> Result<Vec<String>, Unsupported> {
     let latest = latest_rows(task, rows, false);
     let mut out: Vec<String> = Vec::new();
-    for gate in &task.required_gates {
-        if reasons.iter().any(|(reported, _)| reported == gate) || out.contains(gate) {
-            continue;
-        }
-        let Some(facts) = row_of(&latest, gate) else {
-            continue;
-        };
-        let accepted = match (&facts.envelope, facts.sig_ok) {
-            (EnvelopeState::Invalid, _) | (_, false) => false,
-            (EnvelopeState::Unsupported, true) => {
-                return Err(Unsupported(
-                    "envelope text outside the provable JSON subset",
-                ))
+    task.required_gates
+        .iter()
+        .try_for_each(|gate| -> Result<(), Unsupported> {
+            if reasons.iter().any(|(reported, _)| reported == gate) || out.contains(gate) {
+                return Ok(());
             }
-            (EnvelopeState::Valid(envelope), true) => match &envelope.gate_task {
-                GateTask::None => true,
-                GateTask::Task(issuer) => issuers
-                    .iter()
-                    .find(|known| known.task_id == *issuer)
-                    .is_some_and(|known| ACCEPTED_ISSUER_STATES.contains(&known.state.as_str())),
-                GateTask::Unsupported => {
-                    return Err(Unsupported("gate_task is neither null nor a string"))
+            let Some(facts) = row_of(&latest, gate) else {
+                return Ok(());
+            };
+            let accepted = match (&facts.envelope, facts.sig_ok) {
+                (EnvelopeState::Invalid, _) | (_, false) => false,
+                (EnvelopeState::Unsupported, true) => {
+                    return Err(Unsupported(
+                        "envelope text outside the provable JSON subset",
+                    ))
                 }
-            },
-        };
-        if !accepted {
-            out.push(gate.clone());
-        }
-    }
+                (EnvelopeState::Valid(envelope), true) => match &envelope.gate_task {
+                    GateTask::None => true,
+                    GateTask::Task(issuer) => issuers
+                        .iter()
+                        .find(|known| known.task_id == *issuer)
+                        .is_some_and(|known| {
+                            ACCEPTED_ISSUER_STATES.contains(&known.state.as_str())
+                        }),
+                    GateTask::Unsupported => {
+                        return Err(Unsupported("gate_task is neither null nor a string"))
+                    }
+                },
+            };
+            if !accepted {
+                out.push(gate.clone());
+            }
+            Ok(())
+        })?;
     Ok(out)
 }
 

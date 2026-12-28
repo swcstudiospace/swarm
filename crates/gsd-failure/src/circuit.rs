@@ -334,16 +334,17 @@ impl BreakerRegistry {
         incoming: Vec<BreakerRecord>,
     ) -> Vec<BreakerRecord> {
         let mut by_key: HashMap<String, BreakerRecord> = HashMap::new();
-        for record in existing.into_iter().chain(incoming) {
-            match by_key.get(&record.key) {
+        existing
+            .into_iter()
+            .chain(incoming)
+            .for_each(|record| match by_key.get(&record.key) {
                 Some(current)
                     if (current.updated_at_unix_ms, current.seq)
                         >= (record.updated_at_unix_ms, record.seq) => {}
                 _ => {
                     by_key.insert(record.key.clone(), record);
                 }
-            }
-        }
+            });
         let mut out: Vec<BreakerRecord> = by_key.into_values().collect();
         out.sort_by(|a, b| a.key.cmp(&b.key));
         out

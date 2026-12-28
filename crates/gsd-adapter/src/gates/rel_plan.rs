@@ -5,7 +5,9 @@
 //! before any write, because signature verification stays Python's until that check is ported. `--dry-run` stays
 //! Python so the existing selector seam is unchanged. The default row stays Python.
 
+use std::convert::Infallible;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,17 +58,18 @@ fn parse(argv: &[String]) -> Option<Args> {
         unfreeze: false,
     };
     let mut json = false;
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
+    let mut tokens = argv.iter().map(String::as_str);
+    gsd_continuum::try_unfold(|| {
+        let Some(token) = tokens.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         if token == "--json" {
             json = true;
-            continue;
+            return Some(ControlFlow::Continue(()));
         }
         if token == "--unfreeze" {
             out.unfreeze = true;
-            continue;
+            return Some(ControlFlow::Continue(()));
         }
         if token == "--dry-run" || token == "--help" || token == "-h" {
             return None;
@@ -90,12 +93,11 @@ fn parse(argv: &[String]) -> Option<Args> {
         let value = match inline {
             Some(value) => value,
             None => {
-                let next = argv.get(index)?;
+                let next = tokens.next()?;
                 if next.starts_with('-') {
                     return None;
                 }
-                index += 1;
-                next.clone()
+                next.to_string()
             }
         };
         match flag {
@@ -107,7 +109,8 @@ fn parse(argv: &[String]) -> Option<Args> {
             "--freeze" => out.freeze = Some(value),
             _ => return None,
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     json.then_some(out)
 }
 
@@ -387,14 +390,18 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
             )));
         }
     } else {
-        for id in &ids {
-            if verdict_rows_exist(&db, id).await? {
-                return Err(before_any_write(SeamError::new(
-                    ErrorCode::Dep,
-                    "a task with verdict rows is verified by Python",
-                )));
-            }
-        }
+        let db = &db;
+        let ControlFlow::Continue(()) =
+            gsd_continuum::try_fold_async(&ids, (), move |(), id| async move {
+                if verdict_rows_exist(db, id).await? {
+                    return Err(before_any_write(SeamError::new(
+                        ErrorCode::Dep,
+                        "a task with verdict rows is verified by Python",
+                    )));
+                }
+                Ok::<_, SeamError>(ControlFlow::<Infallible, _>::Continue(()))
+            })
+            .await?;
     }
     fs::create_dir_all(&swarm).map_err(|_| {
         before_any_write(SeamError::new(
@@ -435,8 +442,28 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
             "A01",
         ));
     }
-    for tid in &ids {
-        match task_row(&db, tid).await? {
+    // Every row is read, and any gate task refused, before the first is evaluated.
+    let store = &db;
+    let ControlFlow::Continue(rows) = gsd_continuum::try_fold_async(
+        &ids,
+        Vec::with_capacity(ids.len()),
+        move |mut rows, tid| async move {
+            let row = task_row(store, tid).await?;
+            if row
+                .as_ref()
+                .is_some_and(|task| task.notes.get("gate").is_some())
+            {
+                return Err(before_any_write(SeamError::new(
+                    ErrorCode::Dep,
+                    "a gate task's targets are Python's",
+                )));
+            }
+            rows.push((tid, row));
+            Ok::<_, SeamError>(ControlFlow::<Infallible, _>::Continue(rows))
+        },
+    )
+    .await?;
+    rows.into_iter().for_each(|(tid, row)| match row {
             None => {
                 findings.push(finding(
                     &format!("RF-{:03}", findings.len() + 1),
@@ -459,12 +486,6 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
                 );
             }
             Some(task) => {
-                if task.notes.get("gate").is_some() {
-                    return Err(before_any_write(SeamError::new(
-                        ErrorCode::Dep,
-                        "a gate task's targets are Python's",
-                    )));
-                }
                 if matches!(task.risk.as_str(), "medium" | "high")
                     && (risk == "low" || (risk == "medium" && task.risk == "high"))
                 {
@@ -484,7 +505,7 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
                             .map(str::to_string)
                             .collect()
                     };
-                for gate in &required {
+                required.iter().for_each(|gate| {
                     let owner = match gate.as_str() {
                         "review" => "A09",
                         "quality" => "A08",
@@ -499,15 +520,17 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
                         "",
                         owner,
                     ));
-                }
+                });
                 if let Some(outputs) = task.outputs.as_array() {
-                    for item in outputs {
-                        if item.get("kind").and_then(|v| v.as_str()) == Some("build.artifact") {
-                            if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
-                                artifacts.push(uri.to_string());
-                            }
-                        }
-                    }
+                    artifacts.extend(
+                        outputs
+                            .iter()
+                            .filter(|item| {
+                                item.get("kind").and_then(|v| v.as_str()) == Some("build.artifact")
+                            })
+                            .filter_map(|item| item.get("uri").and_then(|v| v.as_str()))
+                            .map(str::to_string),
+                    );
                 }
                 if artifacts.is_empty() && task.risk != "low" {
                     findings.push(finding(&format!("RF-{:03}", findings.len() + 1), "minor", "provenance", &format!("{tid}: no build.artifact registered — A11 provenance required before promote"), "", "A11"));
@@ -547,8 +570,7 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
                 );
                 per_task.push((tid.clone(), task.state, task.risk, required));
             }
-        }
-    }
+    });
     if let Some(frozen) = &frozen {
         let reason = match freeze_field(frozen, "reason") {
             Some(Json::Str(text)) => text.as_str(),

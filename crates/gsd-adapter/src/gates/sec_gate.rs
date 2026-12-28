@@ -22,6 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -133,68 +134,54 @@ fn parse(argv: &[String]) -> Option<Args> {
         correlation_id: None,
     };
     let mut json = false;
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
-        match token {
-            "--json" => {
-                json = true;
-                continue;
-            }
-            "--strict" => {
-                out.strict = true;
-                continue;
-            }
+    let mut args = argv.iter();
+    gsd_continuum::try_unfold(|| -> Option<ControlFlow<()>> {
+        let Some(token) = args.next() else {
+            return Some(ControlFlow::Break(()));
+        };
+        match token.as_str() {
+            "--json" => json = true,
+            "--strict" => out.strict = true,
             "--dry-run" => return None,
-            _ => {}
-        }
-        let (flag, inline) = match token.split_once('=') {
-            Some((flag, value)) => (flag, Some(value.to_string())),
-            None => (token, None),
-        };
-        if !matches!(
-            flag,
-            "--root"
-                | "--allow-list"
-                | "--timeout"
-                | "--per-target-findings"
-                | "--task-id"
-                | "--correlation-id"
-        ) {
-            return None;
-        }
-        let value = match inline {
-            Some(value) => value,
-            None => {
-                let next = argv.get(index)?;
-                if next.starts_with('-') {
+            token => {
+                let (flag, inline) = match token.split_once('=') {
+                    Some((flag, value)) => (flag, Some(value.to_string())),
+                    None => (token, None),
+                };
+                if !matches!(
+                    flag,
+                    "--root"
+                        | "--allow-list"
+                        | "--timeout"
+                        | "--per-target-findings"
+                        | "--task-id"
+                        | "--correlation-id"
+                ) {
                     return None;
                 }
-                index += 1;
-                next.clone()
+                let value = match inline {
+                    Some(value) => value,
+                    None => args.next().filter(|next| !next.starts_with('-'))?.clone(),
+                };
+                match flag {
+                    "--root" => out.root = Some(value),
+                    "--allow-list" => out.allow_list = Some(value),
+                    "--per-target-findings" => out.per_target = Some(value),
+                    "--task-id" => out.task_id = Some(value),
+                    "--correlation-id" => out.correlation_id = Some(value),
+                    "--timeout" => {
+                        // Python's int() also takes signs, spaces, underscores and non-ASCII digits: only plain digits here.
+                        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                        out.timeout = value.parse().ok().filter(|&seconds| seconds > 0)?;
+                    }
+                    _ => return None,
+                }
             }
-        };
-        match flag {
-            "--root" => out.root = Some(value),
-            "--allow-list" => out.allow_list = Some(value),
-            "--per-target-findings" => out.per_target = Some(value),
-            "--task-id" => out.task_id = Some(value),
-            "--correlation-id" => out.correlation_id = Some(value),
-            "--timeout" => {
-                // Python's int() also takes signs, spaces, underscores and non-ASCII digits: only plain digits here.
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let seconds: u64 = value.parse().ok()?;
-                if seconds == 0 {
-                    return None;
-                }
-                out.timeout = seconds;
-            }
-            _ => return None,
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     json.then_some(out)
 }
 
@@ -226,18 +213,8 @@ fn py_strip(text: &str) -> &str {
 
 /// Python's `str.splitlines()` on text whose `\r` has already been translated away.
 fn py_splitlines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (index, byte) in text.bytes().enumerate() {
-        if matches!(byte, b'\n' | 0x0b | 0x0c | 0x1c | 0x1d | 0x1e | b'\r') {
-            lines.push(&text[start..index]);
-            start = index + 1;
-        }
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
-    lines
+    text.split_terminator(['\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\r'])
+        .collect()
 }
 
 /// Python's `Path.suffix` for one file name.
@@ -252,29 +229,26 @@ fn py_suffix(name: &str) -> &str {
 fn entropy(text: &str) -> f64 {
     let n = text.len() as f64;
     let mut counts: Vec<(u8, usize)> = Vec::new();
-    for &byte in text.as_bytes() {
-        match counts.iter_mut().find(|(seen, _)| *seen == byte) {
+    text.bytes().for_each(
+        |byte| match counts.iter_mut().find(|(seen, _)| *seen == byte) {
             Some(slot) => slot.1 += 1,
             None => counts.push((byte, 1)),
-        }
-    }
-    let mut sum = 0.0_f64;
-    let mut compensation = 0.0_f64;
-    for (index, (_, count)) in counts.iter().enumerate() {
-        let p = *count as f64 / n;
-        let term = p * p.log2();
-        if index == 0 {
-            sum = 0.0 + term;
-            continue;
-        }
+        },
+    );
+    let mut terms = counts.iter().map(|&(_, count)| {
+        let p = count as f64 / n;
+        p * p.log2()
+    });
+    let first = terms.next().map_or(0.0, |term| 0.0 + term);
+    let (mut sum, compensation) = terms.fold((first, 0.0_f64), |(sum, compensation), term| {
         let total = sum + term;
-        if sum.abs() >= term.abs() {
-            compensation += (sum - total) + term;
+        let lost = if sum.abs() >= term.abs() {
+            (sum - total) + term
         } else {
-            compensation += (term - total) + sum;
-        }
-        sum = total;
-    }
+            (term - total) + sum
+        };
+        (total, compensation + lost)
+    });
     if compensation != 0.0 && compensation.is_finite() {
         sum += compensation;
     }
@@ -297,25 +271,23 @@ fn sha1_hex(data: &[u8]) -> String {
     let mut message = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
     message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
+    // Zero-fill to the next length that is 56 modulo 64.
+    message.resize(message.len() + (120 - message.len() % 64) % 64, 0);
     message.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in message.chunks(64) {
+    message.chunks(64).for_each(|chunk| {
         let mut w = [0u32; 80];
-        for (i, word) in w.iter_mut().enumerate().take(16) {
+        w.iter_mut().enumerate().take(16).for_each(|(i, word)| {
             *word = u32::from_be_bytes([
                 chunk[4 * i],
                 chunk[4 * i + 1],
                 chunk[4 * i + 2],
                 chunk[4 * i + 3],
             ]);
-        }
-        for i in 16..80 {
+        });
+        (16..80).for_each(|i| {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, word) in w.iter().enumerate() {
+        });
+        let rounds = w.iter().enumerate().fold(h, |[a, b, c, d, e], (i, word)| {
             let (f, k) = match i {
                 0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
                 20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
@@ -328,16 +300,12 @@ fn sha1_hex(data: &[u8]) -> String {
                 .wrapping_add(e)
                 .wrapping_add(k)
                 .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        for (slot, value) in h.iter_mut().zip([a, b, c, d, e]) {
+            [temp, a, b.rotate_left(30), c, d]
+        });
+        h.iter_mut().zip(rounds).for_each(|(slot, value)| {
             *slot = slot.wrapping_add(value);
-        }
-    }
+        });
+    });
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
@@ -564,9 +532,9 @@ fn is_alpha(text: &str) -> bool {
 
 fn scan_line(patterns: &Patterns, scan: &mut Scan, ext: &str, rel: &str, no: usize, line: &str) {
     let loc = format!("{rel}:{no}");
-    for (name, regex) in &patterns.secrets {
+    patterns.secrets.iter().for_each(|(name, regex)| {
         let Some(captures) = regex.captures(line) else {
-            continue;
+            return;
         };
         let val = if *name == "generic-credential" || *name == "aws-secret-key" {
             captures.get(captures.len() - 1).map_or("", |m| m.as_str())
@@ -576,10 +544,10 @@ fn scan_line(patterns: &Patterns, scan: &mut Scan, ext: &str, rel: &str, no: usi
         // The placeholder test runs on the captured value. A placeholder word elsewhere on the line, such as a
         // comment that says `example`, does not make a real token a placeholder.
         if patterns.placeholder.is_match(val) {
-            continue;
+            return;
         }
         if *name == "generic-credential" && (entropy(val) < 3.2 || is_alpha(val)) {
-            continue;
+            return;
         }
         scan.add(
             "secrets",
@@ -589,19 +557,20 @@ fn scan_line(patterns: &Patterns, scan: &mut Scan, ext: &str, rel: &str, no: usi
             format!("value not recorded ({} chars)", val.chars().count()),
             "CWE-798",
         );
-    }
+    });
     if CODE_EXTS.contains(&ext) && !patterns.comment.is_match(line) {
-        for (name, regex, exts, severity) in &patterns.sast {
-            if !exts.contains(&ext) {
-                continue;
-            }
+        let applicable = patterns
+            .sast
+            .iter()
+            .filter(|(_, _, exts, _)| exts.contains(&ext));
+        applicable.for_each(|(name, regex, _, severity)| {
             let hit = if *name == "py.yaml-unsafe-load" {
                 yaml_unsafe(patterns, line)
             } else {
                 regex.is_match(line)
             };
             if !hit {
-                continue;
+                return;
             }
             let mut severity = *severity;
             if *name == "sql.string-build" && (line.contains('?') || line.contains("%s")) {
@@ -621,21 +590,23 @@ fn scan_line(patterns: &Patterns, scan: &mut Scan, ext: &str, rel: &str, no: usi
                 py_strip(line).chars().take(160).collect(),
                 cwe,
             );
-        }
+        });
     }
     if IAC_EXTS.contains(&ext) && !patterns.comment.is_match(line) {
-        for (name, regex, severity) in &patterns.iac {
-            if regex.is_match(line) {
-                scan.add(
-                    "iac",
-                    (name, severity),
-                    "insecure infrastructure setting",
-                    &loc,
-                    py_strip(line).chars().take(160).collect(),
-                    "CWE-284",
-                );
-            }
-        }
+        let hits = patterns
+            .iac
+            .iter()
+            .filter(|(_, regex, _)| regex.is_match(line));
+        hits.for_each(|(name, _, severity)| {
+            scan.add(
+                "iac",
+                (name, severity),
+                "insecure infrastructure setting",
+                &loc,
+                py_strip(line).chars().take(160).collect(),
+                "CWE-284",
+            );
+        });
     }
 }
 
@@ -645,14 +616,14 @@ fn list_dir(dir: &Path) -> Result<Option<Vec<(OsString, bool)>>, SeamError> {
     let Ok(read) = fs::read_dir(dir) else {
         return Ok(None);
     };
-    let mut entries = Vec::new();
-    for entry in read {
+    read.map(|entry| {
         let entry =
             entry.map_err(|_| decline("a directory entry could not be read; Python answers"))?;
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        entries.push((entry.file_name(), is_dir));
-    }
-    Ok(Some(entries))
+        Ok((entry.file_name(), is_dir))
+    })
+    .collect::<Result<_, _>>()
+    .map(Some)
 }
 
 fn is_skip_name(name: &std::ffi::OsStr) -> bool {
@@ -673,25 +644,29 @@ fn walk_order(root: &Path) -> Result<Vec<PathBuf>, SeamError> {
         out.extend(entries.iter().map(|(name, _)| root.join(name)));
     }
     let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Some(entries) = list_dir(&dir)? else {
-            continue;
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, SeamError> {
+        let Some(dir) = stack.pop() else {
+            return Ok(ControlFlow::Break(()));
         };
-        let dirnames: Vec<OsString> = entries
-            .iter()
+        let Some(entries) = list_dir(&dir)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let children: Vec<PathBuf> = entries
+            .into_iter()
             .filter(|(name, is_dir)| *is_dir && !is_skip_name(name))
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| dir.join(name))
             .collect();
-        for name in &dirnames {
-            let child = dir.join(name);
-            if let Some(children) = list_dir(&child)? {
-                out.extend(children.iter().map(|(entry, _)| child.join(entry)));
-            }
-        }
-        for name in dirnames.iter().rev() {
-            stack.push(dir.join(name));
-        }
-    }
+        children
+            .iter()
+            .try_for_each(|child| -> Result<(), SeamError> {
+                if let Some(entries) = list_dir(child)? {
+                    out.extend(entries.iter().map(|(name, _)| child.join(name)));
+                }
+                Ok(())
+            })?;
+        stack.extend(children.into_iter().rev());
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(out)
 }
 
@@ -709,54 +684,56 @@ fn binary_prefix(path: &Path) -> bool {
 fn scan(root: &Path) -> Result<Scan, SeamError> {
     let mut scan = Scan::default();
     let patterns = patterns();
-    for path in walk_order(root)? {
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let resolved = fs::canonicalize(&path)
-            .map_err(|_| decline("a path could not be resolved; Python answers"))?;
-        if resolved.file_name().and_then(|name| name.to_str()) == Some("sec_gate.py") {
-            return Err(decline(
-                "a file named sec_gate.py may be the script itself; Python answers",
-            ));
-        }
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| decline("a scanned path is outside the root; Python answers"))?;
-        // `iter_files` tests the parts below the root only.
-        if relative
-            .components()
-            .any(|part| matches!(part, Component::Normal(name) if is_skip_name(name)))
-        {
-            continue;
-        }
-        let mut parts = Vec::new();
-        for part in relative.components() {
-            let Component::Normal(name) = part else {
-                return Err(decline("an unexpected path component; Python answers"));
+    walk_order(root)?
+        .into_iter()
+        .try_for_each(|path| -> Result<(), SeamError> {
+            let Ok(meta) = fs::metadata(&path) else {
+                return Ok(());
             };
-            let name = name
-                .to_str()
-                .ok_or_else(|| decline("a file name is not UTF-8; Python answers"))?;
-            parts.push(name);
-        }
-        let rel = parts.join("/");
-        let name = parts.last().copied().unwrap_or("");
-        let ext = py_suffix(name);
-        let text_file = CODE_EXTS.contains(&ext)
-            || IAC_EXTS.contains(&ext)
-            || CONFIG_EXTS.contains(&ext)
-            || name.starts_with(".env");
-        // An oversized binary is not in-scope text; only oversized text is scan-incomplete (AGENTS.md doctrine).
-        if !text_file && binary_prefix(&path) {
-            continue;
-        }
-        // An in-scope input over the cap is not read. It is one major `scan-incomplete` finding (AGENTS.md).
-        if meta.len() > MAX_SCAN_BYTES {
-            let mut finding = Finding::plain(
+            if !meta.is_file() {
+                return Ok(());
+            }
+            let resolved = fs::canonicalize(&path)
+                .map_err(|_| decline("a path could not be resolved; Python answers"))?;
+            if resolved.file_name().and_then(|name| name.to_str()) == Some("sec_gate.py") {
+                return Err(decline(
+                    "a file named sec_gate.py may be the script itself; Python answers",
+                ));
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| decline("a scanned path is outside the root; Python answers"))?;
+            // `iter_files` tests the parts below the root only.
+            if relative
+                .components()
+                .any(|part| matches!(part, Component::Normal(name) if is_skip_name(name)))
+            {
+                return Ok(());
+            }
+            let parts = relative
+                .components()
+                .map(|part| {
+                    let Component::Normal(name) = part else {
+                        return Err(decline("an unexpected path component; Python answers"));
+                    };
+                    name.to_str()
+                        .ok_or_else(|| decline("a file name is not UTF-8; Python answers"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let rel = parts.join("/");
+            let name = parts.last().copied().unwrap_or("");
+            let ext = py_suffix(name);
+            let text_file = CODE_EXTS.contains(&ext)
+                || IAC_EXTS.contains(&ext)
+                || CONFIG_EXTS.contains(&ext)
+                || name.starts_with(".env");
+            // An oversized binary is not in-scope text; only oversized text is scan-incomplete (AGENTS.md doctrine).
+            if !text_file && binary_prefix(&path) {
+                return Ok(());
+            }
+            // An in-scope input over the cap is not read. It is one major `scan-incomplete` finding (AGENTS.md).
+            if meta.len() > MAX_SCAN_BYTES {
+                let mut finding = Finding::plain(
                 fid(&["secrets", "scan-incomplete", rel.as_str()]),
                 "major",
                 "secrets",
@@ -766,25 +743,29 @@ fn scan(root: &Path) -> Result<Scan, SeamError> {
                 ),
                 format!("{} bytes exceeds the {MAX_SCAN_BYTES}-byte scan cap; not analysed", meta.len()),
             );
-            finding.location = Some(rel.clone());
-            scan.findings.push(finding);
-            continue;
-        }
-        let bytes = fs::read(&path)
-            .map_err(|_| decline("a scanned file could not be read; Python answers"))?;
-        let Some(text) = std::str::from_utf8(&bytes)
-            .ok()
-            .filter(|text| text.is_ascii())
-        else {
-            return Err(decline(
-                "a scanned file holds non-ASCII or undecodable text; Python answers",
-            ));
-        };
-        let translated = text.replace("\r\n", "\n").replace('\r', "\n");
-        for (index, line) in py_splitlines(&translated).into_iter().enumerate() {
-            scan_line(patterns, &mut scan, ext, &rel, index + 1, line);
-        }
-    }
+                finding.location = Some(rel.clone());
+                scan.findings.push(finding);
+                return Ok(());
+            }
+            let bytes = fs::read(&path)
+                .map_err(|_| decline("a scanned file could not be read; Python answers"))?;
+            let Some(text) = std::str::from_utf8(&bytes)
+                .ok()
+                .filter(|text| text.is_ascii())
+            else {
+                return Err(decline(
+                    "a scanned file holds non-ASCII or undecodable text; Python answers",
+                ));
+            };
+            let translated = text.replace("\r\n", "\n").replace('\r', "\n");
+            py_splitlines(&translated)
+                .into_iter()
+                .enumerate()
+                .for_each(|(index, line)| {
+                    scan_line(patterns, &mut scan, ext, &rel, index + 1, line);
+                });
+            Ok(())
+        })?;
     Ok(scan)
 }
 
@@ -862,7 +843,8 @@ fn run_audit<S: AsRef<std::ffi::OsStr>>(
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut status = None;
     let mut grace_until = None;
-    loop {
+    // Breaks with `true` when the deadline passed, `false` when the tool finished.
+    let timed_out = gsd_continuum::try_unfold(|| -> Result<ControlFlow<bool>, SeamError> {
         if status.is_none() {
             status = child
                 .try_wait()
@@ -876,16 +858,20 @@ fn run_audit<S: AsRef<std::ffi::OsStr>>(
         let pipes_done = out_reader.is_finished() && err_reader.is_finished();
         let grace_over = grace_until.is_some_and(|until| Instant::now() >= until);
         if status.is_some() && (pipes_done || grace_over) {
-            break;
+            return Ok(ControlFlow::Break(false));
         }
         // A tool that exited 0 has its grace running instead of the deadline.
         if grace_until.is_none() && Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             // The reader threads are left to finish on their own, as Python leaves a grandchild's open pipe.
-            return Ok(AuditRun::TimedOut);
+            return Ok(ControlFlow::Break(true));
         }
         std::thread::sleep(Duration::from_millis(5));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if timed_out {
+        return Ok(AuditRun::TimedOut);
     }
     Ok(AuditRun::Done {
         code: status.and_then(|value| value.code()),
@@ -903,17 +889,18 @@ fn drain_pipe<R: Read + Send + 'static>(
     let writer = Arc::clone(&sink);
     let reader = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
-        loop {
+        gsd_continuum::unfold(|| {
             match pipe.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => return Some(()),
                 Ok(read) => writer
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .extend_from_slice(&chunk[..read]),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => return Some(()),
             }
-        }
+            None
+        });
     });
     (sink, reader)
 }
@@ -990,24 +977,25 @@ fn audit_outcome(
                 ))
             }
         };
-        for dependency in items {
-            let Value::Object(dependency) = dependency else {
-                return Err(decline(
-                    "a pip-audit dependency is not an object; Python answers",
-                ));
-            };
-            let vulns = match dependency.get("vulns") {
-                None => &[][..],
-                Some(Value::Array(vulns)) => vulns.as_slice(),
-                Some(_) => return Err(decline("pip-audit vulns is not a list; Python answers")),
-            };
-            for vuln in vulns {
-                high += 1;
-                if has_kev_word(vuln) {
-                    kev += 1;
-                }
-            }
-        }
+        items
+            .iter()
+            .try_for_each(|dependency| -> Result<(), SeamError> {
+                let Value::Object(dependency) = dependency else {
+                    return Err(decline(
+                        "a pip-audit dependency is not an object; Python answers",
+                    ));
+                };
+                let vulns = match dependency.get("vulns") {
+                    None => &[][..],
+                    Some(Value::Array(vulns)) => vulns.as_slice(),
+                    Some(_) => {
+                        return Err(decline("pip-audit vulns is not a list; Python answers"))
+                    }
+                };
+                high += vulns.len() as i64;
+                kev += vulns.iter().filter(|vuln| has_kev_word(vuln)).count() as i64;
+                Ok(())
+            })?;
     } else if name == "cargo-audit" && data_truthy {
         let top = object_of(data.as_ref())?;
         let vulnerabilities = object_or_empty(top.get("vulnerabilities"))?;
@@ -1067,28 +1055,31 @@ fn audit_outcome(
 fn govulncheck_counts(out: &str) -> Result<(i64, i64), SeamError> {
     let mut seen = BTreeSet::new();
     let mut called = BTreeSet::new();
-    for message in serde_json::Deserializer::from_str(out).into_iter::<Value>() {
-        let message = message.map_err(|_| {
-            decline("govulncheck output is not a JSON stream this route proves; Python answers")
+    serde_json::Deserializer::from_str(out)
+        .into_iter::<Value>()
+        .try_for_each(|message| -> Result<(), SeamError> {
+            let message = message.map_err(|_| {
+                decline("govulncheck output is not a JSON stream this route proves; Python answers")
+            })?;
+            let Some(Value::Object(finding)) = message.get("finding") else {
+                return Ok(());
+            };
+            let Some(Value::String(osv)) = finding.get("osv") else {
+                return Err(decline(
+                    "a govulncheck finding has no osv id; Python answers",
+                ));
+            };
+            seen.insert(osv.clone());
+            if finding
+                .get("trace")
+                .and_then(|trace| trace.get(0))
+                .and_then(|frame| frame.get("function"))
+                .is_some_and(truthy)
+            {
+                called.insert(osv.clone());
+            }
+            Ok(())
         })?;
-        let Some(Value::Object(finding)) = message.get("finding") else {
-            continue;
-        };
-        let Some(Value::String(osv)) = finding.get("osv") else {
-            return Err(decline(
-                "a govulncheck finding has no osv id; Python answers",
-            ));
-        };
-        seen.insert(osv.clone());
-        if finding
-            .get("trace")
-            .and_then(|trace| trace.get(0))
-            .and_then(|frame| frame.get("function"))
-            .is_some_and(truthy)
-        {
-            called.insert(osv.clone());
-        }
-    }
     Ok((called.len() as i64, (seen.len() - called.len()) as i64))
 }
 
@@ -1102,27 +1093,34 @@ fn audit_argv(name: &str, root: &Path, argv: &[&str]) -> Result<Vec<String>, Sea
     if root.join("pyproject.toml").exists() {
         return Err(decline("pyproject.toml needs a TOML read; Python answers"));
     }
-    let mut requirements = Vec::new();
-    for (entry, _) in list_dir(root)?.unwrap_or_default() {
-        let Some(entry) = entry.to_str() else {
-            return Err(decline("a file name is not UTF-8; Python answers"));
-        };
-        if entry.starts_with("requirements") && entry.ends_with(".txt") {
+    let mut requirements = list_dir(root)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(entry, _)| {
+            let Ok(entry) = entry.into_string() else {
+                return Some(Err(decline("a file name is not UTF-8; Python answers")));
+            };
+            if !(entry.starts_with("requirements") && entry.ends_with(".txt")) {
+                return None;
+            }
             // The timeout text quotes each argument as Python's `repr` does: only plain names are reproduced.
             if !entry
                 .bytes()
                 .all(|b| b.is_ascii_graphic() && b != b'\'' && b != b'\\')
             {
-                return Err(decline("an unusual requirements file name; Python answers"));
+                return Some(Err(decline(
+                    "an unusual requirements file name; Python answers",
+                )));
             }
-            requirements.push(entry.to_string());
-        }
-    }
+            Some(Ok(entry))
+        })
+        .collect::<Result<Vec<_>, SeamError>>()?;
     requirements.sort();
-    for requirement in requirements {
-        out.push("-r".to_string());
-        out.push(requirement);
-    }
+    out.extend(
+        requirements
+            .into_iter()
+            .flat_map(|requirement| ["-r".to_string(), requirement]),
+    );
     Ok(out)
 }
 
@@ -1201,26 +1199,28 @@ type DependencyAuditResults = (Vec<(String, String)>, Vec<Finding>);
 fn dep_audits(root: &Path, timeout: u64) -> Result<DependencyAuditResults, SeamError> {
     let mut runs = Vec::new();
     let mut findings = Vec::new();
-    for (name, globs, binary, argv) in AUDITS {
-        if !globs.iter().any(|glob| manifest_present(root, glob)) {
-            continue;
-        }
-        let argv = audit_argv(name, root, argv)?;
-        if !which(binary)? {
-            runs.push((name.to_string(), "skipped:tool-missing".to_string()));
-            continue;
-        }
-        match run_audit(&argv, root, timeout)? {
-            AuditRun::TimedOut => {
-                runs.push((name.to_string(), "fail".to_string()));
-                let repr = format!(
-                    "[{}]",
-                    argv.iter()
-                        .map(|arg| format!("'{arg}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-                findings.push(Finding::plain(
+    AUDITS
+        .into_iter()
+        .try_for_each(|(name, globs, binary, argv)| -> Result<(), SeamError> {
+            if !globs.iter().any(|glob| manifest_present(root, glob)) {
+                return Ok(());
+            }
+            let argv = audit_argv(name, root, argv)?;
+            if !which(binary)? {
+                runs.push((name.to_string(), "skipped:tool-missing".to_string()));
+                return Ok(());
+            }
+            match run_audit(&argv, root, timeout)? {
+                AuditRun::TimedOut => {
+                    runs.push((name.to_string(), "fail".to_string()));
+                    let repr = format!(
+                        "[{}]",
+                        argv.iter()
+                            .map(|arg| format!("'{arg}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    findings.push(Finding::plain(
                     fid(&["deps", name, "run"]),
                     "major",
                     "deps",
@@ -1229,28 +1229,29 @@ fn dep_audits(root: &Path, timeout: u64) -> Result<DependencyAuditResults, SeamE
                     ),
                     String::new(),
                 ));
-            }
-            AuditRun::Done {
-                code,
-                stdout,
-                stderr,
-            } => {
-                let out = String::from_utf8(stdout)
-                    .map_err(|_| decline("audit output is not UTF-8; Python answers"))?;
-                if !out.is_ascii() || out.contains('\r') {
-                    return Err(decline(
-                        "audit output is outside ASCII or has a carriage return; Python answers",
-                    ));
                 }
-                if !stderr.is_ascii() {
-                    return Err(decline("audit stderr is not ASCII; Python answers"));
+                AuditRun::Done {
+                    code,
+                    stdout,
+                    stderr,
+                } => {
+                    let out = String::from_utf8(stdout)
+                        .map_err(|_| decline("audit output is not UTF-8; Python answers"))?;
+                    if !out.is_ascii() || out.contains('\r') {
+                        return Err(decline(
+                            "audit output is outside ASCII or has a carriage return; Python answers",
+                        ));
+                    }
+                    if !stderr.is_ascii() {
+                        return Err(decline("audit stderr is not ASCII; Python answers"));
+                    }
+                    let (state, found) = audit_outcome(name, &out, code != Some(0))?;
+                    runs.push((name.to_string(), state.to_string()));
+                    findings.extend(found);
                 }
-                let (state, found) = audit_outcome(name, &out, code != Some(0))?;
-                runs.push((name.to_string(), state.to_string()));
-                findings.extend(found);
             }
-        }
-    }
+            Ok(())
+        })?;
     Ok((runs, findings))
 }
 
@@ -1353,40 +1354,43 @@ fn load_allow_list(path: &str) -> Result<LoadedAllowList, SeamError> {
     let today = today_utc();
     let mut allow = HashMap::new();
     let mut expired = Vec::new();
-    for entry in entries {
-        let Value::Object(entry) = entry else {
-            return Err(decline(
-                "an allow-list entry is not an object; Python answers",
-            ));
-        };
-        let justification = match entry.get("justification") {
-            Some(Value::String(text)) if !text.is_empty() => text.clone(),
-            _ => {
+    entries
+        .into_iter()
+        .try_for_each(|entry| -> Result<(), SeamError> {
+            let Value::Object(entry) = entry else {
                 return Err(decline(
-                    "an allow-list entry has no justification; Python answers",
-                ))
-            }
-        };
-        let id = match entry.get("id") {
-            Some(Value::String(text)) => text.clone(),
-            _ => return Err(decline("an allow-list id is not a string; Python answers")),
-        };
-        if let Some(expires) = entry.get("expires").filter(|value| truthy(value)) {
-            let Value::String(text) = expires else {
-                return Err(decline(
-                    "an allow-list expiry is not a string; Python answers",
+                    "an allow-list entry is not an object; Python answers",
                 ));
             };
-            let date = parse_iso_date(text).ok_or_else(|| {
-                decline("an allow-list expiry is not a valid date; Python answers")
-            })?;
-            if date <= today {
-                expired.push((id, text.clone()));
-                continue;
+            let justification = match entry.get("justification") {
+                Some(Value::String(text)) if !text.is_empty() => text.clone(),
+                _ => {
+                    return Err(decline(
+                        "an allow-list entry has no justification; Python answers",
+                    ))
+                }
+            };
+            let id = match entry.get("id") {
+                Some(Value::String(text)) => text.clone(),
+                _ => return Err(decline("an allow-list id is not a string; Python answers")),
+            };
+            if let Some(expires) = entry.get("expires").filter(|value| truthy(value)) {
+                let Value::String(text) = expires else {
+                    return Err(decline(
+                        "an allow-list expiry is not a string; Python answers",
+                    ));
+                };
+                let date = parse_iso_date(text).ok_or_else(|| {
+                    decline("an allow-list expiry is not a valid date; Python answers")
+                })?;
+                if date <= today {
+                    expired.push((id, text.clone()));
+                    return Ok(());
+                }
             }
-        }
-        allow.insert(id, justification);
-    }
+            allow.insert(id, justification);
+            Ok(())
+        })?;
     Ok((allow, expired))
 }
 
@@ -1400,15 +1404,15 @@ fn apply_allow_list(
     let (allow, expired) = load_allow_list(path)?;
     let mut kept = Vec::new();
     let mut suppressed = Vec::new();
-    for finding in findings {
-        match allow.get(&finding.id) {
+    findings
+        .into_iter()
+        .for_each(|finding| match allow.get(&finding.id) {
             Some(justification) => suppressed.push(Finding {
                 justification: Some(justification.clone()),
                 ..finding
             }),
             None => kept.push(finding),
-        }
-    }
+        });
     // P4-26: an expired suppression no longer applies; the info finding names the entry that lapsed
     kept.extend(expired.iter().map(|(id, expires)| {
         Finding::plain(
@@ -1443,20 +1447,20 @@ fn load_per_target(
             "per-target findings name more than one target; Python answers",
         ));
     }
-    let mut out = Vec::new();
-    let mut index = offset;
-    for (target, items) in map {
-        let Value::Array(items) = items else {
-            return Err(decline("a per-target value is not a list; Python answers"));
-        };
-        let mut parsed = Vec::new();
-        for item in &items {
-            index += 1;
-            parsed.push(agent_finding(item, index)?);
-        }
-        out.push((target, parsed));
-    }
-    Ok(out)
+    // At most one target (checked above), so each list is numbered from `offset`.
+    map.into_iter()
+        .map(|(target, items)| {
+            let Value::Array(items) = items else {
+                return Err(decline("a per-target value is not a list; Python answers"));
+            };
+            let parsed = items
+                .iter()
+                .zip(offset + 1..)
+                .map(|(item, index)| agent_finding(item, index))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((target, parsed))
+        })
+        .collect()
 }
 
 /// `agent_finding` with prefix `SF` and owner `A10`.
@@ -1546,18 +1550,17 @@ fn py_dict_repr(runs: &[(String, String)]) -> String {
 }
 
 fn verdict_of(envelope: &Json, recorded: &[(String, Json)]) -> String {
-    let mut fail = false;
-    for env in std::iter::once(envelope).chain(recorded.iter().map(|(_, env)| env)) {
-        if let Json::Obj(fields) = env {
-            if let Some(Json::Obj(payload)) = fields
+    let fail = std::iter::once(envelope)
+        .chain(recorded.iter().map(|(_, env)| env))
+        .any(|env| {
+            let Json::Obj(fields) = env else {
+                return false;
+            };
+            fields
                 .iter()
                 .find(|(name, _)| name == "payload")
-                .map(|(_, value)| value)
-            {
-                fail |= obj_str(&Json::Obj(payload.clone()), "verdict") == Some("fail");
-            }
-        }
-    }
+                .is_some_and(|(_, payload)| obj_str(payload, "verdict") == Some("fail"))
+        });
     if fail { "fail" } else { "pass" }.into()
 }
 
@@ -1631,13 +1634,9 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
             "a task or correlation id comes from the environment; Python answers",
         ));
     }
-    for id in [args.task_id.as_deref(), args.correlation_id.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if !valid_task_id(id) {
-            return Err(decline("an id fails check_task_id; Python answers"));
-        }
+    let mut given_ids = args.task_id.iter().chain(&args.correlation_id);
+    if given_ids.any(|id| !valid_task_id(id)) {
+        return Err(decline("an id fails check_task_id; Python answers"));
     }
     let root = canonical_or(&call.root.join(args.root.as_deref().unwrap_or(".")));
     if !root.is_dir() {
@@ -1648,20 +1647,21 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
     let (mut runs, audit_findings) = dep_audits(&root, args.timeout)?;
     findings.extend(audit_findings);
     if args.strict {
-        for (name, state) in &runs {
-            if state.starts_with("skipped") {
-                findings.push(Finding::plain(
-                    fid(&["deps", name, "missing"]),
-                    "major",
-                    "deps",
-                    format!("{name} unavailable ({state}); fail-closed under --strict"),
-                    String::new(),
-                ));
-            }
-        }
+        let skipped = runs
+            .iter()
+            .filter(|(_, state)| state.starts_with("skipped"));
+        findings.extend(skipped.map(|(name, state)| {
+            Finding::plain(
+                fid(&["deps", name, "missing"]),
+                "major",
+                "deps",
+                format!("{name} unavailable ({state}); fail-closed under --strict"),
+                String::new(),
+            )
+        }));
     }
     let (kept, suppressed) = apply_allow_list(findings, args.allow_list.as_deref())?;
-    for (slot, kind) in KINDS.iter().enumerate() {
+    runs.extend(KINDS.iter().enumerate().map(|(slot, kind)| {
         let blocking = kept.iter().any(|finding| {
             finding.kind == *kind
                 && matches!(finding.severity.as_str(), "major" | "critical" | "blocker")
@@ -1673,8 +1673,8 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
         } else {
             "skipped:no-iac"
         };
-        runs.push(((*kind).to_string(), state.to_string()));
-    }
+        ((*kind).to_string(), state.to_string())
+    }));
     let mut listed_ids: Vec<&str> = kept
         .iter()
         .chain(suppressed.iter())
@@ -1783,9 +1783,10 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
     let envelope = plan.envelope.clone().unwrap_or(Json::Obj(vec![]));
     let verdict = verdict_of(&envelope, &plan.recorded);
     let mut reported = kept_json;
-    for (_, items) in &own {
-        reported.extend(items.iter().map(Finding::to_json));
-    }
+    reported.extend(
+        own.iter()
+            .flat_map(|(_, items)| items.iter().map(Finding::to_json)),
+    );
     let major = reported.iter().any(|item| {
         matches!(
             obj_str(item, "severity"),

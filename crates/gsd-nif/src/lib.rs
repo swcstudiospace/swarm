@@ -93,17 +93,21 @@ const CALLER_PROJECTS_ENV: &str = "GSD_NIF_CALLER_PROJECTS";
 /// authentication channel, so an unconfigured node can access no project.
 fn caller_project_names() -> Result<Vec<String>, String> {
     let raw = std::env::var(CALLER_PROJECTS_ENV).unwrap_or_default();
-    let mut names: Vec<String> = Vec::new();
-    for entry in raw
+    let mut wildcard = false;
+    // Entries are validated in order, so an invalid name ahead of the wildcard still fails.
+    let names = raw
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-    {
-        if entry == "*" {
-            // Explicit wildcard for single-tenant/dev/test hosts; unset stays fail-closed.
-            return Ok(vec!["*".to_string()]);
-        }
-        names.push(validate_project_name(entry)?);
+        .take_while(|&name| {
+            wildcard = name == "*";
+            !wildcard
+        })
+        .map(validate_project_name)
+        .collect::<Result<Vec<_>, _>>()?;
+    if wildcard {
+        // Explicit wildcard for single-tenant/dev/test hosts; unset stays fail-closed.
+        return Ok(vec!["*".to_string()]);
     }
     if names.is_empty() {
         return Err(format!(

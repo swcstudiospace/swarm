@@ -7,12 +7,14 @@
 //! `AAAA=====` decodes. The unused low bits of the last data character are not checked, so several spellings decode to the same
 //! bytes, and this decoder accepts all of them.
 
+use std::ops::ControlFlow;
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encodes with the standard alphabet and `=` padding (Python `base64.b64encode`).
 pub(crate) fn encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
+    data.chunks(3).for_each(|chunk| {
         let b0 = chunk.first().copied().unwrap_or(0);
         let b1 = chunk.get(1).copied().unwrap_or(0);
         let b2 = chunk.get(2).copied().unwrap_or(0);
@@ -23,14 +25,14 @@ pub(crate) fn encode(data: &[u8]) -> String {
             (group >> 6) & 63,
             group & 63,
         ];
-        for (index, sextet) in sextets.iter().enumerate() {
+        out.extend(sextets.iter().enumerate().map(|(index, &sextet)| {
             if index <= chunk.len() {
-                out.push(char::from(ALPHABET[*sextet as usize]));
+                char::from(ALPHABET[sextet as usize])
             } else {
-                out.push('=');
+                '='
             }
-        }
-    }
+        }));
+    });
     out
 }
 
@@ -46,36 +48,39 @@ pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let mut quad = 0usize;
     let mut pads = 0usize;
     let mut padding_started = false;
-    // Set when the padding completed a group: Python then skips the final whole-group check.
-    let mut padded = false;
-    for (at, &byte) in bytes.iter().enumerate() {
+    // Breaks with `true` when padding completes a group on the last byte, `false` where Python raises.
+    let scan = bytes.iter().enumerate().try_for_each(|(at, &byte)| {
         if byte == b'=' {
             padding_started = true;
             if quad >= 2 {
                 pads += 1;
                 if quad + pads >= 4 {
-                    if at + 1 < bytes.len() {
-                        return None;
-                    }
-                    padded = true;
-                    break;
+                    return ControlFlow::Break(at + 1 == bytes.len());
                 }
             }
-            continue;
+            return ControlFlow::Continue(());
         }
         if padding_started {
-            return None;
+            return ControlFlow::Break(false);
         }
-        let value = ALPHABET.iter().position(|&a| a == byte)? as u32;
-        acc = ((acc << 6) | value) & 0x1fff;
+        let Some(value) = ALPHABET.iter().position(|&a| a == byte) else {
+            return ControlFlow::Break(false);
+        };
+        acc = ((acc << 6) | value as u32) & 0x1fff;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((acc >> bits) & 0xff) as u8);
         }
         quad = (quad + 1) % 4;
+        ControlFlow::Continue(())
+    });
+    match scan {
+        // A group completed by padding skips Python's final whole-group check.
+        ControlFlow::Break(true) => Some(out),
+        ControlFlow::Break(false) => None,
+        ControlFlow::Continue(()) => (quad == 0).then_some(out),
     }
-    (padded || quad == 0).then_some(out)
 }
 
 #[cfg(test)]

@@ -48,21 +48,24 @@ impl TaskDag {
             )));
         }
 
-        let mut parents = Vec::with_capacity(task.dependencies.len());
-        for dep in &task.dependencies {
-            match self.index.get(&dep.value) {
-                Some(&parent) => parents.push(parent),
-                None => return Err(SchedulerError::TaskNotFound(dep.value.clone())),
-            }
-        }
+        let parents = task
+            .dependencies
+            .iter()
+            .map(|dep| {
+                self.index
+                    .get(&dep.value)
+                    .copied()
+                    .ok_or_else(|| SchedulerError::TaskNotFound(dep.value.clone()))
+            })
+            .collect::<SchedulerResult<Vec<_>>>()?;
 
         let parent_failed = parents
             .iter()
             .any(|parent| self.failed.contains(self.key_of(*parent)));
         let node = self.graph.add_node(task);
-        for parent in parents {
+        parents.into_iter().for_each(|parent| {
             self.graph.add_edge(parent, node, ());
-        }
+        });
         self.index.insert(id.clone(), node);
         // A dependent of an already-failed task can never become ready: mark it failed
         // at insertion so it is terminal from the start instead of hanging.
@@ -101,23 +104,23 @@ impl TaskDag {
         let (nodes, edges) = std::mem::take(&mut self.graph).into_nodes_edges();
         let mut remap: Vec<Option<NodeIndex>> = vec![None; nodes.len()];
         let mut graph = DiGraph::with_capacity(nodes.len() - 1, edges.len());
-        for (old, node) in nodes.into_iter().enumerate() {
+        nodes.into_iter().enumerate().for_each(|(old, node)| {
             if old != removed.index() {
                 remap[old] = Some(graph.add_node(node.weight));
             }
-        }
-        for edge in edges {
+        });
+        edges.into_iter().for_each(|edge| {
             let source = remap[edge.source().index()];
             let target = remap[edge.target().index()];
             if let (Some(source), Some(target)) = (source, target) {
                 graph.add_edge(source, target, ());
             }
-        }
-        for node in self.index.values_mut() {
+        });
+        self.index.values_mut().for_each(|node| {
             if let Some(new) = remap[node.index()] {
                 *node = new;
             }
-        }
+        });
         self.graph = graph;
         Ok(true)
     }
@@ -181,23 +184,25 @@ impl TaskDag {
     fn propagate_failed(&mut self, start: NodeIndex) {
         let mut stack = vec![start];
         let mut visited = HashSet::new();
-        while let Some(node) = stack.pop() {
-            if !visited.insert(node) {
-                continue;
+        gsd_continuum::unfold(|| {
+            let Some(node) = stack.pop() else {
+                return Some(());
+            };
+            if visited.insert(node) {
+                let next: Vec<NodeIndex> = self
+                    .graph
+                    .neighbors_directed(node, Direction::Outgoing)
+                    .collect();
+                next.into_iter().for_each(|child| {
+                    let key = self.key_of(child).to_string();
+                    if !self.completed.contains(&key) {
+                        self.failed.insert(key);
+                        stack.push(child);
+                    }
+                });
             }
-            let next: Vec<NodeIndex> = self
-                .graph
-                .neighbors_directed(node, Direction::Outgoing)
-                .collect();
-            for child in next {
-                let key = self.key_of(child).to_string();
-                if self.completed.contains(&key) {
-                    continue;
-                }
-                self.failed.insert(key);
-                stack.push(child);
-            }
-        }
+            None
+        });
     }
 
     /// Returns tasks that are neither complete nor failed and whose dependencies are all complete,
@@ -233,7 +238,7 @@ impl TaskDag {
         let Ok(order) = toposort(&self.graph, None) else {
             return depth;
         };
-        for &node in order.iter().rev() {
+        order.iter().rev().for_each(|&node| {
             let longest = self
                 .graph
                 .neighbors_directed(node, Direction::Outgoing)
@@ -241,7 +246,7 @@ impl TaskDag {
                 .max()
                 .unwrap_or(0);
             depth.insert(node, longest + 1);
-        }
+        });
         depth
     }
 

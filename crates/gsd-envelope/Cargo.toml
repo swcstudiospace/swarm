@@ -10,6 +10,7 @@ categories = ["development-tools", "cryptography"]
 keywords = ["envelope", "hmac", "ed25519", "signing", "migration"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-codes = { path = "../gsd-codes" }
 gsd-route = { path = "../gsd-route" }
 ed25519-dalek = { workspace = true }

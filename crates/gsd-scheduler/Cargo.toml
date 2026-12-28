@@ -9,6 +9,7 @@ categories = ["concurrency", "scheduling", "graph", "development-tools"]
 keywords = ["scheduler", "dag", "concurrency", "orchestration"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 tokio = { workspace = true }
 gsd-runtime = { path = "../gsd-runtime" }
 gsd-proto = { path = "../gsd-proto" }

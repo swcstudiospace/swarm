@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -73,7 +74,7 @@ fn parse(argv: &[String]) -> Option<Args> {
         dry_run: false,
     };
     let mut json = false;
-    let mut index = 0;
+    let mut tokens = argv.iter().map(String::as_str);
     let mut take = |flag: &str, value: Option<String>| -> bool {
         let Some(value) = value else { return false };
         match flag {
@@ -97,16 +98,17 @@ fn parse(argv: &[String]) -> Option<Args> {
         }
         true
     };
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
+    gsd_continuum::try_unfold(|| {
+        let Some(token) = tokens.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         if token == "--json" {
             json = true;
-            continue;
+            return Some(ControlFlow::Continue(()));
         }
         if token == "--dry-run" {
             out.dry_run = true;
-            continue;
+            return Some(ControlFlow::Continue(()));
         }
         let (flag, inline) = token
             .split_once('=')
@@ -129,18 +131,18 @@ fn parse(argv: &[String]) -> Option<Args> {
         let value = match inline {
             Some(value) => value,
             None => {
-                let next = argv.get(index)?;
+                let next = tokens.next()?;
                 if next.starts_with('-') {
                     return None;
                 }
-                index += 1;
-                next.clone()
+                next.to_string()
             }
         };
         if !take(flag, Some(value)) {
             return None;
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     json.then_some(out)
 }
 
@@ -181,7 +183,10 @@ fn literal_commands(script: &str) -> Option<Vec<Vec<String>>> {
     let mut word = String::new();
     let mut started = false;
     let mut quote = None;
-    while let Some(c) = chars.next() {
+    gsd_continuum::try_unfold(|| {
+        let Some(c) = chars.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         match quote {
             Some('\'') => {
                 if c == '\'' {
@@ -238,7 +243,8 @@ fn literal_commands(script: &str) -> Option<Vec<Vec<String>>> {
             },
             _ => unreachable!(),
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     if quote.is_some() {
         return None;
     }
@@ -249,65 +255,63 @@ fn literal_commands(script: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     commands.push(words);
-    for command in &commands {
-        let head = command.first()?.as_str();
-        let basename = head.rsplit('/').next().unwrap_or(head);
-        if head.is_empty()
-            || head.contains('=')
-            || matches!(
-                basename,
-                "!" | "{"
-                    | "}"
-                    | "case"
-                    | "do"
-                    | "done"
-                    | "elif"
-                    | "else"
-                    | "esac"
-                    | "fi"
-                    | "for"
-                    | "function"
-                    | "if"
-                    | "in"
-                    | "select"
-                    | "then"
-                    | "time"
-                    | "until"
-                    | "while"
-                    | "coproc"
-                    | "break"
-                    | "continue"
-                    | "return"
-                    | "exit"
-                    | "exec"
-                    | "eval"
-                    | "command"
-                    | "builtin"
-                    | "env"
-                    | "sudo"
-                    | "xargs"
-                    | "."
-                    | ":"
-                    | "["
-                    | "[["
-                    | "]]"
-                    | "doas"
-                    | "source"
-                    | "bash"
-                    | "sh"
-                    | "dash"
-                    | "zsh"
-                    | "fish"
-                    | "nohup"
-                    | "timeout"
-                    | "nice"
-                    | "setsid"
-            )
-        {
-            return None;
-        }
-    }
-    Some(commands)
+    let literal = commands.iter().all(|command| {
+        command.first().is_some_and(|head| {
+            let basename = head.rsplit('/').next().unwrap_or(head);
+            !(head.is_empty()
+                || head.contains('=')
+                || matches!(
+                    basename,
+                    "!" | "{"
+                        | "}"
+                        | "case"
+                        | "do"
+                        | "done"
+                        | "elif"
+                        | "else"
+                        | "esac"
+                        | "fi"
+                        | "for"
+                        | "function"
+                        | "if"
+                        | "in"
+                        | "select"
+                        | "then"
+                        | "time"
+                        | "until"
+                        | "while"
+                        | "coproc"
+                        | "break"
+                        | "continue"
+                        | "return"
+                        | "exit"
+                        | "exec"
+                        | "eval"
+                        | "command"
+                        | "builtin"
+                        | "env"
+                        | "sudo"
+                        | "xargs"
+                        | "."
+                        | ":"
+                        | "["
+                        | "[["
+                        | "]]"
+                        | "doas"
+                        | "source"
+                        | "bash"
+                        | "sh"
+                        | "dash"
+                        | "zsh"
+                        | "fish"
+                        | "nohup"
+                        | "timeout"
+                        | "nice"
+                        | "setsid"
+                ))
+        })
+    });
+    literal.then_some(commands)
 }
 
 fn is_node_test_script(script: &str) -> bool {
@@ -321,32 +325,31 @@ fn is_node_test_script(script: &str) -> bool {
     let mut test = false;
     let mut reporter = false;
     let mut filenames = false;
-    let mut index = 1;
-    while let Some(arg) = command.get(index) {
-        index += 1;
+    let mut args = command[1..].iter().map(String::as_str);
+    let accepted = gsd_continuum::try_unfold(|| {
+        let Some(arg) = args.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         if arg == "--test" && !filenames && !test {
             test = true;
         } else if !filenames && !reporter && arg == "--test-reporter" {
-            let Some(value) = command.get(index) else {
-                return false;
-            };
-            if !matches!(value.as_str(), "tap" | "spec") {
-                return false;
+            if !matches!(args.next()?, "tap" | "spec") {
+                return None;
             }
             reporter = true;
-            index += 1;
         } else if !filenames
             && !reporter
-            && matches!(arg.as_str(), "--test-reporter=tap" | "--test-reporter=spec")
+            && matches!(arg, "--test-reporter=tap" | "--test-reporter=spec")
         {
             reporter = true;
         } else if arg.starts_with('-') || !test {
-            return false;
+            return None;
         } else {
             filenames = true;
         }
-    }
-    test
+        Some(ControlFlow::Continue(()))
+    });
+    accepted.is_some() && test
 }
 
 fn detect_runners(
@@ -448,7 +451,7 @@ fn has_dotnet_project(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    for entry in entries.flatten() {
+    entries.flatten().any(|entry| {
         let path = entry.path();
         let kind = entry.file_type().ok();
         let is_link = kind.is_some_and(|kind| kind.is_symlink());
@@ -462,22 +465,14 @@ fn has_dotnet_project(dir: &Path) -> bool {
                 .file_name()
                 .to_str()
                 .is_some_and(|name| DOTNET_SKIP.contains(&name));
-            if !is_link && !skipped && has_dotnet_project(&path) {
-                return true;
-            }
-            continue;
+            return !is_link && !skipped && has_dotnet_project(&path);
         }
-        let dotnet = path
-            .extension()
+        path.extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
                 DOTNET_SUFFIXES.contains(&format!(".{}", ext.to_lowercase()).as_str())
-            });
-        if dotnet {
-            return true;
-        }
-    }
-    false
+            })
+    })
 }
 
 fn count(pattern: &str, text: &str) -> i64 {
@@ -525,10 +520,10 @@ fn node_stream_evidence(text: &str) -> Option<NodeEvidence> {
     let mut style = "";
     let mut keys: u16 = 0;
     let mut active = false;
-    for line in normalized.lines() {
+    normalized.lines().for_each(|line| {
         let Some(caps) = METADATA.captures(line) else {
             active = false;
-            continue;
+            return;
         };
         let next_style = caps.get(1).expect("style").as_str();
         let key = [2, 4, 6, 8]
@@ -564,7 +559,7 @@ fn node_stream_evidence(text: &str) -> Option<NodeEvidence> {
                 // An unrepresentable count cannot establish a complete aggregate.
                 active = false;
                 candidate = Some(NodeEvidence::default());
-                continue;
+                return;
             };
             if key == "pass" {
                 evidence.passed = value;
@@ -573,7 +568,7 @@ fn node_stream_evidence(text: &str) -> Option<NodeEvidence> {
             }
         }
         evidence.complete = keys & 12 == 12;
-    }
+    });
     candidate
 }
 
@@ -612,21 +607,22 @@ fn drain_pipe<R: Read + Send + 'static>(
     let writer = Arc::clone(&sink);
     let reader = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => writer
+        gsd_continuum::unfold(|| match pipe.read(&mut chunk) {
+            Ok(0) => Some(()),
+            Ok(read) => {
+                writer
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .bytes
-                    .extend_from_slice(&chunk[..read]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    writer.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
-                    break;
-                }
+                    .extend_from_slice(&chunk[..read]);
+                None
             }
-        }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => None,
+            Err(_) => {
+                writer.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
+                Some(())
+            }
+        });
     });
     (sink, reader)
 }
@@ -676,7 +672,7 @@ fn run_cmd_streams(
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout.max(1));
     let mut exited = None;
     let mut grace_until = None;
-    loop {
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<_>, SeamError> {
         if exited.is_none() {
             exited = child.try_wait().map_err(|_| {
                 before_any_write(SeamError::new(
@@ -698,11 +694,11 @@ fn run_cmd_streams(
             if pipes_done || grace_over {
                 let stdout = read_pipe(&out_sink)?;
                 let stderr = read_pipe(&err_sink)?;
-                return Ok((
+                return Ok(ControlFlow::Break((
                     status.code().unwrap_or(1),
                     String::from_utf8_lossy(&stdout).into_owned(),
                     String::from_utf8_lossy(&stderr).into_owned(),
-                ));
+                )));
             }
         }
         // A runner that exited 0 has its grace running instead of the deadline.
@@ -716,7 +712,8 @@ fn run_cmd_streams(
             )));
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 fn run_cmd(cmd: &[String], cwd: &Path, timeout: u64) -> Result<(i32, String), SeamError> {
@@ -860,11 +857,11 @@ async fn answer_with_keys<E>(
     let mut findings: Vec<Json> = Vec::new();
     let mut executed: Vec<Executed> = Vec::new();
     if args.dry_run {
-        for tier in &tiers {
+        tiers.iter().for_each(|tier| {
             if let Some(slot) = runs.iter_mut().find(|(name, _)| name == tier) {
                 slot.1 = jstr("pass");
             }
-        }
+        });
     } else {
         if has_dotnet_project(&root) {
             // scripts/qa_gate.py runs the .NET workload here; the host route does not implement it.
@@ -884,13 +881,13 @@ async fn answer_with_keys<E>(
                 &root.display().to_string(),
                 "A05",
             ));
-            for tier in &tiers {
+            tiers.iter().for_each(|tier| {
                 if let Some(slot) = runs.iter_mut().find(|(name, _)| name == tier) {
                     slot.1 = jstr("skipped:infra");
                 }
-            }
+            });
         } else {
-            for runner in &runners {
+            runners.iter().try_for_each(|runner| -> Result<(), SeamError> {
                 let (code, mut out, stderr) = run_cmd_streams(&runner.cmd, &root, args.timeout)?;
                 let node = runner.node_test.then(|| node_evidence(&out, &stderr));
                 out.push_str(&stderr);
@@ -918,14 +915,14 @@ async fn answer_with_keys<E>(
                     evidence_complete: node.as_ref().map(|e| e.complete),
                 });
                 // A later passing runner must never overwrite an earlier tier failure (scripts/qa_gate.py).
-                for tier in ["unit", "integration"] {
+                ["unit", "integration"].into_iter().for_each(|tier| {
                     if tiers.iter().any(|item| item == tier) {
                         if let Some(slot) = runs.iter_mut().find(|(name, _)| name == tier) {
                             let failed = !ok || slot.1 == jstr("fail");
                             slot.1 = jstr(if failed { "fail" } else { "pass" });
                         }
                     }
-                }
+                });
                 if !ok {
                     let id = format!("QF-{:03}", findings.len() + 1);
                     let evidence: String = out
@@ -952,8 +949,9 @@ async fn answer_with_keys<E>(
                         "A05",
                     ));
                 }
-            }
-            for tier in ["e2e", "perf"] {
+                Ok(())
+            })?;
+            ["e2e", "perf"].into_iter().for_each(|tier| {
                 if tiers.iter().any(|item| item == tier) {
                     if let Some(slot) = runs.iter_mut().find(|(name, _)| name == tier) {
                         slot.1 = jstr("skipped:infra");
@@ -963,7 +961,7 @@ async fn answer_with_keys<E>(
                         findings.push(finding(&id, "major", tier, &format!("{tier} tier required for risk_class=high but no harness configured"), "", "A11"));
                     }
                 }
-            }
+            });
         }
         if args.min_coverage > 0 && executed.iter().any(|item| item.runner == "pytest") {
             let (code, out) = run_cmd(
@@ -1091,9 +1089,7 @@ async fn answer_with_keys<E>(
     let envelope = plan.envelope.clone().unwrap_or(Json::Obj(vec![]));
     let verdict = verdict_of(&envelope, &plan.recorded);
     let mut reported = findings;
-    for (_, items) in &own {
-        reported.extend(items.clone());
-    }
+    reported.extend(own.iter().flat_map(|(_, items)| items.iter().cloned()));
     let runners: Vec<String> = executed.iter().map(|item| item.runner.clone()).collect();
     let summary = format!(
         "quality gate {} — runners: {}",
@@ -1164,27 +1160,21 @@ fn executed_json(item: &Executed) -> Json {
 }
 
 fn verdict_of(envelope: &Json, recorded: &[(String, Json)]) -> String {
-    let mut fail = false;
-    if let Json::Obj(fields) = envelope {
-        if let Some(Json::Obj(payload)) = fields
-            .iter()
-            .find(|(name, _)| name == "payload")
-            .map(|(_, value)| value)
-        {
-            fail |= obj_str(&Json::Obj(payload.clone()), "verdict") == Some("fail");
-        }
-    }
-    for (_, env) in recorded {
-        if let Json::Obj(fields) = env {
-            if let Some(Json::Obj(payload)) = fields
+    let fail = std::iter::once(envelope)
+        .chain(recorded.iter().map(|(_, env)| env))
+        .any(|env| {
+            let Json::Obj(fields) = env else {
+                return false;
+            };
+            let Some(Json::Obj(payload)) = fields
                 .iter()
                 .find(|(name, _)| name == "payload")
                 .map(|(_, value)| value)
-            {
-                fail |= obj_str(&Json::Obj(payload.clone()), "verdict") == Some("fail");
-            }
-        }
-    }
+            else {
+                return false;
+            };
+            obj_str(&Json::Obj(payload.clone()), "verdict") == Some("fail")
+        });
     if fail { "fail" } else { "pass" }.into()
 }
 
@@ -1213,51 +1203,54 @@ fn load_per_target(
             "the findings file is not an object; Python answers",
         )));
     };
-    let mut out = Vec::new();
     let mut index = offset;
-    for (target, items) in object {
-        let Some(list) = items.as_array() else {
-            return Err(before_any_write(SeamError::new(
-                ErrorCode::Dep,
-                "a findings value is not a list; Python answers",
-            )));
-        };
-        let mut parsed = Vec::new();
-        for item in list {
-            index += 1;
-            let Some(object) = item.as_object() else {
+    object
+        .iter()
+        .map(|(target, items)| {
+            let Some(list) = items.as_array() else {
                 return Err(before_any_write(SeamError::new(
                     ErrorCode::Dep,
-                    "a finding is not an object; Python answers",
+                    "a findings value is not a list; Python answers",
                 )));
             };
-            let severity = object
-                .get("severity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("minor");
-            let id = object
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("QF-{index:03}"));
-            let kind = object
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("semantic");
-            let summary = object.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-            let evidence = object
-                .get("evidence")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let owner = object
-                .get("owner_suggestion")
-                .and_then(|v| v.as_str())
-                .unwrap_or("A05");
-            parsed.push(finding(&id, severity, kind, summary, evidence, owner));
-        }
-        out.push((target.clone(), parsed));
-    }
-    Ok(out)
+            let parsed = list
+                .iter()
+                .map(|item| {
+                    index += 1;
+                    let Some(object) = item.as_object() else {
+                        return Err(before_any_write(SeamError::new(
+                            ErrorCode::Dep,
+                            "a finding is not an object; Python answers",
+                        )));
+                    };
+                    let severity = object
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("minor");
+                    let id = object
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("QF-{index:03}"));
+                    let kind = object
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("semantic");
+                    let summary = object.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                    let evidence = object
+                        .get("evidence")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let owner = object
+                        .get("owner_suggestion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("A05");
+                    Ok(finding(&id, severity, kind, summary, evidence, owner))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((target.clone(), parsed))
+        })
+        .collect()
 }
 
 #[cfg(test)]

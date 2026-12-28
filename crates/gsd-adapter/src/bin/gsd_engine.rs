@@ -292,20 +292,15 @@ const ENV_KEYS: [&str; 3] = ["SWARM_DIR", "SWARM_TASK_ID", "SWARM_CORRELATION_ID
 /// The allowlisted, non-empty env pairs of the call. Other keys are dropped unread.
 fn env_pairs(fields: &[(String, Json)]) -> Result<Vec<(String, String)>, SeamError> {
     match field(fields, "env")? {
-        Json::Obj(pairs) => {
-            let mut kept = Vec::new();
-            for (name, value) in pairs {
-                if !ENV_KEYS.contains(&name.as_str()) {
-                    continue;
-                }
-                match value {
-                    Json::Str(text) if text.is_empty() => {}
-                    Json::Str(text) => kept.push((name.clone(), text.clone())),
-                    _ => return Err(input_error()),
-                }
-            }
-            Ok(kept)
-        }
+        Json::Obj(pairs) => pairs
+            .iter()
+            .filter(|(name, _)| ENV_KEYS.contains(&name.as_str()))
+            .filter_map(|(name, value)| match value {
+                Json::Str(text) if text.is_empty() => None,
+                Json::Str(text) => Some(Ok((name.clone(), text.clone()))),
+                _ => Some(Err(input_error())),
+            })
+            .collect(),
         _ => Err(input_error()),
     }
 }

@@ -66,6 +66,7 @@
 //! Callbacks/GIL remain cooperative: an already-running host call can overrun it; an exhausted returned age kills with zero grace.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
@@ -352,9 +353,9 @@ impl Runtime {
     fn run_loop(&mut self) -> Result<StopReason, RunError> {
         let mut need_pass = true;
         let mut idle: u32 = 0;
-        loop {
+        gsd_continuum::try_unfold(|| -> Result<ControlFlow<StopReason>, RunError> {
             if self.drain_if_cancelled()? {
-                return Ok(StopReason::Cancelled);
+                return Ok(ControlFlow::Break(StopReason::Cancelled));
             }
             let barrier = self.config.barrier;
             if need_pass && !self.closed && !(barrier && !self.inflight.is_empty()) {
@@ -369,7 +370,7 @@ impl Runtime {
                 }
                 // a request seen during the pass ends the run before the idle verdict and the closed exit
                 if self.drain_if_cancelled()? {
-                    return Ok(StopReason::Cancelled);
+                    return Ok(ControlFlow::Break(StopReason::Cancelled));
                 }
                 if self.inflight.is_empty() && pass.submitted == 0 {
                     let verdict = self.idle(&pass);
@@ -379,9 +380,9 @@ impl Runtime {
                         0
                     };
                     match verdict {
-                        Idle::Stop(reason) => return Ok(reason),
+                        Idle::Stop(reason) => return Ok(ControlFlow::Break(reason)),
                         Idle::Retry if idle >= self.config.internal_failure_limit => {
-                            return Ok(StopReason::Stalled);
+                            return Ok(ControlFlow::Break(StopReason::Stalled));
                         }
                         Idle::Sleep => {
                             if let Some(wake) = pass.backoff_wall {
@@ -391,15 +392,15 @@ impl Runtime {
                         Idle::Retry => {}
                     }
                     need_pass = true;
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
             }
             if self.inflight.is_empty() {
                 if self.closed {
-                    return Ok(StopReason::Closed);
+                    return Ok(ControlFlow::Break(StopReason::Closed));
                 }
                 need_pass = true;
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
             let finished = self.wait_finished(self.tick);
             if finished.is_empty() {
@@ -407,13 +408,14 @@ impl Runtime {
                 if self.wake_wall.is_some_and(|wake| (self.wall)() >= wake) {
                     need_pass = true;
                 }
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
-            for item in finished {
-                self.finish(item)?;
-            }
+            finished
+                .into_iter()
+                .try_for_each(|item| self.finish(item))?;
             need_pass = true;
-        }
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// One scheduling pass. Python: `Scheduler._schedule` (the host does `reconcile` and the telemetry registration inside
@@ -498,20 +500,16 @@ impl Runtime {
         let waiting = plan.batch.waiting;
         let mut admitted: usize = 0;
         let mut submitted: HashSet<&str> = HashSet::new();
-        let mut failure: Option<RunError> = None;
-        for dispatch in &selected {
-            match self.admit(dispatch, observe, &mut stopped) {
-                Ok(true) => {
+        let failure: Option<RunError> = selected
+            .iter()
+            .try_for_each(|dispatch| -> Result<(), RunError> {
+                if self.admit(dispatch, observe, &mut stopped)? {
                     admitted += 1;
                     submitted.insert(dispatch.task_id.as_str());
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
+                Ok(())
+            })
+            .err();
         // every granted lease whose dispatch is not in flight, by a stop or by a failure, is reported for the host to settle
         let unsubmitted: Vec<(String, String)> = progress
             .granted
@@ -653,15 +651,16 @@ impl Runtime {
 
     /// Waits for a retry's backoff to pass, waking early on a cancel. Python: `Scheduler._sleep_until`.
     fn sleep_until(&mut self, wake: f64) -> Result<(), RunError> {
-        loop {
+        gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, RunError> {
             let left = wake - (self.wall)();
             if left <= 0.0 || self.cancel_observed()? {
-                return Ok(());
+                return Ok(ControlFlow::Break(()));
             }
             thread::sleep(
                 Duration::try_from_secs_f64(left).map_or(self.tick, |left| left.min(self.tick)),
             );
-        }
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// The dispatches that finished: those settled before they reached the pool, else the first the pool delivers within `timeout`,
@@ -673,9 +672,7 @@ impl Runtime {
                 finished.push(Finished::Pool(first));
             }
         }
-        while let Some(next) = self.pool.try_next_completion() {
-            finished.push(Finished::Pool(next));
-        }
+        finished.extend(std::iter::from_fn(|| self.pool.try_next_completion()).map(Finished::Pool));
         finished
     }
 
@@ -859,12 +856,17 @@ impl Runtime {
         let ports = Arc::clone(&self.ports);
         let remaining_grace = grace.saturating_duration_since(self.drain_now());
         ports.cancel_begin(&reason, remaining_grace.as_secs_f64(), self.inflight.len())?;
-        while !self.inflight.is_empty() && !cancel.force && self.drain_now() < grace {
-            if ports.cancel_state()?.force {
-                break;
+        gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, RunError> {
+            if self.inflight.is_empty()
+                || cancel.force
+                || self.drain_now() >= grace
+                || ports.cancel_state()?.force
+            {
+                return Ok(ControlFlow::Break(()));
             }
             self.reap(grace)?;
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         if !self.inflight.is_empty() {
             let killing_at = self.drain_now();
             let remaining = shutdown.saturating_duration_since(killing_at);
@@ -878,12 +880,16 @@ impl Runtime {
                 .unwrap_or(killing_at)
                 .min(shutdown);
             ports.kill(kill_grace.as_secs_f64(), &reason)?;
-            while !self.inflight.is_empty() && self.drain_now() < hard {
+            gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, RunError> {
+                if self.inflight.is_empty() || self.drain_now() >= hard {
+                    return Ok(ControlFlow::Break(()));
+                }
                 // Poll even when the preceding bounded reap produced no completion. No pool guard crosses this call;
                 // `?` preserves the host's opaque PortError without rebuilding its payload.
                 ports.cancel_state()?;
                 self.reap(hard)?;
-            }
+                Ok(ControlFlow::Continue(()))
+            })?;
         }
         Ok(())
     }
@@ -921,9 +927,6 @@ impl Runtime {
                 clock.advance(timeout);
             }
         }
-        for item in finished {
-            self.finish(item)?;
-        }
-        Ok(())
+        finished.into_iter().try_for_each(|item| self.finish(item))
     }
 }

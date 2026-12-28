@@ -33,6 +33,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,15 +134,16 @@ fn parse(argv: &[String]) -> Option<Args> {
         dry_run: false,
     };
     let mut seen: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
+    let mut tokens = argv.iter().map(String::as_str);
+    gsd_continuum::try_unfold(|| {
+        let Some(token) = tokens.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         match token {
-            "--json" => continue,
+            "--json" => return Some(ControlFlow::Continue(())),
             "--dry-run" => {
                 args.dry_run = true;
-                continue;
+                return Some(ControlFlow::Continue(()));
             }
             _ => {}
         }
@@ -155,13 +157,12 @@ fn parse(argv: &[String]) -> Option<Args> {
         let value = match attached {
             Some(value) => value,
             None => {
-                let next = argv.get(index)?;
+                let next = tokens.next()?;
                 // argparse reads a token that starts with `-` as an option unless it contains a space; decline both cases.
                 if next.starts_with('-') && !next.contains(' ') {
                     return None;
                 }
-                index += 1;
-                next.clone()
+                next.to_string()
             }
         };
         let key = if name == "--repo" { "--root" } else { name };
@@ -203,7 +204,8 @@ fn parse(argv: &[String]) -> Option<Args> {
             "--graph-id" => args.graph_id = Some(value),
             _ => return None,
         }
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     Some(args)
 }
 
@@ -442,25 +444,29 @@ async fn plan_in_transaction(
             return Err(store_refusal(&error));
         }
     };
-    let mut plan_files = Vec::with_capacity(rows.correlations.len());
-    for owner in &rows.correlations {
-        if !is_safe_id(owner) {
-            tx.rollback().await.ok();
-            return Err(decline(
-                "a stored correlation id names no plan file this route reads",
-            ));
-        }
-        match read_plan_text(planning.plans_dir, owner) {
-            Ok(text) => plan_files.push(StoredPlanFile {
+    let read = rows
+        .correlations
+        .iter()
+        .map(|owner| {
+            if !is_safe_id(owner) {
+                return Err(decline(
+                    "a stored correlation id names no plan file this route reads",
+                ));
+            }
+            let text = read_plan_text(planning.plans_dir, owner).map_err(decline)?;
+            Ok(StoredPlanFile {
                 correlation_id: owner.clone(),
                 text,
-            }),
-            Err(why) => {
-                tx.rollback().await.ok();
-                return Err(decline(why));
-            }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let plan_files = match read {
+        Ok(plan_files) => plan_files,
+        Err(error) => {
+            tx.rollback().await.ok();
+            return Err(error);
         }
-    }
+    };
     let facts = PlanFacts {
         prefix_tasks: rows.prefix_tasks,
         correlation_tasks: rows.correlation_tasks,
@@ -738,16 +744,17 @@ fn candidate_prefixes_of(corr: &str, explicit: Option<&str>) -> Vec<String> {
 /// The signing state `_execution_result` reads. Python reads `SWARM_AGENT_SESSION` and `SWARM_CHILD` from its process environment;
 /// the request forwards the same two keys, and a forwarded value that disagrees with the process is declined, not guessed.
 fn signing_state(keys: &KeyMaterial, call: &Invocation) -> Result<Signing, SeamError> {
-    let mut agent_session = false;
-    for name in ["SWARM_AGENT_SESSION", "SWARM_CHILD"] {
-        let process = env_flag(name);
-        if env_value(&call.env, name).is_some_and(|forwarded| (forwarded == "1") != process) {
-            return Err(decline(
-                "the forwarded session flags disagree with the process environment",
-            ));
-        }
-        agent_session |= process;
-    }
+    let agent_session = ["SWARM_AGENT_SESSION", "SWARM_CHILD"]
+        .into_iter()
+        .try_fold(false, |agent_session, name| {
+            let process = env_flag(name);
+            if env_value(&call.env, name).is_some_and(|forwarded| (forwarded == "1") != process) {
+                return Err(decline(
+                    "the forwarded session flags disagree with the process environment",
+                ));
+            }
+            Ok(agent_session | process)
+        })?;
     Ok(Signing {
         agent_session,
         config_error: keys.config_error().map(str::to_string),

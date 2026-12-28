@@ -157,19 +157,18 @@ impl std::error::Error for IntakeError {}
 /// call sites. An `unknown` severity is `E-CONTRACT` (fail closed, never
 /// defaulted — `gates.py:29-33`).
 pub fn intake_verdict(findings: &[IntakeFinding]) -> Result<Verdict, IntakeError> {
-    for finding in findings {
-        let Some(rank) = finding.severity.rank() else {
-            return Err(IntakeError {
+    findings
+        .iter()
+        .find_map(|finding| match finding.severity.rank() {
+            None => Some(Err(IntakeError {
                 code: "E-CONTRACT",
                 message: format!("bad severity for finding {}", finding.id),
-            });
-        };
-        // `SEVERITIES.index(BLOCKING_SEVERITY)` is 2; `rank >= idx` is fail.
-        if rank >= Severity::Major.rank().expect("major has a rank") {
-            return Ok(Verdict::Fail);
-        }
-    }
-    Ok(Verdict::Pass)
+            })),
+            // `SEVERITIES.index(BLOCKING_SEVERITY)` is 2; `rank >= idx` is fail.
+            Some(rank) => (rank >= Severity::Major.rank().expect("major has a rank"))
+                .then_some(Ok(Verdict::Fail)),
+        })
+        .unwrap_or(Ok(Verdict::Pass))
 }
 
 /// The three evidence classes gating work-unit completion (N4 D3).
@@ -293,32 +292,20 @@ pub fn check_evidence(class: &EvidenceClass) -> Option<IntakeFinding> {
 /// matching never substitutes for it (N5 U7).
 pub fn has_explicit_ref(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let (tag_len, mut j) = if matches_tag(bytes, i, "AC") {
-            (2, i + 2)
-        } else if matches_tag(bytes, i, "REQ") {
-            (3, i + 3)
-        } else if matches_tag(bytes, i, "US") {
-            (2, i + 2)
-        } else {
-            i += 1;
-            continue;
+    (0..bytes.len()).any(|at| {
+        let Some(tag) = ["AC", "REQ", "US"]
+            .into_iter()
+            .find(|tag| matches_tag(bytes, at, tag))
+        else {
+            return false;
         };
         // Optional separator (`-`, `_`, space) between tag and number.
-        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'_' || bytes[j] == b' ') {
-            j += 1;
-        }
-        let digits = j;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > digits {
-            return true;
-        }
-        i += tag_len;
-    }
-    false
+        let number = match &bytes[at + tag.len()..] {
+            [b'-' | b'_' | b' ', rest @ ..] => rest,
+            rest => rest,
+        };
+        number.first().is_some_and(u8::is_ascii_digit)
+    })
 }
 
 /// Case-insensitive ASCII tag match with a non-alphanumeric boundary before it.

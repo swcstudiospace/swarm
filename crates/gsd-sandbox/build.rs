@@ -117,9 +117,9 @@ fn main() {
             "--target-dir",
         ])
         .arg(&target_dir);
-    for name in &ambient_env {
+    ambient_env.iter().for_each(|name| {
         build.env_remove(name);
-    }
+    });
     if write_routes {
         build.args(["--features", "write-routes-2"]);
     }
@@ -193,6 +193,16 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        manifest_dir.join("../gsd-continuum").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root
+            .join("swarm/continuum/charts/task.chart.json")
+            .display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         manifest_dir.join("../gsd-guest/wit/gsd-core.wit").display()
     );
     println!(
@@ -213,7 +223,7 @@ fn main() {
         "cargo:rerun-if-changed={}",
         workspace_root.join(".cargo/config.toml").display()
     );
-    for name in &ambient_env {
-        println!("cargo:rerun-if-env-changed={name}");
-    }
+    ambient_env
+        .iter()
+        .for_each(|name| println!("cargo:rerun-if-env-changed={name}"));
 }

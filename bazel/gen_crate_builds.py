@@ -14,7 +14,10 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import tomllib
+from collections import deque
+from itertools import starmap
 
 EXCLUDED = {
     "gsd-sandbox": (
@@ -74,12 +77,11 @@ PROC_MACROS = {
 root = load_toml("Cargo.toml")
 ws_deps = root.get("workspace", {}).get("dependencies", {})
 
-# dir -> parsed manifest
-manifests = {}
-name_of = {}  # package name -> dir
-for d in sorted(glob.glob("crates/*")):
-    if not os.path.isdir(d):
-        continue
+name_of: dict[str, str] = {}  # package name -> dir
+
+
+def member_manifest(d: str) -> tuple[str, dict] | None:
+    """(dir name, manifest) of a workspace member or excluded crate; None for anything else under crates/."""
     base = os.path.basename(d)
     if os.path.realpath(d) in MEMBER_DIRS:
         manifest = load_toml(os.path.join(d, "Cargo.toml"))
@@ -90,20 +92,28 @@ for d in sorted(glob.glob("crates/*")):
     else:
         # A stray manifest is unvalidated text that must not reach a BUILD file.
         print(f"WARN: skipping {d}: not a workspace member", file=sys.stderr)
-        continue
-    manifests[base] = manifest
+        return None
+    return base, manifest
+
+
+# dir -> parsed manifest
+manifests = dict(filter(None, map(member_manifest, filter(os.path.isdir, sorted(glob.glob("crates/*"))))))
 
 # package name -> features cargo's resolver activates for a normal build of the
 # workspace (dev-dependency features are not unified into it).
-FEATURES = {}
-for line in cargo(
+FEATURES: dict[str, set[str]] = {}
+
+
+def record_features(line: str) -> None:
+    package, _, features = line.partition("|")
+    # A package can repeat (per target); keep every feature it is listed with.
+    FEATURES.setdefault(package.split()[0], set()).update(features.split(" ")[0].split(","))
+
+
+deque(map(record_features, filter(None, cargo(
     "tree", "--workspace", "--edges", "normal,build", "--target", "all",
     "--prefix", "none", "--format", "{p}|{f}",
-).splitlines():
-    if line:
-        package, _, features = line.partition("|")
-        # A package can repeat (per target); keep every feature it is listed with.
-        FEATURES.setdefault(package.split()[0], set()).update(features.split(" ")[0].split(","))
+).splitlines())), maxlen=0)
 
 
 def resolve_dep(dep_name, spec):
@@ -116,9 +126,7 @@ def resolve_dep(dep_name, spec):
         ws = ws_deps.get(dep_name)
         if ws is not None:
             merged = dict(ws) if isinstance(ws, dict) else {"version": ws}
-            for k in ("default-features", "optional"):
-                if k in spec:
-                    merged[k] = spec[k]
+            merged.update({k: spec[k] for k in ("default-features", "optional") if k in spec})
             # Cargo features are additive: the member's add to the workspace's.
             if "features" in spec:
                 merged["features"] = merged.get("features", []) + spec["features"]
@@ -133,25 +141,24 @@ def dep_target_name(dep_name, spec):
 
 
 header = "# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace\n# deps map to //crates/<dir> targets; third-party deps to @crates//: targets\n# resolved by crate_universe from the committed Cargo.lock.\n\n"
-for d, m in sorted(manifests.items()):
+
+
+def excluded_reason(name: str) -> str:
+    """The comment-only BUILD file of an excluded crate, its reason wrapped at 95 columns."""
+    reason = " ".join(EXCLUDED[name].split())
+    wrapped = textwrap.wrap(reason, width=96, break_long_words=False, break_on_hyphens=False)
+    return f"# {name}: no Bazel targets at introduction.\n#\n" + "".join(f"# {line}\n" for line in wrapped)
+
+
+def emit_crate(d: str, m: dict) -> None:
     pkg = m["package"]
     name = pkg["name"]
     build_path = os.path.join("crates", d, "BUILD.bazel")
     if name in EXCLUDED:
         with open(build_path, "w") as f:
-            f.write(f"# {name}: no Bazel targets at introduction.\n#\n")
-            reason = EXCLUDED[name]
-            words, line = reason.split(), ""
-            for w in words:
-                if len(line) + len(w) > 95:
-                    f.write(f"# {line}\n")
-                    line = w
-                else:
-                    line = f"{line} {w}".strip()
-            if line:
-                f.write(f"# {line}\n")
+            f.write(excluded_reason(name))
         print(f"{name}: EXCLUDED")
-        continue
+        return
 
     def package_field(key, default):
         value = pkg.get(key, default)
@@ -165,9 +172,7 @@ for d, m in sorted(manifests.items()):
     proc_macro = lib.get("proc-macro", False)
     lib_path = lib.get("path", "src/lib.rs")
     has_lib = os.path.exists(os.path.join("crates", d, lib_path))
-    bins = []
-    for b in m.get("bin", []):
-        bins.append((b["name"], b.get("path", f"src/bin/{b['name']}.rs")))
+    bins = [(b["name"], b.get("path", f"src/bin/{b['name']}.rs")) for b in m.get("bin", [])]
     # Cargo adds src/main.rs as the package binary unless a [[bin]] claims the name or the path.
     if os.path.exists(os.path.join("crates", d, "src/main.rs")) and all(
         b != name and p != "src/main.rs" for b, p in bins
@@ -175,31 +180,39 @@ for d, m in sorted(manifests.items()):
         bins.append((name, "src/main.rs"))
     # Cargo auto-discovers src/bin/*.rs and src/bin/*/main.rs as binaries.
     bin_dir = os.path.join("crates", d, "src", "bin")
-    for bf in sorted(glob.glob(os.path.join(bin_dir, "*.rs")) + glob.glob(os.path.join(bin_dir, "*", "main.rs"))):
-        bpath = os.path.relpath(bf, os.path.join("crates", d))
+
+    def discover_bin(source: str) -> None:
+        bpath = os.path.relpath(source, os.path.join("crates", d))
         parts = bpath.split(os.sep)
         bname = parts[2] if len(parts) == 4 else os.path.splitext(parts[2])[0]
         if all(bname != b and bpath != p for b, p in bins):
             bins.append((bname, bpath))
 
+    found = glob.glob(os.path.join(bin_dir, "*.rs")) + glob.glob(os.path.join(bin_dir, "*", "main.rs"))
+    deque(map(discover_bin, sorted(found)), maxlen=0)
+
     has_build_rs_pre = os.path.exists(os.path.join("crates", d, "build.rs"))
 
     def collect(sect):
         """Return (deps, proc_macro_deps) label lists for a manifest section."""
-        labels, proc_labels = [], []
-        for dep_name, spec in m.get(sect, {}).items():
+
+        def dep_label(dep_name: str, spec: object) -> tuple[bool, str] | None:
+            """(is proc macro, label), or None for a path dep outside the workspace."""
             kind, data = resolve_dep(dep_name, spec)
             tgt = dep_target_name(dep_name, data)
-            if kind == "path":
-                tdir = name_of.get(tgt)
-                if tdir is None:
-                    print(f"WARN {name}: path dep {tgt} not a member", file=sys.stderr)
-                    continue
-                label = f"//crates/{tdir}:{tgt}"
-            else:
-                label = f"@crates//:{tgt}"
-            (proc_labels if tgt in PROC_MACROS else labels).append(label)
-        return sorted(set(labels)), sorted(set(proc_labels))
+            if kind != "path":
+                return tgt in PROC_MACROS, f"@crates//:{tgt}"
+            tdir = name_of.get(tgt)
+            if tdir is None:
+                print(f"WARN {name}: path dep {tgt} not a member", file=sys.stderr)
+                return None
+            return tgt in PROC_MACROS, f"//crates/{tdir}:{tgt}"
+
+        found = list(filter(None, starmap(dep_label, m.get(sect, {}).items())))
+        return (
+            sorted({label for is_proc, label in found if not is_proc}),
+            sorted({label for is_proc, label in found if is_proc}),
+        )
 
     deps, pm_deps = collect("dependencies")
     if has_build_rs_pre:
@@ -259,6 +272,7 @@ for d, m in sorted(manifests.items()):
     # in workspace-level trees (or a sibling crate): supplied as compile_data
     # labels so the files are action inputs at the same workspace paths.
     LIB_COMPILE_DATA_LABELS = {
+        "gsd-route": ["//:swarm/continuum/charts/task.chart.json"],
         "gsd-sdk": ["//:ws_tests_fixtures", "//:ws_tests_omp_contract"],
     }
     ITEST_COMPILE_DATA_LABELS = {
@@ -294,16 +308,16 @@ for d, m in sorted(manifests.items()):
             feats = ", ".join(f'"{f}"' for f in all_features)
             out.append(f"    crate_features = [{feats}],")
         out.append(f'    edition = "{edition}",')
-        out += rustc_env_lines
+        out.extend(rustc_env_lines)
         if proc_macro:
             out.append("    proc_macro = True,")
         if deps:
             out.append("    deps = [")
-            out += [f'        "{x}",' for x in deps]
+            out.extend([f'        "{x}",' for x in deps])
             out.append("    ],")
         if pm_deps:
             out.append("    proc_macro_deps = [")
-            out += [f'        "{x}",' for x in pm_deps]
+            out.extend([f'        "{x}",' for x in pm_deps])
             out.append("    ],")
         if has_build_rs:
             # rules_rust consumes a cargo_build_script from deps (BuildInfo).
@@ -322,11 +336,11 @@ for d, m in sorted(manifests.items()):
         out.append(f'    edition = "{edition}",')
         if build_deps:
             out.append("    deps = [")
-            out += [f'        "{x}",' for x in build_deps]
+            out.extend([f'        "{x}",' for x in build_deps])
             out.append("    ],")
         if build_pm_deps:
             out.append("    proc_macro_deps = [")
-            out += [f'        "{x}",' for x in build_pm_deps]
+            out.extend([f'        "{x}",' for x in build_pm_deps])
             out.append("    ],")
         # Files the build script reads relative to CARGO_MANIFEST_DIR
         # (gsd-proto: src/gsd.proto is in srcs; the digest pin rides as data).
@@ -338,7 +352,7 @@ for d, m in sorted(manifests.items()):
         extra_data += [os.path.relpath(pf, os.path.join("crates", d)) for pf in protos]
         if extra_data:
             out.append("    data = [")
-            out += [f'        "{x}",' for x in extra_data]
+            out.extend([f'        "{x}",' for x in extra_data])
             out.append("    ],")
         if protos:
             # prost-build reads PROTOC: the pinned release from MODULE.bazel,
@@ -348,9 +362,10 @@ for d, m in sorted(manifests.items()):
         out.append('    visibility = ["//visibility:private"],')
         out.append(")")
         out.append("")
-    for bname, bpath in bins:
+
+    def emit_binary(bname: str, bpath: str) -> None:
         if not os.path.exists(os.path.join("crates", d, bpath)):
-            continue
+            return
         # Bazel target names are unique per package; when the cargo binary
         # shares the library's name (gsd-server), the binary target takes a
         # _bin suffix. The cargo binary name is unchanged under cargo.
@@ -361,38 +376,40 @@ for d, m in sorted(manifests.items()):
         out.append(f'    crate_root = "{bpath}",')
         out.append(lib_compile_data)
         out.append(f'    edition = "{edition}",')
-        out += rustc_env_lines
+        out.extend(rustc_env_lines)
         bdeps = list(deps)
         if has_lib:
             bdeps = sorted(set(bdeps) | {f":{name}"})
         if bdeps:
             out.append("    deps = [")
-            out += [f'        "{x}",' for x in bdeps]
+            out.extend([f'        "{x}",' for x in bdeps])
             out.append("    ],")
         if pm_deps:
             out.append("    proc_macro_deps = [")
-            out += [f'        "{x}",' for x in pm_deps]
+            out.extend([f'        "{x}",' for x in pm_deps])
             out.append("    ],")
         out.append('    visibility = ["//visibility:public"],')
         out.append(")")
         out.append("")
+
+    deque(starmap(emit_binary, bins), maxlen=0)
     if has_lib and not cdylib_only:
         out.append("rust_test(")
         out.append(f'    name = "{name}_test",')
         out.append(f'    crate = ":{name}",')
         out.append('    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),')
-        out += rustc_env_lines
+        out.extend(rustc_env_lines)
         if name in UNIT_TEST_DATA:
             out.append("    data = [")
-            out += [f'        "{x}",' for x in UNIT_TEST_DATA[name]]
+            out.extend([f'        "{x}",' for x in UNIT_TEST_DATA[name]])
             out.append("    ],")
         if dev_deps:
             out.append("    deps = [")
-            out += [f'        "{x}",' for x in dev_deps]
+            out.extend([f'        "{x}",' for x in dev_deps])
             out.append("    ],")
         if dev_pm_deps:
             out.append("    proc_macro_deps = [")
-            out += [f'        "{x}",' for x in dev_pm_deps]
+            out.extend([f'        "{x}",' for x in dev_pm_deps])
             out.append("    ],")
         out.append('    visibility = ["//visibility:private"],')
         out.append(")")
@@ -402,7 +419,8 @@ for d, m in sorted(manifests.items()):
     if os.path.isdir(tests_dir):
         # Cargo's test targets are tests/*.rs and tests/*/main.rs.
         suites = glob.glob(os.path.join(tests_dir, "*.rs")) + glob.glob(os.path.join(tests_dir, "*", "main.rs"))
-        for tf in sorted(suites):
+
+        def emit_suite(tf: str) -> None:
             root_rs = os.path.relpath(tf, os.path.join("crates", d))
             in_dir = os.path.basename(tf) == "main.rs" and os.path.dirname(tf) != tests_dir
             stem = os.path.basename(os.path.dirname(tf)) if in_dir else os.path.splitext(os.path.basename(tf))[0]
@@ -438,7 +456,7 @@ for d, m in sorted(manifests.items()):
                 out.append("    },")
             if idata:
                 out.append("    data = [")
-                out += [f'        "{x}",' for x in idata]
+                out.extend([f'        "{x}",' for x in idata])
                 out.append("    ],")
             if name in MANUAL_ITEST_CRATES:
                 out.append("    # Manual: this suite drives the Python implementation in a")
@@ -457,23 +475,30 @@ for d, m in sorted(manifests.items()):
                 ideps = sorted(set(ideps) | {f":{name}"})
             if ideps:
                 out.append("    deps = [")
-                out += [f'        "{x}",' for x in ideps]
+                out.extend([f'        "{x}",' for x in ideps])
                 out.append("    ],")
             if dev_pm_deps:
                 out.append("    proc_macro_deps = [")
-                out += [f'        "{x}",' for x in dev_pm_deps]
+                out.extend([f'        "{x}",' for x in dev_pm_deps])
                 out.append("    ],")
             out.append('    visibility = ["//visibility:private"],')
             out.append(")")
             out.append("")
+
+        deque(map(emit_suite, sorted(suites)), maxlen=0)
     # Load only the rules this package instantiates.
     rules = {line[:-1] for line in out if line.startswith(("rust_", "cargo_")) and line.endswith("(")}
-    loads = []
-    for bzl, used in (("rust", rules - {"cargo_build_script"}), ("cargo", rules & {"cargo_build_script"})):
-        if used:
-            names = ", ".join(f'"{r}"' for r in sorted(used))
-            loads.append(f'load("@rules_rust//{bzl}:defs.bzl", {names})\n')
+
+    def load_line(bzl: str, used: set[str]) -> str:
+        names = ", ".join(f'"{r}"' for r in sorted(used))
+        return f'load("@rules_rust//{bzl}:defs.bzl", {names})\n'
+
+    used_rules = (("rust", rules - {"cargo_build_script"}), ("cargo", rules & {"cargo_build_script"}))
+    loads = [load_line(bzl, used) for bzl, used in used_rules if used]
     out.insert(1, "".join(loads))
     with open(build_path, "w") as f:
         f.write("\n".join(out))
     print(f"{name}: lib={has_lib} bins={[b[0] for b in bins]} deps={len(deps)} devdeps={len(dev_deps)} features={all_features} buildrs={has_build_rs}")
+
+
+deque(starmap(emit_crate, sorted(manifests.items())), maxlen=0)

@@ -172,17 +172,20 @@ fn is_uplift_root(t: &str) -> bool {
 /// past it. No `>` after the opener, or no closer after that, means there is no element.
 fn original_element(t: &str) -> Option<&str> {
     let mut from = 0;
-    loop {
+    let open = std::iter::from_fn(|| {
         let open = find_ascii_ci(t, ORIGINAL_OPEN, from)?;
-        let after_open = open + ORIGINAL_OPEN.len();
-        let next = t.get(after_open..).and_then(|rest| rest.chars().next());
-        if !next.is_some_and(lowercases_to_ident_char) {
-            let gt = open + t.get(open..)?.find('>')?;
-            let close = find_ascii_ci(t, ORIGINAL_CLOSE, gt + 1)?;
-            return t.get(gt + 1..close);
-        }
-        from = after_open;
-    }
+        from = open + ORIGINAL_OPEN.len();
+        Some(open)
+    })
+    .find(|open| {
+        let next = t
+            .get(open + ORIGINAL_OPEN.len()..)
+            .and_then(|rest| rest.chars().next());
+        !next.is_some_and(lowercases_to_ident_char)
+    })?;
+    let gt = open + t.get(open..)?.find('>')?;
+    let close = find_ascii_ci(t, ORIGINAL_CLOSE, gt + 1)?;
+    t.get(gt + 1..close)
 }
 
 /// Decodes the five entities in `classifiedText`'s order, so `&amp;lt;` becomes `&lt;`.

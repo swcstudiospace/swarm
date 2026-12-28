@@ -17,6 +17,9 @@ rust_library(
         "CARGO_PKG_NAME": "gsd-sched-core",
         "CARGO_PKG_VERSION": "0.1.0",
     },
+    deps = [
+        "//crates/gsd-continuum:gsd-continuum",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -31,6 +34,9 @@ rust_test(
     },
     data = [
         "//:ws_tests_parity",
+    ],
+    deps = [
+        "//crates/gsd-continuum:gsd-continuum",
     ],
     visibility = ["//visibility:private"],
 )
@@ -50,6 +56,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-sched-core",
     ],
     visibility = ["//visibility:private"],

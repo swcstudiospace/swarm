@@ -300,7 +300,9 @@ impl Dispatcher {
 
         let max_attempts = tool.retry_policy.effective_max_attempts();
         let mut last_error: Option<DispatchError> = None;
-        for attempt in 1..=max_attempts {
+        // Only handler failures of idempotent tools reach a next attempt;
+        // effective_max_attempts already collapses to 1 when unclassified.
+        let served = (1..=max_attempts).find_map(|attempt| {
             if attempt > 1 {
                 std::thread::sleep(tool.retry_policy.backoff(attempt - 1));
             }
@@ -313,7 +315,7 @@ impl Dispatcher {
             match native_result {
                 Some(Ok(value)) => {
                     self.log(AuditKind::DispatchedNative, name, caller, &tool.owner);
-                    return Ok(DispatchOutcome {
+                    return Some(DispatchOutcome {
                         tool: name.to_string(),
                         caller: caller.to_string(),
                         route: Route::Native,
@@ -327,7 +329,7 @@ impl Dispatcher {
                             match Self::call_handler(legacy, name, &payload, tool.timeout) {
                                 Ok(value) => {
                                     self.log(AuditKind::LegacyFallback, name, caller, &tool.owner);
-                                    return Ok(DispatchOutcome {
+                                    return Some(DispatchOutcome {
                                         tool: name.to_string(),
                                         caller: caller.to_string(),
                                         route: Route::LegacyPython,
@@ -350,16 +352,14 @@ impl Dispatcher {
                     }
                 }
             }
-            // Only handler failures of idempotent tools reach a next attempt;
-            // effective_max_attempts already collapses to 1 when unclassified.
-            if attempt == max_attempts {
-                break;
-            }
-        }
-        Err(last_error.unwrap_or(DispatchError::HandlerFailed {
-            name: name.to_string(),
-            message: "handler failed".to_string(),
-        }))
+            None
+        });
+        served.ok_or_else(|| {
+            last_error.unwrap_or_else(|| DispatchError::HandlerFailed {
+                name: name.to_string(),
+                message: "handler failed".to_string(),
+            })
+        })
     }
 }
 /// Registry name of the graph-validation tool.
@@ -429,35 +429,31 @@ fn parse_graph_payload(payload: &Value) -> Result<GraphPayload, DispatchError> {
         .get("nodes")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("payload must carry a \"nodes\" array".to_string()))?;
-    let mut node_ids = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        node_ids.push(
+    let node_ids = nodes
+        .iter()
+        .map(|node| {
             node.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| invalid("nodes must be strings".to_string()))?,
-        );
-    }
+                .ok_or_else(|| invalid("nodes must be strings".to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let edges = payload
         .get("edges")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("payload must carry an \"edges\" array".to_string()))?;
-    let mut pairs = Vec::with_capacity(edges.len());
-    for edge in edges {
-        let pair = edge
-            .as_array()
-            .ok_or_else(|| invalid("each edge must be a [from, to] pair".to_string()))?;
-        match pair.as_slice() {
-            [from, to] => pairs.push((
-                from.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| invalid("edge endpoints must be strings".to_string()))?,
-                to.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| invalid("edge endpoints must be strings".to_string()))?,
-            )),
-            _ => return Err(invalid("each edge must be a [from, to] pair".to_string())),
-        }
-    }
+    let endpoint = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| invalid("edge endpoints must be strings".to_string()))
+    };
+    let pairs = edges
+        .iter()
+        .map(|edge| match edge.as_array().map(Vec::as_slice) {
+            Some([from, to]) => Ok((endpoint(from)?, endpoint(to)?)),
+            _ => Err(invalid("each edge must be a [from, to] pair".to_string())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((node_ids, pairs))
 }
 
@@ -477,19 +473,17 @@ fn ordered_graph(
     };
     let mut seen: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(nodes.len());
-    for node in nodes {
-        if !seen.insert(node.as_str()) {
-            return Err(invalid(format!("duplicate node {node:?}")));
-        }
+    if let Some(node) = nodes.iter().find(|node| !seen.insert(node.as_str())) {
+        return Err(invalid(format!("duplicate node {node:?}")));
     }
-    for (from, to) in edges {
-        for endpoint in [from, to] {
-            if !seen.contains(endpoint.as_str()) {
-                return Err(invalid(format!(
-                    "edge references unknown node {endpoint:?}"
-                )));
-            }
-        }
+    if let Some(endpoint) = edges
+        .iter()
+        .flat_map(|(from, to)| [from, to])
+        .find(|endpoint| !seen.contains(endpoint.as_str()))
+    {
+        return Err(invalid(format!(
+            "edge references unknown node {endpoint:?}"
+        )));
     }
     // Cycle check (Kahn) runs for both routes even though the legacy route
     // emits insertion order: a cyclic graph is never a valid graph.
@@ -500,29 +494,28 @@ fn ordered_graph(
         .collect();
     let mut indegree: HashMap<&str, usize> = nodes.iter().map(|n| (n.as_str(), 0)).collect();
     let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (from, to) in edges {
+    edges.iter().for_each(|(from, to)| {
         outgoing.entry(from.as_str()).or_default().push(to.as_str());
         *indegree.get_mut(to.as_str()).expect("validated above") += 1;
-    }
+    });
     if !topological {
         let mut ready: Vec<&str> = nodes
             .iter()
             .map(String::as_str)
             .filter(|node| indegree[node] == 0)
             .collect();
-        let mut emitted = 0usize;
-        while let Some(node) = ready.pop() {
-            emitted += 1;
+        let emitted = std::iter::from_fn(|| {
+            let node = ready.pop()?;
             if let Some(nexts) = outgoing.get(node) {
-                for next in nexts {
+                ready.extend(nexts.iter().copied().filter(|next| {
                     let degree = indegree.get_mut(next).expect("validated above");
                     *degree -= 1;
-                    if *degree == 0 {
-                        ready.push(next);
-                    }
-                }
+                    *degree == 0
+                }));
             }
-        }
+            Some(())
+        })
+        .count();
         if emitted != nodes.len() {
             return Err(invalid("graph contains a cycle".to_string()));
         }
@@ -533,25 +526,19 @@ fn ordered_graph(
         .map(String::as_str)
         .filter(|node| indegree[node] == 0)
         .collect();
-    let mut order: Vec<String> = Vec::with_capacity(nodes.len());
-    while let Some(pos) = ready
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, n)| index[*n])
-        .map(|(i, _)| i)
-    {
+    let order: Vec<String> = std::iter::from_fn(|| {
+        let (pos, _) = ready.iter().enumerate().min_by_key(|(_, n)| index[*n])?;
         let node = ready.remove(pos);
-        order.push(node.to_owned());
         if let Some(nexts) = outgoing.get(node) {
-            for next in nexts {
+            ready.extend(nexts.iter().copied().filter(|next| {
                 let degree = indegree.get_mut(next).expect("validated above");
                 *degree -= 1;
-                if *degree == 0 {
-                    ready.push(next);
-                }
-            }
+                *degree == 0
+            }));
         }
-    }
+        Some(node.to_owned())
+    })
+    .collect();
     if order.len() != nodes.len() {
         return Err(invalid("graph contains a cycle".to_string()));
     }

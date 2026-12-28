@@ -19,6 +19,7 @@ rust_library(
         "CARGO_PKG_VERSION": "0.1.0",
     },
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "@crates//:anyhow",
         "@crates//:arc-swap",
         "@crates//:atomic-waker",
@@ -69,6 +70,7 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
     },
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "@crates//:anyhow",
         "@crates//:arc-swap",
         "@crates//:atomic-waker",
@@ -127,6 +129,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-runtime",
         "@crates//:anyhow",
         "@crates//:arc-swap",
@@ -186,6 +189,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-runtime",
         "@crates//:anyhow",
         "@crates//:arc-swap",
@@ -245,6 +249,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-runtime",
         "@crates//:anyhow",
         "@crates//:arc-swap",
