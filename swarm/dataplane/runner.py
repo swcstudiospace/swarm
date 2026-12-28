@@ -62,6 +62,7 @@ class _Flight:
     watch: Watch | None = None
     hedge: tuple[str, str, Watch, threading.Thread] | None = None  # attempt id, agent, watch, thread
     region_beat: float = 0.0
+    hedge_refused: bool = False
 
 
 def _clean(tree: Path) -> bool:
@@ -199,7 +200,8 @@ class RunnerPlane:
                 return why
         if self.fair is not None:
             fair = self.fair
-            why = self._safe("fair share", lambda: fair.admit(task_id, running=len(self.flights)))
+            why = self._safe("fair share", lambda: fair.admit(
+                task_id, running=len(set(self.flights) | set(fair.local) | set(fair.tickets))))
             if why:
                 self._release_region(task_id, agent)
                 return why
@@ -241,11 +243,13 @@ class RunnerPlane:
 
     def attempt_ended(self, task_id: str, agent: str, state: str, note: str) -> None:
         """Called while the producer still holds the node: package its context for whoever takes the task next."""
-        graph = self.graph_id()
-        if self.remote is not None and graph is not None and "handover" in self.config.remote and state in _REDO:
-            remote = self.remote
-            self._safe("handover offer", lambda: fleet.package_handover(
-                remote, graph, task_id, agent, self.session_id(agent), note))
+        def offer() -> None:
+            graph = self.graph_id()
+            if self.remote is not None and graph is not None and "handover" in self.config.remote and state in _REDO:
+                assert self.remote is not None
+                fleet.package_handover(self.remote, graph, task_id, agent, self.session_id(agent), note)
+
+        self._safe("handover offer", offer)
 
     def finished(self, task_id: str, agent: str, outcome: str, reason: str) -> None:
         flight = self.flights.pop(task_id, None)
@@ -282,7 +286,7 @@ class RunnerPlane:
     # -- hedging
     def _hedge(self, task_id: str) -> None:
         flight, plane = self.flights.get(task_id), self.plane()
-        if flight is None or flight.hedge is not None or self.run_session is None or self.new_watch is None:
+        if flight is None or flight.hedge is not None or flight.hedge_refused or self.run_session is None or self.new_watch is None:
             return
         task = plane.store.get(task_id)
         notes = task["notes_json"]
@@ -294,10 +298,11 @@ class RunnerPlane:
         name = f"{task_id}-a{flight.attempt}"
         branch = f"hedge/{name}"
         tree = prepare_slice_worktree(self.repo, self.store_path.parent / "worktrees" / f"hedge-{name}", branch)
-        plane.store.update(task_id, assigned_to=flight.agent)  # the primary attempt is this agent's to report
         started = hedge.start(plane, task_id, actor=triggers.RUNNER, agent_id=flight.agent, worktree=tree)
         if started is None:
+            flight.hedge_refused = True
             return
+        plane.store.update(task_id, assigned_to=flight.agent)  # the primary attempt is this agent's to report
         attempt_id, watch = started.attempts[-1], self.new_watch()
         racer = {**task, "notes_json": {**notes, "branch": branch}}
         thread = threading.Thread(target=self._race, args=(racer, flight, attempt_id, tree, watch), daemon=True)
@@ -322,8 +327,8 @@ class RunnerPlane:
             win = self.won.pop(task_id, None)
         flight = self.flights.get(task_id)
         if win is not None and flight is not None:
-            self._safe("hedge win", lambda: hedge.failed(
-                self.plane(), task_id, hedge.PRIMARY, actor=Actor(flight.agent)))
+            self._safe("hedge win", lambda: hedge.superseded(
+                self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent)))
             flight.hedge = None
         return win
 

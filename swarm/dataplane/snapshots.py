@@ -62,9 +62,13 @@ def save_snapshot(plane: Plane, snapshot: SwarmActorSnapshot, *, actor: Actor) -
     bounded(snapshot.pending_joins, "pending_joins")
     timers = [(ident(t, "timer id"), number(due, "timer due")) for t, due in bounded(snapshot.timers, "timers")]
     with plane.tx():
-        owned = [r for r in _snapshots(plane, snapshot.actor_id) if r.data["owner"] != actor.principal]
-        if owned:
-            raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator")
+        existing = _snapshots(plane, snapshot.actor_id)
+        if existing:
+            if any(r.data["owner"] != actor.principal for r in existing):
+                raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator")
+        elif not (actor.human or actor.principal == "A01"):
+            raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator: "
+                                                 "the first snapshot must be written by the orchestrator or a human")
         plane.create(FEATURE, f"snap:{snapshot.actor_id}@{snapshot.mailbox_seq}", {
             "actor_id": snapshot.actor_id, "owner": ident(actor.principal, "principal"), "seq": snapshot.mailbox_seq,
             "version": snapshot.chart_version,

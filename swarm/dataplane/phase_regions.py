@@ -98,9 +98,12 @@ def release(plane: Plane, phase_id: str, *, actor: Actor, delivery_id: str) -> S
                 plane.save(record)
             else:
                 _mark(record, delivery_id)
+                if stage != origin:
+                    record.data["needs_human"] = True
                 if record.state == "held":
                     plane.move(record, "resumed", actor=actor.principal)
                 if stage == origin:
+                    record.data["needs_human"] = False
                     plane.move(record, "running", actor=actor.principal)
                     plane.emit("swarm.phase.resumed", {"phase_id": phase_id, "stage": origin, "by": actor.principal})
                 _verify(plane, record)

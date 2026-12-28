@@ -38,7 +38,10 @@ class FairShare:
             "ticketId": ticket, "project": self.project, "host": self.host, "provider": self.provider,
             "ttlSeconds": max(30, min(86_400, self.ttl_s))})
         if reply.status == "down":
-            if running >= self.local_ceiling:
+            if task_id in self.local:
+                return None
+            held = max(running, len(self.local) + len(self.tickets))
+            if held >= self.local_ceiling:
                 return f"fairshare:local-ceiling:{self.local_ceiling}"
             self.local.add(task_id)
             return None

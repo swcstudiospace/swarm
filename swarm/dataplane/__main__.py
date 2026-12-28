@@ -102,6 +102,11 @@ def _merge_enqueue(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     return merge_queue.enqueue(plane, Path(a.pop("repo")), actor=actor, **a)
 
 
+def _realm_offer(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)
+    return realm.offer(plane, **a)
+
+
 def _merge_run(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     _controller(actor)
     repo = Path(a["repo"])
@@ -161,7 +166,7 @@ OPERATIONS: dict[str, Operation] = {
     "bid.submit": lambda p, who, a: bids.bid(p, actor=who, **a),
     "bid.close": lambda p, who, a: bids.close(p, **a),
     "realm.announce": lambda p, who, a: realm.announce(p, **a),
-    "realm.offer": lambda p, who, a: realm.offer(p, **a),
+    "realm.offer": _realm_offer,
     "realm.accept": lambda p, who, a: realm.accept(p, **a),
     "realm.bind": lambda p, who, a: realm.bind(p, **a),
     "realm.return": lambda p, who, a: realm.deliver(

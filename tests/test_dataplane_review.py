@@ -171,7 +171,7 @@ def test_a_hedge_result_lands_only_when_the_hedge_stopped_the_primary(tmp_path, 
     assert plane.store.get("join")["notes_json"]["merge_branches"] == [merged]
 
 
-def test_a_failing_data_plane_hook_still_settles_the_lease(tmp_path, monkeypatch):
+def test_a_failing_data_plane_hook_does_not_lose_the_outcome_and_still_settles_the_lease(tmp_path, monkeypatch):
     mod = _runner_module()
     plane = open_plane(tmp_path)
     add_task(plane.store, "work", *PLANNED)
@@ -182,9 +182,9 @@ def test_a_failing_data_plane_hook_still_settles_the_lease(tmp_path, monkeypatch
 
     settled: list[str] = []
     args = SimpleNamespace(_dataplane=SimpleNamespace(attempt_ended=broken))
-    with pytest.raises(RuntimeError, match="hook"):
-        mod.execute_one(plane.store.path, plane.store.get("work"), {"id": "A05"}, args, None, tmp_path,
-                        SimpleNamespace(settle=settled.append))
+    outcome = mod.execute_one(plane.store.path, plane.store.get("work"), {"id": "A05"}, args, None, tmp_path,
+                              SimpleNamespace(settle=settled.append))
+    assert outcome == ("work", "A05", "IN_REVIEW")
     assert settled == ["work"]
 
 

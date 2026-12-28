@@ -128,6 +128,20 @@ def passed(plane: Plane, task_id: str, attempt_id: str, envelope: dict[str, Any]
     return _view(record)
 
 
+def superseded(plane: Plane, task_id: str, attempt_id: str, *, actor: Actor) -> SwarmHedge:
+    """Settle a race the hedge won in the runner: record the winner, keep the primary attempt for its cancel ack."""
+    with plane.tx():
+        record = plane.require(FEATURE, task_id)
+        if record.state == "racing":
+            if attempt_id not in record.data["attempts"]:
+                raise SwarmError(ErrorCode.E_INPUT, f"unknown attempt {attempt_id}")
+            record.data["winner"] = attempt_id
+            record.data["cancel"] = [a for a in record.data["attempts"] if a != attempt_id]
+            plane.move(record, "settled", actor=actor.principal)
+            plane.emit("swarm.hedge.settled", {"task_id": task_id, "winner": attempt_id}, task_id=task_id)
+    return _view(record)
+
+
 def cancels(plane: Plane, task_id: str) -> list[SwarmHedgeCancel]:
     """Cancellations the losing attempts have not acknowledged yet."""
     record = plane.require(FEATURE, task_id)

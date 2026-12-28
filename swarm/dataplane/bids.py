@@ -122,7 +122,7 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
 
 
 def sweep(plane: Plane) -> None:
-    """Reopen an award whose winner did not claim in time."""
+    """Close an expired bidding round left by an interrupted pass, and reopen an unclaimed award."""
     with plane.tx():
         def reopen(record: Record) -> None:
             task = plane.store.get(record.key)
@@ -132,3 +132,5 @@ def sweep(plane: Plane) -> None:
                 plane.move(record, "open", actor="sweep")
 
         each(reopen, plane.records(FEATURE, "awarded"))
+        each(lambda record: close(plane, record.key),
+             [r for r in plane.records(FEATURE, "bidding") if plane.now() > r.data.get("deadline", 0)])

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..errors import ErrorCode, SwarmError
+from ..manifest import get_agent
 from .core import Actor, Plane, Record, bounded, each, ident, number
 
 FEATURE = "CF-SWARM-07"
@@ -34,11 +35,19 @@ class SwarmStealOffer:
 
 
 def report_lane(plane: Plane, correlation_id: str, *, actor: Actor, capabilities: list[str]) -> None:
-    """A lane's load sample: who it is and what it can run."""
+    """A lane's load sample: who it is and what it can run. Capabilities are checked against the manifest."""
     lane = ident(actor.principal, "principal")
+    try:
+        held = set(get_agent(actor.principal)["capabilities"])
+    except KeyError:
+        raise SwarmError(ErrorCode.E_POLICY, f"unknown agent {actor.principal!r} cannot report a lane") from None
+    caps = [ident(c, "capability") for c in bounded(capabilities, "capabilities", 64)]
+    unheld = [c for c in caps if c not in held]
+    if unheld:
+        raise SwarmError(ErrorCode.E_POLICY, f"{lane}: capabilities not held: {unheld}")
     with plane.tx():
         record = plane.create(FEATURE, f"lane:{ident(correlation_id, 'correlation_id')}:{lane}", {"kind": "lane", "lane": lane})
-        record.data["capabilities"] = [ident(c, "capability") for c in bounded(capabilities, "capabilities", 64)]
+        record.data["capabilities"] = caps
         record.data["at"] = plane.now()
         plane.save(record)
 
@@ -148,4 +157,4 @@ def commit(plane: Plane, key: str, *, actor: Actor) -> SwarmStealOffer:
 def sweep(plane: Plane) -> None:
     with plane.tx():
         each(lambda record: plane.move(record, "declined", actor="sweep"),
-             [r for r in plane.records(FEATURE, "offered") if plane.now() > r.data["expires"]])
+             [r for r in plane.records(FEATURE) if r.state in ("offered", "migrating") and plane.now() > r.data["expires"]])

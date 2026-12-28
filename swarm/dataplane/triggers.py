@@ -67,7 +67,9 @@ def _take(plane: Plane, offer: lanes.SwarmStealOffer) -> None:
 
 
 def bid_rounds(plane: Plane, correlation_id: str, *, sleep: Callable[[float], None] = time.sleep) -> None:
-    """One bid round for each planned task that has had none."""
+    """One bid round for each planned task that has had none; expired rounds from an interrupted pass are closed."""
+    each(lambda task_id: bids.close(plane, task_id),
+         [r.key for r in plane.records(bids.FEATURE, "bidding") if plane.now() > r.data.get("deadline", 0)])
     fresh = [t for t in plane.store.list(correlation_id=correlation_id, state="PLANNED")
              if plane.get(bids.FEATURE, t["task_id"]) is None]
     open_rounds = [_call(plane, t) for t in fresh]

@@ -2154,6 +2154,8 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
                     row = done.get(task["task_id"])
                     note = str(row["notes_json"].get("feedback") or "") or last_failure(done, task["task_id"])
                 fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
+        except Exception:  # noqa: BLE001 - the handover hook is additive; it must not lose the attempt outcome
+            _LOG.warning("data plane handover hook failed", exc_info=True)
         finally:
             if leases is not None:
                 leases.settle(task["task_id"])
