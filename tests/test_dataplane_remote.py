@@ -1,6 +1,7 @@
 """The runner's side of the server features, and the triggers it drives: CF-SWARM-01, 03, 05, 08, 12, 20 and 22."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 from types import SimpleNamespace
@@ -252,3 +253,14 @@ def test_given_a_gated_task_when_the_operator_answers_remotely_then_the_answer_i
         "state": "answered", "data": {"answer": {"answer": "yes"}}}})
     bridge = relay.HitlRelay(server.remote, store, "k" * 40, "owner", "g", "o/r")
     assert (bridge.sync(), bridge.sync(), recorded) == (["Q1"], [], ["yes"])
+
+
+@pytest.mark.parametrize(("code", "status"), [
+    ("dataplane.unavailable", "down"), ("dataplane.forbidden", "down"), ("dataplane.refused", "refused")])
+def test_only_a_verdict_on_the_request_is_a_refusal(tmp_path, monkeypatch, code, status):
+    said = json.dumps({"ok": False, "code": code, "error": "no"})
+    rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": said}]}})
+    monkeypatch.setattr(substrate_client, "_request", lambda *a, **k: (200, rpc))
+    env = {"SUBSTRATE_URL": "http://127.0.0.1:9", "SUBSTRATE_TOKEN": "t"}
+    got = Remote(tmp_path, env).create("CF-SWARM-22", {})
+    assert (got.status, got.body["code"]) == (status, code)

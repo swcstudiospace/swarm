@@ -404,7 +404,7 @@ def mcp_call_outcome(tool: str, arguments: dict[str, Any], env: Mapping[str, str
             except (TypeError, ValueError):
                 said = None
             if isinstance(said, dict) and "error" in said:
-                return Outcome("refused", None, str(said["error"])[:DETAIL_MAX])
+                return Outcome("refused", said, str(said["error"])[:DETAIL_MAX])
             return Outcome("error", None, str(raw)[:DETAIL_MAX])
         parsed = json.loads(raw)
         if not isinstance(parsed, (dict, list)):
