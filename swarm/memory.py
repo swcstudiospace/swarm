@@ -106,23 +106,24 @@ def idempotency_key(correlation_id: str, task_id: str, attempt: int, kind: str, 
     return hashlib.sha256(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _source_event(value: object) -> str:
-    """An event id or ``session:`` reference: one ASCII token, so a caller cannot smuggle text into the provenance field."""
-    text = _text(value, "source_event")
-    if len(text) > 256 or not (text.isascii() and text[0].isalnum() and all(c.isalnum() or c in "._:/%-" for c in text)):
-        raise SwarmError(ErrorCode.E_INPUT, "source_event is an event id or session reference", field="source_event")
-    return text
+def _token(value: str) -> str:
+    """``value`` percent-encoded (UTF-8) down to ASCII letters, digits and ``._:-``, so it stays one token with no ``/``."""
+    return "".join(c if c.isascii() and (c.isalnum() or c in "._:-") else "".join(f"%{b:02X}" for b in c.encode("utf-8")) for c in value)
 
 
 def session_source(correlation_id: str, task_id: str) -> str:
-    """The ``source_event`` of a swarm write that rests on no single ledger event: a session reference to the run and task.
+    """The ``source_event`` of every swarm write: a session reference to the run and task.
 
     ``session:`` marks it as a reference rather than a ledger event id, and it is not proof: the entry keeps its trust level.
-    It is built from the write's own ids only, so every retry of one logical write names the same source. Each id is
-    percent-encoded, so a ``/`` in one cannot make two sessions name one source.
+    It is built from the write's own ids only, so a caller cannot name another source and every retry of one logical write
+    names the same one. Each id is percent-encoded into one ASCII token. A reference over the 256 characters the substrate
+    accepts is replaced by its sha256.
     """
     ids = (_text(correlation_id, "correlation_id"), _text(task_id, "task_id"))
-    return "session:swarm/" + "/".join(value.replace("%", "%25").replace("/", "%2F") for value in ids)
+    source = "session:swarm/" + "/".join(_token(value) for value in ids)
+    if len(source) > 256:
+        return "session:swarm/sha256:" + hashlib.sha256(source.encode("ascii")).hexdigest()
+    return source
 
 
 def resolve_scope(scope: str, *, graph_id: str | None = None, repo: str | None = None, surface: str | None = None) -> str:
@@ -232,7 +233,7 @@ def _current_version(scope: str, subject: str | None, conflict_with: str, env: M
 
 def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_id: str, attempt: int = 1,
                  graph_id: str | None = None, repo: str | None = None, surface: str | None = None,
-                 subject: str | None = None, expected_version: int | None = None, source_event: str | None = None,
+                 subject: str | None = None, expected_version: int | None = None,
                  env: Mapping[str, str] | None = None, sleep: Callable[[float], None] = time.sleep) -> WriteOutcome:
     """One governed swarm memory write. Raises ``SwarmError`` E-INPUT (bad kind/scope/ids) or E-POLICY (the server denied it).
 
@@ -240,8 +241,7 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     ``expected_version``).
 
     Every write names a ``source_event``, without which the substrate keeps the entry but refuses to forward it to the memory
-    bank: the ledger event id the caller passes, else :func:`session_source`. A caller that passes one must pass the same
-    value on every retry of the write, since the server compares it under the idempotency key.
+    bank: :func:`session_source` of this run and task.
 
     On a version conflict the client re-submits with the version in force that the server reports as
     ``current_version`` (null: none in force, so without ``expected_version``); an older server that does not report it gets
@@ -256,8 +256,8 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
         raise SwarmError(ErrorCode.E_INPUT, f"unknown memory kind {kind!r}; expected one of {', '.join(KIND_MAP)}", field="kind")
     target = resolve_scope(scope, graph_id=graph_id, repo=repo, surface=surface)
     key = idempotency_key(correlation_id, task_id, attempt, KIND_MAP[kind], target, text, subject=subject)
-    source = session_source(correlation_id, task_id) if source_event is None else _source_event(source_event)
-    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key, "source_event": source}
+    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key,
+                            "source_event": session_source(correlation_id, task_id)}
     if subject and subject.strip():
         body["subject"] = subject
     if graph_id:

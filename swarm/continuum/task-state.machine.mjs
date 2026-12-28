@@ -9,7 +9,7 @@
 //   DONE  CANCELLED
 import { and, assign, not, or, setup, stateIn } from "xstate";
 
-export const TASK_MACHINE_VERSION = "1.0.0";
+export const TASK_MACHINE_VERSION = "1.1.0";
 export const GATES = ["review", "quality", "security", "release"];
 export const WAIT_KINDS = ["dependency", "input", "realm", "foreign", "bus", "plane"];
 
@@ -66,12 +66,13 @@ export function taskStateOf(snapshot) {
   return node;
 }
 
-// Bookkeeping taskstore keeps beside the state: the attempt and rework counters, and the retry history of the current
-// progress window (accepted work closes the window, as `TaskStore._retry_cutoff_id` does).
+// Bookkeeping beside the state: the attempt and rework counters and the retry history of the current progress window
+// (accepted work closes the window, as `TaskStore._retry_cutoff_id` does), all as taskstore keeps them, and the review
+// round a gate verdict has to name.
 const ACTIONS = {
   CLAIMED: "countAttempt",
   CHANGES_REQUESTED: "countRework",
-  IN_REVIEW: "closeRetryWindow",
+  IN_REVIEW: ["closeRetryWindow", "countReview"],
   APPROVED: "closeRetryWindow",
   DONE: "closeRetryWindow",
 };
@@ -96,7 +97,8 @@ const to = (from, ...states) => Object.fromEntries(states.map((state) => [EVENT_
 
 const gateRegion = (gate) => {
   const verdict = (value, target) => ({
-    guard: ({ event }) => event.gate === gate && event.verdict === value,
+    // A verdict counts only for the round it was given in: one from before a rework or retry is refused.
+    guard: ({ context, event }) => event.round === context.reviewRound && event.gate === gate && event.verdict === value,
     target: `.${target}`,
   });
   return {
@@ -119,6 +121,7 @@ export const taskStateMachine = setup({
   actions: {
     countAttempt: assign({ attempt: ({ context }) => context.attempt + 1 }),
     countRework: assign({ reworkLoops: ({ context }) => context.reworkLoops + 1 }),
+    countReview: assign({ reviewRound: ({ context }) => context.reviewRound + 1 }),
     recordRetry: assign({
       retries: ({ context }, { from }) => [...context.retries, { from, attempt: context.attempt }],
     }),
@@ -131,6 +134,7 @@ export const taskStateMachine = setup({
     gates: input?.gates ?? [],
     attempt: 0,
     reworkLoops: 0,
+    reviewRound: 0,
     retries: [],
   }),
   initial: "open",

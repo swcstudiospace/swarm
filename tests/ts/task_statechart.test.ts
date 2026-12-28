@@ -36,7 +36,7 @@ const eventFor = EVENT_FOR_STATE as Record<string, string>;
 const at = (state: string) =>
   taskStateMachine.resolveState({
     value: stateValue(state),
-    context: { taskId: "T", gates: [], attempt: 0, reworkLoops: 0, retries: [] },
+    context: { taskId: "T", gates: [], attempt: 0, reworkLoops: 0, reviewRound: 0, retries: [] },
   });
 
 test("the chart accepts exactly the transitions of taskstore.LEGAL_TRANSITIONS", () => {
@@ -66,12 +66,15 @@ test("gate and wait-kind regions cover the Python gate and wait taxonomies", () 
 
 let n = 0;
 const ev = (type: string, extra: Record<string, unknown> = {}) => ({ id: `e${++n}`, type, ...extra });
+const key = "test-seal-key";
+const verdict = (a: ReturnType<typeof createTaskActor>, gate: string, v: string) =>
+  a.send(ev("VERDICT", { gate, verdict: v, round: a.snapshot.context.reviewRound }));
 const drive = (actor: ReturnType<typeof createTaskActor>, ...types: string[]) => {
   for (const type of types) expect(actor.send(ev(type))).toBe("applied");
 };
 
 test("a redelivered event id is a no-op, also after a restore from JSON", () => {
-  const actor = createTaskActor({ taskId: "T1" });
+  const actor = createTaskActor({ taskId: "T1", key });
   const claim = { id: "claim-1", type: "CLAIM" };
   drive(actor, "VALIDATE", "PLAN");
   expect(actor.send(claim)).toBe("applied");
@@ -79,7 +82,7 @@ test("a redelivered event id is a no-op, also after a restore from JSON", () => 
   expect(actor.send(claim)).toBe("duplicate");
   expect(actor.state).toBe("BLOCKED");
 
-  const restored = createTaskActor({ persisted: JSON.parse(JSON.stringify(actor.persist())) });
+  const restored = createTaskActor({ taskId: "T1", key, persisted: JSON.parse(JSON.stringify(actor.persist())) });
   expect(restored.state).toBe("BLOCKED");
   expect(restored.send(claim)).toBe("duplicate");
   expect(restored.state).toBe("BLOCKED");
@@ -88,14 +91,39 @@ test("a redelivered event id is a no-op, also after a restore from JSON", () => 
 });
 
 test("a restore refuses another task or gate set, and the remembered ids stay bounded", () => {
-  const actor = createTaskActor({ taskId: "T5", gates: ["review"] });
+  const actor = createTaskActor({ taskId: "T5", gates: ["review"], key });
   drive(actor, "VALIDATE", "PLAN", "CLAIM", "START", "SUBMIT");
-  for (let i = 0; i < SEEN_LIMIT + 10; i++) expect(actor.send(ev("VERDICT", { gate: "review", verdict: "pass" }))).toBe("applied");
+  for (let i = 0; i < SEEN_LIMIT + 10; i++) expect(verdict(actor, "review", "pass")).toBe("applied");
   const stored = JSON.parse(JSON.stringify(actor.persist()));
   expect(stored.seen).toHaveLength(SEEN_LIMIT);
-  expect(() => createTaskActor({ taskId: "T6", persisted: stored })).toThrow("T5");
-  expect(() => createTaskActor({ gates: ["security"], persisted: stored })).toThrow("other gates");
-  expect(createTaskActor({ taskId: "T5", gates: ["review"], persisted: stored }).state).toBe("IN_REVIEW");
+  expect(() => createTaskActor({ taskId: "T6", key, persisted: stored })).toThrow("T5");
+  expect(() => createTaskActor({ key, persisted: stored })).toThrow("T5");
+  expect(() => createTaskActor({ taskId: "T5", gates: ["security"], key, persisted: stored })).toThrow("other gates");
+  expect(createTaskActor({ taskId: "T5", gates: ["review"], key, persisted: stored }).state).toBe("IN_REVIEW");
+});
+
+test("a restore refuses an edited snapshot or one sealed with another key", () => {
+  const actor = createTaskActor({ taskId: "T7", gates: ["review"], key });
+  drive(actor, "VALIDATE", "PLAN", "CLAIM", "START", "SUBMIT");
+  const stored = JSON.parse(JSON.stringify(actor.persist()));
+  const forged = structuredClone(stored);
+  forged.snapshot.value = { open: { review: "APPROVED" } };
+  forged.snapshot.context.gates = [];
+  expect(() => createTaskActor({ taskId: "T7", key, persisted: forged })).toThrow("seal");
+  expect(() => createTaskActor({ taskId: "T7", key, persisted: { ...stored, mac: undefined } })).toThrow("seal");
+  expect(() => createTaskActor({ taskId: "T7", key: "other", persisted: stored })).toThrow("seal");
+  expect(() => createTaskActor({ taskId: "T7", persisted: stored })).toThrow("key");
+});
+
+test("an earlier round's passing verdict cannot approve after rework, even once its id is forgotten", () => {
+  const actor = createTaskActor({ taskId: "T8", gates: ["review"] });
+  drive(actor, "VALIDATE", "PLAN", "CLAIM", "START", "SUBMIT");
+  const pass = ev("VERDICT", { gate: "review", verdict: "pass", round: actor.snapshot.context.reviewRound });
+  expect(actor.send(pass)).toBe("applied");
+  drive(actor, "REQUEST_CHANGES", "START", "SUBMIT");
+  for (let i = 0; i < SEEN_LIMIT; i++) verdict(actor, "review", "expired");
+  expect(actor.send(pass)).toBe("refused");
+  expect(actor.send(ev("APPROVE"))).toBe("refused");
 });
 
 test("a refused event is judged again on redelivery", () => {
@@ -108,13 +136,11 @@ test("a refused event is judged again on redelivery", () => {
 });
 
 test("approval waits for every required gate, survives restore, and starts over after rework", () => {
-  const actor = createTaskActor({ taskId: "T3", gates: ["review", "quality"] });
+  const actor = createTaskActor({ taskId: "T3", gates: ["review", "quality"], key });
   drive(actor, "VALIDATE", "PLAN", "CLAIM", "START", "SUBMIT");
-  const verdict = (a: typeof actor, gate: string, v: string) => a.send(ev("VERDICT", { gate, verdict: v }));
-
   expect(verdict(actor, "review", "pass")).toBe("applied");
   expect(actor.send(ev("APPROVE"))).toBe("refused");
-  const restored = createTaskActor({ persisted: JSON.parse(JSON.stringify(actor.persist())) });
+  const restored = createTaskActor({ taskId: "T3", key, persisted: JSON.parse(JSON.stringify(actor.persist())) });
   verdict(restored, "quality", "pass");
   verdict(restored, "security", "fail");
   expect(restored.send(ev("APPROVE"))).toBe("refused"); // a failed gate blocks even when not required
@@ -149,6 +175,6 @@ test("a blocked task records what it waits on", () => {
 });
 
 test("a snapshot from another chart version is refused", () => {
-  const persisted = createTaskActor({ taskId: "T6" }).persist();
-  expect(() => createTaskActor({ persisted: { ...persisted, version: "0" } })).toThrow("task snapshot");
+  const persisted = createTaskActor({ taskId: "T6", key }).persist();
+  expect(() => createTaskActor({ taskId: "T6", key, persisted: { ...persisted, version: "0" } })).toThrow("task snapshot");
 });
