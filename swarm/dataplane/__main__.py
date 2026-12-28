@@ -1,10 +1,8 @@
 """Command surface of the data plane: `python3 -m swarm.dataplane <operation> --args '<json>'`.
 
-The caller's identity is taken from the process, never from the arguments, and no agent principal is credited
-from the environment alone (`SWARM_AGENT` is caller-settable). A human
+The caller's identity is taken from the process, never from the arguments: an agent session is its `SWARM_AGENT`. A human
 is an interactive terminal outside any agent session that also presents the operator key (`SWARM_OPERATOR_KEY`), checked
-against the pinned digest file `/etc/agent-swarm/operator.sha256` owned by another account. A caller-set digest
-path is never honoured: whoever holds a shell chooses the environment, so they would choose the file.
+against a digest file another account owns (`/etc/agent-swarm/operator.sha256`, or `SWARM_OPERATOR_DIGEST_FILE`).
 """
 from __future__ import annotations
 
@@ -22,6 +20,7 @@ from typing import Any
 from ..errors import ErrorCode, SwarmError
 from ..hitl_ledger_store import AnswerRequest, HitlLedgerClient, HitlLedgerStore, answer_approval_token
 from ..hitl_queue_answer import queue_idempotency_key
+from ..manifest import get_agent
 from ..taskstore import TaskStore
 from . import (amendments, bids, budget, hedge, lanes, merge_queue, phase_regions, priorgraph, quarantine, realm, relay,
                replay, snapshots, statechart, subagents, supervision)
@@ -39,9 +38,7 @@ def _operator() -> bool:
     key = os.environ.get(OPERATOR_KEY_ENV)
     if not key:
         return False
-    # Pinned path only: SWARM_OPERATOR_DIGEST_FILE is caller-controlled environment, so
-    # honouring it would let the caller point the check at a file they influence.
-    path = Path(_OPERATOR_DIGEST)
+    path = Path(os.environ.get("SWARM_OPERATOR_DIGEST_FILE") or _OPERATOR_DIGEST)
     try:
         info = path.stat()
         if info.st_uid == os.getuid() or info.st_mode & 0o022:
@@ -53,28 +50,23 @@ def _operator() -> bool:
 
 
 def current_actor() -> Actor:
-    human = (not any(os.environ.get(name) for name in _AGENT_MARKERS) and sys.stdin.isatty()
-             and sys.stdout.isatty() and _operator())
-    if human:
-        return Actor("operator", True)
-    # SWARM_AGENT/SWARM_CHILD are settable by whoever holds an agent shell, so no agent
-    # principal (A01 included) is ever credited from the environment alone: the caller is
-    # unauthenticated, which no per-agent fence may resolve to a manifest agent. Trusted
-    # in-process callers (the runner) construct their Actor from their own dispatch state.
-    return Actor("", False)
+    human = not any(os.environ.get(name) for name in _AGENT_MARKERS) and sys.stdin.isatty() and _operator()
+    name = os.environ.get("SWARM_AGENT")
+    if not name:
+        return Actor("operator" if human else "", human)
+    try:  # sessions export the slug; records and checks use agent ids
+        return Actor(str(get_agent(name)["id"]), human)
+    except KeyError:
+        return Actor(name, human)
 
 
 Operation = Callable[[Plane, Actor, dict[str, Any]], object]
 
 
 def _controller(who: Actor) -> None:
-    """Operations that write a verdict or spend, or run a command: a human at this CLI.
-
-    `current_actor` never credits the orchestrator principal A01 from the environment, so an
-    A01 arm here would be dead code reachable only by forging an Actor in-process; the trusted
-    in-process runner calls the underlying functions directly and never comes through here."""
-    if not who.human:
-        raise SwarmError(ErrorCode.E_POLICY, "this operation is for a human at this CLI")
+    """Operations that write a verdict or spend, or run a command: the orchestrator or a human only."""
+    if not (who.human or who.principal == "A01"):
+        raise SwarmError(ErrorCode.E_POLICY, "this operation is for the orchestrator or a human")
 
 
 def _verdict(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:

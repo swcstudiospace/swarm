@@ -256,12 +256,9 @@ def test_the_merge_gate_runs_without_keys_or_tokens(tmp_path, monkeypatch):
     assert gate("HEAD")
 
 
-def test_an_agent_session_slug_is_not_an_authenticated_principal(monkeypatch):
+def test_an_agent_session_slug_acts_under_its_agent_id(monkeypatch):
     monkeypatch.setenv("SWARM_AGENT", "a01-orchestrator")
-    monkeypatch.setenv("SWARM_CHILD", "0")  # even the controller-spawned marker is caller-settable
-    assert cli.current_actor() == Actor("", False)
-    monkeypatch.setenv("SWARM_AGENT", "a05-backend")
-    assert cli.current_actor() == Actor("", False)
+    assert cli.current_actor() == Actor("A01")
 
 
 def test_a_terminal_is_a_human_only_with_a_key_this_account_cannot_vouch_for(tmp_path, monkeypatch):

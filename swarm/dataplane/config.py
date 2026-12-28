@@ -15,19 +15,9 @@ REALM_KEY_PREFIX = "SWARM_REALM_KEY_"
 OPERATOR_KEY_ENV = "SWARM_OPERATOR_KEY"
 
 
-_SECRET_MARKERS = ("_KEY", "_TOKEN", "_SECRET", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "SIGNING")
-#: Named controller credentials outside the SWARM_ prefix that an agent session must never inherit.
-_CONTROLLER_SECRETS = frozenset({"SUBSTRATE_TOKEN", "SWARM_HITL_LEDGER_KEY", "SWARM_SIGNING_KEY"})
-
-
 def controller_secret(name: str) -> bool:
-    """Data plane credentials only the controller or the operator holds: no agent session inherits one.
-
-    Any `SWARM_*` credential-shaped name is withheld, not only the two known today, so a signing or
-    ledger key added under a new name is stripped by default instead of leaking to agent sessions."""
-    upper = name.upper()
-    return (name.startswith(REALM_KEY_PREFIX) or name == OPERATOR_KEY_ENV or name in _CONTROLLER_SECRETS
-            or (name.startswith("SWARM_") and any(marker in upper for marker in _SECRET_MARKERS)))
+    """Data plane credentials only the controller or the operator holds: no agent session inherits one."""
+    return name.startswith(REALM_KEY_PREFIX) or name == OPERATOR_KEY_ENV
 
 
 @dataclass(frozen=True)

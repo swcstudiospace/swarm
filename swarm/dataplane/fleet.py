@@ -21,6 +21,7 @@ def _unique(prefix: str) -> str:
 #: Without the shared store and before any `share` answer: half the server's default ceiling.
 DEFAULT_LOCAL_CEILING = 4
 REGION_TTL_S = 600
+MAX_REGIONS = 50
 HANDOVER_TOKENS = 4000
 
 
@@ -95,6 +96,15 @@ def _literal(pattern: str) -> str:
     return (head.rpartition("/")[0] if star else head).rstrip("/")
 
 
+def _widen(prefixes: list[str]) -> list[str]:
+    """Fold the deepest prefixes into their parents until one lease request holds them all: widened, never dropped,
+    so every claimed path stays covered."""
+    if len(prefixes) <= MAX_REGIONS:
+        return prefixes
+    deepest = max(p.count("/") for p in prefixes)
+    return _widen(sorted({p.rpartition("/")[0] if p.count("/") == deepest else p for p in prefixes}))
+
+
 @dataclass
 class Regions:
     """Fleet-wide write leases for the paths a task claims. An unreachable store refuses no local work."""
@@ -110,12 +120,10 @@ class Regions:
         prefixes = write_prefixes(task)
         if not prefixes:
             return None
-        if len(prefixes) > 50:  # never lease a subset: unleased prefixes would break write exclusivity
-            return f"region:too-many-prefixes:{len(prefixes)}"
         request = self.waiting.get(task_id) or _unique(task_id)
         reply = self.remote.create("CF-SWARM-20", {
             "taskId": request, "sessionId": session_id, "host": self.host, "repo": self.repo,
-            "regions": [{"pathPrefix": p, "mode": "write"} for p in prefixes], "ttlSeconds": REGION_TTL_S}, agent)
+            "regions": [{"pathPrefix": p, "mode": "write"} for p in _widen(prefixes)], "ttlSeconds": REGION_TTL_S}, agent)
         if not reply.ok:
             return None
         current = self.remote.get("CF-SWARM-20", str(reply.record.get("key")), agent)

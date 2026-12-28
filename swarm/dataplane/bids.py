@@ -15,6 +15,7 @@ from ..manifest import by_capability, get_agent
 from .core import MAX_ITEMS, Actor, Plane, Record, each, ident, number
 
 FEATURE = "CF-SWARM-08"
+_UNSTARTED = ("CREATED", "VALIDATED", "PLANNED", "RETRY")
 
 
 @dataclass(frozen=True)
@@ -117,11 +118,14 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
                 f"{winner}: {warm} warm files, {successes} successes on them, {-load} open tasks, of {len(bids)} bids"))
             state = "awarded"
         else:
-            winner = task["agent_id"] or (static_router(task["capability"]) if static_router
-                                          else by_capability(task["capability"])[0]["id"])
-            record.data.update(winner=winner, reason=f"no eligible bid; static routing chose {winner}")
+            # None when no agent has the capability: dispatch then blocks the task, and the round still closes
+            winner = task["agent_id"] or (static_router(task["capability"]) if static_router else
+                                          next((a["id"] for a in by_capability(task["capability"])), None))
+            record.data.update(winner=winner, reason=f"no eligible bid; static routing chose {winner}" if winner
+                               else f"no eligible bid and no agent has {task['capability']}")
             state = "fallback"
-        plane.store.update(task_id, assigned_to=winner)
+        if winner and task["state"] in _UNSTARTED:  # a late close never reassigns work that has moved on
+            plane.store.update(task_id, assigned_to=winner)
         plane.move(record, state, actor="dispatch")
         plane.emit("swarm.bid.awarded", {"task_id": task_id, "round": record.data["round"], "winner": winner,
                                          "reason": record.data["reason"], "static": state == "fallback"},
@@ -134,7 +138,7 @@ def sweep(plane: Plane) -> None:
     with plane.tx():
         def reopen(record: Record) -> None:
             task = plane.store.get(record.key)
-            if task["state"] in ("CREATED", "VALIDATED", "PLANNED", "RETRY") and plane.now() > record.data["claim_by"]:
+            if task["state"] in _UNSTARTED and plane.now() > record.data["claim_by"]:
                 if task["assigned_to"] == record.data["winner"]:
                     plane.store.update(record.key, assigned_to=None)
                 plane.move(record, "open", actor="sweep")

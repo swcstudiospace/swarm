@@ -62,7 +62,6 @@ class _Flight:
     watch: Watch | None = None
     hedge: tuple[str, str, Watch, threading.Thread] | None = None  # attempt id, agent, watch, thread
     region_beat: float = 0.0
-    hedge_refused: bool = False
 
 
 def _clean(tree: Path) -> bool:
@@ -286,7 +285,7 @@ class RunnerPlane:
     # -- hedging
     def _hedge(self, task_id: str) -> None:
         flight, plane = self.flights.get(task_id), self.plane()
-        if flight is None or flight.hedge is not None or flight.hedge_refused or self.run_session is None or self.new_watch is None:
+        if flight is None or flight.hedge is not None or self.run_session is None or self.new_watch is None:
             return
         task = plane.store.get(task_id)
         notes = task["notes_json"]
@@ -298,11 +297,10 @@ class RunnerPlane:
         name = f"{task_id}-a{flight.attempt}"
         branch = f"hedge/{name}"
         tree = prepare_slice_worktree(self.repo, self.store_path.parent / "worktrees" / f"hedge-{name}", branch)
+        plane.store.update(task_id, assigned_to=flight.agent)  # the primary attempt is this agent's to report
         started = hedge.start(plane, task_id, actor=triggers.RUNNER, agent_id=flight.agent, worktree=tree)
         if started is None:
-            flight.hedge_refused = True
             return
-        plane.store.update(task_id, assigned_to=flight.agent)  # the primary attempt is this agent's to report
         attempt_id, watch = started.attempts[-1], self.new_watch()
         racer = {**task, "notes_json": {**notes, "branch": branch}}
         thread = threading.Thread(target=self._race, args=(racer, flight, attempt_id, tree, watch), daemon=True)

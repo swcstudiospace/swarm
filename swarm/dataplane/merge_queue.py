@@ -18,12 +18,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import workspace
 from ..errors import ErrorCode, SwarmError
-from ..hook_trigger import CONTROL_SECRET_ENV, SIGNING_ENV_STRIPPED
 from ..merge_lease import MergeLeaseStore
 from . import hedge
-from .config import controller_secret
 from .core import Actor, Plane, Record, each, ident
 
 FEATURE = "CF-SWARM-19"
@@ -81,17 +78,9 @@ def _checkout(repo: Path, sha: str) -> Iterator[Path]:
             _git(repo, "worktree", "remove", "--force", str(path), check=False)
 
 
-_SECRET_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY",
-                   "CREDENTIAL", "SIGNING", "_KEY", "AUTH")
-def _withheld(name: str) -> bool:
-    upper = name.upper()
-    return (name in SIGNING_ENV_STRIPPED or name in CONTROL_SECRET_ENV or controller_secret(name)
-            or workspace.carries_token(name) or any(m in upper for m in _SECRET_MARKERS)
-            or upper.startswith(("AWS_", "GITHUB_", "GH_", "NPM_")))
-
-
 _GATE_ENV = frozenset({"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "SHELL",
-                       "USER", "LOGNAME", "HOSTNAME", "PWD"})
+                       "USER", "LOGNAME", "HOSTNAME", "PWD",
+                       "CI", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "SSL_CERT_FILE"})  # toolchain locations, no secrets
 
 
 def command_gate(repo: Path, argv: Sequence[str], *, timeout_s: float = 3600) -> Gate:
@@ -121,11 +110,15 @@ def _merge(repo: Path, tip: str, head: str) -> str | None:
 
 
 def _merge_in_checkout(repo: Path, tip: str, head: str) -> str | None:
-    """One-candidate fallback when speculation is unavailable."""
+    """One-candidate fallback when speculation is unavailable: None only on a real conflict, which leaves unmerged
+    paths. Any other failure (a merge hook, a full disk) raises, so the candidate stays queued."""
     with _checkout(repo, tip) as tree:
-        if _git(tree, *_IDENTITY, "merge", "--no-ff", "--no-edit", head, check=False).returncode != 0:
+        proc = _git(tree, *_IDENTITY, "merge", "--no-ff", "--no-edit", head, check=False)
+        if proc.returncode == 0:
+            return _sha(tree, "HEAD")
+        if _git(tree, "ls-files", "--unmerged").stdout:
             return None
-        return _sha(tree, "HEAD")
+        raise SwarmError(ErrorCode.E_DEP, f"git merge failed: {(proc.stderr or proc.stdout).strip()[-400:]}")
 
 
 def _view(record: Record) -> SwarmMergeCandidate:
