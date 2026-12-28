@@ -249,9 +249,23 @@ def test_request_body_and_credentials(serve, write):
     (call,) = fake.calls
     assert call["headers"]["authorization"] == f"Bearer {TOKEN}" and call["timeout"] == 1.5
     assert call["body"] == {"scope": f"repo:{REPO}", "kind": "decision", "text": "use postgres", "subject": "db choice",
-                            "graph_id": GID, "repo": REPO, "idempotency_key": out.idempotency_key}
+                            "graph_id": GID, "repo": REPO, "idempotency_key": out.idempotency_key,
+                            "source_event": f"session:swarm/{CORR}/T1-arch"}
     assert "writer" not in call["body"]  # the server decides the writer from the token
     assert TOKEN not in repr(out)
+
+
+def test_a_write_names_the_callers_source_event_on_every_post(serve, write):
+    fake = serve(memory=[unverified(), accepted()])
+    write("retro", source_event="evt-42")
+    assert [w["source_event"] for w in fake.writes] == ["evt-42", "evt-42"]
+
+
+def test_a_blank_source_event_is_e_input_and_nothing_is_sent(serve, write):
+    fake = serve(memory=[accepted()])
+    with pytest.raises(SwarmError) as e:
+        write("retro", source_event="  ")
+    assert e.value.code == ErrorCode.E_INPUT and fake.calls == []
 
 
 def test_swarm_surfaces_match_the_tee_table():

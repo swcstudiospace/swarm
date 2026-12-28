@@ -1,0 +1,190 @@
+// Statechart of the task lifecycle in swarm/taskstore.py (XState 5). The SQLite store stays the authority: this chart is the
+// conformance/shadow model, proven edge-for-edge against LEGAL_TRANSITIONS by tests/ts/task_statechart.test.ts.
+//
+//   open
+//     intake     CREATED  VALIDATED  PLANNED
+//     execution  CLAIMED  IN_PROGRESS  CHANGES_REQUESTED
+//     review     IN_REVIEW (parallel: one region per gate)  APPROVED
+//     waiting    BLOCKED (substate per wait kind)  FAILED  RETRY  ESCALATED
+//   DONE  CANCELLED
+import { and, assign, not, or, setup, stateIn } from "xstate";
+
+export const TASK_MACHINE_VERSION = "1.0.0";
+export const GATES = ["review", "quality", "security", "release"];
+export const WAIT_KINDS = ["dependency", "input", "realm", "foreign", "bus", "plane"];
+
+/** A transition is requested by naming its target state: one event type per state that can be entered. */
+export const EVENT_FOR_STATE = {
+  VALIDATED: "VALIDATE",
+  PLANNED: "PLAN",
+  CLAIMED: "CLAIM",
+  IN_PROGRESS: "START",
+  IN_REVIEW: "SUBMIT",
+  CHANGES_REQUESTED: "REQUEST_CHANGES",
+  APPROVED: "APPROVE",
+  DONE: "COMPLETE",
+  BLOCKED: "BLOCK",
+  FAILED: "FAIL",
+  RETRY: "RETRY",
+  ESCALATED: "ESCALATE",
+  CANCELLED: "CANCEL",
+};
+
+const PATHS = {
+  CREATED: ["open", "intake"],
+  VALIDATED: ["open", "intake"],
+  PLANNED: ["open", "intake"],
+  CLAIMED: ["open", "execution"],
+  IN_PROGRESS: ["open", "execution"],
+  CHANGES_REQUESTED: ["open", "execution"],
+  IN_REVIEW: ["open", "review"],
+  APPROVED: ["open", "review"],
+  BLOCKED: ["open", "waiting"],
+  FAILED: ["open", "waiting"],
+  RETRY: ["open", "waiting"],
+  ESCALATED: ["open", "waiting"],
+  DONE: [],
+  CANCELLED: [],
+};
+
+/** The nested state value that puts the chart in `taskState` (for `machine.resolveState` when adopting a stored row). */
+export function stateValue(taskState) {
+  return PATHS[taskState].reduceRight((value, key) => ({ [key]: value }), taskState);
+}
+
+/** The taskstore state name of a snapshot. */
+export function taskStateOf(snapshot) {
+  let node = snapshot.value;
+  while (typeof node === "object") {
+    const [key, child] = Object.entries(node)[0];
+    if (key in PATHS) return key;
+    node = child;
+  }
+  return node;
+}
+
+// Bookkeeping taskstore keeps beside the state: the attempt and rework counters, and the retry history of the current
+// progress window (accepted work closes the window, as `TaskStore._retry_cutoff_id` does).
+const ACTIONS = {
+  CLAIMED: "countAttempt",
+  CHANGES_REQUESTED: "countRework",
+  IN_REVIEW: "closeRetryWindow",
+  APPROVED: "closeRetryWindow",
+  DONE: "closeRetryWindow",
+};
+
+const transition = (from, state) => {
+  if (state === "RETRY") return { target: "#RETRY", actions: { type: "recordRetry", params: { from } } };
+  if (state === "BLOCKED") {
+    return [
+      ...WAIT_KINDS.map((kind) => ({ guard: ({ event }) => event.waitKind === kind, target: `#BLOCKED.${kind}` })),
+      { target: "#BLOCKED" },
+    ];
+  }
+  return {
+    target: `#${state}`,
+    ...(state === "APPROVED" ? { guard: "gatesSatisfied" } : {}),
+    ...(ACTIONS[state] ? { actions: ACTIONS[state] } : {}),
+  };
+};
+
+/** The `on` map of state `from`: one event per state it may move to. */
+const to = (from, ...states) => Object.fromEntries(states.map((state) => [EVENT_FOR_STATE[state], transition(from, state)]));
+
+const gateRegion = (gate) => {
+  const verdict = (value, target) => ({
+    guard: ({ event }) => event.gate === gate && event.verdict === value,
+    target: `.${target}`,
+  });
+  return {
+    initial: "pending",
+    on: { VERDICT: [verdict("pass", "passed"), verdict("fail", "failed"), verdict("expired", "pending")] },
+    states: { pending: {}, passed: { id: `gate-${gate}-passed` }, failed: { id: `gate-${gate}-failed` } },
+  };
+};
+
+export const taskStateMachine = setup({
+  guards: {
+    // As `TaskStore.missing_gates`: every required gate has passed and no gate, required or not, has failed.
+    gatesSatisfied: and(
+      GATES.flatMap((gate) => [
+        or([({ context }) => !context.gates.includes(gate), stateIn(`#gate-${gate}-passed`)]),
+        not(stateIn(`#gate-${gate}-failed`)),
+      ]),
+    ),
+  },
+  actions: {
+    countAttempt: assign({ attempt: ({ context }) => context.attempt + 1 }),
+    countRework: assign({ reworkLoops: ({ context }) => context.reworkLoops + 1 }),
+    recordRetry: assign({
+      retries: ({ context }, { from }) => [...context.retries, { from, attempt: context.attempt }],
+    }),
+    closeRetryWindow: assign({ retries: [] }),
+  },
+}).createMachine({
+  id: "swarm-task",
+  context: ({ input }) => ({
+    taskId: input?.taskId ?? "",
+    gates: input?.gates ?? [],
+    attempt: 0,
+    reworkLoops: 0,
+    retries: [],
+  }),
+  initial: "open",
+  states: {
+    open: {
+      initial: "intake",
+      states: {
+        intake: {
+          initial: "CREATED",
+          states: {
+            CREATED: { id: "CREATED", on: to("CREATED", "VALIDATED", "CANCELLED") },
+            VALIDATED: { id: "VALIDATED", on: to("VALIDATED", "PLANNED", "BLOCKED", "CANCELLED") },
+            PLANNED: { id: "PLANNED", on: to("PLANNED", "CLAIMED", "BLOCKED", "FAILED", "CANCELLED") },
+          },
+        },
+        execution: {
+          initial: "CLAIMED",
+          states: {
+            CLAIMED: { id: "CLAIMED", on: to("CLAIMED", "IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED") },
+            IN_PROGRESS: { id: "IN_PROGRESS", on: to("IN_PROGRESS", "IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED") },
+            CHANGES_REQUESTED: { id: "CHANGES_REQUESTED", on: to("CHANGES_REQUESTED", "IN_PROGRESS", "ESCALATED", "CANCELLED") },
+          },
+        },
+        review: {
+          initial: "IN_REVIEW",
+          states: {
+            // Re-entry after rework starts every gate region at `pending` again.
+            IN_REVIEW: {
+              id: "IN_REVIEW",
+              type: "parallel",
+              on: to("IN_REVIEW", "APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"),
+              states: Object.fromEntries(GATES.map((gate) => [gate, gateRegion(gate)])),
+            },
+            APPROVED: { id: "APPROVED", on: to("APPROVED", "DONE", "CANCELLED") },
+          },
+        },
+        waiting: {
+          initial: "BLOCKED",
+          states: {
+            BLOCKED: {
+              id: "BLOCKED",
+              initial: "unspecified",
+              on: {
+                ...to("BLOCKED", "PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"),
+                // What the task waits on can become known, or change, while it stays BLOCKED.
+                WAIT: WAIT_KINDS.map((kind) => ({ guard: ({ event }) => event.waitKind === kind, target: `.${kind}` })),
+              },
+              states: Object.fromEntries(["unspecified", ...WAIT_KINDS].map((kind) => [kind, {}])),
+            },
+            FAILED: { id: "FAILED", on: to("FAILED", "RETRY", "ESCALATED", "CANCELLED") },
+            RETRY: { id: "RETRY", on: to("RETRY", "PLANNED", "CLAIMED", "ESCALATED") },
+            ESCALATED: { id: "ESCALATED", on: to("ESCALATED", "PLANNED", "CANCELLED") },
+          },
+        },
+      },
+    },
+    DONE: { id: "DONE", type: "final" },
+    CANCELLED: { id: "CANCELLED", type: "final" },
+  },
+});

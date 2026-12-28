@@ -186,7 +186,10 @@ jobs:
       - name: registry intake dry check
         run: python3 scripts/_registry_intake.py --check
       - name: root TS suite
-        run: bun test tests/ts
+        # The task statechart tests import xstate, pinned in the root package.json.
+        run: |
+          bun install --no-save
+          bun test tests/ts
       - name: omp package suite
         working-directory: omp
         run: bun run test
