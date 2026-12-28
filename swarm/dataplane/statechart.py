@@ -257,12 +257,15 @@ def enable(plane: Plane, *, actor: Actor) -> Record:
         record = fold(plane)
         if record.state != "equivalent" or record.data["diverged_total"] or record.data["dropped"]:
             raise SwarmError(ErrorCode.E_POLICY, f"chart is not equivalent (state {record.state})")
+        # Replace any guard left by an earlier enable: CREATE ... IF NOT EXISTS would silently
+        # keep a stale chart definition while the Python guard follows the current one.
+        plane.store.conn.execute("DROP TRIGGER IF EXISTS dp_chart_guard")
         plane.store.conn.execute(_guard_trigger())
         return plane.move(record, "authoritative", actor=actor.principal)
 
 
 def _quoted(values: Iterable[str]) -> str:
-    return ",".join(f"'{value}'" for value in sorted(values))
+    return ",".join(f"'{value.replace(chr(39), chr(39) * 2)}'" for value in sorted(values))
 
 
 def _guard_trigger() -> str:

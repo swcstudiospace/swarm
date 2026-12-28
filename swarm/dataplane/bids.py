@@ -99,7 +99,15 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
         if plane.now() <= record.data["deadline"]:
             raise SwarmError(ErrorCode.E_CONTRACT, "the bidding window is still open")
         task = plane.store.get(task_id)
-        bids: list[str] = record.data["bids"]
+        # Eligibility is rechecked at close: a bid recorded while eligible must not be
+        # awarded to an agent that has since lost the capability (or left the manifest).
+        bids: list[str] = []
+        for bidder in record.data["bids"]:
+            try:
+                if task["capability"] in get_agent(bidder)["capabilities"]:
+                    bids.append(bidder)
+            except KeyError:
+                continue
         if bids:
             wanted = _files(task)
             scores = {agent: _score(plane, agent, wanted) for agent in bids}

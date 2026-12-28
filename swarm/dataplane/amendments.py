@@ -89,11 +89,11 @@ def _problem(plane: Plane, amendment: SwarmAmendment) -> str | None:
     if any(dep not in graph for deps in graph.values() for dep in deps):
         return "a dependency names a missing node"
     remaining = {tid: set(deps) for tid, deps in graph.items()}
-    def peel(left: dict[str, set[str]]) -> dict[str, set[str]]:
-        ready = {tid for tid, deps in left.items() if not deps}
-        return peel({tid: deps - ready for tid, deps in left.items() if tid not in ready}) if ready else left
-
-    remaining = peel(remaining)
+    while True:  # iterative peel: a long dependency chain must not hit the recursion limit
+        ready = {tid for tid, deps in remaining.items() if not deps}
+        if not ready:
+            break
+        remaining = {tid: deps - ready for tid, deps in remaining.items() if tid not in ready}
     return "the amendment makes a cycle" if remaining else None
 
 

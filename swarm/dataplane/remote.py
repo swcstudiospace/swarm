@@ -101,9 +101,12 @@ class Remote:
     def publish(self, action: str, summary: str, payload: dict[str, Any], *, agent: str = "A01", graph_id: str | None = None,
                 node_id: str | None = None, session_id: str | None = None, key: str | None = None) -> bool:
         """One ledger event whose `payload.action` the server features match on."""
+        surface = substrate_tee.AGENT_SURFACES.get(agent)
+        if surface is None:
+            return False
         session = session_id or (substrate_tee.session_id(agent, graph_id, self.env) if graph_id else None)
         body: dict[str, Any] = {
-            "kind": "note", "summary": summary[:500], "surface": substrate_tee.AGENT_SURFACES[agent], "actor": "agent",
+            "kind": "note", "summary": summary[:500], "surface": surface, "actor": "agent",
             "payload": {"action": action, **payload}}
         body.update({name: value for name, value in (("graph_id", graph_id), ("node_id", node_id), ("session_id", session))
                      if value})

@@ -47,7 +47,7 @@ def post(plane: Plane, actor_id: str, message: dict[str, Any], *, actor: Actor) 
     if len(body) > _MAX_BYTES:
         raise SwarmError(ErrorCode.E_INPUT, "mailbox message too large")
     with plane.tx():
-        owners = {r.data["owner"] for r in _snapshots(plane, actor_id)}
+        owners = {r.data.get("owner") for r in _snapshots(plane, actor_id) if r.data.get("owner")}
         if not (actor.principal in owners if owners else actor.human or actor.principal == "A01"):
             raise SwarmError(ErrorCode.E_POLICY, "the mailbox is written by the owning coordinator")
         seq = int(plane.store.conn.execute(
@@ -64,7 +64,7 @@ def save_snapshot(plane: Plane, snapshot: SwarmActorSnapshot, *, actor: Actor) -
     with plane.tx():
         existing = _snapshots(plane, snapshot.actor_id)
         if existing:
-            if any(r.data["owner"] != actor.principal for r in existing):
+            if any(r.data.get("owner") != actor.principal for r in existing):
                 raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator")
         elif not (actor.human or actor.principal == "A01"):
             raise SwarmError(ErrorCode.E_POLICY, "snapshots belong to the owning coordinator: "
@@ -109,17 +109,21 @@ def restore(plane: Plane, actor_id: str, *, actor: Actor, boot_id: str, pool_id:
         key = f"boot:{ident(actor_id, 'actor_id')}@{ident(boot_id, 'boot_id')}"
         done = plane.get(FEATURE, key)
         snapshots = _snapshots(plane, actor_id)
-        if any(r.data["owner"] != actor.principal for r in snapshots) or (done and done.data["owner"] != actor.principal):
+        if any(r.data.get("owner") != actor.principal for r in snapshots) or (done and done.data.get("owner") != actor.principal):
             raise SwarmError(ErrorCode.E_POLICY, "snapshots are readable only by the owning coordinator")
         if done is not None and "plan" in done.data:
             return _plan_of(done.data["plan"])
         latest = max(snapshots, key=lambda r: r.data["seq"], default=None)
         record = plane.create(FEATURE, key, {"owner": actor.principal})
         source, joins, timers = "tables", [], []
+        table_joins: list[str] | None = None
         if latest is not None:
             plane.move(record, "restoring", actor=actor.principal)
             loaded = _load(plane, latest)
             if loaded is None:
+                # Validate the table rebuild before deleting anything: a bad pool must
+                # not destroy the snapshots it was about to fall back from.
+                table_joins = _from_tables(plane, pool_id)
                 plane.move(record, "refused", actor=actor.principal)
                 plane.emit("swarm.actor.restore_refused", {"actor_id": actor_id, "chart_version": latest.data["version"]})
                 each(lambda stale: plane.store.conn.execute(
@@ -128,7 +132,7 @@ def restore(plane: Plane, actor_id: str, *, actor: Actor, boot_id: str, pool_id:
             else:
                 source, joins, timers = "snapshot", loaded[0], loaded[1]
         if source == "tables":
-            joins = _from_tables(plane, pool_id)
+            joins = table_joins if table_joins is not None else _from_tables(plane, pool_id)
         else:
             joins = _open_joins(plane, joins)
         fired_key = f"timers:{actor_id}"

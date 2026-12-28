@@ -62,6 +62,14 @@ def _sha(repo: Path, ref: str) -> str:
     return _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
 
 
+def _ref(value: str, name: str) -> str:
+    """A branch/base ref name: never an option, never a `..` traversal segment."""
+    ident(value, name)
+    if value.startswith("-") or ".." in value.split("/") or value.endswith(("/", ".lock")):
+        raise SwarmError(ErrorCode.E_INPUT, f"{name} must be a plain branch name, not {value!r}")
+    return value
+
+
 @contextmanager
 def _checkout(repo: Path, sha: str) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="swarm-merge-") as tmp:
@@ -82,11 +90,17 @@ def _withheld(name: str) -> bool:
             or upper.startswith(("AWS_", "GITHUB_", "GH_", "NPM_")))
 
 
+_GATE_ENV = frozenset({"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "SHELL",
+                       "USER", "LOGNAME", "HOSTNAME", "PWD"})
+
+
 def command_gate(repo: Path, argv: Sequence[str], *, timeout_s: float = 3600) -> Gate:
     """A gate that runs `argv` in a throwaway checkout of the combined commit. The code it runs was written by agents,
     so it gets no key and no token."""
     def run(sha: str) -> bool:
-        env = {k: v for k, v in os.environ.items() if not _withheld(k)}
+        # Allowlist, not denylist: agent-written gate code gets only the variables a
+        # command needs to run, so a credential under any unenumerated name cannot leak.
+        env = {k: v for k, v in os.environ.items() if k in _GATE_ENV or k.startswith("LC_")}
         with _checkout(repo, sha) as tree:
             try:
                 return subprocess.run(list(argv), cwd=tree, env=env, timeout=timeout_s, check=False).returncode == 0
@@ -132,7 +146,7 @@ def _unreviewed(plane: Plane, branch: str, task_id: str | None) -> str | None:
 
 def enqueue(plane: Plane, repo: Path, branch: str, *, actor: Actor, task_id: str,
             attempt_id: str = hedge.PRIMARY) -> SwarmMergeCandidate:
-    ident(branch, "branch")
+    _ref(branch, "branch")
     ident(task_id, "task_id")
     head = _sha(repo, f"refs/heads/{branch}")
     with plane.tx():
@@ -172,14 +186,18 @@ def _stack(repo: Path, base: str, candidates: list[Record]) -> list[tuple[Record
     return functools.reduce(stack, candidates, [])
 
 
-def _build(repo: Path, base: str, candidates: list[Record]) -> tuple[list[tuple[Record, str]], bool]:
-    """Speculative stack, or the first candidate alone when speculation fails."""
+def _build(repo: Path, base: str, candidates: list[Record]) -> tuple[list[tuple[Record, str]], bool, Record | None]:
+    """Speculative stack, or the first candidate alone when speculation fails.
+
+    The third element names the first candidate when even the fallback merge conflicts:
+    that conflict is proven against the base, so the caller can eject that candidate
+    instead of leaving it gating forever."""
     try:
-        return _stack(repo, base, candidates), False
+        return _stack(repo, base, candidates), False, None
     except SwarmError:
         head_record = candidates[0]
         commit = _merge_in_checkout(repo, base, head_record.data["head"])
-        return ([(head_record, commit)] if commit else []), True
+        return ([(head_record, commit)] if commit else []), True, (None if commit else head_record)
 
 
 def _first_failing(built: list[tuple[Record, str]], gate: Gate) -> int:
@@ -211,7 +229,7 @@ def _advance(repo: Path, base_ref: str, old: str, new: str) -> bool:
 
 def run_batch(plane: Plane, repo: Path, base_ref: str, gate: Gate, *, actor: Actor) -> SwarmMergeBatch:
     """Gate and merge everything queued. Only the queue's merge lease holder moves the base, one process at a time."""
-    ident(base_ref, "base_ref")
+    _ref(base_ref, "base_ref")
     with open(plane.store.path.parent / "merge-queue.lock", "a", encoding="ascii") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -237,7 +255,8 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
 
     candidates = [r for r in plane.records(FEATURE) if r.state in ("queued", "speculating", "gating") and approved(r)]
     base = _sha(repo, f"refs/heads/{base_ref}")
-    built, fallback = _build(repo, base, candidates)
+    pool = list(candidates)
+    built, fallback, conflicted = _build(repo, base, candidates)
     batch_id = hashlib.sha256(" ".join([base, *(r.data["head"] for r, _ in built)]).encode()).hexdigest()[:16]
     with plane.tx():
         def gating(item: tuple[Record, str]) -> None:
@@ -260,9 +279,32 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
         plane.emit("swarm.merge.ejected", {"batch_id": batch_id, "branch": record.key, "head": record.data["head"], **why})
         ejected.append(record.key)
 
+    def to_gating(record: Record) -> None:
+        if record.state == "queued":
+            plane.move(record, "speculating", actor=actor.principal)
+        if record.state == "speculating":
+            plane.move(record, "gating", actor=actor.principal)
+
     def settle_round() -> SwarmMergeBatch | None:
-        nonlocal base, built, fallback, rebuilds
+        nonlocal base, built, fallback, rebuilds, conflicted
         if not built:
+            if fallback and conflicted is not None:
+                # The fallback merge proved this candidate conflicts with the base: eject
+                # it (through the chart) and rebuild from the rest instead of returning
+                # an empty batch with the candidate stuck in gating/queued forever.
+                bad = conflicted
+                conflicted = None
+                pool[:] = [r for r in pool if r.key != bad.key]
+                with plane.tx():
+                    to_gating(bad)
+                    eject(bad, reason="conflict")
+                if not pool:
+                    return SwarmMergeBatch(batch_id, base, (), tuple(ejected))
+                base = _sha(repo, f"refs/heads/{base_ref}")
+                built, fallback, conflicted = _build(repo, base, pool)
+                with plane.tx():
+                    each(lambda item: to_gating(item[0]), built)
+                return None
             return SwarmMergeBatch(batch_id, base, (), tuple(ejected))
         if not gate(built[-1][1]):
             if not gate(base):
@@ -271,6 +313,7 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
             with plane.tx():
                 eject(bad)
             rest = [r for r, _ in built if r.key != bad.key]
+            pool[:] = rest
         else:
             if not held():
                 raise SwarmError(ErrorCode.E_CONTRACT, "the merge lease was lost; the base was not updated")
@@ -283,13 +326,15 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
             if rebuilds > _REBUILDS:
                 raise SwarmError(ErrorCode.E_DEP, f"{base_ref} keeps moving; the batch stays in gating")
             rest = [r for r, _ in built]
+            pool[:] = rest
         base = _sha(repo, f"refs/heads/{base_ref}")
-        built, fallback = _build(repo, base, rest)
+        built, fallback, conflicted = _build(repo, base, rest)
         # without speculation only one is rebuilt at a time, so only a speculative restack can prove a conflict
         if not fallback:
             stacked = {r.key for r, _ in built}
             with plane.tx():
                 each(lambda record: eject(record, reason="conflict"), [r for r in rest if r.key not in stacked])
+        pool[:] = [r for r, _ in built]
         return None
 
     return next(filter(None, (settle_round() for _ in itertools.count())))

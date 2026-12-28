@@ -3,7 +3,8 @@
 The caller's identity is taken from the process, never from the arguments, and no agent principal is credited
 from the environment alone (`SWARM_AGENT` is caller-settable). A human
 is an interactive terminal outside any agent session that also presents the operator key (`SWARM_OPERATOR_KEY`), checked
-against a digest file another account owns (`/etc/agent-swarm/operator.sha256`, or `SWARM_OPERATOR_DIGEST_FILE`).
+against the pinned digest file `/etc/agent-swarm/operator.sha256` owned by another account. A caller-set digest
+path is never honoured: whoever holds a shell chooses the environment, so they would choose the file.
 """
 from __future__ import annotations
 
@@ -38,7 +39,9 @@ def _operator() -> bool:
     key = os.environ.get(OPERATOR_KEY_ENV)
     if not key:
         return False
-    path = Path(os.environ.get("SWARM_OPERATOR_DIGEST_FILE") or _OPERATOR_DIGEST)
+    # Pinned path only: SWARM_OPERATOR_DIGEST_FILE is caller-controlled environment, so
+    # honouring it would let the caller point the check at a file they influence.
+    path = Path(_OPERATOR_DIGEST)
     try:
         info = path.stat()
         if info.st_uid == os.getuid() or info.st_mode & 0o022:
@@ -50,7 +53,8 @@ def _operator() -> bool:
 
 
 def current_actor() -> Actor:
-    human = not any(os.environ.get(name) for name in _AGENT_MARKERS) and sys.stdin.isatty() and _operator()
+    human = (not any(os.environ.get(name) for name in _AGENT_MARKERS) and sys.stdin.isatty()
+             and sys.stdout.isatty() and _operator())
     if human:
         return Actor("operator", True)
     # SWARM_AGENT/SWARM_CHILD are settable by whoever holds an agent shell, so no agent
@@ -64,9 +68,13 @@ Operation = Callable[[Plane, Actor, dict[str, Any]], object]
 
 
 def _controller(who: Actor) -> None:
-    """Operations that write a verdict or spend, or run a command: the orchestrator or a human only."""
-    if not (who.human or who.principal == "A01"):
-        raise SwarmError(ErrorCode.E_POLICY, "this operation is for the orchestrator or a human")
+    """Operations that write a verdict or spend, or run a command: a human at this CLI.
+
+    `current_actor` never credits the orchestrator principal A01 from the environment, so an
+    A01 arm here would be dead code reachable only by forging an Actor in-process; the trusted
+    in-process runner calls the underlying functions directly and never comes through here."""
+    if not who.human:
+        raise SwarmError(ErrorCode.E_POLICY, "this operation is for a human at this CLI")
 
 
 def _verdict(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
@@ -213,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         with TaskStore(root=options.root) as store:
             plane = Plane(store)
             if options.operation == "list":
-                out: object = {f: [{"key": r.key, "state": r.state} for r in plane.records(f)] for f in CHARTS}
+                out: object = {f: [{"key": key, "state": state} for key, state in plane.summaries(f)]
+                               for f in CHARTS}
             else:
                 out = OPERATIONS[options.operation](plane, current_actor(), args)
         print(json.dumps({"status": "ok", "result": out}, default=_plain))

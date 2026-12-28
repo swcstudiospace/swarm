@@ -71,8 +71,14 @@ def drain(plane: Plane, stream: str, source: str, params: tuple[Any, ...],
     if plane.now() < retry_at or not backlog:
         return SwarmExportStatus(0, 0, backlog, overflow)
     items = conn.execute(f"{rows} ORDER BY s.id LIMIT ?", (*params, cursor, batch)).fetchall()
+    def safe_send(row: Any) -> Reply:
+        try:
+            return send(row)
+        except Exception:  # noqa: BLE001 - a raising send is an unanswered send: stop, keep the cursor, retry later
+            return Reply("down", {}, "send failed")
+
     # takewhile stops at the first unanswered send, so nothing after it is attempted
-    done = list(itertools.takewhile(lambda pair: pair[1].status != "down", ((row, send(row)) for row in items)))
+    done = list(itertools.takewhile(lambda pair: pair[1].status != "down", ((row, safe_send(row)) for row in items)))
     rejected = sum(reply.status == "refused" for _row, reply in done)
     if done:
         cursor = int(done[-1][0][0])

@@ -14,6 +14,9 @@ from .core import Actor, Plane, Record, bounded, each, ident, number
 
 FEATURE = "CF-SWARM-07"
 _UNSTARTED = ("CREATED", "VALIDATED", "PLANNED", "CLAIMED", "RETRY")
+#: Stealable queued states: CLAIMED already carries a lease granted to the source lane (its CLAIM set
+#: `assigned_to`), so moving it would break the single-holder chart invariant.
+_STEALABLE = ("CREATED", "VALIDATED", "PLANNED", "RETRY")
 SAMPLE_TTL_S = 60.0
 
 
@@ -88,8 +91,8 @@ def offer(plane: Plane, correlation_id: str, *, skew: int = 3, ttl_s: float = 60
             return plane.store.conn.execute(
                 f"SELECT task_id, capability FROM tasks WHERE correlation_id=? AND COALESCE(assigned_to, agent_id)=?"
                 f" AND state IN"
-                f" ({','.join('?' * len(_UNSTARTED))}) ORDER BY created_at DESC, task_id DESC",
-                (correlation_id, lane, *_UNSTARTED)).fetchall()
+                f" ({','.join('?' * len(_STEALABLE))}) ORDER BY created_at DESC, task_id DESC",
+                (correlation_id, lane, *_STEALABLE)).fetchall()
 
         def offer_to(idle: Record) -> None:
             target = idle.data["lane"]
@@ -140,7 +143,7 @@ def commit(plane: Plane, key: str, *, actor: Actor) -> SwarmStealOffer:
             plane.move(record, "declined", actor=actor.principal)
         elif record.state == "migrating":
             task = plane.store.get(data["task_id"])
-            unchanged = (task["state"] in _UNSTARTED and (task["assigned_to"] or task["agent_id"]) == data["source"]
+            unchanged = (task["state"] in _STEALABLE and (task["assigned_to"] or task["agent_id"]) == data["source"]
                          and _epoch(plane, data["task_id"]) == data["epoch"])
             if unchanged:
                 plane.store.update(data["task_id"], assigned_to=data["target"])

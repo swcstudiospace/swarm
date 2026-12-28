@@ -155,11 +155,16 @@ def apply_verdict(plane: Plane, phase_id: str, verdict: PhaseVerdict | str, *, c
                                            "evidence_digest": evidence_digest}
                 plane.save(record)
         return regions(plane, phase_id)
-    PhaseStateStore(plane.store.path).apply_verdict(phase_id, value, correlation_id=correlation_id, evidence_digest=evidence_digest)
+    # Record the verdict (deferred) in the data plane first, then apply it to the stage
+    # store: a failure between the two stores leaves a retryable deferred verdict
+    # instead of a stage that moved with no verdict region recording why.
     with plane.tx():
         record = plane.create(FEATURE, phase_id, {})
         record.data["verdict"] = value
+        record.data["deferred"] = {"correlation_id": ident(correlation_id, "correlation_id"),
+                                   "evidence_digest": evidence_digest}
         _verify(plane, plane.save(record))
+    _apply_deferred(plane, phase_id)
     return regions(plane, phase_id)
 
 

@@ -31,6 +31,20 @@ class SwarmHedgeCancel:
     attempt_id: str
 
 
+def _settle_budget(plane: Plane, task_id: str, attempt_id: str, *, release: bool) -> None:
+    """Charge a winning hedge's reservation, or give a losing hedge's back.
+
+    The primary attempt's reservation is keyed by attempt number, never by hedge id, so
+    settling the primary attempt here is a no-op; a hedge reservation settles/releases once."""
+    record = plane.get(budget.FEATURE, plane.store.get(task_id)["correlation_id"])
+    if record is None:
+        return
+    if release:
+        budget.release(plane, record.key, f"{task_id}:{attempt_id}")
+    else:
+        budget.settle(plane, record.key, f"{task_id}:{attempt_id}")
+
+
 def _view(record: Record) -> SwarmHedge:
     return SwarmHedge(record.key, record.state, tuple(record.data["attempts"]), record.data.get("winner"))
 
@@ -97,8 +111,11 @@ def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: 
         run_id = task["correlation_id"]
         if plane.get(budget.FEATURE, run_id) is not None:
             tokens = int(task["budget"].get("max_tokens") or budget.DEFAULT_TASK_TOKENS)
+            # The hedge is a new attempt of this task, not the already-started primary one:
+            # reserving under the primary's attempt number reads as "started" to the budget,
+            # so a hedge that never ran could neither be released nor escape being settled.
             if not budget.reserve(plane, run_id, f"{task_id}:{attempt_id}", tokens, task_id=task_id,
-                                  attempt=task["attempt"]).admitted:
+                                  attempt=task["attempt"] + 1).admitted:
                 return None
         record = plane.create(FEATURE, task_id, {"ordinal": 0, "attempts": {}})
         record.data["ordinal"] = ordinal
@@ -124,6 +141,7 @@ def passed(plane: Plane, task_id: str, attempt_id: str, envelope: dict[str, Any]
             record.data["winner"] = attempt_id
             record.data["cancel"] = [a for a in record.data["attempts"] if a != attempt_id]
             plane.move(record, "settled", actor=str(envelope["source"]))
+            _settle_budget(plane, task_id, attempt_id, release=False)
             plane.emit("swarm.hedge.settled", {"task_id": task_id, "winner": attempt_id}, task_id=task_id)
     return _view(record)
 
@@ -138,6 +156,7 @@ def superseded(plane: Plane, task_id: str, attempt_id: str, *, actor: Actor) -> 
             record.data["winner"] = attempt_id
             record.data["cancel"] = [a for a in record.data["attempts"] if a != attempt_id]
             plane.move(record, "settled", actor=actor.principal)
+            _settle_budget(plane, task_id, attempt_id, release=False)
             plane.emit("swarm.hedge.settled", {"task_id": task_id, "winner": attempt_id}, task_id=task_id)
     return _view(record)
 
@@ -172,6 +191,7 @@ def failed(plane: Plane, task_id: str, attempt_id: str, *, actor: Actor) -> Swar
             del record.data["attempts"][attempt_id]
             record.data["failed"] = [*record.data.get("failed", []), attempt_id]
             plane.move(record, "single", actor=actor.principal)
+            _settle_budget(plane, task_id, attempt_id, release=True)
     return _view(record)
 
 

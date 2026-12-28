@@ -1940,7 +1940,10 @@ def select_batch(
                 continue
             try:
                 owner = dataplane.assignee(store, t)
-                agent = get_agent(owner) if owner else resolve_agent(t)
+                try:
+                    agent = get_agent(owner) if owner else resolve_agent(t)
+                except (KeyError, IndexError):
+                    agent = resolve_agent(t)  # stale award owner (agent left the manifest): static routing may still serve it
             except (KeyError, IndexError):
                 store.transition(tid, S.BLOCKED, reason="no agent for capability")
                 slots -= 1

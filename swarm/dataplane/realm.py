@@ -104,6 +104,10 @@ def offer(plane: Plane, task_id: str, *, realm: str, workspace: str, ack_within_
         prior = [r for r in plane.records(FEATURE) if r.data.get("task_id") == task_id]
         live = next((r for r in prior if r.state in ("offered", "accepted", "running")), None)
         if live is not None:
+            if live.data["realm"] != realm or live.data["workspace"] != workspace:
+                raise SwarmError(ErrorCode.E_POLICY,
+                                 f"{task_id} already has a live offer to {live.data['realm']!r} "
+                                 f"on {live.data['workspace']!r}; refusing it for {realm!r} on {workspace!r}")
             return _view(live)
         notes = task["notes_json"]
         if notes.get("gate") or notes.get("workbook_ref") or notes.get("required_workbooks"):

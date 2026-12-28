@@ -10,6 +10,14 @@ from typing import Any
 from ..claims import EXCLUSIVE, parse_claims
 from .remote import Remote
 
+def _unique(prefix: str) -> str:
+    """`prefix.token` capped at 128 chars with the token intact: truncating the tail would
+    cut the random part first and let long prefixes collide onto one server record."""
+    token = uuid.uuid4().hex[:8]
+    full = f"{prefix}.{token}" if prefix else token
+    return full if len(full) <= 128 else f"{full[:119]}-{token}"
+
+
 #: Without the shared store and before any `share` answer: half the server's default ceiling.
 DEFAULT_LOCAL_CEILING = 4
 REGION_TTL_S = 600
@@ -32,8 +40,7 @@ class FairShare:
 
     def admit(self, task_id: str, *, running: int) -> str | None:
         """Why the task must wait, or None."""
-        ticket = (self.tickets.get(task_id) or self.pending.get(task_id)
-                  or f"{self.host}.{task_id}.{uuid.uuid4().hex[:8]}"[:128])
+        ticket = self.tickets.get(task_id) or self.pending.get(task_id) or _unique(f"{self.host}.{task_id}")
         reply = self.remote.create("CF-SWARM-22", {
             "ticketId": ticket, "project": self.project, "host": self.host, "provider": self.provider,
             "ttlSeconds": max(30, min(86_400, self.ttl_s))})
@@ -105,7 +112,7 @@ class Regions:
             return None
         if len(prefixes) > 50:  # never lease a subset: unleased prefixes would break write exclusivity
             return f"region:too-many-prefixes:{len(prefixes)}"
-        request = self.waiting.get(task_id) or f"{task_id}.{uuid.uuid4().hex[:8]}"[:128]
+        request = self.waiting.get(task_id) or _unique(task_id)
         reply = self.remote.create("CF-SWARM-20", {
             "taskId": request, "sessionId": session_id, "host": self.host, "repo": self.repo,
             "regions": [{"pathPrefix": p, "mode": "write"} for p in prefixes], "ttlSeconds": REGION_TTL_S}, agent)
@@ -168,5 +175,7 @@ def handover_context(remote: Remote, graph_id: str, task_id: str, agent: str) ->
     if not isinstance(window, dict) or not window.get("allowed"):
         return ""
     items = "\n".join(f"- {item.get('text', '')}" for item in window.get("items", []) if isinstance(item, dict))
+    # Bounded: the server budgets the window, but the prompt section stays capped here
+    # whatever it returns, so a huge window cannot bloat every successor prompt.
     return "\n".join(part for part in (
-        "\n## Handover from the previous worker", str(window.get("note", "")), str(window.get("notice") or ""), items) if part)
+        "\n## Handover from the previous worker", str(window.get("note", "")), str(window.get("notice") or ""), items) if part)[:16_000]

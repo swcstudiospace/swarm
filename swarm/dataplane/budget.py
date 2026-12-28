@@ -96,11 +96,15 @@ def reserve(plane: Plane, run_id: str, key: str, tokens: int, *, task_id: str, a
         if key in data["reservations"]:
             return SwarmBudgetDecision(True, record.state, "already reserved")
         fits = record.state != "exhausted" and data["spent"] + _reserved(data) + amount <= data["limit"]
-        if fits:
-            data["reservations"][key] = {"task_id": task_id, "attempt": attempt, "tokens": amount}
+        if not fits:
+            # A refused reservation mutates nothing: evaluating with its demand would walk the chart
+            # to warning/throttled for work that was never admitted, and throttled only relaxes when
+            # no demand is presented, so the run would stay throttled on a hedge that never ran.
+            return SwarmBudgetDecision(False, record.state, "deferred: budget would be exceeded")
+        data["reservations"][key] = {"task_id": task_id, "attempt": attempt, "tokens": amount}
         plane.save(record)
-        _evaluate(plane, record, 0 if fits else amount)
-        return SwarmBudgetDecision(fits, record.state, "reserved" if fits else "deferred: budget would be exceeded")
+        _evaluate(plane, record, 0)
+        return SwarmBudgetDecision(True, record.state, "reserved")
 
 
 def settle(plane: Plane, run_id: str, key: str, used: int | None = None) -> SwarmBudget:

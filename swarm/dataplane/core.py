@@ -7,6 +7,7 @@ to the run log only after the outermost commit.
 from __future__ import annotations
 
 import collections
+import copy
 import json
 import logging
 import math
@@ -81,7 +82,8 @@ class Record:
 
 def ident(value: object, name: str) -> str:
     """A bounded, non-empty identifier, or E-INPUT."""
-    if not isinstance(value, str) or not value.strip() or len(value) > MAX_ID:
+    if (not isinstance(value, str) or not value.strip() or value != value.strip() or len(value) > MAX_ID
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
         raise SwarmError(ErrorCode.E_INPUT, f"{name} must be a non-empty string of at most {MAX_ID} characters")
     return value
 
@@ -115,7 +117,12 @@ class Plane:
         self._depth = 0
         self.dropped_events = 0
         if not installed(store.conn):
-            store.conn.executescript(SCHEMA)
+            if store.conn.in_transaction:
+                # executescript implicitly COMMITs first; a caller-held transaction must not be
+                # committed out from under its owner by constructing a Plane inside it.
+                each(lambda stmt: store.conn.execute(stmt), (s.strip() for s in SCHEMA.split(";") if s.strip()))
+            else:
+                store.conn.executescript(SCHEMA)
 
     def now(self) -> float:
         return self.clock.wall()
@@ -171,6 +178,12 @@ class Plane:
             raise SwarmError(ErrorCode.E_INPUT, f"no {feature} record {key!r}")
         return record
 
+    def summaries(self, feature: str) -> list[tuple[str, str]]:
+        """(key, state) for every record of a feature, without loading (or parsing) any record data."""
+        rows = self.store.conn.execute(
+            "SELECT key, state FROM dp_records WHERE feature=? ORDER BY created_at, key", (feature,)).fetchall()
+        return [(str(r[0]), str(r[1])) for r in rows]
+
     def records(self, feature: str, state: str | None = None) -> list[Record]:
         sql = "SELECT key, state, revision, data FROM dp_records WHERE feature=?"
         args: tuple[str, ...] = (feature,)
@@ -190,7 +203,7 @@ class Plane:
             self.store.conn.execute(
                 "INSERT INTO dp_records (feature, key, state, revision, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
                 (feature, key, initial, 0, json.dumps(data), now, now))
-        return Record(feature, key, initial, 0, data)
+        return Record(feature, key, initial, 0, copy.deepcopy(data))
 
     def save(self, record: Record) -> Record:
         """Persist `record.data` (no state change), refusing a write over a newer revision."""

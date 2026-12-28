@@ -42,7 +42,12 @@ def holds_retry(store: TaskStore, task: dict[str, Any]) -> bool:
     if not _used(store):
         return False
     plane = Plane(store)
-    return ("quarantine" in settings().triggers and quarantine.holds(plane, task)) or any(
+    try:
+        quarantine_on = "quarantine" in settings().triggers
+    except Exception:  # noqa: BLE001 - a settings typo must not crash dispatch; the retry ceiling still applies
+        _LOG.warning("data plane settings unreadable; quarantine trigger skipped", exc_info=True)
+        quarantine_on = False
+    return (quarantine_on and quarantine.holds(plane, task)) or any(
         task["task_id"] in pool.data["children"] for pool in plane.records(supervision.FEATURE, "escalated"))
 
 
