@@ -39,6 +39,10 @@ def register(plane: Plane, subagent_id: str, *, actor: Actor, session: str, node
              grace_s: float = 60, adopt_deadline_s: float = 900) -> Record:
     """The parent session records ownership of a subagent it spawned (idempotent per subagent id)."""
     ident(subagent_id, "subagent_id")
+    existing = plane.get(FEATURE, subagent_id)
+    if existing is not None and (existing.data.get("principal") != ident(actor.principal, "principal")
+                                  or existing.data.get("session") != ident(session, "session")):
+        raise SwarmError(ErrorCode.E_POLICY, f"{subagent_id} is already registered to another principal/session")
     return plane.create(FEATURE, subagent_id, {
         "session": ident(session, "session"), "node_id": ident(node_id, "node_id"),
         "principal": ident(actor.principal, "principal"), "epoch": 1, "last_beat": plane.now(),
@@ -98,8 +102,7 @@ def sweep(plane: Plane, *, cache: HeartbeatCache | None = None) -> list[str]:
             last, factor = _last_beat(record, cache)
             late = now - last
             if record.state in ("owned", "adopted") and late > data["interval_s"] * factor:
-                if record.state == "owned":
-                    plane.move(record, "suspect", actor="sweep")
+                plane.move(record, "suspect", actor="sweep")
             if record.state == "suspect" and late > (data["interval_s"] + data["grace_s"]) * factor:
                 data["orphaned_at"] = now
                 plane.move(record, "orphaned", actor="sweep")

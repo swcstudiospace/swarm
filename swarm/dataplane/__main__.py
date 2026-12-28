@@ -55,9 +55,15 @@ def current_actor() -> Actor:
     if not name:
         return Actor("operator" if human else "", human)
     try:  # sessions export the slug; records and checks use agent ids
-        return Actor(str(get_agent(name)["id"]), human)
+        principal = str(get_agent(name)["id"])
     except KeyError:
+        principal = name
+    # SWARM_AGENT is agent-controlled: the privileged A01 identity is credited only to a
+    # controller-spawned (SWARM_CHILD=0) session or a verified human operator, never to a
+    # worker session that merely sets the variable.
+    if principal == "A01" and not human and os.environ.get("SWARM_CHILD") != "0":
         return Actor(name, human)
+    return Actor(principal, human)
 
 
 Operation = Callable[[Plane, Actor, dict[str, Any]], object]

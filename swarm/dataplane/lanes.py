@@ -127,7 +127,9 @@ def commit(plane: Plane, key: str, *, actor: Actor) -> SwarmStealOffer:
         data = record.data
         if actor.principal != data.get("target"):
             raise SwarmError(ErrorCode.E_POLICY, "only the offered lane may take the task")
-        if record.state == "migrating":
+        if record.state == "migrating" and plane.now() > data["expires"]:
+            plane.move(record, "declined", actor=actor.principal)
+        elif record.state == "migrating":
             task = plane.store.get(data["task_id"])
             unchanged = (task["state"] in _UNSTARTED and (task["assigned_to"] or task["agent_id"]) == data["source"]
                          and _epoch(plane, data["task_id"]) == data["epoch"])

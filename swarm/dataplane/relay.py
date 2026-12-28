@@ -99,8 +99,9 @@ class HitlRelay:
         return not decision.already_recorded
 
     def _apply(self, item_id: str, answer: str) -> HitlDecision:
+        answer = answer.strip()
         key = queue_idempotency_key(item_id)
-        proof = answer_approval_token(self.signing_key, self.approver, item_id=item_id, answer=answer.strip(),
+        proof = answer_approval_token(self.signing_key, self.approver, item_id=item_id, answer=answer,
                                       idempotency_key=key, store_id=str(self.store.path.resolve()))
         return self.store.record_answer(item_id, answer, self.approver, key, approver_proof=proof)
 

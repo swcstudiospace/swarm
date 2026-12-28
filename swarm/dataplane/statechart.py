@@ -236,6 +236,8 @@ def _still_refused(store: TaskStore) -> bool:
 
 def replay(plane: Plane, *, actor: Actor) -> Record:
     """After the chart or table was corrected: a clean replay of every stored transition returns to shadow."""
+    if not actor.human:
+        raise SwarmError(ErrorCode.E_POLICY, "only a human operates the chart switch")
     with plane.tx():
         record = plane.require(FEATURE, CHART_KEY)
         if record.state != "diverged":

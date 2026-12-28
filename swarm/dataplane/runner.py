@@ -92,6 +92,7 @@ class RunnerPlane:
             self.regions = fleet.Regions(self.remote, self.host, self.project)
         self.hitl: relay.HitlRelay | None = None
         self._graph: str | None = None
+        self._hedge_lock = threading.Lock()
         self._synced = 0.0
         self._local = threading.local()
         self._halt = threading.Event()
@@ -307,16 +308,18 @@ class RunnerPlane:
         task_id, run = str(task["task_id"]), self.run_session
         assert run is not None
         got = self._safe("hedge session", lambda: run(task, get_agent(flight.agent), tree, watch))
-        primary = flight.watch
         if got is not None and got[2] is not None and got[2].get("state") == "IN_REVIEW" and \
-                self.flights.get(task_id) is flight and primary is not None and \
                 self._safe("hedge tree check", lambda: _clean(tree)):
-            self.won[task_id] = HedgeWin(attempt_id, tree, str(task["notes_json"]["branch"]), got[0], got[1], got[2])
-            primary.stop(f"hedge: superseded by {attempt_id}")
+            with self._hedge_lock:
+                primary = flight.watch
+                if self.flights.get(task_id) is flight and primary is not None:
+                    self.won[task_id] = HedgeWin(attempt_id, tree, str(task["notes_json"]["branch"]), got[0], got[1], got[2])
+                    primary.stop(f"hedge: superseded by {attempt_id}")
 
     def take_hedge(self, task_id: str) -> HedgeWin | None:
         """The hedge's result, for the primary's thread to apply; the primary attempt is then out of the race."""
-        win = self.won.pop(task_id, None)
+        with self._hedge_lock:
+            win = self.won.pop(task_id, None)
         flight = self.flights.get(task_id)
         if win is not None and flight is not None:
             self._safe("hedge win", lambda: hedge.failed(
@@ -326,9 +329,13 @@ class RunnerPlane:
 
     def _end_hedge(self, task_id: str, flight: _Flight) -> None:
         assert flight.hedge is not None
-        attempt_id, agent, watch, _thread = flight.hedge
-        self.won.pop(task_id, None)
-        watch.stop("hedge: superseded by the primary attempt")
+        attempt_id, agent, watch, thread = flight.hedge
+        with self._hedge_lock:
+            self.won.pop(task_id, None)
+            watch.stop("hedge: superseded by the primary attempt")
+        thread.join(timeout=10)
+        with self._hedge_lock:
+            self.won.pop(task_id, None)
         hedge.failed(self.plane(), task_id, attempt_id, actor=Actor(agent))
 
     # -- end of run

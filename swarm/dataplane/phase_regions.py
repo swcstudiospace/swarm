@@ -64,6 +64,8 @@ def _mark(record: Record, delivery_id: str) -> None:
 
 
 def hold(plane: Plane, phase_id: str, *, actor: Actor, delivery_id: str, reason: str = "") -> SwarmPhaseRegions:
+    if not (actor.human or actor.principal == "A01"):
+        raise SwarmError(ErrorCode.E_POLICY, "only the orchestrator or a human may hold a phase")
     ident(delivery_id, "delivery_id")
     text(reason, "reason")
     with plane.tx():

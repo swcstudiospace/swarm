@@ -104,6 +104,13 @@ def child_exit(plane: Plane, pool_id: str, child_id: str, *, epoch: int, actor: 
             if over:
                 _escalate(plane, record, f"restart limit exceeded after {child_id}")
             else:
+                def restart_degraded(target: str) -> None:
+                    node = data["children"][target]
+                    node.update(epoch=node["epoch"] + 1, ordinal=node["ordinal"] + 1, status="awaiting", result=None)
+                    plane.emit("swarm.pool.child_restarted", {"pool_id": pool_id, "child_id": target,
+                                                              "ordinal": node["ordinal"], "epoch": node["epoch"]})
+
+                each(restart_degraded, _targets(data["children"], data["strategy"], child_id))
                 plane.save(record)
         else:
             if record.state == "supervising":
@@ -130,11 +137,11 @@ def child_exit(plane: Plane, pool_id: str, child_id: str, *, epoch: int, actor: 
 def claim_replacement(plane: Plane, pool_id: str, child_id: str, *, epoch: int, actor: Actor) -> SwarmSupervisorNode:
     with plane.tx():
         record, child = _owned(plane, pool_id, child_id, epoch, actor)
-        if record.state != "restarting":
+        if record.state not in ("restarting", "degraded"):
             raise SwarmError(ErrorCode.E_CONTRACT, f"pool is {record.state}; no replacement is admitted")
         if child["status"] == "awaiting":
             child["status"] = "running"
-            if any(c["status"] == "awaiting" for c in record.data["children"].values()):
+            if any(c["status"] == "awaiting" for c in record.data["children"].values()) or record.state == "degraded":
                 plane.save(record)
             else:
                 plane.move(record, "supervising", actor=actor.principal)
@@ -152,6 +159,7 @@ def run_supervised(plane: Plane, pool_id: str, lanes: list[LaneTask], *, actor: 
         raise SwarmError(ErrorCode.E_INPUT, "lanes must be exactly the pool's lanes")
     pending = list(lanes)
     capacity = pool.capacity
+    retried_skipped: set[str] = set()
 
     def round_of(_: int) -> bool:
         """One pass of the pending lanes; True when there is nothing left to restart."""
@@ -179,6 +187,11 @@ def run_supervised(plane: Plane, pool_id: str, lanes: list[LaneTask], *, actor: 
         each(settle, pending)
         node = _view(plane.require(FEATURE, pool_id))
         if node.state != "restarting":
+            fresh = [s for s in skipped if s not in retried_skipped]
+            retried_skipped.update(skipped)
+            if fresh:
+                pending = [by_id[c] for c in fresh]
+                return False
             return True
         again = [*node.awaiting, *(s for s in skipped if s not in node.awaiting)]
 

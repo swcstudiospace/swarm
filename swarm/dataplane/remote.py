@@ -76,7 +76,7 @@ class Remote:
         if outcome.status == "ok" and value is not None and value.get("ok") is not False:
             return Reply("ok", value)
         body = value or {}
-        status = "refused" if body.get("code") in _VERDICTS else "down"
+        status = "refused" if outcome.status == "refused" or body.get("code") in _VERDICTS else "down"
         return Reply(status, body, (outcome.detail or str(body.get("error", "")) or outcome.status)[:300])
 
     def create(self, feature: str, data: dict[str, Any], agent: str = "A01") -> Reply:

@@ -203,6 +203,7 @@ def sweep(plane: Plane) -> None:
         def overdue(record: Record) -> bool:
             return "ack_by" in record.data and (
                 (record.state == "offered" and plane.now() > record.data["ack_by"])
+                or (record.state == "accepted" and plane.now() > record.data["deadline"])
                 or (record.state == "running" and plane.now() > record.data["deadline"]))
 
         def expire(record: Record) -> None:

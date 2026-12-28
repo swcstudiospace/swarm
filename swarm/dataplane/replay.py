@@ -80,9 +80,15 @@ def _collect(plane: Plane, run_id: str) -> tuple[list[dict[str, Any]], int]:
             " WHERE k.correlation_id=?", (run_id,)))
     events = [e for e in runlog.read_events(correlation_id=run_id, state_dir=plane.store.path.parent)
               if e.get("source") != SOURCE]
-    frames.extend({"ts": datetime.datetime.fromisoformat(str(event["ts"]).replace("Z", "+00:00")).timestamp(),
-                   "source": "events", "kind": str(event["type"]), "task_id": event.get("task_id"),
-                   "detail": event.get("payload") or {}} for event in events)
+    def event_frame(event: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ts = datetime.datetime.fromisoformat(str(event["ts"]).replace("Z", "+00:00")).timestamp()
+            return {"ts": ts, "source": "events", "kind": str(event["type"]), "task_id": event.get("task_id"),
+                    "detail": event.get("payload") or {}}
+        except Exception:  # noqa: BLE001 - an unreadable event becomes a gap, never aborts assembly
+            return _gap(0.0, "events", "run log event has a missing or unparseable timestamp")
+
+    frames.extend(map(event_frame, events))
     frames.sort(key=lambda f: f["ts"])  # stable: the ledger keeps its own order within a tie
     if not events:
         frames.insert(0, _gap(frames[0]["ts"], "events", "no run log records for this run"))
@@ -95,7 +101,8 @@ def assemble(plane: Plane, run_id: str) -> SwarmReplaySession:
     with plane.tx():
         collected, events = _collect(plane, run_id)
         ledger = sum(1 for f in collected if f["source"] == "tasks")
-        key = f"{run_id}:{ledger}.{events}"
+        verdicts = sum(1 for f in collected if f["source"] == "verdicts")
+        key = f"{run_id}:{ledger}.{events}.{verdicts}"
         existing = plane.get(FEATURE, key)
         if existing is not None:
             return _session(existing)

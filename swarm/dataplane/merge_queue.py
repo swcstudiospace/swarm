@@ -73,9 +73,13 @@ def _checkout(repo: Path, sha: str) -> Iterator[Path]:
             _git(repo, "worktree", "remove", "--force", str(path), check=False)
 
 
+_SECRET_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY",
+                   "CREDENTIAL", "SIGNING", "_KEY", "AUTH")
 def _withheld(name: str) -> bool:
+    upper = name.upper()
     return (name in SIGNING_ENV_STRIPPED or name in CONTROL_SECRET_ENV or controller_secret(name)
-            or workspace.carries_token(name) or "TOKEN" in name)
+            or workspace.carries_token(name) or any(m in upper for m in _SECRET_MARKERS)
+            or upper.startswith(("AWS_", "GITHUB_", "GH_", "NPM_")))
 
 
 def command_gate(repo: Path, argv: Sequence[str], *, timeout_s: float = 3600) -> Gate:
