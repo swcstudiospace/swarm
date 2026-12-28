@@ -55,11 +55,14 @@ export function stateValue(taskState) {
 /** The taskstore state name of a snapshot. */
 export function taskStateOf(snapshot) {
   let node = snapshot.value;
-  while (typeof node === "object") {
-    const [key, child] = Object.entries(node)[0];
+  while (node !== null && typeof node === "object") {
+    const entry = Object.entries(node)[0];
+    if (entry === undefined) break;
+    const [key, child] = entry;
     if (key in PATHS) return key;
     node = child;
   }
+  if (typeof node !== "string") throw new Error("task snapshot names no state");
   return node;
 }
 

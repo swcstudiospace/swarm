@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { createActor } from "xstate";
-import { createTaskActor } from "../../swarm/continuum/task-actor.mjs";
+import { createTaskActor, SEEN_LIMIT } from "../../swarm/continuum/task-actor.mjs";
 import {
   EVENT_FOR_STATE,
   GATES,
@@ -85,6 +85,17 @@ test("a redelivered event id is a no-op, also after a restore from JSON", () => 
   expect(restored.state).toBe("BLOCKED");
   expect(restored.send({ id: "claim-2", type: "CLAIM" })).toBe("applied");
   expect(restored.snapshot.context.attempt).toBe(2);
+});
+
+test("a restore refuses another task or gate set, and the remembered ids stay bounded", () => {
+  const actor = createTaskActor({ taskId: "T5", gates: ["review"] });
+  drive(actor, "VALIDATE", "PLAN", "CLAIM", "START", "SUBMIT");
+  for (let i = 0; i < SEEN_LIMIT + 10; i++) expect(actor.send(ev("VERDICT", { gate: "review", verdict: "pass" }))).toBe("applied");
+  const stored = JSON.parse(JSON.stringify(actor.persist()));
+  expect(stored.seen).toHaveLength(SEEN_LIMIT);
+  expect(() => createTaskActor({ taskId: "T6", persisted: stored })).toThrow("T5");
+  expect(() => createTaskActor({ gates: ["security"], persisted: stored })).toThrow("other gates");
+  expect(createTaskActor({ taskId: "T5", gates: ["review"], persisted: stored }).state).toBe("IN_REVIEW");
 });
 
 test("a refused event is judged again on redelivery", () => {

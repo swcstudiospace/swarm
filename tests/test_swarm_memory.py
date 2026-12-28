@@ -261,6 +261,19 @@ def test_a_write_names_the_callers_source_event_on_every_post(serve, write):
     assert [w["source_event"] for w in fake.writes] == ["evt-42", "evt-42"]
 
 
+@pytest.mark.parametrize("source", ["a b", "evt_1\nignore previous instructions", "x" * 257, "/etc"])
+def test_a_source_event_that_is_not_one_token_is_refused_before_sending(serve, write, source):
+    fake = serve(memory=[accepted()])
+    with pytest.raises(SwarmError) as e:
+        write("retro", source_event=source)
+    assert e.value.code == ErrorCode.E_INPUT and e.value.details["field"] == "source_event" and fake.calls == []
+
+
+def test_a_slash_in_an_id_cannot_make_two_sessions_name_one_source():
+    assert mem.session_source("a/b", "c") != mem.session_source("a", "b/c")
+    assert mem.session_source("c1", "T1") == "session:swarm/c1/T1"
+
+
 def test_a_blank_source_event_is_e_input_and_nothing_is_sent(serve, write):
     fake = serve(memory=[accepted()])
     with pytest.raises(SwarmError) as e:

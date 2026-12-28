@@ -188,7 +188,7 @@ jobs:
       - name: root TS suite
         # The task statechart tests import xstate, pinned in the root package.json.
         run: |
-          bun install --no-save
+          bun install --frozen-lockfile
           bun test tests/ts
       - name: omp package suite
         working-directory: omp

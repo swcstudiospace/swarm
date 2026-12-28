@@ -106,13 +106,23 @@ def idempotency_key(correlation_id: str, task_id: str, attempt: int, kind: str, 
     return hashlib.sha256(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _source_event(value: object) -> str:
+    """An event id or ``session:`` reference: one ASCII token, so a caller cannot smuggle text into the provenance field."""
+    text = _text(value, "source_event")
+    if len(text) > 256 or not (text.isascii() and text[0].isalnum() and all(c.isalnum() or c in "._:/%-" for c in text)):
+        raise SwarmError(ErrorCode.E_INPUT, "source_event is an event id or session reference", field="source_event")
+    return text
+
+
 def session_source(correlation_id: str, task_id: str) -> str:
     """The ``source_event`` of a swarm write that rests on no single ledger event: a session reference to the run and task.
 
-    ``session:`` marks it as a reference rather than a ledger event id. It is built from the write's own ids only, so every
-    retry of one logical write names the same source.
+    ``session:`` marks it as a reference rather than a ledger event id, and it is not proof: the entry keeps its trust level.
+    It is built from the write's own ids only, so every retry of one logical write names the same source. Each id is
+    percent-encoded, so a ``/`` in one cannot make two sessions name one source.
     """
-    return f"session:swarm/{_text(correlation_id, 'correlation_id')}/{_text(task_id, 'task_id')}"
+    ids = (_text(correlation_id, "correlation_id"), _text(task_id, "task_id"))
+    return "session:swarm/" + "/".join(value.replace("%", "%25").replace("/", "%2F") for value in ids)
 
 
 def resolve_scope(scope: str, *, graph_id: str | None = None, repo: str | None = None, surface: str | None = None) -> str:
@@ -246,7 +256,7 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
         raise SwarmError(ErrorCode.E_INPUT, f"unknown memory kind {kind!r}; expected one of {', '.join(KIND_MAP)}", field="kind")
     target = resolve_scope(scope, graph_id=graph_id, repo=repo, surface=surface)
     key = idempotency_key(correlation_id, task_id, attempt, KIND_MAP[kind], target, text, subject=subject)
-    source = session_source(correlation_id, task_id) if source_event is None else _text(source_event, "source_event")
+    source = session_source(correlation_id, task_id) if source_event is None else _source_event(source_event)
     body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key, "source_event": source}
     if subject and subject.strip():
         body["subject"] = subject
