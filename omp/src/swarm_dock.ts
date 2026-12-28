@@ -6,6 +6,7 @@
  * { ambiguousIsNarrow: true })`, the host's own measure; parity incl. Indic, Thai and jamo clusters is pinned by `omp/test/swarm_dock.test.ts`.
  */
 import type { Theme } from "./omp-api.ts";
+import { first, unfold } from "./continuum.ts";
 
 /** The theme members the bar reads; every one is optional so a partial or throwing theme degrades to plain text. */
 export type BarTheme = Partial<Pick<Theme, "fg" | "bold" | "getFgAnsi" | "getBgAnsi" | "status" | "sep" | "getSpinnerFrames">>;
@@ -43,10 +44,10 @@ export function clipToWidth(text: string, width: number): string {
   if (displayWidth(plain) <= width) return plain;
   const budget = width - 1;
   let out = "";
-  for (const { segment } of SEGMENTER.segment(plain)) {
-    if (displayWidth(out + segment) > budget) break;
+  first(SEGMENTER.segment(plain), ({ segment }) => {
+    if (displayWidth(out + segment) > budget) return true;
     out += segment;
-  }
+  });
   return `${out}…`;
 }
 
@@ -157,11 +158,12 @@ export function composeBar(theme: BarTheme | undefined, left: readonly BarSegmen
   const plainText = (): string => [...left, ...right].map((segment) => segment.plain).join(PLAIN_SEPARATOR);
   const layout = (pieces: Pieces | undefined): string | undefined => {
     const entries = entriesOf(left, right);
-    while (entries.length > 1 && naturalWidth(entries, pieces) > width) {
-      let drop = 0;
-      for (let i = 1; i < entries.length; i++) if (entries[i].segment.priority >= entries[drop].segment.priority) drop = i;
+    // drop the least important pieces, rightmost first, until the row fits
+    unfold(() => {
+      if (entries.length <= 1 || naturalWidth(entries, pieces) <= width) return true;
+      const drop = entries.reduce((worst, entry, i) => (entry.segment.priority >= entries[worst].segment.priority ? i : worst), 0);
       entries.splice(drop, 1);
-    }
+    });
     const only = entries[0];
     if (only && naturalWidth(entries, pieces) > width) {
       const room = width - naturalWidth([{ ...only, text: "", columns: 0 }], pieces);

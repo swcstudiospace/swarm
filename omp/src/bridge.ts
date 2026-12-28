@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { swarmDir } from "./paths.ts";
+import { unfoldAsync } from "./continuum.ts";
 
 export type Script = "orch_plan" | "orch_status" | "orch_assign" | "qa_gate" | "rev_gate" | "sec_gate" | "rel_plan" | "swarm_tool";
 export type ErrorCode = "E-INPUT" | "E-TIMEOUT" | "E-DEP" | "E-CAPACITY" | "E-CONTRACT" | "E-POLICY" | "E-INTERNAL";
@@ -112,7 +113,7 @@ export function killGroup(pid: number, sig: "SIGTERM" | "SIGKILL"): void {
 
 /** Group-kill one session's in-flight children (that session's `session_shutdown` handler). */
 export function killInflight(inflight: Inflight): void {
-  for (const stop of [...inflight]) stop("abort");
+  [...inflight].forEach((stop) => stop("abort"));
 }
 
 function parseObject(stdout: string): Record<string, unknown> | undefined {
@@ -130,11 +131,11 @@ function collect(stream: ReadableStream<Uint8Array>): { text: () => string; done
   let text = "";
   const reader = stream.getReader();
   const done = (async () => {
-    for (;;) {
+    await unfoldAsync(async () => {
       const { done: ended, value } = await reader.read();
-      if (ended) break;
+      if (ended) return true;
       text += decoder.decode(value, { stream: true });
-    }
+    });
     text += decoder.decode();
   })();
   done.catch(() => {}); // a stream error still surfaces through `await done`; a settled exit need not await it
@@ -171,7 +172,9 @@ export async function runScript({ script, args, cwd, signal, timeoutMs = DEFAULT
   // python runs in the runtime root, so a relative key reference must be made absolute against the session workspace here
   const keyFile = env.SWARM_ED25519_KEY_FILE;
   if (keyFile && !isAbsolute(keyFile)) env.SWARM_ED25519_KEY_FILE = resolve(cwd, keyFile);
-  for (const key of STRIPPED_ENV) delete env[key];
+  STRIPPED_ENV.forEach((key) => {
+    delete env[key];
+  });
 
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {

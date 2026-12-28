@@ -47,16 +47,24 @@ function refuse(message) {
   throw new InvokeFailure("input", message);
 }
 
+/**
+ * Visits every value in the tree with its depth, on a worklist rather than the call stack. The root is depth 0 and each
+ * child is one deeper. `Array.from` reads the worklist's live iterator, so children appended during the walk are visited.
+ */
+function walkValues(root, visit) {
+  const queue = [[root, 0]];
+  Array.from(queue.values(), ([value, depth]) => {
+    visit(value, depth);
+    if (value !== null && typeof value === "object") Object.values(value).forEach((child) => queue.push([child, depth + 1]));
+  });
+}
+
 /** The deepest value in the tree, measured without recursion. The root is depth 0, each child is one deeper, and scalars count, as in the wire parser. */
 function deepestValue(root) {
   let deepest = 0;
-  const stack = [[root, 0]];
-  while (stack.length > 0) {
-    const [value, depth] = stack.pop();
+  walkValues(root, (_value, depth) => {
     deepest = Math.max(deepest, depth);
-    if (value === null || typeof value !== "object") continue;
-    for (const child of Object.values(value)) stack.push([child, depth + 1]);
-  }
+  });
   return deepest;
 }
 const textEncoder = new TextEncoder();
@@ -69,15 +77,12 @@ function toolInputBytes(value) {
 
 /** Refuses a tool-input value (`input`) above MAX_TOOL_INPUT_BYTES. Other values, including a large snapshot envelope, are not size-capped. */
 function checkToolInputs(root) {
-  const stack = [root];
-  while (stack.length > 0) {
-    const value = stack.pop();
-    if (value === null || typeof value !== "object") continue;
-    if (!Array.isArray(value) && Object.hasOwn(value, "input") && toolInputBytes(value.input) > MAX_TOOL_INPUT_BYTES) {
+  walkValues(root, (value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+    if (Object.hasOwn(value, "input") && toolInputBytes(value.input) > MAX_TOOL_INPUT_BYTES) {
       refuse(`tool input exceeds ${MAX_TOOL_INPUT_BYTES} bytes`);
     }
-    for (const child of Object.values(value)) stack.push(child);
-  }
+  });
 }
 
 /** Refuses a reply, or the JSON document inside its stdout, nested deeper than MAX_DEPTH. Non-JSON replies are returned as the guest wrote them. */
@@ -128,11 +133,7 @@ function checkRequest(parsed) {
 
 /** Returns the request object in the wire's key order. */
 function orderRequest(parsed) {
-  const ordered = {};
-  for (const key of REQUEST_KEYS) {
-    if (Object.hasOwn(parsed, key)) ordered[key] = parsed[key];
-  }
-  return ordered;
+  return Object.fromEntries(REQUEST_KEYS.filter((key) => Object.hasOwn(parsed, key)).map((key) => [key, parsed[key]]));
 }
 
 /** Checks the snapshot bytes and returns the request object in the wire's key order. Throws InvokeFailure("input") for bytes that are not a JSON request. */

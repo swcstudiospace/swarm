@@ -114,11 +114,12 @@ export function parseTokenSavings(data: unknown): TokenSavingsSnapshot | undefin
     if (providerInput === null || providerOutput === null || providerCacheRead === null || providerCacheWrite === null) return undefined;
     if (prefixChanged === null || toolsChanged === null || graphReady === null) return undefined;
     const parsed: TokenSavingsPoint[] = [];
-    for (const point of points) {
+    const valid = points.every((point) => {
       const next = parsePoint(point);
-      if (!next) return undefined;
-      parsed.push(next);
-    }
+      if (next) parsed.push(next);
+      return !!next;
+    });
+    if (!valid) return undefined;
     const snapshot: TokenSavingsSnapshot = { v: 1, sessionId, updatedAt, baselineTokens, currentTokens, savedTokens, points: parsed };
     if (lastTurnMs !== undefined) snapshot.lastTurnMs = lastTurnMs;
     if (cacheHitPct !== undefined) snapshot.cacheHitPct = cacheHitPct;

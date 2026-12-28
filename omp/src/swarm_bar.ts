@@ -27,6 +27,7 @@ import type {
 import { swarmDir as resolveSwarmDir } from "./paths.ts";
 import { type BarSegment, type BarTheme, clipToWidth, composeBar, displayWidth, fitsBar, stripAnsi } from "./swarm_dock.ts";
 import { isSessionId, parseTokenSavings, type TokenSavingsSnapshot, tokenChips } from "./token_savings.ts";
+import { each, first, unfold, walkIndex } from "./continuum.ts";
 
 export const SWARM_BAR_KEY = "agent-swarm";
 export const PROGRESS_CHANNEL = "task:subagent:progress";
@@ -92,31 +93,53 @@ const PASS_CONTEXT = words(
 const WEAK_TOKENS = words("auth oauth private signing cookie cookies authentication authorization authorisation bearer");
 const NAME_CAP = 256;
 const CAMEL_SPLIT = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/;
+/** Where the run of indexes `holds` accepts, ending just before `end`, begins (never before `floor`). */
+function runStart(end: number, floor: number, holds: (i: number) => boolean): number {
+  let i = end;
+  unfold(() => {
+    if (i <= floor || !holds(i - 1)) return true;
+    i--;
+  });
+  return i;
+}
+/** The first index at or after `start` that `holds` rejects, or `end` when it accepts all of them. */
+const runEnd = (start: number, end: number, holds: (i: number) => boolean): number =>
+  walkIndex(start, end, (i) => (holds(i) ? i + 1 : undefined));
+// The scans of the hot paths are native regex searches: a closure per character, or per call, through the shared iteration kernel is
+// several times slower than a loop on a megabyte of text.
+/** The index of the first match of the one-character, global `re` at or after `from`, or the text's length. */
+function find(re: RegExp, s: string, from: number): number {
+  re.lastIndex = from;
+  return re.test(s) ? re.lastIndex - 1 : s.length;
+}
+const EOL = /[\n\r]/g;
+/** Sticky runs (possibly empty): `lastIndex` after `test` is where the run ends. */
+const BACKSLASHES = /\\*/y;
+const BLANKS = /[ \t]*/y;
+function skip(re: RegExp, s: string, from: number): number {
+  re.lastIndex = from;
+  re.test(s);
+  return re.lastIndex;
+}
+
 
 function nameTokens(name: string): string[] {
-  const out: string[] = [];
-  for (const part of name.slice(0, NAME_CAP).split(/[^A-Za-z0-9]+/)) {
-    for (const t of part.split(CAMEL_SPLIT)) if (t) out.push(t.toLowerCase());
-  }
-  return out;
+  return name.slice(0, NAME_CAP).split(/[^A-Za-z0-9]+/)
+    .flatMap((part) => part.split(CAMEL_SPLIT))
+    .flatMap((t) => (t ? [t.toLowerCase()] : []));
 }
 
 function sensitiveTokens(toks: string[], strict: boolean): boolean {
   if (toks.length > 1 && PATH_TOKENS[toks[toks.length - 1]!] === true) return false;
-  for (let i = 0; i < toks.length; i++) {
-    const t = toks[i]!;
-    if (SENSITIVE_TOKENS[t] === true) {
-      if (!(strict && WEAK_TOKENS[t] === true)) return true;
-    } else if (SENSITIVE_SUFFIXES.some((suffix) => t.endsWith(suffix))) {
-      return true;
-    } else if (i > 0) {
-      const prev = toks[i - 1]!;
-      if (KEY_WORDS[t] === true && KEY_PREFIXES[prev] === true) return true;
-      if (PASS_TOKENS[t] === true && PASS_CONTEXT[prev] === true) return true;
-      if (PLURAL_WORDS[t] === true && PLURAL_CONTEXT[prev] === true) return true;
-    }
-  }
-  return false;
+  return toks.some((t, i) => {
+    if (SENSITIVE_TOKENS[t] === true) return !(strict && WEAK_TOKENS[t] === true);
+    if (SENSITIVE_SUFFIXES.some((suffix) => t.endsWith(suffix))) return true;
+    if (i === 0) return false;
+    const prev = toks[i - 1]!;
+    return (KEY_WORDS[t] === true && KEY_PREFIXES[prev] === true) ||
+      (PASS_TOKENS[t] === true && PASS_CONTEXT[prev] === true) ||
+      (PLURAL_WORDS[t] === true && PLURAL_CONTEXT[prev] === true);
+  });
 }
 
 /** Verdicts are memoized per name (a dense `a=b c=d ...` line repeats a few names thousands of times); the cache is bounded. */
@@ -177,27 +200,30 @@ const BARE_NAME = 0;
 const BARE_FLAG = 1;
 const BARE_CLI = 2;
 
+/**
+ * What ends a bare word, per `BARE_*` flavour: a quote, a newline, a blank no backslash precedes, the backslash of `\"`, and the flavour's
+ * joiners. One character class and two one-character look-arounds: a megabyte-long word never builds up regex backtracking.
+ */
+const BARE_END = [
+  /[\n\r\f\v"';&]|[ \t](?<!\\[ \t])|\\(?=")/g,
+  /[\n\r\f\v"']|[ \t](?<!\\[ \t])|\\(?=")/g,
+  /[\n\r\f\v"';&|]|[ \t](?<!\\[ \t])|\\(?=")/g,
+];
+
 /** End of the bare word that starts at s[i] (`i` when it is empty); explicit ASCII blanks: JS and Python `\s` differ. */
 function bareEnd(s: string, i: number, kind: number): number {
-  const n = s.length;
-  while (i < n) {
-    const c = s.charCodeAt(i);
-    if (c === 92) {
-      const d = s.charCodeAt(i + 1);
-      if (d === 32 || d === 9) {
-        i += 2;
-        continue;
-      }
-      if (d === 34) break;
-      i++;
-      continue;
-    }
-    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 34 || c === 39) break;
-    if (kind !== BARE_FLAG && (c === 59 || c === 38)) break;
-    if (kind === BARE_CLI && c === 124) break;
-    i++;
-  }
-  return i;
+  return wordEnd(s, i, kind, 16);
+}
+/**
+ * `bareEnd` from s[i], where s[i - 1] is the word's start or an ordinary character: most words are a few characters long, and reading
+ * those one by one is cheaper than a regex search.
+ */
+function wordEnd(s: string, i: number, kind: number, depth: number): number {
+  const c = s.charCodeAt(i);
+  if (c === 32 || c === 9) return i; // no backslash precedes it, or it starts the word
+  // ordinary in every flavour: not a blank or newline, a quote, a backslash or a joiner (NaN, past the end, is none of these)
+  const ordinary = c > 32 && c !== 34 && c !== 39 && c !== 92 && c !== 59 && c !== 38 && c !== 124;
+  return ordinary && depth > 0 ? wordEnd(s, i + 1, kind, depth - 1) : find(BARE_END[kind]!, s, i);
 }
 
 // ---- the quote lexer (twin of `_Lexer` in swarm/redact.py; the rules are the same, word for word) -------------------------------------
@@ -245,17 +271,25 @@ const isAsciiAlnum = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 &&
 /** Whether the plain quote at s[p] sits right after a letter or digit that is not part of a flag word (`it's`, `users'`, not `-p'x'`). */
 function proseQuote(s: string, p: number): boolean {
   if (p === 0 || !isAsciiAlnum(s.charCodeAt(p - 1))) return false;
-  let i = p - 1;
-  while (i > 0 && isAsciiAlnum(s.charCodeAt(i - 1))) i--;
+  const i = alnumStart(s, p - 1, 64);
   return !(i > 0 && s.charCodeAt(i - 1) === 45);
 }
+/** Where the letters and digits ending just before `end` begin: a short word by plain recursion, a longer one through `runStart`. */
+function alnumStart(s: string, end: number, depth: number): number {
+  if (end <= 0 || !isAsciiAlnum(s.charCodeAt(end - 1))) return end;
+  return depth > 0 ? alnumStart(s, end - 1, depth - 1) : longAlnumStart(s, end);
+}
+// The closures of the walks below live in functions of their own: a function whose locals a closure captures allocates them on EVERY call.
+const longAlnumStart = (s: string, end: number): number => runStart(end, 0, (at) => isAsciiAlnum(s.charCodeAt(at)));
+const longBackslashStart = (s: string, end: number): number => runStart(end, 0, (at) => s.charCodeAt(at) === 92);
+/** Where the backslashes ending just before `end` begin (`end` when there are none, the usual case, which allocates nothing). */
+const backslashStart = (s: string, end: number): number => (s.charCodeAt(end - 1) !== 92 ? end : longBackslashStart(s, end));
 
 /** Whether the `#` at s[p] starts a word, so that it begins a shell comment (`echo x #note`, `#` at the start of a line); not for `a#b`. */
 function commentAt(s: string, p: number): boolean {
   if (p === 0) return true;
   if (!COMMENT_LEAD.includes(s.charAt(p - 1))) return false;
-  let r = p - 1; // an escaped blank or joiner (`\ #`, `\;#`) does not start a word
-  while (r > 0 && s.charCodeAt(r - 1) === 92) r--;
+  const r = backslashStart(s, p - 1); // an escaped blank or joiner (`\ #`, `\;#`) does not start a word
   return (p - 1 - r) % 2 === 0;
 }
 
@@ -268,22 +302,28 @@ function commentAt(s: string, p: number): boolean {
 function valueStarts(line: string): Array<[number, boolean]> {
   const out: Array<[number, boolean]> = [];
   NAME_SEP.lastIndex = 0;
-  for (const m of line.matchAll(NAME_SEP)) {
+  each(line.matchAll(NAME_SEP), (m) => {
     const end = m.index! + m[0].length;
     const eq = m[2]!.includes("=");
-    if (!eq && line.startsWith("//", end)) continue;
+    if (!eq && line.startsWith("//", end)) return;
     if (isNameHit(m[1]!, eq)) out.push([end, true]);
-  }
+  });
   FLAG_SEP.lastIndex = 0;
-  for (const m of line.matchAll(FLAG_SEP)) if (isNameHit(m[1]!, false)) out.push([m.index! + m[0].length, false]);
+  each(line.matchAll(FLAG_SEP), (m) => {
+    if (isNameHit(m[1]!, false)) out.push([m.index! + m[0].length, false]);
+  });
   PAIR.lastIndex = 0;
-  for (const m of line.matchAll(PAIR)) if (isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
+  each(line.matchAll(PAIR), (m) => {
+    if (isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
+  });
   SUBSCRIPT.lastIndex = 0;
-  for (const m of line.matchAll(SUBSCRIPT)) if (isSensitiveKey(m[2]!)) out.push([m.index! + m[0].length, true]);
+  each(line.matchAll(SUBSCRIPT), (m) => {
+    if (isSensitiveKey(m[2]!)) out.push([m.index! + m[0].length, true]);
+  });
   ESC_PAIR.lastIndex = 0;
-  for (const m of line.matchAll(ESC_PAIR)) {
+  each(line.matchAll(ESC_PAIR), (m) => {
     if (m.groups!.bs!.length % 2 === 1 && isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
-  }
+  });
   return out.sort((a, b) => a[0] - b[0]);
 }
 
@@ -291,37 +331,37 @@ function valueStarts(line: string): Array<[number, boolean]> {
  * Whether s[a:b], outside quotes, ends a value word: a blank that no backslash escapes, or (`joiners`) a `;` or `&` (twin of `_word_break`).
  */
 function wordBreak(s: string, a: number, b: number, joiners: boolean): boolean {
-  for (let k = a; k < b; k++) {
-    const c = s.charCodeAt(k);
-    if (joiners && (c === 59 || c === 38)) return true;
-    if ((c === 32 || c === 9) && !(k > 0 && s.charCodeAt(k - 1) === 92)) return true;
-  }
-  return false;
+  if (a >= b) return false;
+  // searched in a slice (with the character before `a`, which the look-behind reads): the search must not run past `b`
+  const from = Math.max(0, a - 1);
+  const re = joiners ? WORD_BREAK_JOINERS : WORD_BREAK;
+  re.lastIndex = a - from;
+  return re.test(s.slice(from, b));
 }
+const WORD_BREAK = /[ \t](?<!\\[ \t])/g;
+const WORD_BREAK_JOINERS = /[;&]|[ \t](?<!\\[ \t])/g;
 
 /** The next PLAIN quote of s[p]'s kind before `stop` (the end of its comment line), or -1 (twin of `_mate`). */
 function proseMate(s: string, p: number, stop: number): number {
   const ch = s.charAt(p);
   let q = s.indexOf(ch, p + 1);
-  while (q >= 0 && q < stop) {
-    let r = q;
-    while (r > 0 && s.charCodeAt(r - 1) === 92) r--;
+  return unfold<number>(() => {
+    if (q < 0 || q >= stop) return -1;
+    const r = backslashStart(s, q);
     if ((q - r) % 2 === 0) return q;
     q = s.indexOf(ch, q + 1);
-  }
-  return -1;
+  });
 }
 
 /** First index `i` of the ascending `a[0, n)` with `a[i] >= x` (`n` when there is none). */
 function lowerBound(a: Int32Array | number[], n: number, x: number): number {
-  let lo = 0;
-  let hi = n;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (a[mid]! < x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
+  return bisect(a, 0, n, x);
+}
+/** `lowerBound` within `[lo, hi)`: the recursion is as deep as the range has bits. */
+function bisect(a: Int32Array | number[], lo: number, hi: number, x: number): number {
+  if (lo >= hi) return lo;
+  const mid = (lo + hi) >>> 1;
+  return a[mid]! < x ? bisect(a, mid + 1, hi, x) : bisect(a, lo, mid, x);
 }
 
 /**
@@ -346,11 +386,14 @@ class Lexer {
 
   constructor(s: string) {
     const len = s.length;
-    let marks = 0;
-    for (let i = 0; i < len; i++) {
-      const c = s.charCodeAt(i);
-      if (c === 34 || c === 39) marks++;
-    }
+    // only quotes and `#` matter: the lexer visits their offsets, not every character
+    const offsets: number[] = [];
+    const special = /["'#]/g;
+    unfold(() => {
+      if (!special.test(s)) return true;
+      offsets.push(special.lastIndex - 1);
+    });
+    const marks = offsets.length; // an upper bound on the quote marks (`#` is counted too); `count` is the exact number
     const pos = new Int32Array(marks);
     const lvl = new Int32Array(marks);
     const link = new Int32Array(marks).fill(-1);
@@ -372,62 +415,99 @@ class Lexer {
     let vjoin = true; // whether that word ends at a `;` or `&` as well as at a blank
     let vseg = -1; // the mate of a prose quote that opened a quoted segment of that word: the blanks up to it are inside the quotes
     let commentOpen = false; // a comment began and no mark has come after its line yet: the first mark after that line closes the quotes it opened
-    for (let p = 0; p < len; p++) {
+    // the mark being read, and the closures over it: made once, not per mark
+    let p = 0;
+    let q1 = 0;
+    let key = 0;
+    /** One value start of the comment in progress that lies at or before the mark. */
+    const takeStart = (next: number): number | undefined => {
+      const [st, joins] = starts[next]!;
+      if (st > p) return undefined;
+      if (sp === 0) {
+        if (vact && st > vscan) {
+          // only the text past the cursor is scanned: every character of the comment is scanned once
+          if (wordBreak(s, vscan, st, vjoin)) vact = false;
+          vscan = st;
+        }
+        if (vact) {
+          // a second reading of the same word (`--password :;` is also `password :`): the detectors take the union, the longer word
+          vjoin = vjoin && joins;
+        } else {
+          vact = true;
+          vscan = st;
+          vjoin = joins;
+        }
+      }
+      return next + 1;
+    };
+    /** Ends the escaped quote of the mark's kind on top of the stack; true when there is none. */
+    const endEscaped = (): true | undefined => {
+      if (sp === 0) return true;
+      const o = stack[sp - 1]!;
+      const k = keys[o]!;
+      if (k < 2 || (k & 1) !== q1) return true;
+      sp--;
+      cnt.set(k, cnt.get(k)! - 1);
+      if ((cnt.get(key) ?? 0) > 0) {
+        // the plain quote closes a quote that holds the escaped one (`"mysql -p\"x"`); with none it ends nothing
+        how[o] = HOW_CUT;
+        link[o] = i;
+      } else {
+        lost.push(o);
+      }
+    };
+    /** Pops one open quote; true once it is the one the mark closes. */
+    const closeTop = (): true | undefined => {
+      const o = stack[--sp]!;
+      const k = keys[o]!;
+      cnt.set(k, cnt.get(k)! - 1);
+      link[o] = i;
+      if (k === key) {
+        how[o] = HOW_CLOSED;
+        role[i] = ROLE_CLOSE;
+        link[i] = o;
+        return true;
+      }
+      how[o] = HOW_CUT;
+    };
+    offsets.forEach((at) => {
+      p = at;
       const c = s.charCodeAt(p);
       if (commentOpen && p >= skipTo && (c === 34 || c === 39 || c === 35)) {
         // rule (a): the comment's line has ended; no quote it opened outlives that line
         commentOpen = false;
-        for (let k = 0; k < sp; k++) {
-          const o = stack[k]!;
+        stack.subarray(0, sp).forEach((o) => {
           link[o] = i; // the mark that ends it; `how` stays UNCLOSED, so the value it opened runs to the end of its line
           lost.push(o);
-        }
+        });
         sp = 0;
         cnt.clear();
       }
       if (c === 35) {
         if (p >= skipTo && sp === 0 && commentAt(s, p)) {
-          let e = p;
-          while (e < len && s.charCodeAt(e) !== 10 && s.charCodeAt(e) !== 13) e++;
+          const e = find(EOL, s, p);
           skipTo = e;
           starts = valueStarts(s.slice(p, e)).map(([k, joins]): [number, boolean] => [p + k, joins]);
           si = 0;
           vact = false;
           commentOpen = true;
         }
-        continue;
+        return;
       }
-      if (c !== 34 && c !== 39) continue;
-      let r = p;
-      while (r > 0 && s.charCodeAt(r - 1) === 92) r--;
-      const run = p - r;
-      const q1 = c === 39 ? 1 : 0;
+      if (c !== 34 && c !== 39) return;
+      const run = p - backslashStart(s, p);
+      q1 = c === 39 ? 1 : 0;
       const level = run % 2 === 1 ? run : 0;
-      const key = level * 2 + q1;
+      key = level * 2 + q1;
       pos[i] = p;
       lvl[i] = level;
       keys[i] = key;
       const inComment = p < skipTo;
       if (inComment) {
         // a quote in a comment is prose unless it lies in the value span of a sensitive name (the rules above)
-        while (si < starts.length && starts[si]![0] <= p) {
-          const [st, joins] = starts[si]!;
-          if (sp === 0) {
-            if (vact && st > vscan) {
-              // only the text past the cursor is scanned: every character of the comment is scanned once
-              if (wordBreak(s, vscan, st, vjoin)) vact = false;
-              vscan = st;
-            }
-            if (vact) {
-              // a second reading of the same word (`--password :;` is also `password :`): the detectors take the union, the longer word
-              vjoin = vjoin && joins;
-            } else {
-              vact = true;
-              vscan = st;
-              vjoin = joins;
-            }
-          }
-          si++;
+        if (si < starts.length && starts[si]![0] <= p) {
+          si = takeStart(si)!; // usually the only one that is due
+          if (si < starts.length && starts[si]![0] <= p) si = walkIndex(si, starts.length, takeStart);
         }
         if (vact && sp === 0 && p > vscan) {
           if (wordBreak(s, vscan, p, vjoin)) vact = false;
@@ -437,7 +517,7 @@ class Lexer {
           // comment prose: a CONTENT mark, it opens and closes nothing
           top[i] = sp > 0 ? stack[sp - 1]! : -1;
           i++;
-          continue;
+          return;
         }
         if (sp === 0 && level === 0 && p > vseg && proseQuote(s, p)) {
           // `ab'c d'ef` in a comment: the prose quote opens a quoted segment that its mate on the line closes; the blanks in between are
@@ -446,37 +526,10 @@ class Lexer {
           if (mate >= 0) vseg = vscan = mate;
         }
       }
-      if (level === 0) {
-        // a plain quote ends the escaped quotes of its kind on top of the stack
-        while (sp > 0) {
-          const o = stack[sp - 1]!;
-          const k = keys[o]!;
-          if (k < 2 || (k & 1) !== q1) break;
-          sp--;
-          cnt.set(k, cnt.get(k)! - 1);
-          if ((cnt.get(key) ?? 0) > 0) {
-            // the plain quote closes a quote that holds the escaped one (`"mysql -p\"x"`); with none it ends nothing
-            how[o] = HOW_CUT;
-            link[o] = i;
-          } else {
-            lost.push(o);
-          }
-        }
-      }
+      // a plain quote ends the escaped quotes of its kind on top of the stack
+      if (level === 0 && sp > 0 && endEscaped() === undefined) unfold(endEscaped); // the first step needs no walk, the usual case
       if ((cnt.get(key) ?? 0) > 0) {
-        for (;;) {
-          const o = stack[--sp]!;
-          const k = keys[o]!;
-          cnt.set(k, cnt.get(k)! - 1);
-          link[o] = i;
-          if (k === key) {
-            how[o] = HOW_CLOSED;
-            role[i] = ROLE_CLOSE;
-            link[i] = o;
-            break;
-          }
-          how[o] = HOW_CUT;
-        }
+        if (closeTop() === undefined) unfold(closeTop);
       } else if (level !== 0 || !proseQuote(s, p)) {
         role[i] = ROLE_OPEN;
         par[i] = sp > 0 ? stack[sp - 1]! : -1;
@@ -486,8 +539,8 @@ class Lexer {
       top[i] = sp > 0 ? stack[sp - 1]! : -1;
       if (inComment) vscan = Math.max(vscan, p + 1);
       i++;
-    }
-    for (let k = 0; k < sp; k++) lost.push(stack[k]!);
+    });
+    stack.subarray(0, sp).forEach((o) => lost.push(o));
     lost.sort((a, b) => a - b);
     this.lost = lost;
     this.count = i;
@@ -515,13 +568,16 @@ class Lexer {
       const nxl = new Int32Array(n).fill(-1);
       const last0 = [-1, -1];
       const lastK = new Map<number, number>();
-      for (let i = n - 1; i >= 0; i--) {
+      let i = n - 1;
+      unfold(() => {
+        if (i < 0) return true;
         const k = this.keys[i]!;
         nx0[i] = last0[k & 1]!;
         nxl[i] = lastK.get(k) ?? -1;
         if (k < 2) last0[k & 1] = i;
         else lastK.set(k, i);
-      }
+        i--;
+      });
       this.nx0 = nx0;
       this.nxl = nxl;
     }
@@ -552,6 +608,10 @@ class Reader {
   private eolFrom = 1;
   private eolTo = 0;
   private eols: number[] | null = null;
+  /** The state of the walk over a word's further segments (`read`): the flavour, whether the last segment was quoted, the mark after it. */
+  private kind = 0;
+  private wasQuoted = false;
+  private nxt = -1; // the number of the mark that follows the last segment, when that segment was a closed quote
 
   constructor(s: string) {
     this.s = s;
@@ -577,8 +637,7 @@ class Reader {
       return true;
     }
     if (c !== "\\") return false;
-    let r = j;
-    while (s.charCodeAt(r) === 92) r++;
+    const r = skip(BACKSLASHES, s, j);
     const q = s.charAt(r);
     if ((r - j) % 2 === 1 && (q === '"' || q === "'")) {
       this.q = q;
@@ -592,8 +651,7 @@ class Reader {
   lineEnd(i: number): number {
     if (this.eolFrom <= i && i <= this.eolTo) return this.eolTo;
     const s = this.s;
-    let e = i;
-    while (e < s.length && s.charCodeAt(e) !== 10 && s.charCodeAt(e) !== 13) e++;
+    const e = find(EOL, s, i);
     this.eolFrom = i;
     this.eolTo = e;
     return e;
@@ -660,53 +718,68 @@ class Reader {
       if (end === i) return i;
       quoted = false;
     }
-    const n = s.length;
-    let lex: Lexer | null = null;
-    let nxt = -1; // the number of the mark that follows the last segment, when that segment was a closed quote
-    while (end < n) {
-      const c = s.charCodeAt(end);
-      if (c === 34 || c === 39 || c === 92 || c === 36) {
-        if (!this.opener(end)) {
-          const e2 = bareEnd(s, end, kind);
-          if (e2 === end) break;
-          end = e2;
-          quoted = false;
-          nxt = -1;
-          continue;
-        }
-        lex ??= this.lex;
-        const qpos = end + this.oplen - 1;
-        const k = nxt >= 0 && nxt < lex.count && lex.pos[nxt] === qpos ? nxt : lex.index(qpos);
-        const role = k >= 0 ? lex.role[k]! : ROLE_CONTENT;
-        if (role === ROLE_CLOSE) break;
-        if (role === ROLE_OPEN && lex.lvl[k] === this.run) {
-          if (lex.how[k] === HOW_CLOSED) {
-            const t = lex.link[k]!;
-            this.closeLen = this.run !== 0 ? this.run + 1 : 1;
-            end = lex.pos[t]! + 1;
-            nxt = t + 1;
-          } else {
-            end = this.quoted(end, this.q, this.oplen, this.run);
-            nxt = -1;
-          }
-        } else {
-          // a quote that is prose (`it's`): part of the word, unless its mate on the line closes a quoted segment (`x'a b'`)
-          end = this.run === 0 ? this.proseEnd(qpos) : qpos + 1;
-          if (this.run !== 0) this.closeLen = 0;
-          nxt = -1;
-        }
-        quoted = true;
-      } else if (quoted && !GLUE_STOPS.includes(s.charAt(end))) {
-        const e2 = bareEnd(s, end, kind);
-        if (e2 === end) break;
-        end = e2;
-        quoted = false;
-        nxt = -1;
-      } else {
-        break;
+    // almost every value is one segment, the rest mostly two: the walk (and its closures) is set up only for a third
+    this.kind = kind;
+    this.wasQuoted = quoted;
+    this.nxt = -1;
+    if (!this.glues(end)) return end;
+    const second = this.segment(end);
+    if (second === undefined) return end;
+    return this.glues(second) ? this.rest(second) : second;
+  }
+
+  /** The walk over a word's third and later segments, from s[end]. */
+  private rest(end: number): number {
+    return walkIndex(end, this.s.length, (at) => this.segment(at));
+  }
+
+  /** Whether the character at s[end] can continue the value that ends there. */
+  private glues(end: number): boolean {
+    if (end >= this.s.length) return false;
+    const c = this.s.charCodeAt(end);
+    return c === 34 || c === 39 || c === 92 || c === 36 || (this.wasQuoted && !GLUE_STOPS.includes(this.s.charAt(end)));
+  }
+
+  /** The end of the further segment of the word at s[end], or undefined when the word ends there. */
+  private segment(end: number): number | undefined {
+    const s = this.s;
+    const c = s.charCodeAt(end);
+    if (c === 34 || c === 39 || c === 92 || c === 36) {
+      if (!this.opener(end)) {
+        const e2 = bareEnd(s, end, this.kind);
+        if (e2 === end) return undefined;
+        this.wasQuoted = false;
+        this.nxt = -1;
+        return e2;
       }
+      const lex = this.lex;
+      const qpos = end + this.oplen - 1;
+      const nxt = this.nxt;
+      const k = nxt >= 0 && nxt < lex.count && lex.pos[nxt] === qpos ? nxt : lex.index(qpos);
+      const role = k >= 0 ? lex.role[k]! : ROLE_CONTENT;
+      if (role === ROLE_CLOSE) return undefined;
+      this.wasQuoted = true;
+      this.nxt = -1;
+      if (role === ROLE_OPEN && lex.lvl[k] === this.run) {
+        if (lex.how[k] === HOW_CLOSED) {
+          const t = lex.link[k]!;
+          this.closeLen = this.run !== 0 ? this.run + 1 : 1;
+          this.nxt = t + 1;
+          return lex.pos[t]! + 1;
+        }
+        return this.quoted(end, this.q, this.oplen, this.run);
+      }
+      // a quote that is prose (`it's`): part of the word, unless its mate on the line closes a quoted segment (`x'a b'`)
+      const next = this.run === 0 ? this.proseEnd(qpos) : qpos + 1;
+      if (this.run !== 0) this.closeLen = 0;
+      return next;
     }
-    return end;
+    if (!this.wasQuoted || GLUE_STOPS.includes(s.charAt(end))) return undefined;
+    const e2 = bareEnd(s, end, this.kind);
+    if (e2 === end) return undefined;
+    this.wasQuoted = false;
+    this.nxt = -1;
+    return e2;
   }
 
   /**
@@ -737,12 +810,7 @@ class Reader {
     if (m < 0 || lex.role[m] !== ROLE_CLOSE || lex.lvl[m] !== run) return false;
     let eols = this.eols;
     if (eols === null) {
-      eols = this.eols = [];
-      const s = this.s;
-      for (let k = 0; k < s.length; k++) {
-        const c = s.charCodeAt(k);
-        if (c === 10 || c === 13) eols.push(k);
-      }
+      eols = this.eols = Array.from(this.s.matchAll(/[\n\r]/g), (eol) => eol.index);
     }
     const at = lex.pos[m]!;
     if (lowerBound(eols, eols.length, lex.pos[lex.link[m]!]!) !== lowerBound(eols, eols.length, at)) return false;
@@ -759,15 +827,15 @@ class Reader {
     const lex = this.lex;
     const m = lowerBound(lex.pos, lex.count, p) - 1;
     let o = m >= 0 ? lex.top[m]! : -1;
-    for (let hop = 0; hop < 4; hop++) {
-      if (o < 0 || lex.how[o] === HOW_UNCLOSED) return -1;
+    let hop = 0;
+    return unfold<number>(() => {
+      if (hop++ >= 4 || o < 0 || lex.how[o] === HOW_UNCLOSED) return -1;
       const t = lex.link[o]!;
       const end = lex.pos[t]! - lex.lvl[t]!;
       // `="x` opens a value; `==' url` (base64 padding, then a blank or the end) closes the enclosing quote
       if (end === 0 || this.s.charCodeAt(end - 1) !== 61 || " \t".includes(this.s.charAt(lex.pos[t]! + 1))) return end;
       o = lex.par[o]!;
-    }
-    return -1;
+    });
   }
 }
 
@@ -854,10 +922,9 @@ function isKeyName(name: string): boolean {
   return hit;
 }
 function isLongSecret(value: string): boolean {
-  let a = 0;
-  let b = value.length;
-  while (a < b && "\"'\\".includes(value.charAt(a))) a++;
-  while (b > a && "\"'\\".includes(value.charAt(b - 1))) b--;
+  const isWrapping = (i: number) => "\"'\\".includes(value.charAt(i));
+  const a = runEnd(0, value.length, isWrapping);
+  const b = runStart(value.length, a, isWrapping);
   const v = value.slice(a, b);
   return LONG_SECRET.test(v) && /[0-9]/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v);
 }
@@ -893,7 +960,8 @@ const isNameChar = (c: number): boolean => isAlnumDash(c) || c === 95 || c === 4
 /** A character of a command name: no `_` (no command name has one; `__mysql` is emphasis). */
 const isCommandChar = (c: number): boolean => isAlnumDash(c) || c === 46;
 const GLUE_STOPS = "`\"')]}>*,;/?&|"; // a value glued to a quoted segment ends here; `_`, `.`, `:` continue it (shell word characters)
-const CLI_CLOSERS = "`\"')]}>*_.,;:"; // Markdown/prose closers: a word `-p` followed by only these is a flag in prose, not `-pPASSWORD`
+/** Any character but the Markdown/prose closers: a word `-p` followed by only closers is a flag in prose, not `-pPASSWORD`. */
+const NON_CLOSER = /[^`"')\]}>*_.,;:]/g;
 const CLI_MYSQL = 1;
 const CLI_LOGIN = 2;
 const CLI_REDIS = 4;
@@ -933,21 +1001,16 @@ const CLI_COMMAND_HINTS = ["mysql", "mariadb", "sshpass", "login", "mongo", "red
 
 /** Whether `s[from, to)` holds a character that is neither a space nor a tab. */
 function hasNonBlank(s: string, from: number, to: number): boolean {
-  for (let i = from; i < to; i++) {
-    const c = s.charCodeAt(i);
-    if (c !== 32 && c !== 9) return true;
-  }
-  return false;
+  return find(NON_BLANK, s, from) < to;
 }
-/** Whether `s[from, to)` holds a character that is not one of the closers in `CLI_CLOSERS`. */
+const NON_BLANK = /[^ \t]/g;
+/** Whether `s[from, to)` holds a character that is not a closer. */
 function hasNonCloser(s: string, from: number, to: number): boolean {
-  for (let i = from; i < to; i++) if (!CLI_CLOSERS.includes(s.charAt(i))) return true;
-  return false;
+  return find(NON_CLOSER, s, from) < to;
 }
 /** Whether `s[from, to)` holds `ch` (a bounded scan: `indexOf` would read past `to`). */
 function hasChar(s: string, ch: string, from: number, to: number): boolean {
-  for (let i = from; i < to; i++) if (s.charAt(i) === ch) return true;
-  return false;
+  return s.slice(from, to).includes(ch);
 }
 /**
  * Whether the flag at s[at, at + 2) (`-p`) of the word that ends at `end` carries its value attached: `-pVALUE`, `-p'VALUE'`, `-p$'VALUE'`, `-p\"VALUE\"`.
@@ -977,8 +1040,12 @@ function cliOptionSpans(s: string, spans: number[], rd: Reader): void {
   let colonFrom = 0; // no ':' in [colonFrom, colonAt), a ':' at colonAt (n when there is none)
   let colonAt = -1;
   let pushedEnd = -1; // end of the last value reported: a later start (starts only grow) inside that run is covered
-  for (let at = s.indexOf("-"); at >= 0; at = s.indexOf("-", at + 1)) {
-    if (at > 0 && isAlnumDash(s.charCodeAt(at - 1))) continue; // the option does not continue a word
+  let dash = s.indexOf("-");
+  unfold(() => {
+    if (dash < 0) return true;
+    const at = dash;
+    dash = s.indexOf("-", at + 1);
+    if (at > 0 && isAlnumDash(s.charCodeAt(at - 1))) return; // the option does not continue a word
     // the option (`CLI_OPTION` in swarm/redact.py, spelled out: a regex match object per candidate costs more than the scan)
     const c1 = s.charCodeAt(at + 1);
     let end = -1;
@@ -989,17 +1056,15 @@ function cliOptionSpans(s: string, spans: number[], rd: Reader): void {
       end = s.startsWith("in", at + 5) ? at + 7 : s.startsWith("out", at + 5) ? at + 8 : at + 5;
       openssl = true;
     }
-    if (end < 0) continue;
+    if (end < 0) return;
     const after = s.charCodeAt(end);
     const blank = after === 32 || after === 9;
-    if (!blank && (openssl || after !== 61)) continue; // `=` follows the -u family only
-    let start = end;
-    if (blank) {
-      while (start < n && (s.charCodeAt(start) === 32 || s.charCodeAt(start) === 9)) start++;
-    } else {
-      start++;
-    }
-    if (start < pushedEnd || start >= n || CLI_STOPS.includes(s.charAt(start))) continue; // (a start inside a reported run is covered)
+    if (!blank && (openssl || after !== 61)) return; // `=` follows the -u family only
+    // one or two blanks are the usual gap: the regex search is for a longer one
+    const second = s.charCodeAt(end + 1);
+    const third = s.charCodeAt(end + 2);
+    const start = !blank || (second !== 32 && second !== 9) ? end + 1 : third !== 32 && third !== 9 ? end + 2 : skip(BLANKS, s, end + 3);
+    if (start < pushedEnd || start >= n || CLI_STOPS.includes(s.charAt(start))) return; // (a start inside a reported run is covered)
     const open = rd.opener(start);
     if (openssl) {
       // openssl: `-passin pass:SECRET`, `-passin "pass:SECRET"`, `-passin pass:"a b"`
@@ -1011,7 +1076,7 @@ function cliOptionSpans(s: string, spans: number[], rd: Reader): void {
         const ve = rd.read(start + 5, BARE_CLI);
         if (ve > start + 5) spans.push(start + 5, ve);
       }
-      continue;
+      return;
     }
     if (open) {
       // the whole `user:pass` is quoted
@@ -1021,7 +1086,7 @@ function cliOptionSpans(s: string, spans: number[], rd: Reader): void {
         spans.push(start, ve);
         pushedEnd = ve;
       }
-      continue;
+      return;
     }
     if (!(runFrom <= start && start < runTo)) {
       runFrom = start;
@@ -1032,32 +1097,39 @@ function cliOptionSpans(s: string, spans: number[], rd: Reader): void {
       colonAt = s.indexOf(":", start);
       if (colonAt < 0) colonAt = n;
     }
-    if (start >= colonAt || colonAt >= runTo) continue; // no user, or no `:` inside the word
+    if (start >= colonAt || colonAt >= runTo) return; // no user, or no `:` inside the word
     // a user, `:`, a password (both non-empty): bare, or quoted in any form (`curl -u me:'a b'`); a docker uid:gid pair is not a credential
     const p = colonAt + 1;
     let ve: number;
     if (rd.opener(p)) ve = rd.read(p, BARE_CLI);
     else if (p < runTo && !(colonAt - start <= 10 && runTo - colonAt <= 11 && CLI_UID_GID.test(s.slice(start, runTo)))) ve = runTo;
-    else continue;
+    else return;
     if (ve > p) {
       spans.push(start, ve);
       pushedEnd = ve;
     }
-  }
+  });
 }
 
 /**
  * The password flag of `mysql -pSECRET`, `docker login -p SECRET`, `sshpass -p`, `redis-cli -a`, `sqlcmd -P`, `ssh-keygen -N`: once a command is
  * seen in a segment its flag is checked in EVERY later word of that segment, however long or numerous the arguments.
  */
+const ALNUM_DASH = /[A-Za-z0-9-]/;
+/** Where the command-name characters ending at `end` begin, never before `floor` (at most 41 back, so the recursion is shallow). */
+const commandStart = (s: string, end: number, floor: number): number =>
+  end > floor && isCommandChar(s.charCodeAt(end - 1)) ? commandStart(s, end - 1, floor) : end;
 function cliCommandSpans(s: string, spans: number[], rd: Reader): void {
   if (!CLI_COMMAND_HINTS.some((h) => s.includes(h))) return;
   let active = 0; // command kinds seen in this segment
   let pending = 0; // a two-word command's next word
   let want = 0; // the next word is the value of a bare flag
   let prevEnd = 0;
-  for (const m of s.matchAll(CLI_WORD)) {
-    const start = m.index as number;
+  CLI_WORD.lastIndex = 0;
+  unfold(() => {
+    const m = CLI_WORD.exec(s);
+    if (m === null) return true;
+    const start = m.index;
     const end = start + m[0].length;
     if ((start !== prevEnd + 1 || (s.charCodeAt(prevEnd) !== 32 && s.charCodeAt(prevEnd) !== 9)) && hasNonBlank(s, prevEnd, start)) {
       active = pending = want = 0; // a newline or `;&|`: the next command
@@ -1071,8 +1143,8 @@ function cliCommandSpans(s: string, spans: number[], rd: Reader): void {
         if (valueEnd > start) spans.push(start, valueEnd);
       }
     }
-    let at = start;
-    while (at < end && !isAlnumDash(s.charCodeAt(at))) at++; // `, ", (, [, <, ** ... may precede an option
+    const lead = m[0].search(ALNUM_DASH); // `, ", (, [, <, ** ... may precede an option
+    const at = lead < 0 ? end : start + lead;
     if (at < end && s.charAt(at) === "-") {
       pending = 0;
       const kinds = active !== 0 ? active & (CLI_FLAG_KINDS[s.charAt(at + 1)] ?? 0) : 0;
@@ -1081,7 +1153,7 @@ function cliCommandSpans(s: string, spans: number[], rd: Reader): void {
           // `-pSECRET`: the value touches the flag
           const valueEnd = rd.read(at + 2, BARE_CLI);
           if (valueEnd > at + 2) spans.push(at + 2, valueEnd);
-          continue;
+          return;
         }
         if (kinds !== CLI_MYSQL) want = 1; // a bare `-p` is a prompt for mysql, not for the others: the value is the next word
       }
@@ -1095,9 +1167,7 @@ function cliCommandSpans(s: string, spans: number[], rd: Reader): void {
         pending = 0;
       }
     }
-    let baseStart = end;
-    const floor = Math.max(start, end - 41);
-    while (baseStart > floor && isCommandChar(s.charCodeAt(baseStart - 1))) baseStart--;
+    const baseStart = commandStart(s, end, Math.max(start, end - 41));
     if (baseStart < end && end - baseStart <= 40) {
       // the command name is the last run of name characters (`/usr/bin/mysql`, `$(mysql`)
       const base = s.slice(baseStart, end);
@@ -1108,7 +1178,7 @@ function cliCommandSpans(s: string, spans: number[], rd: Reader): void {
         if (two !== undefined) pending = two;
       }
     }
-  }
+  });
 }
 
 function cliSpans(s: string, spans: number[], rd: Reader): void {
@@ -1121,18 +1191,8 @@ const YAML_NAME =
   /(?<![^\n])[ \t]*(?:-[ \t]+)?name[ \t]*:[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,127})\1[ \t]*(?:#[^\r\n]*)?\r?\n([ \t]*)value[ \t]*:[ \t]*(?=[^ \t\r\n#])/g;
 const YAML_BLOCK_KEY = /(?<![^\n])([ \t]*)(?:-[ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]{0,127})["']?[ \t]*:[ \t]*(?=[|>])/g;
 const YAML_INDICATOR = /[|>][+-]?[0-9]?[+-]?[ \t]*(?:#[^\r\n]*)?(?=\r?\n|$)/y;
-const isBlankLine = (line: string): boolean => {
-  for (let i = 0; i < line.length; i++) {
-    const c = line.charCodeAt(i);
-    if (c !== 32 && c !== 9 && c !== 13) return false;
-  }
-  return true;
-};
-const indentOf = (line: string): number => {
-  let i = 0;
-  while (i < line.length && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i++;
-  return i;
-};
+const isBlankLine = (line: string): boolean => /^[ \t\r]*$/.test(line);
+const indentOf = (line: string): number => skip(BLANKS, line, 0);
 /** End of the scalar that begins at s[start]: a block scalar (`|`, `>-`, ...) runs through the following lines indented deeper than `indent` (blank lines inside it included); any other value is the rest of its line. */
 function yamlValueEnd(s: string, start: number, indent: number): number {
   const ind = stickyAt(YAML_INDICATOR, s, start);
@@ -1143,26 +1203,27 @@ function yamlValueEnd(s: string, start: number, indent: number): number {
   }
   let end = start + ind[0].length;
   let pos = s.indexOf("\n", end);
-  while (pos >= 0) {
+  unfold(() => {
+    if (pos < 0) return true;
     const ls = pos + 1;
     let le = s.indexOf("\n", ls);
     if (le < 0) le = s.length;
     const line = s.slice(ls, le);
     if (!isBlankLine(line)) {
-      if (indentOf(line) <= indent) break;
+      if (indentOf(line) <= indent) return true;
       end = line.endsWith("\r") ? le - 1 : le;
     }
     pos = le < s.length ? le : -1;
-  }
+  });
   return end;
 }
 function yamlSpans(s: string, spans: number[], rd: Reader): void {
   if (!s.includes("\n") || !s.includes(":")) return;
-  for (const [rx, indentGroup] of [[YAML_NAME, 3], [YAML_BLOCK_KEY, 1]] as const) {
+  ([[YAML_NAME, 3], [YAML_BLOCK_KEY, 1]] as const).forEach(([rx, indentGroup]) => {
     let last = 0;
-    for (const m of s.matchAll(rx)) {
+    each(s.matchAll(rx), (m) => {
       const at = m.index as number;
-      if (at < last || !isSensitiveKey(m[2]!)) continue;
+      if (at < last || !isSensitiveKey(m[2]!)) return;
       const start = at + m[0].length;
       let end = yamlValueEnd(s, start, m[indentGroup]!.length);
       if (s.charAt(start) === '"' || s.charAt(start) === "'") end = Math.max(end, rd.quoted(start, s.charAt(start), 1, 0)); // a quoted scalar runs to its closing quote, across lines
@@ -1170,8 +1231,8 @@ function yamlSpans(s: string, spans: number[], rd: Reader): void {
         spans.push(start, end);
         last = end;
       }
-    }
-  }
+    });
+  });
 }
 
 
@@ -1179,42 +1240,55 @@ function yamlSpans(s: string, spans: number[], rd: Reader): void {
 function tailNameStart(s: string, floor: number, end: number): number {
   let i = end;
   if (i > floor && (s.charAt(i - 1) === "=" || s.charAt(i - 1) === ":")) i--;
-  const low = Math.max(floor, i - 130);
-  while (i > low && isNameChar(s.charCodeAt(i - 1))) i--;
-  return i;
+  return nameStart(s, i, Math.max(floor, i - 130));
+}
+/** Where the name characters ending at `end` begin, never before `floor` (at most 130 back, so the recursion stays shallow). */
+const nameStart = (s: string, end: number, floor: number): number =>
+  end > floor && isNameChar(s.charCodeAt(end - 1)) ? nameStart(s, end - 1, floor) : end;
+
+/** The end of the last segment that continues the value spanning s[pos, end). */
+function lastContinuation(s: string, pos: number, end: number, kind: number, rd: Reader): number {
+  return unfold<number>(() => {
+    const more = continuation(s, pos, end, kind, rd);
+    if (more < 0) return end;
+    end = more;
+  });
 }
 
 /** Report the value that follows every sensitive `NAME<sep>` match of `sep`: one forward pass with a cursor (no recursion, no rescans). */
 function scan(s: string, sep: RegExp, kind: number, eqSep: boolean, spans: number[], rd: Reader): void {
   let keyFail = 0;
   sep.lastIndex = 0;
-  for (let m = sep.exec(s); m !== null; m = sep.exec(s)) {
+  unfold(() => {
+    const m = sep.exec(s);
+    if (m === null) return true;
     const pos = sep.lastIndex;
-    if (eqSep && !m[2]!.includes("=") && s.startsWith("//", pos)) continue; // `auth://host`, `token://x`: a URL scheme, not `NAME: value`
+    if (eqSep && !m[2]!.includes("=") && s.startsWith("//", pos)) return; // `auth://host`, `token://x`: a URL scheme, not `NAME: value`
     const name = m[1]!;
     const hit = isNameHit(name, eqSep && m[2]!.includes("="));
-    if (!hit && !isKeyName(name)) continue;
+    if (!hit && !isKeyName(name)) return;
     const start = pos;
     let end: number;
     if (hit) {
       end = rd.read(pos, kind);
-      if (end === pos) continue;
+      if (end === pos) return;
       // an already-masked value (`[REDACTED],x`) ends where the mask does, like a closing quote
       if (s.startsWith(REDACTED, start) && end > start + REDACTED.length && !/[A-Za-z0-9]/.test(s.charAt(start + REDACTED.length))) end = start + REDACTED.length;
     } else {
-      if (pos < keyFail) continue; // inside a token run whose tail was already found not to look like a credential
-      const [keyEnd, runEnd] = keyValueEnd(s, pos);
+      if (pos < keyFail) return; // inside a token run whose tail was already found not to look like a credential
+      const [keyEnd, tokenEnd] = keyValueEnd(s, pos);
       if (keyEnd < 0) {
-        keyFail = Math.max(keyFail, runEnd);
-        continue;
+        keyFail = Math.max(keyFail, tokenEnd);
+        return;
       }
       end = keyEnd;
     }
-    for (let more = continuation(s, pos, end, kind, rd); more >= 0; more = continuation(s, pos, end, kind, rd)) end = more;
+    const more = continuation(s, pos, end, kind, rd);
+    if (more >= 0) end = lastContinuation(s, pos, more, kind, rd);
     spans.push(start, end);
     // a value can end with the NAME of the next assignment (`--api-key = {--password=\"x\"`): scanning resumes where that name starts
     sep.lastIndex = tailNameStart(s, pos, end);
-  }
+  });
 }
 
 /** End of the header value that begins at `valueStart`: the end of its line, or the quote that closes the quote it sits in (`-H "Cookie: a=b"`), whichever comes first. A quote inside the value (`a="b c"; d=e`, a stray apostrophe) is part of it: the lexer, not a local scan for the next quote, says which quote encloses the header. */
@@ -1227,27 +1301,29 @@ function headerEnd(rd: Reader, valueStart: number): number {
 /** The value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value. */
 function subscriptSpans(s: string, spans: number[], rd: Reader): void {
   SUBSCRIPT.lastIndex = 0;
-  for (let m = SUBSCRIPT.exec(s); m !== null; m = SUBSCRIPT.exec(s)) {
-    if (!isSensitiveKey(m[2]!)) continue;
+  unfold(() => {
+    const m = SUBSCRIPT.exec(s);
+    if (m === null) return true;
+    if (!isSensitiveKey(m[2]!)) return;
     const start = SUBSCRIPT.lastIndex;
     const end = rd.read(start, BARE_NAME);
     if (end > start) {
       spans.push(start, end);
       SUBSCRIPT.lastIndex = end;
     }
-  }
+  });
 }
 
 function headerSpans(s: string, spans: number[], rd: Reader): void {
   let pos = 0;
-  for (;;) {
+  unfold(() => {
     HEADER.lastIndex = pos;
     const m = HEADER.exec(s);
-    if (m === null) return;
+    if (m === null) return true;
     const start = m.index + m[0].length;
     pos = headerEnd(rd, start);
     spans.push(start, pos);
-  }
+  });
 }
 
 /** "name": "value", 'name': 'value', "name": 'value' (JSON, Python repr, JS): the head up to the opening quote of the value. */
@@ -1262,7 +1338,9 @@ const ESC_PAIR = /(?<!\\)(?<bs>\\{1,31})"(?<name>[^"'\\\n]{1,80})\k<bs>"[ \t]{0,
  */
 function pairSpans(s: string, spans: number[], rd: Reader): void {
   PAIR.lastIndex = 0;
-  for (let m = PAIR.exec(s); m !== null; m = PAIR.exec(s)) {
+  unfold(() => {
+    const m = PAIR.exec(s);
+    if (m === null) return true;
     const p = PAIR.lastIndex;
     const end = rd.quoted(p, s.charAt(p), 1, 0);
     const close = rd.closeLen;
@@ -1272,19 +1350,21 @@ function pairSpans(s: string, spans: number[], rd: Reader): void {
     } else {
       PAIR.lastIndex = p + 1;
     }
-  }
+  });
   ESC_PAIR.lastIndex = 0;
-  for (let m = ESC_PAIR.exec(s); m !== null; m = ESC_PAIR.exec(s)) {
+  unfold(() => {
+    const m = ESC_PAIR.exec(s);
+    if (m === null) return true;
     const p = ESC_PAIR.lastIndex;
     const run = m.groups!.bs!.length;
     ESC_PAIR.lastIndex = p + run + 1;
-    if (run % 2 === 0 || !isSensitiveKey(m.groups!.name!)) continue;
+    if (run % 2 === 0 || !isSensitiveKey(m.groups!.name!)) return;
     const end = rd.quoted(p, '"', run + 1, run);
     if (end - rd.closeLen > p + run + 1) {
       spans.push(p + run + 1, end - rd.closeLen);
       ESC_PAIR.lastIndex = end;
     }
-  }
+  });
 }
 
 /**
@@ -1294,20 +1374,24 @@ function pairSpans(s: string, spans: number[], rd: Reader): void {
  */
 function collectSpans(s: string): number[] {
   const spans: number[] = [];
-  for (const m of s.matchAll(PEM)) spans.push(m.index as number, (m.index as number) + m[0].length);
-  for (const rx of [BEARER, BASIC]) {
-    for (const m of s.matchAll(rx)) spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length);
-  }
-  for (const m of s.matchAll(USERINFO)) spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length - 1); // the '@' stays
+  each(s.matchAll(PEM), (m) => {
+    spans.push(m.index as number, (m.index as number) + m[0].length);
+  });
+  [BEARER, BASIC].forEach((rx) => each(s.matchAll(rx), (m) => {
+    spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length);
+  }));
+  each(s.matchAll(USERINFO), (m) => {
+    spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length - 1); // the '@' stays
+  });
   const rd = new Reader(s);
   headerSpans(s, spans, rd);
   cliSpans(s, spans, rd);
   yamlSpans(s, spans, rd);
   scan(s, NAME_SEP, BARE_NAME, true, spans, rd);
   scan(s, FLAG_SEP, BARE_FLAG, false, spans, rd);
-  for (const rx of [JWT, ...TOKENS]) {
-    for (const m of s.matchAll(rx)) spans.push(m.index as number, (m.index as number) + m[0].length);
-  }
+  [JWT, ...TOKENS].forEach((rx) => each(s.matchAll(rx), (m) => {
+    spans.push(m.index as number, (m.index as number) + m[0].length);
+  }));
   pairSpans(s, spans, rd);
   subscriptSpans(s, spans, rd);
   return spans;
@@ -1317,35 +1401,33 @@ function collectSpans(s: string): number[] {
 function unionSpans(text: string): number[] {
   if (text.length < 6) return [];
   const spans = collectSpans(text);
-  if (spans.length === 0) return spans;
-  // union by coverage count: +1 at every start, -1 at every end, then one linear walk (no sort)
-  const cover = new Int32Array(text.length + 1);
-  for (let i = 0; i < spans.length; i += 2) {
-    cover[spans[i]!]!++;
-    cover[spans[i + 1]!]!--;
+  if (spans.length <= 2) return spans;
+  // union by coverage: the starts and the ends sorted separately (the cost follows the number of spans, not the length of the text); a new
+  // range begins at a start that lies past every end before it, so overlapping and touching spans stay one (no detector reports an empty one)
+  const starts = new Int32Array(spans.length / 2);
+  const ends = new Int32Array(spans.length / 2);
+  let ordered = true; // one detector reports in ascending order: the usual case needs no sort
+  spans.forEach((v, i) => {
+    if (i >= 2 && v < spans[i - 2]!) ordered = false;
+    (i % 2 === 0 ? starts : ends)[i >> 1] = v;
+  });
+  if (!ordered) {
+    starts.sort();
+    ends.sort();
   }
   const merged: number[] = [];
-  let depth = 0;
-  let open = -1;
-  for (let i = 0; i < text.length; i++) {
-    depth += cover[i]!;
-    if (depth > 0) {
-      if (open < 0) open = i;
-    } else if (open >= 0) {
-      merged.push(open, i);
-      open = -1;
-    }
-  }
-  if (open >= 0) merged.push(open, text.length);
+  let open = 0;
+  ends.forEach((end, i) => {
+    if (i === 0 || starts[i]! > ends[i - 1]!) open = starts[i]!;
+    if (i === ends.length - 1 || starts[i + 1]! > end) merged.push(open, end);
+  });
   return merged;
 }
 
 /** TS twin of `swarm/redact.py redact_spans`: the disjoint, ascending `[start, end)` ranges `redactText` replaces (UTF-16 offsets). */
 export function redactSpans(text: string): Array<[number, number]> {
   const flat = unionSpans(text);
-  const out: Array<[number, number]> = [];
-  for (let i = 0; i < flat.length; i += 2) out.push([flat[i]!, flat[i + 1]!]);
-  return out;
+  return Array.from({ length: flat.length / 2 }, (_, i): [number, number] => [flat[2 * i]!, flat[2 * i + 1]!]);
 }
 
 /** TS port of `swarm/redact.py redact_text`: every secret-looking span becomes `[REDACTED]`; overlapping or touching spans of different detectors become ONE `[REDACTED]`. */
@@ -1354,10 +1436,11 @@ export function redactText(text: string): string {
   if (merged.length === 0) return text;
   const out: string[] = [];
   let last = 0;
-  for (let i = 0; i < merged.length; i += 2) {
+  walkIndex(0, merged.length, (i) => {
     out.push(text.slice(last, merged[i]), REDACTED);
     last = merged[i + 1]!;
-  }
+    return i + 2;
+  });
   out.push(text.slice(last));
   return out.join("");
 }
@@ -1569,31 +1652,33 @@ function num(value: unknown): number | undefined {
 
 /** The run `ids` already name (any alias), if any. */
 function resolveKey(model: SwarmBarModel, ids: readonly string[]): string | undefined {
-  for (const id of ids) {
+  return first(ids, (id) => {
     const alias = model.aliases.get(id);
     if (alias !== undefined && model.runs.has(alias)) return alias;
-    if (model.runs.has(id)) return id;
-  }
-  return undefined;
+    return model.runs.has(id) ? id : undefined;
+  });
 }
 
 function dropRun(model: SwarmBarModel, key: string): void {
   model.runs.delete(key);
-  for (const [alias, target] of model.aliases) if (target === key) model.aliases.delete(alias);
+  model.aliases.forEach((target, alias) => {
+    if (target === key) model.aliases.delete(alias);
+  });
   // nested rows go with their parent's linger: settled specialists nothing else describes do not outlive the row that spawned them
-  for (const [childKey, child] of [...model.runs]) {
+  [...model.runs].forEach(([childKey, child]) => {
     if (child.parentKey === key && isTerminal(child.state) && !child.parts.live) dropRun(model, childKey);
-  }
+  });
 }
 
 /** A new wave starts when a live run appears while nothing else is live: the previous wave's settled rows go away. */
 function pruneSettled(model: SwarmBarModel, keep: ReadonlySet<string>): void {
-  for (const [key, run] of [...model.runs]) if (isTerminal(run.state) && !keep.has(key)) dropRun(model, key);
+  [...model.runs].forEach(([key, run]) => {
+    if (isTerminal(run.state) && !keep.has(key)) dropRun(model, key);
+  });
 }
 
 export function hasLive(model: SwarmBarModel): boolean {
-  for (const run of model.runs.values()) if (!isTerminal(run.state)) return true;
-  return false;
+  return first(model.runs.values(), (run) => (isTerminal(run.state) ? undefined : true)) ?? false;
 }
 
 /**
@@ -1681,7 +1766,8 @@ function upsertPart(model: SwarmBarModel, source: SourceName, partial: Omit<Part
       model.runs.set(run.key, run);
     }
   }
-  for (const id of opts.ids) model.aliases.set(id, run.key);
+  const runKey = run.key;
+  opts.ids.forEach((id) => model.aliases.set(id, runKey));
   if (opts.parentKey !== undefined) run.parentKey = opts.parentKey;
   if (opts.callId !== undefined) run.callId = opts.callId;
   const defined = Object.fromEntries(Object.entries(partial).filter(([, value]) => value !== undefined)) as Omit<Part, "updatedMono">;
@@ -1693,11 +1779,10 @@ function upsertPart(model: SwarmBarModel, source: SourceName, partial: Omit<Part
 /** An unsettled run of `agent` that `source` has not reported yet: the same work seen through another channel. */
 function findTwin(model: SwarmBarModel, source: SourceName, agent: string): BarRun | undefined {
   if (source === "task") return undefined;
-  for (const run of model.runs.values()) {
-    if (isTerminal(run.state) || run.parentKey !== undefined || agentKey(run.agent) !== agentKey(agent) || run.parts[source]) continue;
+  return first(model.runs.values(), (run) => {
+    if (isTerminal(run.state) || run.parentKey !== undefined || agentKey(run.agent) !== agentKey(agent) || run.parts[source]) return;
     if (source === "live" ? run.parts.bus || run.parts.task : run.parts.live || run.parts.task) return run;
-  }
-  return undefined;
+  });
 }
 
 function agentName(value: unknown): string | undefined {
@@ -1797,14 +1882,15 @@ interface Nested {
 
 function taskTokens(values: readonly unknown[]): string[] {
   const found: string[] = [];
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    for (const match of value.slice(0, MAX_HINT_SCAN).matchAll(TASK_TOKEN)) {
+  // both walks stop as soon as there are MAX_HINTS
+  first(values, (value) => {
+    if (typeof value !== "string") return;
+    return first(value.slice(0, MAX_HINT_SCAN).matchAll(TASK_TOKEN), (match) => {
       const token = match[0].replace(/[-_]+$/, "");
       if (!found.includes(token)) found.push(token);
-      if (found.length >= MAX_HINTS) return found;
-    }
-  }
+      return found.length >= MAX_HINTS ? true : undefined;
+    });
+  });
   return found;
 }
 
@@ -1845,18 +1931,18 @@ function nestedFromResult(entry: unknown): Nested | undefined {
 function nestedEntries(details: Record<string, unknown>): Nested[] {
   const byId = new Map<string, Nested>();
   const progress = Array.isArray(details.progress) ? details.progress.slice(0, MAX_NESTED) : [];
-  for (const entry of progress) {
+  progress.forEach((entry) => {
     const nested = nestedFromProgress(entry);
     if (nested && !byId.has(nested.id)) byId.set(nested.id, nested);
-  }
+  });
   const results = Array.isArray(details.results) ? details.results.slice(0, MAX_NESTED) : [];
-  for (const entry of results) {
+  results.forEach((entry) => {
     const settled = nestedFromResult(entry);
-    if (!settled) continue;
+    if (!settled) return;
     const known = byId.get(settled.id);
     if (known) byId.set(settled.id, { ...known, ...settled, agent: settled.agent ?? known.agent, toolCalls: known.toolCalls, hints: known.hints.length > 0 ? known.hints : settled.hints });
     else if (byId.size < MAX_NESTED) byId.set(settled.id, settled);
-  }
+  });
   return [...byId.values()];
 }
 
@@ -1870,7 +1956,7 @@ function ingestNested(model: SwarmBarModel, parent: BarRun, details: Record<stri
   const keys: string[] = [];
   // omp marks a call that started background jobs with `details.async`: those specialists outlive the call
   const background = record(details.async) !== undefined;
-  for (const nested of nestedEntries(details)) {
+  nestedEntries(details).forEach((nested) => {
     const alias = `${parent.key}>${nested.id}`;
     const known = resolveKey(model, [alias]);
     const existing = known === undefined ? undefined : model.runs.get(known);
@@ -1880,7 +1966,7 @@ function ingestNested(model: SwarmBarModel, parent: BarRun, details: Record<stri
       // a new call of the parent reuses the id only when its clock restarted; anything else is a stale snapshot
       if (nested.durationMs === undefined || nested.durationMs / 1000 + 1 >= (existing.frozenS ?? 0)) {
         keys.push(existing.key);
-        continue;
+        return;
       }
       fresh = true;
     }
@@ -1889,7 +1975,7 @@ function ingestNested(model: SwarmBarModel, parent: BarRun, details: Record<stri
     if (previous !== undefined && previous.sig === sig) {
       if (existing) feed(existing, background, nowMono);
       keys.push(existing?.key ?? alias);
-      continue;
+      return;
     }
     const guess = nested.durationMs === undefined ? nowMono : nowMono - Math.max(0, nested.durationMs);
     const startMono = Math.min(previous?.startMono ?? guess, guess);
@@ -1904,11 +1990,11 @@ function ingestNested(model: SwarmBarModel, parent: BarRun, details: Record<stri
       nowMono,
       { ids: [alias], fresh, parentKey: parent.key },
     );
-    if (!run) continue;
+    if (!run) return;
     feed(run, background, nowMono);
     if (nested.hints.length > 0) run.hints = nested.hints;
     keys.push(run.key);
-  }
+  });
   joinNested(model, nowMono);
   return keys;
 }
@@ -1921,9 +2007,9 @@ function feed(run: BarRun, background: boolean, nowMono: number): void {
 
 /** `parent`'s unsettled nested rows its latest frame did not name: nothing will update them from the frame any more, so they are detached. */
 function detachChildren(model: SwarmBarModel, parent: string, named: ReadonlySet<string>): void {
-  for (const run of model.runs.values()) {
+  model.runs.forEach((run) => {
     if (run.parentKey === parent && !isTerminal(run.state) && !named.has(run.key)) run.detached = true;
-  }
+  });
 }
 
 /** Whether the row is shown as detached (`~`): a background specialist no live.json row vouches for. */
@@ -1934,7 +2020,9 @@ export function isDetached(run: BarRun): boolean {
 /** Fold the live.json row `live` into the nested row `nested`: one row, the Task Store's ids and state, the bus' activity and timer. */
 function adopt(model: SwarmBarModel, nested: BarRun, live: BarRun, nowMono: number): void {
   nested.parts.live = live.parts.live;
-  for (const [alias, target] of model.aliases) if (target === live.key) model.aliases.set(alias, nested.key);
+  model.aliases.forEach((target, alias) => {
+    if (target === live.key) model.aliases.set(alias, nested.key);
+  });
   model.runs.delete(live.key);
   remerge(nested, nowMono);
 }
@@ -1948,43 +2036,39 @@ function adopt(model: SwarmBarModel, nested: BarRun, live: BarRun, nowMono: numb
 function joinNested(model: SwarmBarModel, nowMono: number): void {
   const nested: BarRun[] = [];
   const pool = new Set<BarRun>();
-  for (const run of model.runs.values()) {
+  model.runs.forEach((run) => {
     if (run.parentKey !== undefined && !run.parts.live) nested.push(run);
     else if (run.parentKey === undefined && run.parts.live && !run.parts.bus && !run.parts.task) pool.add(run);
-  }
+  });
   if (nested.length === 0 || pool.size === 0) return;
   const left: BarRun[] = [];
-  for (const row of nested) {
-    let match: BarRun | undefined;
-    for (const token of row.hints ?? []) {
+  nested.forEach((row) => {
+    const match = first(row.hints ?? [], (token) => {
       const target = model.runs.get(model.aliases.get(token) ?? "");
-      if (target && pool.has(target) && (row.agent === "task" || agentKey(row.agent) === agentKey(target.agent))) {
-        match = target;
-        break;
-      }
-    }
+      return target && pool.has(target) && (row.agent === "task" || agentKey(row.agent) === agentKey(target.agent)) ? target : undefined;
+    });
     if (match) {
       pool.delete(match);
       adopt(model, row, match, nowMono);
     } else left.push(row);
-  }
+  });
   const group = (run: BarRun): string => `${agentKey(run.agent)}|${isTerminal(run.state) ? 1 : 0}`;
   const sides = new Map<string, { rows: BarRun[]; lives: BarRun[] }>();
-  for (const row of left) {
+  left.forEach((row) => {
     const side = sides.get(group(row)) ?? { rows: [], lives: [] };
     side.rows.push(row);
     sides.set(group(row), side);
-  }
-  for (const live of pool) sides.get(group(live))?.lives.push(live);
-  for (const { rows, lives } of sides.values()) {
-    if (rows.length !== 1 || lives.length !== 1) continue;
+  });
+  pool.forEach((live) => sides.get(group(live))?.lives.push(live));
+  sides.forEach(({ rows, lives }) => {
+    if (rows.length !== 1 || lives.length !== 1) return;
     const [row] = rows;
     const [target] = lives;
     const taskId = target.parts.live?.taskId;
     // the nested text names another task of that agent: two lanes of one agent, not this pair
-    if (row.hints !== undefined && row.hints.length > 0 && taskId !== undefined && !row.hints.includes(taskId)) continue;
+    if (row.hints !== undefined && row.hints.length > 0 && taskId !== undefined && !row.hints.includes(taskId)) return;
     adopt(model, row, target, nowMono);
-  }
+  });
 }
 
 /**
@@ -1993,13 +2077,13 @@ function joinNested(model: SwarmBarModel, nowMono: number): void {
  * a row of a parent that is gone goes with it. While the parent runs nothing here settles a row: see `detachChildren`.
  */
 function settleChildren(model: SwarmBarModel, nowMono: number): void {
-  for (const run of [...model.runs.values()]) {
-    if (run.parentKey === undefined || isTerminal(run.state) || run.parts.live) continue;
+  [...model.runs.values()].forEach((run) => {
+    if (run.parentKey === undefined || isTerminal(run.state) || run.parts.live) return;
     const owner = model.runs.get(run.parentKey);
-    if (owner !== undefined && !isTerminal(owner.state)) continue;
+    if (owner !== undefined && !isTerminal(owner.state)) return;
     if (owner !== undefined && owner.state !== "completed") upsertPart(model, "bus", { state: "cancelled" }, nowMono, { ids: [run.key], parentKey: run.parentKey });
     else dropRun(model, run.key);
-  }
+  });
 }
 
 const LIFECYCLE_STATE: Record<string, RunState> = { started: "starting", completed: "completed", failed: "failed", aborted: "cancelled" };
@@ -2055,11 +2139,11 @@ export function ingestTaskSpawn(model: SwarmBarModel, input: unknown, toolCallId
  */
 export function ingestTaskResult(model: SwarmBarModel, toolCallId: string | undefined, isError: boolean, nowMono: number): void {
   if (toolCallId === undefined) return;
-  for (const run of [...model.runs.values()]) {
-    if (run.callId !== toolCallId || isTerminal(run.state) || run.parts.live || run.parts.bus?.detached === true) continue;
+  [...model.runs.values()].forEach((run) => {
+    if (run.callId !== toolCallId || isTerminal(run.state) || run.parts.live || run.parts.bus?.detached === true) return;
     const state: RunState = !isError ? "completed" : run.parts.bus ? "failed" : "cancelled";
     upsertPart(model, "task", { state }, nowMono, { ids: [run.key] });
-  }
+  });
   settleChildren(model, nowMono);
 }
 
@@ -2069,11 +2153,11 @@ export function ingestTaskResult(model: SwarmBarModel, toolCallId: string | unde
  */
 export function settleOrphanedSpawns(model: SwarmBarModel, nowMono: number): boolean {
   let changed = false;
-  for (const run of [...model.runs.values()]) {
-    if (isTerminal(run.state) || run.parts.bus || run.parts.live) continue;
+  [...model.runs.values()].forEach((run) => {
+    if (isTerminal(run.state) || run.parts.bus || run.parts.live) return;
     upsertPart(model, "task", { state: "cancelled" }, nowMono, { ids: [run.key] });
     changed = true;
-  }
+  });
   return changed;
 }
 
@@ -2106,16 +2190,16 @@ function attemptOrder(run: Record<string, unknown>, runId: string): [number, num
  */
 function newestAttemptRows(runs: unknown[]): Set<unknown> {
   const best = new Map<string, { entry: unknown; order: [number, number] }>();
-  for (const entry of runs) {
+  runs.forEach((entry) => {
     const run = record(entry);
     const runId = str(run?.run_id);
     const state = str(run?.state);
-    if (!run || !runId || !state || !RUN_STATES.has(state)) continue;
+    if (!run || !runId || !state || !RUN_STATES.has(state)) return;
     const group = str(run.task_id) ?? runId;
     const order = attemptOrder(run, runId);
     const held = best.get(group);
     if (!held || order[0] > held.order[0] || (order[0] === held.order[0] && order[1] > held.order[1])) best.set(group, { entry, order });
-  }
+  });
   return new Set([...best.values()].map((held) => held.entry));
 }
 
@@ -2135,17 +2219,17 @@ export function ingestLive(model: SwarmBarModel, doc: unknown, nowMono: number, 
   const swarmElapsed = num(swarm?.elapsed_s);
   model.swarmTimer = swarmElapsed === undefined ? undefined : { baseS: Math.max(0, swarmElapsed), atMono: nowMono };
   const newest = newestAttemptRows(doc.runs);
-  for (const entry of doc.runs) {
-    if (!newest.has(entry)) continue;
+  doc.runs.forEach((entry) => {
+    if (!newest.has(entry)) return;
     const run = record(entry);
     const runId = str(run?.run_id);
     const state = str(run?.state);
-    if (!run || !runId || !state || !RUN_STATES.has(state)) continue;
+    if (!run || !runId || !state || !RUN_STATES.has(state)) return;
     const taskId = str(run.task_id);
     const ids = taskId !== undefined && taskId !== runId ? [runId, taskId] : [runId];
     const known = resolveKey(model, ids);
     const runState = state as RunState;
-    if (known === undefined && isTerminal(runState) && ageMs >= lingerFor(model, runState)) continue;
+    if (known === undefined && isTerminal(runState) && ageMs >= lingerFor(model, runState)) return;
     const previous = known === undefined ? undefined : model.runs.get(known)?.parts.live?.runId;
     const elapsed = num(run.elapsed_s);
     const merged = upsertPart(
@@ -2165,16 +2249,18 @@ export function ingestLive(model: SwarmBarModel, doc: unknown, nowMono: number, 
       { ids, fresh: previous !== undefined && previous !== runId, ageMs: isTerminal(runState) ? ageMs : 0 },
     );
     if (merged) seen.add(merged.key);
-  }
-  for (const [key, run] of [...model.runs]) {
-    if (!run.parts.live || seen.has(key)) continue;
+  });
+  [...model.runs].forEach(([key, run]) => {
+    if (!run.parts.live || seen.has(key)) return;
     delete run.parts.live;
     if (Object.keys(run.parts).length === 0) dropRun(model, key);
     else remerge(run, nowMono);
-  }
+  });
   joinNested(model, nowMono);
   // a row the file lists is evidence for it (a detached row it names is vouched for, and counts from here if the file later loses it)
-  for (const run of model.runs.values()) if (run.parts.live && run.parentKey !== undefined) run.evidenceMono = nowMono;
+  model.runs.forEach((run) => {
+    if (run.parts.live && run.parentKey !== undefined) run.evidenceMono = nowMono;
+  });
   settleChildren(model, nowMono);
   startWave(model, before, [...model.runs.values()].filter((run) => run.parts.live).map((run) => run.key));
   return true;
@@ -2184,18 +2270,18 @@ export function ingestLive(model: SwarmBarModel, doc: unknown, nowMono: number, 
 export function dropLive(model: SwarmBarModel, nowMono: number): void {
   model.slotLimit = undefined;
   model.swarmTimer = undefined;
-  for (const [key, run] of [...model.runs]) {
-    if (!run.parts.live) continue;
+  [...model.runs].forEach(([key, run]) => {
+    if (!run.parts.live) return;
     delete run.parts.live;
     if (Object.keys(run.parts).length === 0) dropRun(model, key);
     else remerge(run, nowMono);
-  }
+  });
 }
 
 /** Remove settled runs past their linger. Returns whether anything went away. */
 export function pruneExpired(model: SwarmBarModel, nowMono: number): boolean {
   let changed = false;
-  for (const [key, run] of [...model.runs]) {
+  [...model.runs].forEach(([key, run]) => {
     if (isTerminal(run.state) && nowMono - (run.endedMono ?? nowMono) >= lingerFor(model, run.state)) {
       dropRun(model, key);
       changed = true;
@@ -2204,18 +2290,18 @@ export function pruneExpired(model: SwarmBarModel, nowMono: number): boolean {
       dropRun(model, key);
       changed = true;
     }
-  }
+  });
   return changed;
 }
 
 /** Milliseconds until the first settled run expires, or undefined when none lingers. */
 export function nextExpiryMs(model: SwarmBarModel, nowMono: number): number | undefined {
   let soonest: number | undefined;
-  for (const run of model.runs.values()) {
-    if (!isTerminal(run.state)) continue;
+  model.runs.forEach((run) => {
+    if (!isTerminal(run.state)) return;
     const left = (run.endedMono ?? nowMono) + lingerFor(model, run.state) - nowMono;
     if (soonest === undefined || left < soonest) soonest = left;
-  }
+  });
   return soonest === undefined ? undefined : Math.max(0, soonest);
 }
 
@@ -2371,17 +2457,17 @@ const MAX_CANDIDATES = 12;
  */
 function countedRows(rows: readonly BarRun[]): BarRun[] {
   const unjoined = new Map<string, number>();
-  for (const run of rows) {
+  rows.forEach((run) => {
     if (run.parts.live && run.parentKey === undefined && !run.parts.bus && !run.parts.task) unjoined.set(agentKey(run.agent), (unjoined.get(agentKey(run.agent)) ?? 0) + 1);
-  }
+  });
   if (unjoined.size === 0) return [...rows];
   const skipped = new Set<BarRun>();
-  for (const run of [...rows].reverse()) {
+  [...rows].reverse().forEach((run) => {
     const room = unjoined.get(agentKey(run.agent)) ?? 0;
-    if (run.parentKey === undefined || run.parts.live || room === 0) continue;
+    if (run.parentKey === undefined || run.parts.live || room === 0) return;
     unjoined.set(agentKey(run.agent), room - 1);
     skipped.add(run);
-  }
+  });
   return rows.filter((run) => !skipped.has(run));
 }
 
@@ -2392,7 +2478,7 @@ function prio(priority: number, part: Seg): BarSegment {
 /** Row 1, left: priorities 0 (mark, `swarm`, elapsed) .. 6 (slots); the lower the number the later it is dropped. */
 function summary(model: SwarmBarModel, rows: readonly BarRun[], theme: BarTheme | undefined, mark: Seg, nowMono: number): BarSegment[] {
   const count = { run: 0, wait: 0, queued: 0, done: 0, fail: 0, timeout: 0, cancel: 0, stall: 0 };
-  for (const run of countedRows(rows)) {
+  countedRows(rows).forEach((run) => {
     if (run.state === "running" || run.state === "starting" || run.state === "handing_off") count.run++;
     else if (run.state === "waiting") count.wait++;
     else if (run.state === "queued") count.queued++;
@@ -2401,7 +2487,7 @@ function summary(model: SwarmBarModel, rows: readonly BarRun[], theme: BarTheme 
     else if (run.state === "timed_out") count.timeout++;
     else count.cancel++;
     if (run.stalled) count.stall++;
-  }
+  });
   const live = rows.some((run) => !isTerminal(run.state));
   let elapsed = rows.reduce((max, run) => Math.max(max, runElapsedS(run, nowMono)), 0);
   if (live && model.swarmTimer) elapsed = Math.max(elapsed, timerAt(model.swarmTimer, nowMono));
@@ -2512,16 +2598,21 @@ export function renderSwarmBarFrame(model: SwarmBarModel, width: number, theme: 
   let line2: string | undefined;
   let shown = 0;
   // as many rows as fit, each with as much activity as fits; only then fewer rows
-  for (let k = candidates.length; k >= 1 && line2 === undefined; k--) {
-    for (const activityCap of [cap, 12, 0]) {
+  let k = candidates.length;
+  unfold(() => {
+    if (k < 1) return true;
+    const fitting = first([cap, 12, 0], (activityCap) => {
       const parts = agentParts(k, activityCap);
-      if (fitsBar(theme, parts, [], width)) {
-        line2 = composeBar(theme, parts, [], width);
-        shown = k;
-        break;
-      }
+      return fitsBar(theme, parts, [], width) ? parts : undefined;
+    });
+    if (fitting === undefined) {
+      k--;
+      return;
     }
-  }
+    line2 = composeBar(theme, fitting, [], width);
+    shown = k;
+    return true;
+  });
   if (line2 === undefined) {
     // not even one row fits: the composer drops `+N more`, then clips the row
     line2 = composeBar(theme, agentParts(1, 0), [], width);
@@ -2785,7 +2876,7 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     if (mode !== "headless") return;
     const now = clock();
     const current = new Set<string>();
-    for (const run of model.runs.values()) {
+    model.runs.forEach((run) => {
       const line = `[swarm] ${run.agent} ${run.state} ${formatElapsed(runElapsedS(run, now))}\n`;
       const spawned = `${run.key}@${run.seq}:spawn`;
       const settled = `${run.key}@${run.seq}:settle`;
@@ -2799,9 +2890,11 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
         announced.add(settled);
         writeErr(line);
       }
-    }
+    });
     // run generations are never reused (`seq`), so the marks of rows that went away can go too
-    for (const mark of announced) if (!current.has(mark)) announced.delete(mark);
+    announced.forEach((mark) => {
+      if (!current.has(mark)) announced.delete(mark);
+    });
   }
 
   /** `realm status --workspace <root>`, JSON `snapshot.state`; undefined when realm is missing, failing or unreadable. */
@@ -3070,13 +3163,13 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     restack = undefined;
     if (trailingRender !== undefined) timers.clearTimeout(trailingRender);
     trailingRender = undefined;
-    for (const unsub of unsubs) safe(unsub);
+    unsubs.forEach(safe);
     unsubs = [];
     if (ticker !== undefined) timers.clearInterval(ticker);
     if (watcher !== undefined) timers.clearInterval(watcher);
     if (realmTimer !== undefined) timers.clearInterval(realmTimer);
     if (wake !== undefined) timers.clearTimeout(wake);
-    for (const handle of remountTimers) timers.clearTimeout(handle);
+    remountTimers.forEach((handle) => timers.clearTimeout(handle));
     remountTimers.clear();
     ticker = undefined;
     watcher = undefined;
@@ -3145,7 +3238,6 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
 
 /** Cheap fingerprint of what the rows say; a bus frame that changes it renders at once, others wait for the gap. */
 function barSignature(model: SwarmBarModel): string {
-  let sig = String(model.runs.size);
-  for (const run of model.runs.values()) sig += `|${run.key}:${run.state}:${run.stalled ? 1 : 0}:${isDetached(run) ? 1 : 0}`;
-  return sig;
+  const rows = Array.from(model.runs.values(), (run) => `|${run.key}:${run.state}:${run.stalled ? 1 : 0}:${isDetached(run) ? 1 : 0}`);
+  return `${model.runs.size}${rows.join("")}`;
 }

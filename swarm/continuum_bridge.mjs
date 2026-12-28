@@ -155,7 +155,7 @@ const out = { mode, kernel: KERNEL_VERSION, phase_machine: PHASE_MACHINE_VERSION
 if (mode === 'ensure-schema') {
   const raw = readFileSync(`${HERE}/continuum_schema.sql`, 'utf8');
   const stmts = raw.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').split(/;\s*\n/).map((s) => s.trim()).filter((s) => s.startsWith('CREATE TABLE'));
-  for (const s of stmts) sql(s);
+  stmts.forEach((s) => sql(s));
   const tables = sqlRows(`SHOW TABLES`).map((r) => r[0]).filter((t) => t.startsWith('continuum_'));
   out.results.push({ applied: stmts.length, continuum_tables: tables });
   console.log(JSON.stringify(out, null, 1));

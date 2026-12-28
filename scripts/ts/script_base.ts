@@ -7,6 +7,7 @@
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { swarmDir } from "../../omp/src/paths.ts";
+import { walkIndex } from "../../omp/src/continuum.ts";
 
 // Phase 7 D-09: the one TS copy of the path helpers lives in the omp package; re-exported for script consumers.
 export { gitToplevel, swarmDir } from "../../omp/src/paths.ts";
@@ -24,16 +25,19 @@ export type AgentArgs = {
 
 export function parseAgentArgs(argv: string[]): AgentArgs {
   const out: AgentArgs = { json: false, dryRun: false, root: ".", rest: [] };
-  const args = [...argv];
-  while (args.length) {
-    const tok = args.shift() as string;
-    if (tok === "--task-id") out.taskId = args.shift();
-    else if (tok === "--correlation-id") out.correlationId = args.shift();
-    else if (tok === "--root") out.root = args.shift() ?? ".";
-    else if (tok === "--json") out.json = true;
-    else if (tok === "--dry-run") out.dryRun = true;
-    else out.rest.push(tok);
-  }
+  walkIndex(0, argv.length, (i) => {
+    const tok = argv[i];
+    if (tok === "--task-id") out.taskId = argv[i + 1];
+    else if (tok === "--correlation-id") out.correlationId = argv[i + 1];
+    else if (tok === "--root") out.root = argv[i + 1] ?? ".";
+    else {
+      if (tok === "--json") out.json = true;
+      else if (tok === "--dry-run") out.dryRun = true;
+      else out.rest.push(tok);
+      return i + 1;
+    }
+    return i + 2;
+  });
   return out;
 }
 
@@ -53,7 +57,9 @@ function emitEvent(root: string, payload: Record<string, unknown>): void {
     writeFileSync(resolve(dir, ".gitignore"), "*", { flag: "wx" }); // D-11: never overwrite
   } catch {}
   const record: Record<string, unknown> = { ...payload };
-  for (const key of ["task_id", "correlation_id"]) if (key in record) record[key] = loggedId(record[key]);
+  ["task_id", "correlation_id"].forEach((key) => {
+    if (key in record) record[key] = loggedId(record[key]);
+  });
   const line = JSON.stringify({ ts: new Date().toISOString(), ...record }) + "\n";
   appendFileSync(resolve(dir, "events.jsonl"), line);
 }

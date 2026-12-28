@@ -149,7 +149,7 @@ export function planArgs(ctx: ExtensionContext, params: PlanParams): string[] {
   if (params.prefix) args.push(`--prefix=${params.prefix}`);
   if (params.correlation_id) args.push(`--correlation-id=${params.correlation_id}`);
   if (params.priority) args.push(`--priority=${params.priority}`);
-  for (const item of params.acceptance ?? []) args.push(`--acceptance=${item}`);
+  params.acceptance?.forEach((item) => args.push(`--acceptance=${item}`));
   if (params.slices?.length) args.push(`--slices-json=${JSON.stringify(params.slices)}`);
   if (params.dry_run) args.push("--dry-run");
   return args;
