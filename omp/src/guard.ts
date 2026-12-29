@@ -1296,7 +1296,7 @@ function joinContinuations(command: string): string {
   const heredocs: PendingHeredoc[] = [];
   let quote: string | undefined; // `'`, `$'` or `"`
   const open = (arithmetic: boolean, backtick: boolean) => {
-    frames.push({ quote, arithmetic: arithmetic || (frames.at(-1)?.arithmetic ?? false), backtick });
+    frames.push({ quote, arithmetic, backtick });
     quote = undefined;
   };
   walkIndex(0, command.length, (i) => {
@@ -1327,7 +1327,8 @@ function joinContinuations(command: string): string {
     else if (c === "$" && (command[i + 1] === "'" || command[i + 1] === '"')) {
       quote = command[i + 1] === "'" ? "$'" : '"';
       return i + 2;
-    } else if (c === "(") open(command[i + 1] === "(", false);
+      // `((` and a group within it are arithmetic; a `$(…)` inside them is a command again, with its own comments
+    } else if (c === "(") open(command[i + 1] === "(" || (arithmetic && command[i - 1] !== "$"), false);
     else if (c === ")") quote = frames.pop()?.quote;
     else if (c === "#" && !arithmetic && (i === 0 || /[\s;&|()<>`]/.test(command[i - 1]))) {
       // a comment ends at the newline (or the closing backtick); its own backslash-newline continues nothing

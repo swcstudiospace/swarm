@@ -431,6 +431,7 @@ describe("HOOK-02", () => {
     ["CRLF is not a continuation", "true \\\r\nrm -rf /etc"],
     ["a continuation before the heredoc word", "cat <<\\\nEOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
     ["a continuation inside the heredoc word", "cat <<E\\\nOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
+    ["a comment in a substitution inside arithmetic", "echo $(( $(echo 1 # c \\\nrm -rf /etc\n) ))"],
   ])("%s", (_name, command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
