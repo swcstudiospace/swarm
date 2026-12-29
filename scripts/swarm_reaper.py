@@ -45,14 +45,23 @@ def _sample() -> dict:
     return build_report(entries, _SAMPLE_NOW)
 
 
+def _entry_line(e: dict) -> str:
+    reasons = ", ".join(e.get("reasons") or []) or "eligible"
+    return f"{e['decision']:<9} {int(e.get('size_bytes') or 0):>10}  {e.get('path')} [{reasons}]"
+
+
+def _reap_line(r: dict) -> str:
+    reason = r.get("reason") or "removed"
+    return f"removed={bool(r.get('removed'))} {r.get('path')} [{reason}]"
+
+
 def _table(report: dict) -> str:
     lines = [
         f"worktree reaper report (DRY-RUN ONLY, idle threshold {report['idle_threshold_secs']}s)",
         f"{'decision':<9} {'size_bytes':>10}  path [reasons]",
     ]
-    for e in report["entries"]:
-        reasons = ", ".join(e.get("reasons") or []) or "eligible"
-        lines.append(f"{e['decision']:<9} {int(e.get('size_bytes') or 0):>10}  {e.get('path')} [{reasons}]")
+
+    lines.extend(map(_entry_line, report["entries"]))
     lines.append(f"eligible={report['eligible_count']} hold={report['held_count']} "
                  f"eligible_bytes={report['eligible_bytes']}")
     return "\n".join(lines)
@@ -62,11 +71,7 @@ def _summary(report: dict, reap_results) -> str:
     base = _table(report)
     if reap_results is None:
         return base
-    lines = [base, "reap:"]
-    for r in reap_results:
-        reason = r.get("reason") or "removed"
-        lines.append(f"removed={bool(r.get('removed'))} {r.get('path')} [{reason}]")
-    return "\n".join(lines)
+    return "\n".join([base, "reap:", *map(_reap_line, reap_results)])
 
 
 def add_args(p):

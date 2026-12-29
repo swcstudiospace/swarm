@@ -33,6 +33,7 @@ ORCH_STATUS = ROOT / "scripts" / "orch_status.py"
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SWARM_PURE_PYTHON", "1")  # importing swarm.* must not load the native extension in this stdlib server
 from swarm.mcp_projection import PAGE_SIZE, Page, empty_page, parse_page, project_page, success_result  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 STRUCTURED_REVISION = "2025-06-18"
 PROTOCOL_VERSIONS = (STRUCTURED_REVISION, "2024-11-05")  # newest first; an unknown request is answered with the first
@@ -136,16 +137,20 @@ def _capture_stdout(proc: subprocess.Popen[bytes], deadline: float) -> bytes:
     buffered = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
-        while True:
+
+        def pull(received: bytearray) -> bytearray | kernel.Land[bytes]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
                 raise subprocess.TimeoutExpired(proc.args, BACKEND_TIMEOUT_S)
             chunk = os.read(fd, 65536)
             if not chunk:
-                return bytes(buffered)
-            buffered += chunk
-            if len(buffered) > BACKEND_STDOUT_MAX_BYTES:
+                return kernel.Land(bytes(received))
+            received += chunk
+            if len(received) > BACKEND_STDOUT_MAX_BYTES:
                 raise _Overflow
+            return received
+
+        return kernel.drive(pull, buffered)
 
 
 def _run_backend(correlation_id: str | None) -> tuple[int, bytes] | str:
@@ -299,19 +304,16 @@ def handle(session: Session, msg: object) -> dict[str, Any] | None:
 
 def _json_depth(value: object) -> int:
     """The number of containers nested in value, the outermost included. Iterative, so a hostile input cannot exhaust the stack."""
-    deepest = 0
-    stack: list[tuple[object, int]] = [(value, 1)]
-    while stack:
-        node, depth = stack.pop()
-        if isinstance(node, dict):
-            children: Any = node.values()
-        elif isinstance(node, list):
-            children = node
-        else:
-            continue
-        deepest = max(deepest, depth)
-        stack.extend((child, depth + 1) for child in children)
-    return deepest
+
+    def descend(state: tuple[list[Any], int]) -> tuple[list[Any], int] | kernel.Land[int]:
+        level, depth = state
+        if not level:
+            return kernel.Land(depth)
+        nested = [child for node in level for child in (node.values() if isinstance(node, dict) else node)
+                  if isinstance(child, (dict, list))]
+        return nested, depth + 1
+
+    return kernel.drive(descend, ([value] if isinstance(value, (dict, list)) else [], 0))
 
 
 def _refused_for_depth(msg: object) -> dict[str, Any] | None:
@@ -353,10 +355,13 @@ def read_request(stream: Any) -> Any:
         return raw if len(raw) - 1 <= MAX_LINE_BYTES else _OVERSIZED
     if len(raw) <= MAX_LINE_BYTES:  # end of input after a short final line
         return raw
-    while True:
-        rest = stream.readline(MAX_LINE_BYTES)
+
+    def discard(rest: bytes) -> bytes | kernel.Land[object]:
         if not rest or rest.endswith(b"\n"):
-            return _OVERSIZED
+            return kernel.Land(_OVERSIZED)
+        return stream.readline(MAX_LINE_BYTES)
+
+    return kernel.drive(discard, stream.readline(MAX_LINE_BYTES))
 
 
 def main(argv: list[str]) -> int:
@@ -367,11 +372,11 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"status": "ok", "agent": "A01", "script": "swarm_mcp", "dry_run": True,
                           "protocol_versions": list(PROTOCOL_VERSIONS), "server": SERVER_INFO}))
         return 0
-    session = Session()
-    while True:
+
+    def serve(session: Session) -> Session | kernel.Land[int]:
         raw = read_request(sys.stdin.buffer)
         if raw is None:
-            break
+            return kernel.Land(0)
         if raw is _OVERSIZED:
             reply = _error(None, INVALID_REQUEST, f"request line exceeds {MAX_LINE_BYTES} bytes")
         else:
@@ -379,7 +384,9 @@ def main(argv: list[str]) -> int:
         if reply is not None:
             sys.stdout.buffer.write(json.dumps(reply).encode("ascii") + b"\n")
             sys.stdout.buffer.flush()
-    return 0
+        return session
+
+    return kernel.drive(serve, Session())
 
 
 if __name__ == "__main__":

@@ -36,6 +36,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
+from itertools import accumulate, chain, count, islice  # noqa: E402
+from typing import NamedTuple  # noqa: E402
 
 MAX_FILE_BYTES = 1 << 20
 MAX_FILES = 2000
@@ -60,6 +64,10 @@ _SLUG_PART = re.compile(r"[a-z]+|[0-9]{1,4}|v[0-9]{1,3}")
 _UUID_SEGMENT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _HEX_SEGMENT = re.compile(r"(?:0x)?[0-9a-fA-F]{32,}")
 MIN_QUERY_SECRET_LEN = 8
+
+
+_WORD_RUN = re.compile(r"[\w$]*")  # str.isalnum(), "_" or "$": `\w` is exactly isalnum() or "_" for every code point
+_STRING_BODY = {quote: re.compile(rf"(?:[^\\{quote}]++|\\.)*+{quote}", re.S) for quote in "\"'`"}  # the rest of a literal, past its opening quote
 
 
 def _segment_is_key(segment: str) -> bool:
@@ -132,12 +140,16 @@ def rpc_url_inspect(url: str) -> dict:
     if parts.username is not None or parts.password is not None:
         length = len(parts.password or parts.username or "")
         issues.append({"code": "credentials", "detail": f"userinfo credentials embedded in the URL ({length} chars)"})
-    for index, segment in enumerate(s for s in parts.path.split("/") if s):
-        if _segment_is_key(segment):
-            issues.append({"code": "path-key", "detail": f"path segment {index + 1} looks like an API key ({len(segment)} chars)"})
-    for name, value in parse_qsl(parts.query, keep_blank_values=True):
-        if name.lower() in QUERY_KEY_NAMES and len(value) >= MIN_QUERY_SECRET_LEN:
-            issues.append({"code": "query-key", "detail": f"query parameter {name!r} carries a secret ({len(value)} chars)"})
+    issues.extend(
+        {"code": "path-key", "detail": f"path segment {index + 1} looks like an API key ({len(segment)} chars)"}
+        for index, segment in enumerate(s for s in parts.path.split("/") if s)
+        if _segment_is_key(segment)
+    )
+    issues.extend(
+        {"code": "query-key", "detail": f"query parameter {name!r} carries a secret ({len(value)} chars)"}
+        for name, value in parse_qsl(parts.query, keep_blank_values=True)
+        if name.lower() in QUERY_KEY_NAMES and len(value) >= MIN_QUERY_SECRET_LEN
+    )
     return result
 
 
@@ -171,21 +183,13 @@ def url_scheme_userinfo(url: str) -> tuple[str, str]:
 
 
 def _blank(code: list[str], start: int, stop: int) -> None:
-    for index in range(start, stop):
-        code[index] = " "
+    code[start:stop] = " " * (stop - start)
 
 
 def _close_index(line: str, start: int, quote: str) -> int:
     """Index of the next unescaped `quote` at or after `start`, or -1 when the line has none."""
-    index = start
-    while index < len(line):
-        if line[index] == "\\":
-            index += 2
-            continue
-        if line[index] == quote:
-            return index
-        index += 1
-    return -1
+    match = _STRING_BODY[quote].match(line, start)
+    return match.end() - 1 if match else -1
 
 
 _OPENER_PUNCT = frozenset("=([{,:;?!&|+-*/%<")  # a quote or backtick after one of these starts a literal; a bare `>` does not (a JSX tag closes with it)
@@ -206,9 +210,7 @@ _URL_SCHEMES = frozenset({"http", "https", "ftp", "ftps", "file", "ws", "wss", "
 def _url_scheme_before(line: str, colon: int) -> bool:
     """Whether the word before the colon at `colon` is a URL scheme, so that a `//` after it belongs to a URL (`https://`). Any other word
     (`c://`) makes the `//` a comment."""
-    start = colon
-    while start and line[start - 1].isalnum():
-        start -= 1
+    start = next((i + 1 for i in range(colon - 1, -1, -1) if not line[i].isalnum()), 0)
     return line[start:colon].lower() in _URL_SCHEMES
 
 
@@ -217,28 +219,40 @@ def _regex_end(line: str, start: int, memo: dict[tuple[int, bool], int]) -> int:
     the first unescaped `/` outside a character class. `memo` holds, per (position, in-class) state, where the body closes from there, so
     the scan of a line is linear however many slashes start regex candidates."""
     visited: list[tuple[int, bool]] = []
-    index, in_class, result = start, False, -1
-    while index < len(line):
-        state = (index, in_class)
+
+    def step(state: tuple[int, bool]) -> tuple[int, bool] | kernel.Land[int]:
+        index, in_class = state
+        if index >= len(line):
+            return kernel.Land(-1)
         if state in memo:
-            result = memo[state]
-            break
+            return kernel.Land(memo[state])
         visited.append(state)
         char = line[index]
         if char == "\\":
-            index += 2
-            continue
+            return index + 2, in_class
         if char == "[":
-            in_class = True
-        elif char == "]":
-            in_class = False
-        elif char == "/" and not in_class:
-            result = index
-            break
-        index += 1
-    for state in visited:
-        memo[state] = result
+            return index + 1, True
+        if char == "]":
+            return index + 1, False
+        if char == "/" and not in_class:
+            return kernel.Land(index)
+        return index + 1, in_class
+
+    result = kernel.drive(step, (start, False))
+    memo.update(dict.fromkeys(visited, result))
     return result
+
+
+class _At(NamedTuple):
+    """Where _scan_line stands: the next column, the previous token, and where the template text being read starts."""
+
+    index: int
+    prev: str
+    span: int
+
+
+_TEMPLATE_RUN = re.compile(r"[^\\`$]+")  # template text between the characters that can end or interrupt it
+_BLANK_RUN = re.compile(r"[ \t\r\n\f\v]+")
 
 
 def _scan_line(line: str, state: tuple[tuple, str], markup: bool) -> tuple[str, list[tuple[int, int]], tuple[tuple, str]]:
@@ -251,107 +265,94 @@ def _scan_line(line: str, state: tuple[tuple, str], markup: bool) -> tuple[str, 
     code = list(line)
     strings: list[tuple[int, int]] = []
     size = len(line)
-    index = 0
-    span = 0  # where the template text being read starts, while a template is open
     regex_memo: dict[tuple[int, bool], int] = {}  # per line: where a regex body closes from each (position, in-class) state
-    while index < size:
+
+    def step(at: _At) -> _At | kernel.Land[_At]:
+        index, prev, span = at
+        if index >= size:
+            return kernel.Land(at)
         top = stack[-1] if stack else None
         if top == "`":  # template text: up to the closing backtick or a `${` substitution
+            if run := _TEMPLATE_RUN.match(line, index):
+                return _At(run.end(), prev, span)
             char = line[index]
             if char == "\\":
-                index += 2
-            elif char == "`":
+                return _At(index + 2, prev, span)
+            if char == "`":
                 strings.append((span, index + 1))
                 stack.pop()
-                prev = "str"
-                index += 1
-            elif line.startswith("${", index):
+                return _At(index + 1, "str", span)
+            if line.startswith("${", index):
                 strings.append((span, index))
                 stack.append(0)  # the substitution is code, its braces counted
-                prev = "{"
-                index += 2
-            else:
-                index += 1
-            continue
+                return _At(index + 2, "{", span)
+            return _At(index + 1, prev, span)
         if top in ("*/", "-->"):
             end = line.find(top, index)
             stop = size if end < 0 else end + len(top)
             _blank(code, index, stop)
             if end < 0:
-                break
+                return kernel.Land(at)
             stack.pop()
-            index = stop
-            continue
+            return _At(stop, prev, span)
+        if run := _BLANK_RUN.match(line, index):
+            return _At(run.end(), prev, span)
         char = line[index]
-        if char in " \t\r\n\f\v":
-            index += 1
-        elif line.startswith("//", index) and not (index and line[index - 1] == ":" and _url_scheme_before(line, index - 1)):  # `https://` is a URL
+        if line.startswith("//", index) and not (index and line[index - 1] == ":" and _url_scheme_before(line, index - 1)):  # `https://` is a URL
             _blank(code, index, size)
-            break
-        elif line.startswith("/*", index) or (markup and line.startswith("<!--", index)):
+            return kernel.Land(at)
+        if line.startswith("/*", index) or (markup and line.startswith("<!--", index)):
             closer = "*/" if line.startswith("/*", index) else "-->"
             end = line.find(closer, index + (2 if closer == "*/" else 4))
             stop = size if end < 0 else end + len(closer)
             _blank(code, index, stop)
             if end < 0:
                 stack.append(closer)
-                break
-            index = stop
-        elif char.isalnum() or char in "_$":
-            end = index + 1
-            while end < size and (line[end].isalnum() or line[end] in "_$"):
-                end += 1
-            prev = line[index:end]
-            index = end
-        elif char in "\"'":
+                return kernel.Land(at)
+            return _At(stop, prev, span)
+        if char.isalnum() or char in "_$":
+            end = _WORD_RUN.match(line, index + 1).end()
+            return _At(end, line[index:end], span)
+        if char in "\"'":
             end = _close_index(line, index + 1, char) if _opens(prev) else -1
             if end < 0:  # text: an apostrophe in prose, or a quote that opens no literal, masks nothing and the rest is code
-                prev = char
-                index += 1
-            else:
-                strings.append((index, end + 1))
-                prev = "str"
-                index = end + 1
-        elif char == "`":
+                return _At(index + 1, char, span)
+            strings.append((index, end + 1))
+            return _At(end + 1, "str", span)
+        if char == "`":
             if _opens(prev):
                 stack.append("`")
                 span = index + 1
-            prev = char
-            index += 1
-        elif char == "{":
+            return _At(index + 1, char, span)
+        if char == "{":
             if top is not None:  # inside a substitution: one more open brace
                 stack[-1] += 1
-            prev = char
-            index += 1
-        elif char == "}":
+            return _At(index + 1, char, span)
+        if char == "}":
             if top is not None and stack[-1] == 0:  # the substitution closes: the template text resumes
                 stack.pop()
                 span = index + 1
             elif top is not None:
                 stack[-1] -= 1
-            prev = char
-            index += 1
+            return _At(index + 1, char, span)
+        if char == "/" and not (index and line[index - 1] == "<") and _opens(prev):  # a regex literal, when its body closes on this line; `</p>` is a closing tag
+            end = _regex_end(line, index + 1, regex_memo)
+            if end >= 0:
+                stop = next((i for i in range(end + 1, size) if not line[i].isalpha()), size)  # past the flags
+                strings.append((index, stop))
+                return _At(stop, "str", span)
+        if char == ">" and index and line[index - 1] == "=":
+            prev = "=>"  # the arrow is one token; a bare `>` is not an opener
+        elif char in "+-" and index and line[index - 1] == char:
+            prev = char * 2  # `++` and `--` end an operand, so a `/` after them divides
         else:
-            if char == "/" and not (index and line[index - 1] == "<") and _opens(prev):  # a regex literal, when its body closes on this line; `</p>` is a closing tag
-                end = _regex_end(line, index + 1, regex_memo)
-                if end >= 0:
-                    stop = end + 1
-                    while stop < size and line[stop].isalpha():  # the flags
-                        stop += 1
-                    strings.append((index, stop))
-                    prev = "str"
-                    index = stop
-                    continue
-            if char == ">" and index and line[index - 1] == "=":
-                prev = "=>"  # the arrow is one token; a bare `>` is not an opener
-            elif char in "+-" and index and line[index - 1] == char:
-                prev = char * 2  # `++` and `--` end an operand, so a `/` after them divides
-            else:
-                prev = char
-            index += 1
+            prev = char
+        return _At(index + 1, prev, span)
+
+    end_state = kernel.drive(step, _At(0, prev, 0))
     if stack and stack[-1] == "`":  # a template open at the line's end runs on to the next line
-        strings.append((span, size))
-    return "".join(code), strings, (tuple(stack), prev)
+        strings.append((end_state.span, size))
+    return "".join(code), strings, (tuple(stack), end_state.prev)
 
 
 _URL = re.compile(r"""(?:https?|wss?)://[^\s"'`<>)\]},;]+""")
@@ -458,18 +459,22 @@ def _finding(fid: str, severity: str, summary: str, location: str) -> dict:
 def _url_findings(url: str, location: str, *, rpc_context: bool, public_env: bool = False) -> list[dict]:
     """Findings for one URL. Credentials are reported everywhere; keys and insecure transport only where the URL is an
     RPC endpoint (`rpc_context`), so image CDN paths and docs links do not read as RPC keys."""
-    found = []
-    info = rpc_url_inspect(url)
-    for issue in info["issues"]:
+
+    def as_finding(issue: dict) -> dict | None:
         code, detail = issue["code"], issue["detail"]
         if code == "credentials":
-            found.append(_finding("DAPP-RPC-CREDENTIALS", "blocker", f"URL with embedded credentials ships to every user: {detail}", location))
-        elif code in ("path-key", "query-key") and rpc_context:
+            return _finding("DAPP-RPC-CREDENTIALS", "blocker", f"URL with embedded credentials ships to every user: {detail}", location)
+        if code in ("path-key", "query-key") and rpc_context:
             where = "public client env variable" if public_env else "frontend source"
-            found.append(_finding("DAPP-RPC-KEY", "major", f"RPC URL with an embedded API key in {where}: {detail}; proxy it server-side", location))
-        elif code == "insecure-scheme" and rpc_context:
-            found.append(_finding("DAPP-RPC-INSECURE", "major", f"RPC endpoint over cleartext transport: {detail}", location))
-    return found
+            return _finding("DAPP-RPC-KEY", "major", f"RPC URL with an embedded API key in {where}: {detail}; proxy it server-side", location)
+        if code == "insecure-scheme" and rpc_context:
+            return _finding("DAPP-RPC-INSECURE", "major", f"RPC endpoint over cleartext transport: {detail}", location)
+        return None
+
+    return [found for found in map(as_finding, rpc_url_inspect(url)["issues"]) if found is not None]
+
+
+_PAREN = re.compile(r"[()]")
 
 
 def _call_text(lines: list[str], index: int, start: int) -> str:
@@ -477,22 +482,23 @@ def _call_text(lines: list[str], index: int, start: int) -> str:
     (at most 5 lines). Object-style calls without a parenthesis (viem `functionName: 'approve', args: [...]`) use the next 2 lines."""
     depth = 0
     chunks: list[str] = []
-    for offset in range(5):
-        if index + offset >= len(lines):
-            break
+
+    def read_line(offset: int) -> str | None:
+        nonlocal depth
         segment = lines[index + offset][start if offset == 0 else 0:]
-        for position, char in enumerate(segment):
-            if char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-                if depth <= 0:
-                    chunks.append(segment[:position + 1])
-                    return " ".join(chunks)
+        parens = list(_PAREN.finditer(segment))
+        depths = list(accumulate((1 if paren[0] == "(" else -1 for paren in parens), initial=depth))
+        end = next((paren.end() for paren, after in zip(parens, depths[1:]) if paren[0] == ")" and after <= 0), None)
+        if end is not None:
+            return " ".join([*chunks, segment[:end]])
+        depth = depths[-1]
         chunks.append(segment)
         if offset == 0 and depth == 0:
             return " ".join([segment, *lines[index + 1:index + 3]])
-    return " ".join(chunks)
+        return None
+
+    text = kernel.first(read_line, range(min(5, len(lines) - index)))
+    return " ".join(chunks) if text is None else text
 
 
 def _keyword_kind(keyword: str) -> str:
@@ -515,14 +521,9 @@ def _name_kinds(word: str) -> frozenset[str]:
     lower = word.lower()
     if _LOCATOR_NAME.search(lower):
         return frozenset()
-    kinds: set[str] = set()
-    for match in _KEY_WORD.finditer(lower):
-        keyword = match.group(0)
-        kind = _keyword_kind(keyword)
-        kinds.add(kind)
-        if kind != "bare" or "seed" in keyword:
-            kinds.add("mnemonic")
-    return frozenset(kinds)
+    found = [(match[0], _keyword_kind(match[0])) for match in _KEY_WORD.finditer(lower)]
+    mnemonic = ("mnemonic" for keyword, kind in found if kind != "bare" or "seed" in keyword)
+    return frozenset(chain((kind for _, kind in found), mnemonic))
 
 
 _MNEMONIC = re.compile(r"[a-z]+(?: [a-z]+)*")  # lowercase words separated by single spaces
@@ -549,19 +550,11 @@ def _key_length_ok(kind: str, joined: str) -> bool:
     return True
 
 
-def _string_end(text: str, start: int) -> int:
-    """Index just past the string literal opening at `start`, or the end of the text when it is unclosed."""
-    quote, index = text[start], start + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-        elif text[index] == quote:
-            return index + 1
-        else:
-            index += 1
-    return len(text)
-
-
+_TOKEN = re.compile(  # an unclosed string runs to the end of the text, a lone trailing backslash included
+    r"""(?P<space>\s+)|(?P<str>"(?:[^\\"]++|\\.)*+(?:"|\\?\Z)|'(?:[^\\']++|\\.)*+(?:'|\\?\Z)|`(?:[^\\`]++|\\.)*+(?:`|\\?\Z))"""
+    r"""|(?P<word>[\w$]+)|(?P<open>[(\[{])|(?P<close>[)\]}])|(?P<op>.)""",
+    re.S,
+)
 _JOIN_OPERATORS = frozenset("+*")  # operators that join string fragments into one value: a concatenation or a repetition
 
 
@@ -572,37 +565,22 @@ def _tokens(text: str) -> list[tuple[str, str, bool]]:
     standalone: nothing can be read from it."""
     tokens: list[tuple[str, str, bool]] = []
     stack: list[bool] = []  # per open bracket: True for a grouping parenthesis
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char.isspace():
-            index += 1
-        elif char in _QUOTES:
-            end = _string_end(text, index)
-            literal = text[index:end]
-            closed = len(literal) >= 2 and literal[-1] == char
-            tokens.append(("str", literal, closed and all(stack)))
-            index = end
-        elif char.isalnum() or char in "_$":
-            end = index + 1
-            while end < len(text) and (text[end].isalnum() or text[end] in "_$"):
-                end += 1
-            tokens.append(("word", text[index:end], False))
-            index = end
-        elif char in "([{":
+
+    def add(match: re.Match[str]) -> None:
+        kind, value = match.lastgroup, match[0]
+        if kind == "space":
+            return
+        standalone = False
+        if kind == "str":
+            standalone = len(value) >= 2 and value[-1] == value[0] and all(stack)
+        elif kind == "open":
             previous = tokens[-1] if tokens else None
-            grouping = char == "(" and (previous is None or previous[0] in ("op", "open"))
-            stack.append(grouping)
-            tokens.append(("open", char, False))
-            index += 1
-        elif char in ")]}":
-            if stack:
-                stack.pop()
-            tokens.append(("close", char, False))
-            index += 1
-        else:
-            tokens.append(("op", char, False))
-            index += 1
+            stack.append(value == "(" and (previous is None or previous[0] in ("op", "open")))
+        elif kind == "close" and stack:
+            stack.pop()
+        tokens.append((kind, value, standalone))
+
+    kernel.each(add, _TOKEN.finditer(text))
     return tokens
 
 
@@ -615,17 +593,18 @@ def _judge(code: str, kinds: frozenset[str], loc: str, findings: list[dict], rea
     Strings inside a call's arguments, an array or an object are not read here."""
     text = _strip_type_assertion(code.strip())
     tokens = _tokens(text)
-    index = 0
-    while index < len(tokens):
-        token_kind, value, standalone = tokens[index]
+
+    def judge_from(index: int) -> int | kernel.Land[None]:
+        if index >= len(tokens):
+            return kernel.Land(None)
+        token_kind, _, standalone = tokens[index]
         if token_kind != "str" or not standalone:
-            index += 1
-            continue
-        run = [value]
-        end = index + 1
-        while end + 1 < len(tokens) and tokens[end] == ("op", "+", False) and tokens[end + 1][0] == "str" and tokens[end + 1][2]:
-            run.append(tokens[end + 1][1])
-            end += 2
+            return index + 1
+        end = next(
+            at for at in count(index + 1, 2)
+            if not (at + 1 < len(tokens) and tokens[at] == ("op", "+", False) and tokens[at + 1][0] == "str" and tokens[at + 1][2])
+        )
+        run = [value for _, value, _ in tokens[index:end:2]]
         before = tokens[index - 1] if index else None
         after = tokens[end] if end < len(tokens) else None
         joins = any(token is not None and token[0] == "op" and token[1] in _JOIN_OPERATORS for token in (before, after))
@@ -639,26 +618,31 @@ def _judge(code: str, kinds: frozenset[str], loc: str, findings: list[dict], rea
                 findings.append(_finding("DAPP-KEY-MATERIAL", "blocker", f"key material literal in source ({len(joined)} chars, value not shown)", loc))
             if after is not None and after[0] in ("word", "str"):  # junk after the literal: the expression is not understood
                 reasons.append(f"{loc}: {reason}")
-        index = end
+        return end
+
+    kernel.drive(judge_from, 0)
 
 
 def _check_list(items: list[str], kinds: frozenset[str], loc: str, findings: list[dict], reasons: list[str], depth: int,
                 budget: _LineBudget) -> None:
     """The rule for each element of a key-named list: a nested list is read as a list of its own, up to MAX_LIST_DEPTH, and every other
     element is judged as a value with the element reason."""
-    for item in items:
+
+    def check_item(item: str) -> None:
         text = _strip_type_assertion(item.strip())
         if text.startswith("["):
             if depth + 1 > MAX_LIST_DEPTH:
                 reasons.append(f"{loc}: key-named list is nested too deeply (value not checked)")
-                continue
+                return
             nested = _read_list(_Cursor(text, [], 0, 0, at_file_end=True, budget=budget))
             if nested is None:
                 reasons.append(f"{loc}: key-named list has a nested list that is not closed (value not checked)")
             else:
                 _check_list(nested, kinds, loc, findings, reasons, depth + 1, budget)
-            continue
+            return
         _judge(text, kinds, loc, findings, reasons, _ELEMENT_REASON)
+
+    kernel.each(check_item, items)
 
 
 class _Cursor:
@@ -704,12 +688,10 @@ class _Cursor:
         return self._row == 0 and self._stop is not None and self._col >= self._stop
 
     def peek(self, offset: int = 0) -> str:
-        row, col = self._row, self._col
-        for _ in range(offset):
-            if self._blocked(row, col):
-                return ""
-            row, col = self._next(row, col)
-        return self._char(row, col)
+        at = self._row, self._col
+        if offset:  # a blocked position stays put, and reads as ""
+            at = functools.reduce(lambda at, _: at if self._blocked(*at) else self._next(*at), range(offset), at)
+        return self._char(*at)
 
     def upcoming(self, limit: int = 40) -> str:
         """The text of the cursor's row from the cursor, at most `limit` characters, read without consuming: a look-ahead for a first word."""
@@ -763,41 +745,50 @@ def _take_string(cur: _Cursor) -> str | None:
     literal may span lines. None when the window ends inside it."""
     quote = cur.take()
     text = [quote]
-    while True:
+
+    def step(_: None) -> kernel.Land[str | None] | None:
         char = cur.peek()
         if char == "":  # a string cut by the next key name on its line ends there; it is judged as the text it has
-            return "".join(text) if cur.at_stop() else None
+            return kernel.Land("".join(text) if cur.at_stop() else None)
         if char == "\n" and quote != "`":
-            return "".join(text)
+            return kernel.Land("".join(text))
         cur.take()
         text.append(char)
         if char == "\\":
             escaped = cur.take()
             if escaped == "":
-                return "".join(text) if cur.at_stop() else None
+                return kernel.Land("".join(text) if cur.at_stop() else None)
             text.append(escaped)
         elif char == quote:
-            return "".join(text)
+            return kernel.Land("".join(text))
+        return None
+
+    return kernel.drive(step, None)
 
 
 def _skip_block(cur: _Cursor) -> bool:
     """Consume a block comment whose `/*` is next. False when the window ends before it closes."""
     cur.take()
     cur.take()
-    while True:
+
+    def closed() -> bool | None:
         if cur.take_run(_BLOCK_RUN):
-            continue
+            return None
         char = cur.take()
         if char == "":
             return False
         if char == "*" and cur.peek() == "/":
             cur.take()
             return True
+        return None
+
+    return kernel.unfold(closed)
 
 
 def _skip_trivia(cur: _Cursor) -> bool:
     """Skip whitespace, line comments and complete block comments. False when a block comment is still open at the window's end."""
-    while True:
+
+    def skipped() -> bool | None:
         char = cur.peek()
         if char and char in " \t\r\f\v\n":
             cur.take()
@@ -808,6 +799,17 @@ def _skip_trivia(cur: _Cursor) -> bool:
                 return False
         else:
             return True
+        return None
+
+    return kernel.unfold(skipped)
+
+
+class _Expr(NamedTuple):
+    """What _read_code knows of the expression so far: open brackets, the last character and whether it closes an arrow `=>`."""
+
+    depth: int
+    last: str
+    arrow_end: bool  # an arrow's `>` continues the expression over a line break; a bare `>` or a `/>` ends it
 
 
 def _read_code(cur: _Cursor, annotated: bool) -> tuple[str, str]:
@@ -816,17 +818,16 @@ def _read_code(cur: _Cursor, annotated: bool) -> tuple[str, str]:
     closes an annotation; or `open` when the window ends first. Comments are dropped and string literals are read whole. A line break ends
     the expression only at depth zero, when the line does not end with an operator and the next line does not start with one."""
     code: list[str] = []
-    depth = 0
-    last = ""
-    arrow_end = False  # the last token is an arrow `=>`: its `>` continues the expression over a line break; a bare `>` or a `/>` ends it
-    while True:
+
+    def step(at: _Expr) -> _Expr | kernel.Land[tuple[str, str]]:
+        depth, last, arrow_end = at
         char = cur.peek()
         if char == "":
             if cur.at_stop():  # the next key name on the line starts here: the expression ends
-                return "end", "".join(code)
+                return kernel.Land(("end", "".join(code)))
             if cur.at_file_end and depth == 0 and last not in _OPEN_AT_END:
-                return "end", "".join(code)
-            return "open", ""
+                return kernel.Land(("end", "".join(code)))
+            return kernel.Land(("open", ""))
         run = cur.take_run(_CODE_RUN)
         if run:
             code.append(run)
@@ -838,40 +839,40 @@ def _read_code(cur: _Cursor, annotated: bool) -> tuple[str, str]:
             cur.take()
             if depth > 0 or last in _OPERATOR_END or (last == ">" and arrow_end):
                 code.append(" ")
-                continue
+                return at
             if not _skip_trivia(cur):
-                return "open", ""
+                return kernel.Land(("open", ""))
             following = cur.peek()
             if not annotated and last == ">" and not arrow_end and following != "" and _starts_angle(code):  # a bare `>` ends an angle-bracket value, unless the next line continues it
                 text = "".join(code).strip()
                 if following in _VALUE_START:  # a quote, backtick, `(` or `<` operand
                     if _CAST.fullmatch(text):
                         code.append(" ")  # the cast continues over the break: the literal, call or next cast on the next line is judged with the value
-                        continue
-                    return "ambiguous", ""  # another angle-bracket value: its shape is not read, so it is reported, never silently ended
+                        return at
+                    return kernel.Land(("ambiguous", ""))  # another angle-bracket value: its shape is not read, so it is reported, never silently ended
                 word = _WORD.match(cur.upcoming())
                 if following not in ";})]" and not (word is not None and word.group() in _STATEMENT_WORDS):  # any other operand, or a contextual word, continues the value: reported
-                    return "ambiguous", ""
+                    return kernel.Land(("ambiguous", ""))
             if following == "":
-                return ("end", "".join(code)) if cur.at_file_end else ("open", "")
+                return kernel.Land(("end", "".join(code)) if cur.at_file_end else ("open", ""))
             if following in _CONTINUE_START or (annotated and following == "="):
                 code.append(" ")
-                continue
-            return "end", "".join(code)
+                return at
+            return kernel.Land(("end", "".join(code)))
         elif char in _QUOTES:
             literal = _take_string(cur)
             if literal is None:
-                return "open", ""
+                return kernel.Land(("open", ""))
             code.append(literal)
             last = literal[-1]
         elif char == "/" and cur.peek(1) == "/":
             cur.skip_line()
         elif char == "/" and cur.peek(1) == "*":
             if not _skip_block(cur):
-                return "open", ""
+                return kernel.Land(("open", ""))
             code.append(" ")
         elif depth == 0 and char in ";,)}]":
-            return "end", "".join(code)
+            return kernel.Land(("end", "".join(code)))
         elif annotated and char == "=":
             cur.take()
             following = cur.peek()
@@ -881,7 +882,7 @@ def _read_code(cur: _Cursor, annotated: bool) -> tuple[str, str]:
                 last = following
                 arrow_end = following == ">"
             elif depth == 0:
-                return "assign", ""
+                return kernel.Land(("assign", ""))
             else:
                 code.append("=")
                 last = "="
@@ -894,6 +895,9 @@ def _read_code(cur: _Cursor, annotated: bool) -> tuple[str, str]:
             arrow_end = char == ">" and bool(code) and code[-1] == "="  # an arrow's `>` sits directly after its `=`
             code.append(char)
             last = char
+        return _Expr(depth, last, arrow_end)
+
+    return kernel.drive(step, _Expr(0, "", False))
 
 
 def _read_list(cur: _Cursor) -> list[str] | None:
@@ -902,25 +906,25 @@ def _read_list(cur: _Cursor) -> list[str] | None:
     cur.take()  # the opening bracket
     items: list[str] = []
     piece: list[str] = []
-    depth = 0
-    while True:
+
+    def step(depth: int) -> int | kernel.Land[list[str] | None]:
         run = cur.take_run(_LIST_RUN)
         if run:
             piece.append(run)
-            continue
+            return depth
         char = cur.peek()
         if char == "":
-            return None
+            return kernel.Land(None)
         if char in _QUOTES:
             literal = _take_string(cur)
             if literal is None:
-                return None
+                return kernel.Land(None)
             piece.append(literal)
         elif char == "/" and cur.peek(1) == "/":
             cur.skip_line()
         elif char == "/" and cur.peek(1) == "*":
             if not _skip_block(cur):
-                return None
+                return kernel.Land(None)
             piece.append(" ")
         else:
             cur.take()
@@ -930,22 +934,23 @@ def _read_list(cur: _Cursor) -> list[str] | None:
                 depth = max(0, depth - 1)
             elif char == "]" and depth == 0:
                 items.append("".join(piece))
-                return [item for item in items if item.strip()]
+                return kernel.Land([item for item in items if item.strip()])
             elif char == "]":
                 depth -= 1
             elif char == "," and depth == 0:
                 items.append("".join(piece))
-                piece = []
-                continue
+                piece.clear()
+                return depth
             piece.append(char)
+        return depth
+
+    return kernel.drive(step, 0)
 
 
 def _strip_type_assertion(text: str) -> str:
     """`text` without a trailing `as T`, `as const` or `satisfies T`, in one linear pass: the run of characters a type may hold is walked
     back from the end once, and the keyword is searched only inside that run, so no pattern backtracks."""
-    start = len(text)
-    while start and (text[start - 1].isalnum() or text[start - 1] in _TYPE_EXTRA):
-        start -= 1
+    start = next((i + 1 for i in range(len(text) - 1, -1, -1) if not (text[i].isalnum() or text[i] in _TYPE_EXTRA)), 0)
     match = _ASSERTION_KEYWORD.search(text, start)
     if match is None or match.end() >= len(text):
         return text
@@ -983,21 +988,17 @@ def _key_occurrences(line: str, strings: list[tuple[int, int]]) -> tuple[list[tu
             return spans[at]
         return None
 
-    found: list[tuple[int, str, int, str | None]] = []
-    suspect = False
     markup = _MARKUP.search(line) is not None  # a property of the line, so it is found once here, not once per occurrence
-    for match in _KEY_ASSIGNMENT.finditer(line):
-        quoted = match.group(1) is not None
-        name = match.group(1) or match.group(2)
-        start = match.start(1) if quoted else match.start(2)
-        kinds = _name_kinds(name)
-        if not kinds:
-            continue
-        literal = literal_at(start, match.start() if quoted else None)
-        if literal is not None:  # a stray quote in prose or JSX text can pair with the code's opening quote: markup on the line makes it suspect
-            suspect = suspect or (markup and _key_shaped_value_follows(line, match.end(), kinds))
-        else:
-            found.append((start, name, match.end(), match.group(3)))
+    named = ((match, 1 if match[1] is not None else 2) for match in _KEY_ASSIGNMENT.finditer(line))
+    keyed = ((match, match.start(group), match[group], _name_kinds(match[group])) for match, group in named)
+    placed = [
+        (match, start, name, kinds, literal_at(start, match.start() if match[1] is not None else None))
+        for match, start, name, kinds in keyed
+        if kinds
+    ]
+    found: list[tuple[int, str, int, str | None]] = [(start, name, match.end(), match[3]) for match, start, name, _, literal in placed if literal is None]
+    # a stray quote in prose or JSX text can pair with the code's opening quote: markup on the line makes it suspect
+    suspect = markup and any(_key_shaped_value_follows(line, match.end(), kinds) for match, _, _, kinds, literal in placed if literal is not None)
     end = _KEY_NAME_END.search(line)
     if end is not None and _name_kinds(end.group(1)) and literal_at(end.start(1)) is None:
         found.append((end.start(1), end.group(1), len(line), None))
@@ -1014,10 +1015,12 @@ def _key_material_findings(line: str, raw: str, strings: list[tuple[int, int]], 
     occurrences, suspect = _key_occurrences(line, strings)
     if suspect:  # a key assignment may sit inside a literal that a stray quote opened: the line is not analysed, and no value is shown
         reasons.append(f"{loc}: possible key assignment inside a quoted span at line {index + 1}: not analysed")
-    for position, (_, name, value, sep) in enumerate(occurrences):
+
+    def check_occurrence(position: int, occurrence: tuple[int, str, int, str | None]) -> None:
+        _, name, value, sep = occurrence
         kinds = _name_kinds(name)
         if not kinds:
-            continue
+            return
         if budget.spent:  # an earlier key line used the scan's last budget: this key line is not analysed
             raise _BudgetSpent()
         stop = occurrences[position + 1][0] if position + 1 < len(occurrences) else None
@@ -1025,66 +1028,70 @@ def _key_material_findings(line: str, raw: str, strings: list[tuple[int, int]], 
         if sep is None:  # the separator may start a following line of the window
             if not _skip_trivia(cur):
                 reasons.append(_gave_up(loc, "key-named assignment's value follows a block comment that is not closed"))
-                continue
+                return
             following = cur.peek()
             if following == "" and not cur.at_file_end:
                 reasons.append(_gave_up(loc, "key-named name's separator is not found"))
-                continue
+                return
             if following not in (":", "=") or cur.peek(1) in ("=", ">"):
-                continue
+                return
             cur.take()
             sep = following
         if not _skip_trivia(cur):
             reasons.append(_gave_up(loc, "key-named assignment's value follows a block comment that is not closed"))
-            continue
+            return
         if cur.at_stop():  # the value is the next key name's on this line
-            continue
+            return
         if sep == ":" and cur.peek() not in _VALUE_OPENERS:
             status, code = _read_code(cur, annotated=True)
             if status == "open":
                 reasons.append(_gave_up(loc, "key-named assignment's type annotation is not closed"))
-                continue
+                return
             if status == "end":  # no `=` follows: an interface member or an object property, judged as the expression it is
                 _judge(code, kinds, loc, findings, reasons, _SCALAR_REASON)
-                continue
+                return
             if not _skip_trivia(cur):
                 reasons.append(_gave_up(loc, "key-named assignment's value follows a block comment that is not closed"))
-                continue
+                return
             if cur.at_stop():
-                continue
+                return
         if cur.peek() == "":
             reasons.append(_gave_up(loc, "key-named assignment's value is not found"))
-            continue
+            return
         if cur.peek() == "[":
             items = _read_list(cur)
             if items is None:
                 reasons.append(_gave_up(loc, "key-named list is not closed"))
-                continue
+                return
             _check_list(items, kinds, loc, findings, reasons, 0, budget)
-            continue
+            return
         status, code = _read_code(cur, annotated=False)
         if status == "ambiguous":  # an angle-bracket value that a bare `>` ends before a literal: the literal may belong to it, so it is not analysed
             reasons.append(f"{loc}: key-named assignment's angle-bracket value continues into a literal on the next line: not analysed")
-            continue
+            return
         if status != "end":
             reasons.append(_gave_up(loc, "key-named assignment's value is not closed"))
-            continue
+            return
         _judge(code, kinds, loc, findings, reasons, _SCALAR_REASON)
+
+    kernel.each_star(check_occurrence, enumerate(occurrences))
 
 
 def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> list[dict]:
     findings: list[dict] = []
     lines = text.splitlines()
-    first_send = 0
-    has_chain = False
-    has_simulation = False
-    state: tuple[tuple, str] = ((), "")  # what the next line starts inside: the open constructs and the previous token (see _scan_line)
     markup = rel.lower().endswith(_MARKUP_SUFFIXES)  # `<!-- -->` is a comment in markup files only
+    # each line starts inside what the previous one left open: the constructs and the previous token (see _scan_line)
+    scans = accumulate(lines, lambda previous, raw: _scan_line(raw, previous[2], markup), initial=("", [], ((), "")))
+    code_lines: list[str] = []
     spent_reported = False  # the budget reason is given once per file, however many key lines follow
-    for number, raw in enumerate(lines, start=1):
-        line, strings, state = _scan_line(raw, state, markup)
+
+    def check_line(number: int, raw: str, scan: tuple) -> None:
+        nonlocal spent_reported
+        line, strings, _ = scan
+        code_lines.append(line)
         if not line.strip():
-            continue
+            return
         loc = f"{rel}:{number}"
         if _ETH_SIGN.search(line):
             findings.append(_finding("DAPP-ETH-SIGN", "blocker", "eth_sign signs an arbitrary 32-byte hash blind; use personal_sign or eth_signTypedData_v4", loc))
@@ -1100,7 +1107,7 @@ def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> 
                                      "setApprovalForAll grants control of a whole collection; show a dedicated confirmation naming operator and collection", loc))
         try:
             _key_material_findings(line, raw, strings, loc, reasons, lines, number - 1, budget, findings)  # every assignment on the line counts, not one per line
-        except _BudgetSpent:  # the scan's window-line budget ran out: this key line and the rest of the file are not analysed
+        except _BudgetSpent:  # the key-material window budget ran out: no more key analysis; the checks below still run
             if not spent_reported:
                 reasons.append(f"scan-line-budget-spent:{rel}")
                 spent_reported = True
@@ -1115,12 +1122,14 @@ def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> 
         if _WINDOW_ETHEREUM.search(line):
             findings.append(_finding("DAPP-WINDOW-ETHEREUM", "info", "direct window.ethereum use; wallets collide there, discover providers with EIP-6963", loc))
         rpc_context = bool(_RPC_CONTEXT.search(line))
-        for url in _URL.findall(line):
-            findings.extend(_url_findings(url, loc, rpc_context=rpc_context or bool(_RPC_CONTEXT.search(url))))
-        if not first_send and _SEND.search(line):
-            first_send = number
-        has_chain = has_chain or bool(_CHAIN.search(line))
-        has_simulation = has_simulation or bool(_SIMULATE.search(line))
+        findings.extend(chain.from_iterable(
+            _url_findings(url, loc, rpc_context=rpc_context or bool(_RPC_CONTEXT.search(url))) for url in _URL.findall(line)
+        ))
+
+    kernel.each_star(check_line, zip(count(1), lines, islice(scans, 1, None)))
+    first_send = next((number for number, line in enumerate(code_lines, start=1) if _SEND.search(line)), 0)
+    has_chain = any(map(_CHAIN.search, code_lines))
+    has_simulation = any(map(_SIMULATE.search, code_lines))
     if first_send and not has_chain:
         findings.append(_finding("DAPP-NO-CHAIN-CHECK", "major",
                                  "file sends transactions or signs typed data but never reads or enforces a chain id; verify the wallet chain before signing", f"{rel}:{first_send}"))
@@ -1142,20 +1151,23 @@ def _env_value(raw: str) -> str:
 
 def _scan_env(rel: str, text: str) -> list[dict]:
     findings: list[dict] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+
+    def check_env_line(number: int, line: str) -> None:
         match = _ENV_LINE.match(line)
         if not match:
-            continue
+            return
         name, value = match.group(1), _env_value(match.group(2))
         public = name.upper().startswith(PUBLIC_ENV_PREFIXES)
         if not public or not value:
-            continue
+            return
         loc = f"{rel}:{number}"
         if _SECRET_ENV_NAME.search(name) and not _NON_SECRET_ENV_SUFFIX.search(name):
             findings.append(_finding("DAPP-PUBLIC-SECRET-ENV", "blocker",
                                      f"{name} uses a client-exposed prefix and a secret-looking name ({len(value)} chars, value not shown)", loc))
         if re.match(r"(?:https?|wss?)://", value):
             findings.extend(_url_findings(value, loc, rpc_context=True, public_env=True))
+
+    kernel.each_star(check_env_line, enumerate(text.splitlines(), start=1))
     return findings
 
 
@@ -1165,11 +1177,11 @@ _URL_IN_KEY = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+")  # a URL inside a ma
 def _credentialed_url_in(text: str) -> bool:
     """True when a key holds a URL that carries a credential: userinfo, a key-looking path segment or a secret query parameter.
     Such a URL is never shown, so the key it sits in is shown by length only (every path that copies a key goes through _path_key)."""
-    for match in _URL_IN_KEY.finditer(text):
-        codes = {issue["code"] for issue in rpc_url_inspect(match.group(0))["issues"]}
-        if codes & {"credentials", "path-key", "query-key"}:
-            return True
-    return False
+    return any(
+        issue["code"] in ("credentials", "path-key", "query-key")
+        for match in _URL_IN_KEY.finditer(text)
+        for issue in rpc_url_inspect(match[0])["issues"]
+    )
 
 
 def _path_key(key) -> str:
@@ -1208,15 +1220,12 @@ class _Findings:
             del kept[MAX_FINDINGS:]
 
     def extend(self, findings) -> None:
-        for finding in findings:
-            self.append(finding)
+        kernel.each(self.append, findings)
 
     def listed(self) -> list[dict]:
         """The MAX_FINDINGS most severe findings: blocker first, then by location and id."""
-        out: list[dict] = []
-        for name in reversed(SEVERITIES):
-            out.extend(sorted(self._kept[name], key=_order)[:MAX_FINDINGS - len(out)])
-        return out
+        ranked = chain.from_iterable(sorted(self._kept[name], key=_order) for name in reversed(SEVERITIES))
+        return list(islice(ranked, MAX_FINDINGS))
 
 
 @functools.lru_cache(maxsize=4096)  # a key repeated across many aliases is looked up once; the cache is bounded
@@ -1244,13 +1253,15 @@ def _walk_structure(node, path: str, rel: str, findings: _Findings, ancestors: s
             return
         ancestors.add(id(node))
         try:
+            # list comprehensions are inlined (PEP 709): one frame per nesting level, so RecursionError strikes at the same depth
             if isinstance(node, dict):
-                for key, value in node.items():
+                [
                     _walk_structure(value, f"{path}.{_path_key(key)}" if path else _path_key(key), rel, findings, ancestors, budget,
                                     _key_kinds(str(key)))
+                    for key, value in node.items()
+                ]
             else:
-                for index, value in enumerate(node):
-                    _walk_structure(value, f"{path}[{index}]", rel, findings, ancestors, budget, kinds)
+                [_walk_structure(value, f"{path}[{index}]", rel, findings, ancestors, budget, kinds) for index, value in enumerate(node)]
         finally:
             ancestors.discard(id(node))
     elif isinstance(node, str):
@@ -1280,13 +1291,17 @@ def _scan_data(rel: str, text: str, suffix: str, yaml_module, findings: _Finding
         skipped.append(f"{rel}: skipped:unparsable {suffix.lstrip('.')} ({type(exc).__name__})")
         return
     budget = [MAX_WALK_VISITS]  # one budget for the whole file: many documents cannot multiply the work either
-    for document in documents:
+
+    def walk_document(document) -> bool | None:
         try:
             _walk_structure(document, "", rel, findings, set(), budget)
         except (RecursionError, _WalkLimit):  # too deep or too aliased to walk completely: keep what was found, scan the other files
             findings.append(_finding("DAPP-CONFIG-PARSE", "info", "configuration is nested or aliased too deeply to check completely", rel))
             skipped.append(f"{rel}: only partly checked (nested or aliased too deeply)")
-            break
+            return True  # this file's later documents are not walked either
+        return None
+
+    kernel.first(walk_document, documents)
 
 
 # ---- traversal -------------------------------------------------------------------------------------------------------
@@ -1311,13 +1326,14 @@ def _candidate_files(base: Path, root: Path, skipped: list[str]):
         where = _label(str(error.filename), root) if error.filename else "unnamed directory"
         skipped.append(f"{where}: skipped:unlistable-directory ({type(error).__name__})")
 
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False, onerror=unlistable):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for name in dirnames:
-            if os.path.islink(os.path.join(dirpath, name)):
-                skipped.append(f"{_label(os.path.join(dirpath, name), root)}: skipped:symlink-directory")
-        for name in sorted(filenames):
-            yield Path(dirpath) / name
+    def keep_dir(folder: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        if os.path.islink(os.path.join(folder, name)):
+            skipped.append(f"{_label(os.path.join(folder, name), root)}: skipped:symlink-directory")
+        return True
+
+    yield from (Path(folder) / name for folder, name in walk_files(base, unlistable, keep_dir))
 
 
 def _kind(path: Path) -> str:
@@ -1347,23 +1363,26 @@ def scan_tree(base: Path, root: Path) -> dict:
     saw_yaml = False
     budget = _LineBudget(SCAN_LINE_BUDGET)  # window lines for the whole scan: key-named values read past their line draw on it
     not_read = 0
-    for path in _candidate_files(base, root, skipped):
+
+    def scan_file(path: Path) -> bool | None:
+        """Scan one candidate; True stops the walk at the file limit."""
+        nonlocal not_read, saw_yaml, scanned, skipped_files, truncated
         kind = _kind(path)
         if not kind:
-            continue
+            return None
         if budget.spent:  # the budget ran out in an earlier file: this file is not read
             not_read += 1
-            continue
+            return None
         if scanned >= MAX_FILES:
             truncated = True
             skipped.append(f"scan stopped at the {MAX_FILES}-file limit; the remaining files were not scanned")
-            break
+            return True
         rel = path.relative_to(root).as_posix()
         try:
             if path.is_symlink() and not path.resolve().is_relative_to(root):
                 skipped_files += 1
                 skipped.append(f"{rel}: skipped:symlink-outside-root")
-                continue
+                return None
             # the type is checked on the open descriptor, not on the path: a path swapped for a FIFO after the earlier checks is still
             # refused before a read. O_NONBLOCK makes the open of a FIFO with no writer return at once. Symlinks were resolved above.
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -1372,29 +1391,29 @@ def scan_tree(base: Path, root: Path) -> dict:
                 if not stat.S_ISREG(info.st_mode):  # named pipes, sockets and devices are never read: a read could block the whole scan
                     skipped_files += 1
                     skipped.append(f"{rel}: skipped:not-a-regular-file")
-                    continue
+                    return None
                 if info.st_size > MAX_FILE_BYTES:
                     skipped_files += 1
                     skipped.append(f"{rel}: skipped:oversized")
-                    continue
+                    return None
                 data = handle.read()
         except OSError:
             skipped_files += 1
             skipped.append(f"{rel}: skipped:unreadable")
-            continue
+            return None
         except RuntimeError:  # resolve() refuses a symlink loop: the input cannot be analysed, the other files still are
             skipped_files += 1
             skipped.append(f"{rel}: skipped:symlink-loop")
-            continue
+            return None
         if b"\0" in data[:BINARY_SNIFF_BYTES]:
             skipped_files += 1
             skipped.append(f"{rel}: skipped:binary")
-            continue
+            return None
         text = data.decode("utf-8", errors="replace")
         if kind == "yaml" and yaml_module is None:
             saw_yaml = True
             skipped_files += 1
-            continue
+            return None
         scanned += 1
         if kind == "code":
             findings.extend(_scan_code(rel, text, skipped, budget))
@@ -1402,6 +1421,9 @@ def scan_tree(base: Path, root: Path) -> dict:
             findings.extend(_scan_env(rel, text))
         else:
             _scan_data(rel, text, path.suffix.lower(), yaml_module, findings, skipped)
+        return None
+
+    kernel.first(scan_file, _candidate_files(base, root, skipped))
     if saw_yaml:
         skipped.append("yaml-config-structure: skipped:tool-missing (PyYAML is not installed)")
     if not_read:

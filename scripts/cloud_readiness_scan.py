@@ -26,6 +26,7 @@ import os
 import re
 import stat
 import sys
+from itertools import chain, starmap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -33,6 +34,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.tools import a16_tools  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 try:  # optional: structural Kubernetes parsing
     import yaml
@@ -142,31 +144,30 @@ def _read_text(path: Path) -> tuple[str | None, str]:
 def _instructions(text: str) -> list[tuple[str, str]]:
     """Dockerfile instructions as (KEYWORD, argument) with line continuations joined and comments dropped."""
     joined, pending = [], ""
-    for raw in text.splitlines():
+
+    def join_line(raw: str) -> None:
+        nonlocal pending
         line = raw.rstrip()
         if not pending and (not line.strip() or line.lstrip().startswith("#")):
-            continue
+            return
         if line.endswith("\\"):
             pending += line[:-1] + " "
-            continue
+            return
         joined.append((pending + line).strip())
         pending = ""
+
+    kernel.each(join_line, text.splitlines())
     if pending.strip():
         joined.append(pending.strip())
-    parsed = []
-    for line in joined:
-        keyword, *argument = re.split(r"\s+", line, maxsplit=1)  # any whitespace separates the keyword, as Docker does
-        parsed.append((keyword.upper(), argument[0].strip() if argument else ""))
-    return parsed
+    split = (re.split(r"\s+", line, maxsplit=1) for line in joined)  # any whitespace separates the keyword, as Docker does
+    return [(keyword.upper(), argument[0].strip() if argument else "") for keyword, *argument in split]
 
 
 def _dockerfile_facts(text: str) -> dict:
     """Facts of the final build stage: HEALTHCHECK present, and whether the launching instruction is shell form."""
-    final: list[tuple[str, str]] = []
-    for keyword, argument in _instructions(text):
-        if keyword == "FROM":
-            final = []
-        final.append((keyword, argument))
+    instructions = _instructions(text)
+    stage_start = next((i for i in reversed(range(len(instructions))) if instructions[i][0] == "FROM"), 0)
+    final = instructions[stage_start:]
     healthcheck = any(k == "HEALTHCHECK" and not a.upper().startswith("NONE") for k, a in final)
     launcher = next((entry for kind in ("ENTRYPOINT", "CMD") for entry in reversed(final) if entry[0] == kind), None)
     shell_form = bool(launcher) and not launcher[1].startswith("[") and not launcher[1].startswith("exec ")
@@ -175,14 +176,13 @@ def _dockerfile_facts(text: str) -> dict:
 
 def _tag_keys(text: str) -> set[str]:
     lowered = text.lower()
-    found = set()
-    for canonical, aliases in REQUIRED_TAGS.items():
-        for alias in aliases:
-            name = re.escape(alias)
-            if re.search(r"[\"'\s]" + name + r"[\"']?\s*[:=]", lowered) or re.search(r"key\"?\s*[:=]\s*[\"']?" + name + r"[\"']?\s*(?:[,}\n]|$)", lowered):
-                found.add(canonical)
-                break
-    return found
+
+    def names_tag(alias: str) -> bool:
+        name = re.escape(alias)
+        return bool(re.search(r"[\"'\s]" + name + r"[\"']?\s*[:=]", lowered)
+                    or re.search(r"key\"?\s*[:=]\s*[\"']?" + name + r"[\"']?\s*(?:[,}\n]|$)", lowered))
+
+    return {canonical for canonical, aliases in REQUIRED_TAGS.items() if any(map(names_tag, aliases))}
 
 
 class _Malformed(Exception):
@@ -233,17 +233,17 @@ def _workload(doc: dict, path: str) -> dict | None:
 def _helm_workloads(text: str, path: str) -> list[dict]:
     """Template files cannot be parsed as YAML: use text signals, one workload per kind line. Each `---` document is read on its own
     text, so a kind's replicas, probes, requests and spread come from its own document, never from another kind's."""
-    workloads = []
-    for document in HELM_DOCUMENT.split(text):
-        replicas = HELM_REPLICAS.search(document)
-        for kind in HELM_KIND.findall(document):
-            workloads.append({
-                "path": path, "kind": kind, "name": "(helm template)", "replicas": int(replicas.group(1)) if replicas else None,
-                "has_probe": bool(HELM_PROBE.search(document)), "no_requests": [] if HELM_REQUESTS.search(document) else ["(helm template)"],
-                "spread": bool(HELM_SPREAD.search(document)), "graceful": bool(HELM_GRACE.search(document)),
-                "labels": [],
-            })
-    return workloads
+    return [
+        {
+            "path": path, "kind": kind, "name": "(helm template)", "replicas": int(replicas.group(1)) if replicas else None,
+            "has_probe": bool(HELM_PROBE.search(document)), "no_requests": [] if HELM_REQUESTS.search(document) else ["(helm template)"],
+            "spread": bool(HELM_SPREAD.search(document)), "graceful": bool(HELM_GRACE.search(document)),
+            "labels": [],
+        }
+        for document in HELM_DOCUMENT.split(text)
+        for replicas in (HELM_REPLICAS.search(document),)
+        for kind in HELM_KIND.findall(document)
+    ]
 
 
 # the Kubernetes List kinds: the exact kind List, and <WorkloadKind>List for each workload kind the scanner judges
@@ -275,7 +275,8 @@ def _collect_list(mapping: dict, where: str, depth: int, docs: list[dict], odd: 
     if not isinstance(entries, list):
         odd.append(("non-list-items", f"{where}, List items"))
         return
-    for position, entry in enumerate(entries):
+
+    def collect_entry(position: int, entry) -> None:
         here = f"{where}, List items[{position}]"
         if isinstance(entry, dict) and isinstance(entry.get("kind"), str):
             if not _is_list(entry):
@@ -288,6 +289,8 @@ def _collect_list(mapping: dict, where: str, depth: int, docs: list[dict], odd: 
             odd.append(("unkinded-entry", here))
         elif entry is not None and entry != []:
             odd.append(("non-mapping-document", here))
+
+    kernel.each_star(collect_entry, enumerate(entries))
 
 
 def _k8s_docs(text: str, suffix: str) -> tuple[list[dict], list[tuple[str, str]]] | None:
@@ -303,23 +306,23 @@ def _k8s_docs(text: str, suffix: str) -> tuple[list[dict], list[tuple[str, str]]
             loaded = list(yaml.safe_load_all(text))
     except (ValueError, RecursionError, yaml.YAMLError if yaml else ValueError):  # a document nested past the parser's limit is unparseable, not a scan abort
         return None
+    if any(isinstance(item, list) and item for item in loaded):
+        return None
     docs: list[dict] = []
     odd: list[tuple[str, str]] = []
-    kubernetes = False
-    for index, item in enumerate(loaded):
+
+    def collect_document(index: int, item) -> None:
         if item is None or item == []:
-            continue
-        if isinstance(item, list):
-            return None
+            return
         if not isinstance(item, dict):
             odd.append(("non-mapping-document", f"document {index}"))
-            continue
-        if _is_list(item):
-            kubernetes = True
+        elif _is_list(item):
             _collect_list(item, f"document {index}", 1, docs, odd)
         else:
-            kubernetes = kubernetes or "kind" in item
             docs.append(item)
+
+    kernel.each_star(collect_document, enumerate(loaded))
+    kubernetes = any(isinstance(item, dict) and (_is_list(item) or "kind" in item) for item in loaded)
     return docs, (odd if kubernetes else [])
 
 
@@ -332,7 +335,6 @@ def scan_tree(root: Path, target: Path) -> dict:
         "iac": [], "iac_compute": [], "iac_database": [], "multi_az": [], "multi_az_off": [], "backup": [], "encryption": [], "autoscaling": [],
         "tags": [], "tag_keys": set(), "efficiency": [], "helm": [], "malformed": [],
     }
-    seen = 0
     reasons: list[str] = facts["incomplete"]  # one reason per in-scope input that was not analysed: a label and a path, never content
 
     def candidates():
@@ -343,26 +345,23 @@ def scan_tree(root: Path, target: Path) -> dict:
         def walk_error(error: OSError) -> None:  # an unreadable directory: its entries are not analysed
             reasons.append(_reason("unreadable-directory", _relative(root, Path(error.filename or target))))
 
-        for current, dirs, names in os.walk(target, followlinks=False, onerror=walk_error):
-            kept = []
-            for d in sorted(dirs):
-                if d in SKIP_DIRS:
-                    continue
-                child = Path(current) / d
-                if child.is_symlink():  # listed as a directory but never followed, so its tree is not analysed
-                    reasons.append(_reason("symlink-directory", _relative(root, child)))
-                    continue
-                kept.append(d)
-            dirs[:] = kept
-            for name in sorted(names):
-                yield Path(current), name
+        def listing(current: str, dirs: list[str], names: list[str]):
+            here = Path(current)
+            subdirs = sorted(d for d in dirs if d not in SKIP_DIRS)
+            linked = {d for d in subdirs if (here / d).is_symlink()}  # listed as directories but never followed
+            reasons.extend(_reason("symlink-directory", _relative(root, here / d)) for d in subdirs if d in linked)
+            dirs[:] = [d for d in subdirs if d not in linked]
+            return ((here, name) for name in sorted(names))
 
-    for directory, name in candidates():
-        seen += 1
+        yield from chain.from_iterable(starmap(listing, os.walk(target, followlinks=False, onerror=walk_error)))
+
+    def scan_file(seen: int, entry: tuple[Path, str]) -> bool | None:
+        """True once the file limit stops the scan."""
+        directory, name = entry
         if seen > MAX_FILES:
             facts["truncated"] = True
             reasons.append(f"skipped:file-limit: the scan stopped after {MAX_FILES} files, the rest of the tree was not analysed")
-            break
+            return True
         path = directory / name
         rel = path.relative_to(root).as_posix()
         lowered, suffix = name.lower(), path.suffix.lower()
@@ -381,19 +380,19 @@ def scan_tree(root: Path, target: Path) -> dict:
             facts["files_skipped"] += 1
             if in_scope:
                 reasons.append(_reason("unreadable", rel))
-            continue
+            return None
         if not stat.S_ISREG(mode):  # symlinks, sockets, devices
             facts["files_skipped"] += 1
             if in_scope:
                 reasons.append(_reason("symlink" if stat.S_ISLNK(mode) else "not-regular", rel))
-            continue
+            return None
         if not in_scope:
-            continue
+            return None
         text, why = _read_text(path)
         if text is None:
             facts["files_skipped"] += 1
             reasons.append(_reason(why, rel))
-            continue
+            return None
         facts["files_scanned"] += 1
         if is_ci:
             facts["ci"].append(rel)
@@ -411,14 +410,17 @@ def scan_tree(root: Path, target: Path) -> dict:
         iac = is_tf or (is_data and "AWS::" in text and ("Resources:" in text or '"Resources"' in text))
         if iac:
             facts["iac"].append(rel)
-            for key, regex in (("iac_compute", COMPUTE_OR_DATA), ("iac_database", DATABASE), ("multi_az", MULTI_AZ), ("multi_az_off", MULTI_AZ_OFF),
-                               ("backup", BACKUP), ("encryption", ENCRYPTION), ("autoscaling", AUTOSCALING), ("efficiency", EFFICIENCY)):
+
+            def record_signal(key: str, regex: re.Pattern[str]) -> None:
                 if regex.search(text):
                     facts[key].append(rel)
+
+            kernel.each_star(record_signal, (("iac_compute", COMPUTE_OR_DATA), ("iac_database", DATABASE), ("multi_az", MULTI_AZ), ("multi_az_off", MULTI_AZ_OFF),
+                               ("backup", BACKUP), ("encryption", ENCRYPTION), ("autoscaling", AUTOSCALING), ("efficiency", EFFICIENCY)))
             if TAGS_PRESENT.search(text):
                 facts["tags"].append(rel)
                 facts["tag_keys"] |= _tag_keys(text)
-            continue
+            return None
         if is_data and re.match(r"(?:docker-)?compose[\w.-]*\.ya?ml$", lowered) and "healthcheck:" in text:
             facts["compose_health"].append(rel)
         if is_data and "apiVersion" in text and "kind" in text:
@@ -430,29 +432,35 @@ def scan_tree(root: Path, target: Path) -> dict:
                     facts["efficiency"].append(rel)
                 if re.search(r"^kind:\s*(?:HorizontalPodAutoscaler|ScaledObject)", text, re.M):
                     facts["scalers"].append(rel)
-                continue
+                return None
             if suffix != ".json" and yaml is None:
                 facts["yaml_skipped"].append(rel)
-                continue
+                return None
             parsed = _k8s_docs(text, suffix)
             if parsed is None:
                 facts["unparseable"].append(rel)
-                continue
+                return None
             docs, odd = parsed
             facts["incomplete"].extend(_reason(kind, rel, where) for kind, where in odd)
-            for doc in docs:
+
+            def record_document(doc: dict) -> None:
                 try:
                     workload = _workload(doc, rel)
                 except _Malformed:
                     facts["malformed"].append((rel, doc.get("kind")))
-                    continue
+                    return
                 if workload:
                     facts["workloads"].append(workload)
                     facts["k8s_labels"].extend(workload["labels"])
                 if doc.get("kind") in SCALED_KINDS:
                     facts["scalers"].append(rel)
+
+            kernel.each(record_document, docs)
             if EFFICIENCY.search(text):
                 facts["efficiency"].append(rel)
+        return None
+
+    kernel.first_star(scan_file, enumerate(candidates(), 1))
     return facts
 
 
@@ -479,17 +487,21 @@ def evaluate(facts: dict) -> list[dict]:
         out.append(_finding("env-config", "config-not-from-environment", "minor",
                             f"{len(facts['sources'])} source file(s) and none reads configuration from the environment (twelve-factor III)"))
     # health probes
-    for w in workloads:
-        if not w["has_probe"]:
-            out.append(_finding("health-probes", "k8s-probes-missing", "major", f"{w['kind']} {w['name']} has no readiness, liveness or startup probe", w["path"]))
+    out.extend(
+        _finding("health-probes", "k8s-probes-missing", "major", f"{w['kind']} {w['name']} has no readiness, liveness or startup probe", w["path"])
+        for w in workloads
+        if not w["has_probe"]
+    )
     if not workloads and not facts["compose_health"] and not any(d["healthcheck"] for d in facts["dockerfiles"]):
         out.append(_absence(facts, "health-probes", "health-probe-missing",
                             "no health check signal found (Dockerfile HEALTHCHECK, compose healthcheck, Kubernetes probes)"))
     # graceful shutdown
-    for d in facts["dockerfiles"]:
-        if d["shell_form"]:
-            out.append(_finding("graceful-shutdown", "docker-shell-form-entrypoint", "minor",
-                                f"{d['launcher']} runs through `sh -c`, so SIGTERM never reaches the app; use the exec form or `exec`", d["path"]))
+    out.extend(
+        _finding("graceful-shutdown", "docker-shell-form-entrypoint", "minor",
+                 f"{d['launcher']} runs through `sh -c`, so SIGTERM never reaches the app; use the exec form or `exec`", d["path"])
+        for d in facts["dockerfiles"]
+        if d["shell_form"]
+    )
     if (facts["sources"] or facts["dockerfiles"] or workloads) and not facts["sigterm"] and not any(w["graceful"] for w in workloads):
         out.append(_absence(facts, "graceful-shutdown", "graceful-shutdown-missing",
                             "no SIGTERM handling, shutdown hook, preStop hook or termination grace period found"))
@@ -502,17 +514,21 @@ def evaluate(facts: dict) -> list[dict]:
         out.append(_finding("backups", "backup-not-declared", "minor", "database resources are declared without a backup retention or point-in-time recovery setting",
                             facts["iac_database"][0]))
     # replicas and zone spread
-    for w in workloads:
+    def check_replicas(w: dict) -> None:
         if w["kind"] != "DaemonSet" and w["replicas"] == 1:
             out.append(_finding("replicas", "k8s-single-replica", "minor", f"{w['kind']} {w['name']} runs a single replica", w["path"]))
         elif w["kind"] != "DaemonSet" and (w["replicas"] or 0) >= 2 and not w["spread"]:
             out.append(_finding("replicas", "k8s-no-zone-spread", "minor",
                                 f"{w['kind']} {w['name']} has {w['replicas']} replicas but no topology spread or pod anti-affinity", w["path"]))
+
+    kernel.each(check_replicas, workloads)
     # performance and efficiency
-    for w in workloads:
-        if w["no_requests"]:
-            out.append(_finding("resource-requests", "k8s-no-resource-requests", "minor",
-                                f"{w['kind']} {w['name']} container(s) without resource requests: {', '.join(w['no_requests'])}", w["path"]))
+    out.extend(
+        _finding("resource-requests", "k8s-no-resource-requests", "minor",
+                 f"{w['kind']} {w['name']} container(s) without resource requests: {', '.join(w['no_requests'])}", w["path"])
+        for w in workloads
+        if w["no_requests"]
+    )
     if not facts["scalers"] and not facts["autoscaling"]:
         out.append(_absence(facts, "autoscaling", "autoscaling-missing", "no autoscaler (HPA, KEDA, cloud autoscaling group/target) declared"))
     if facts["iac"] and not facts["encryption"]:
@@ -548,13 +564,12 @@ def _applicable(rule: str, facts: dict) -> bool:
 
 def score(findings: list[dict], facts: dict) -> tuple[list[dict], float]:
     """Per-pillar scores through the A16 Well-Architected scorecard; risk follows the worst finding of each rule."""
-    answers = []
-    for rule, (pillar, weight) in RULES.items():
-        if not _applicable(rule, facts):
-            continue
+    def answer(rule: str, pillar: str, weight: int) -> dict:
         worst = min((SEVERITY_RANK[f["severity"]] for f in findings if f["rule"] == rule), default=SEVERITY_RANK["info"])
         risk = "high" if worst <= SEVERITY_RANK["major"] else "medium" if worst == SEVERITY_RANK["minor"] else "none"
-        answers.append({"pillar": pillar, "question": rule, "weight": weight, "risk": risk})
+        return {"pillar": pillar, "question": rule, "weight": weight, "risk": risk}
+
+    answers = [answer(rule, pillar, weight) for rule, (pillar, weight) in RULES.items() if _applicable(rule, facts)]
     result = a16_tools.wellarch_scorecard({"answers": answers})
     if result.get("state") != "SUCCESS":  # cannot happen: every pillar has an always-applicable rule
         raise SwarmError(ErrorCode.E_INPUT, f"scorecard refused the scan answers: {result}")

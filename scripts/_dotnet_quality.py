@@ -24,9 +24,14 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from itertools import chain, starmap
+
+from swarm.continuum import kernel
 
 
 _SUFFIXES = {'.sln', '.slnx', '.slnf', '.csproj', '.fsproj', '.vbproj'}
@@ -48,11 +53,12 @@ class TrxFailure(ValueError):
 
 def project_files(root: Path) -> list[Path]:
     """Find workload evidence without requiring an installed dotnet executable."""
-    found = []
-    for directory, dirs, files in os.walk(root):
+    def evidence(directory: str, dirs: list[str], files: list[str]) -> list[Path]:
+        # Pruning in place steers os.walk before it descends.
         dirs[:] = sorted(name for name in dirs if name not in _SKIP and not Path(directory, name).is_symlink())
-        found.extend(Path(directory, name) for name in sorted(files) if Path(name).suffix.lower() in _SUFFIXES)
-    return found
+        return [Path(directory, name) for name in sorted(files) if Path(name).suffix.lower() in _SUFFIXES]
+
+    return list(chain.from_iterable(starmap(evidence, os.walk(root))))
 
 
 def _target(root: Path, target: str | None) -> str:
@@ -88,6 +94,16 @@ def _zero() -> dict:
     return dict.fromkeys(_COUNTS, 0)
 
 
+def _add_counts(tally: dict, delta: dict) -> None:
+    tally.update({key: tally[key] + delta[key] for key in _COUNTS})
+
+
+def _counter_value(key: str, value: str) -> int:
+    if not re.fullmatch(r'[0-9]+', value):
+        raise ValueError(f'TRX counter {key} is not a nonnegative integer')
+    return int(value)
+
+
 def parse_trx(directory: Path, required_modules: list[str]) -> dict:
     """Validate actual TRX outcomes against counters and require per-module execution.
 
@@ -101,7 +117,8 @@ def parse_trx(directory: Path, required_modules: list[str]) -> dict:
     if not reports:
         raise ValueError('no fresh TRX reports produced')
     failures = []
-    for path in reports:
+
+    def check_report(path: Path) -> None:
         if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):
             raise ValueError('TRX report escapes invocation-owned directory')
         tree = ET.parse(path).getroot()
@@ -117,15 +134,12 @@ def parse_trx(directory: Path, required_modules: list[str]) -> dict:
                 info.get('outcome') in {'Error', 'Failed', 'Aborted', 'Timeout'}
                 for info in tree.findall(f'.//{_NS}RunInfo')):
             failures.append('TRX contains run-level errors')
-        values = {}
-        for key, value in counters.attrib.items():
-            if not re.fullmatch(r'[0-9]+', value):
-                raise ValueError(f'TRX counter {key} is not a nonnegative integer')
-            values[key] = int(value)
+        values = {key: _counter_value(key, value) for key, value in counters.attrib.items()}
         if any(key not in values for key in ('total', 'executed', 'passed', 'failed')):
             raise ValueError('TRX missing required counters')
         definitions = {}
-        for unit in tree.findall(f'{_NS}TestDefinitions/{_NS}UnitTest'):
+
+        def define_unit(unit) -> None:
             method = unit.find(_NS + 'TestMethod')
             identities = [value for value in (unit.get('storage'), method.get('codeBase') if method is not None else None)
                           if value is not None]
@@ -138,10 +152,13 @@ def parse_trx(directory: Path, required_modules: list[str]) -> dict:
             if len(modules) != 1:
                 raise ValueError(f'TRX conflicting test definition assembly identities for id {test_id}: {identities!r}')
             definitions[test_id] = modules.pop()
+
+        kernel.each(define_unit, tree.findall(f'{_NS}TestDefinitions/{_NS}UnitTest'))
         actual = _zero()
-        outcomes = {}
+        outcomes = Counter()
         seen = set()
-        for item in tree.findall(f'{_NS}Results/{_NS}UnitTestResult'):
+
+        def record_result(item) -> None:
             outcome = item.get('outcome')
             module = definitions.get(item.get('testId'))
             execution = item.get('executionId')
@@ -151,28 +168,29 @@ def parse_trx(directory: Path, required_modules: list[str]) -> dict:
             counts = result['modules'].setdefault(module, _zero())
             delta = {'total': 1, 'executed': int(outcome not in _SKIPPED), 'passed': int(outcome == 'Passed'),
                      'failed': int(outcome not in _SKIPPED and outcome != 'Passed'), 'skipped': int(outcome in _SKIPPED)}
-            for key in _COUNTS:
-                counts[key] += delta[key]
-                actual[key] += delta[key]
-            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+            _add_counts(counts, delta)
+            _add_counts(actual, delta)
+            outcomes[outcome] += 1
+
+        kernel.each(record_result, tree.findall(f'{_NS}Results/{_NS}UnitTestResult'))
         expected = {'total': actual['total'], 'executed': actual['executed'], 'passed': actual['passed'],
                     'failed': outcomes.get('Failed', 0)}
         expected.update({key: outcomes.get(outcome, 0) for key, outcome in
                          [('error', 'Error'), ('timeout', 'Timeout'), ('aborted', 'Aborted'),
                           ('inconclusive', 'Inconclusive'), ('passedButRunAborted', 'PassedButRunAborted'),
                           ('notExecuted', 'NotExecuted'), ('notRunnable', 'NotRunnable')]})
-        for key, value in values.items():
-            if value != expected.get(key, 0):
-                raise ValueError(f'TRX counter {key} contradicts actual outcomes')
+        contradicted = next((key for key, value in values.items() if value != expected.get(key, 0)), None)
+        if contradicted is not None:
+            raise ValueError(f'TRX counter {contradicted} contradicts actual outcomes')
         if actual['failed'] or actual['executed'] == 0:
             failures.append('TRX contains failed outcomes or zero executed tests')
-        for key in _COUNTS:
-            result[key] += actual[key]
+        _add_counts(result, actual)
+
+    kernel.each(check_report, reports)
     if result['executed'] == 0:
         failures.append('TRX aggregate has zero executed tests')
-    for module, key in required:
-        if result['modules'].get(key, {}).get('executed', 0) == 0:
-            failures.append(f'required test module {module} has no executed tests')
+    failures.extend(f'required test module {module} has no executed tests' for module, key in required
+                    if result['modules'].get(key, {}).get('executed', 0) == 0)
     if failures:
         raise TrxFailure('; '.join(failures), result)
     return result
@@ -186,13 +204,11 @@ def _cancellation():
     if threading.current_thread() is threading.main_thread():
         def stop(signum, frame):
             stopped.set()
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            previous[sig] = signal.signal(sig, stop)
+        previous.update({sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)})
     try:
         yield stopped
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        kernel.each_star(signal.signal, previous.items())
 
 
 def _group_alive(pgid: int) -> bool:
@@ -210,21 +226,49 @@ def _kill_group(pgid: int, sig: int) -> None:
         pass
 
 
+_LINGER_WAIT = object()
+
+
+def _linger(pgid: int, deadline: float, tick: Callable[[], object]) -> None:
+    """Wait until the group is gone or the deadline passes, calling ``tick`` before each nap."""
+    def step(state: object) -> object | kernel.Land[None]:
+        if not (_group_alive(pgid) and time.monotonic() < deadline):
+            return kernel.Land(None)
+        tick()
+        time.sleep(.02)
+        return _LINGER_WAIT
+
+    kernel.drive(step, _LINGER_WAIT)
+
+
 def _reap(proc: subprocess.Popen, grace: float) -> None:
     """End only our session; leader exit does not imply its descendants exited."""
     deadline = time.monotonic() + grace
     _kill_group(proc.pid, signal.SIGTERM)
-    while _group_alive(proc.pid) and time.monotonic() < deadline:
-        proc.poll()
-        time.sleep(.02)
+    _linger(proc.pid, deadline, proc.poll)
     if _group_alive(proc.pid):
         _kill_group(proc.pid, signal.SIGKILL)
     proc.wait(timeout=2)
     # SIGKILL delivery is asynchronous. Give descendants time to exit and init
     # time to reap orphans, without mistaking the leader's wait for group cleanup.
-    settle = time.monotonic() + 2
-    while _group_alive(proc.pid) and time.monotonic() < settle:
-        time.sleep(.02)
+    _linger(proc.pid, time.monotonic() + 2, lambda: None)
+
+
+def _await_exit(name: str, proc: subprocess.Popen, deadline: float, stopped: threading.Event) -> tuple[str, str]:
+    """Poll the stage leader until it exits, is cancelled or runs out of time; return ``(status, reason)``."""
+    def step(state: None) -> None | kernel.Land[tuple[str, str]]:
+        if stopped.is_set():
+            return kernel.Land(('cancelled', 'runner cancelled'))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return kernel.Land(('timeout', 'runner deadline exhausted'))
+        try:
+            proc.wait(timeout=min(.05, remaining))
+        except subprocess.TimeoutExpired:
+            return state
+        return kernel.Land(('pass', '') if proc.returncode == 0 else ('fail', f'{name} exited {proc.returncode}'))
+
+    return kernel.drive(step, None)
 
 
 def _stage(name: str, argv: list[str], root: Path, deadline: float, stopped: threading.Event, grace: float) -> dict:
@@ -239,21 +283,8 @@ def _stage(name: str, argv: list[str], root: Path, deadline: float, stopped: thr
         try:
             proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                     start_new_session=True)
-            while True:
-                if stopped.is_set():
-                    result.update(status='cancelled', reason='runner cancelled')
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    result.update(status='timeout', reason='runner deadline exhausted')
-                    break
-                try:
-                    proc.wait(timeout=min(.05, remaining))
-                    result.update(status='pass' if proc.returncode == 0 else 'fail',
-                                  reason='' if proc.returncode == 0 else f'{name} exited {proc.returncode}')
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+            status, reason = _await_exit(name, proc, deadline, stopped)
+            result.update(status=status, reason=reason)
         except KeyboardInterrupt:
             stopped.set()
             result.update(status='cancelled', reason='runner interrupted')
@@ -270,6 +301,12 @@ def _stage(name: str, argv: list[str], root: Path, deadline: float, stopped: thr
     if stopped.is_set():
         result.update(status='cancelled', reason='runner cancelled')
     return result
+
+
+def _check_required_module(name: str) -> None:
+    _assembly_stem_key(name)
+    if name.casefold().endswith(('.dll', '.exe')):
+        raise ValueError('required test modules must be nonempty assembly stems, without paths or extensions')
 
 
 def run_dotnet(root: Path, *, target: str | None = None, configuration: str = 'Release',
@@ -291,10 +328,9 @@ def run_dotnet(root: Path, *, target: str | None = None, configuration: str = 'R
         if not isinstance(config, dict) or not isinstance(config.get('test'), dict) or config['test'].get('runner') != 'Microsoft.Testing.Platform':
             raise ValueError('dotnet quality requires global.json test.runner=Microsoft.Testing.Platform (SDK10)')
         required_modules = required_modules or []
-        for name in required_modules:
-            _assembly_stem_key(name)
-            if name.casefold().endswith(('.dll', '.exe')):
-                raise ValueError('required test modules must be nonempty assembly stems, without paths or extensions')
+
+        # Validate before _cancellation()/tempdir setup: fail fast, outside signal handling.
+        kernel.each(_check_required_module, required_modules)
         directory = Path(tempfile.mkdtemp(prefix='agent-swarm-dotnet-'))
         result['results_directory'] = str(directory)
         properties = ['-p:TargetLatestRuntimePatch=false']
@@ -307,11 +343,11 @@ def run_dotnet(root: Path, *, target: str | None = None, configuration: str = 'R
                       '--report-trx', '--results-directory', str(directory)]),
         ]
         with _cancellation() as stopped:
-            for name, argv in commands:
+            def run_stage(name: str, argv: list[str]) -> None:
                 if result['stages'] and result['stages'][-1]['status'] != 'pass':
                     result['stages'].append({'name': name, 'argv': argv, 'status': 'skipped:dependency',
                                              'returncode': None, 'reason': 'prerequisite failed', 'tail': ''})
-                    continue
+                    return
                 stage = _stage(name, argv, root, deadline, stopped, stop_grace)
                 result['stages'].append(stage)
                 result.update(stage=name, returncode=stage['returncode'], reason=stage['reason'], tail=stage['tail'])
@@ -331,6 +367,8 @@ def run_dotnet(root: Path, *, target: str | None = None, configuration: str = 'R
                     stage.update(status='cancelled' if stopped.is_set() else 'timeout',
                                  reason='runner cancelled' if stopped.is_set() else 'runner deadline exhausted')
                     result['reason'] = stage['reason']
+
+            kernel.each_star(run_stage, commands)
             result['ok'] = all(stage['status'] == 'pass' for stage in result['stages']) and not stopped.is_set()
     except (OSError, ValueError, TypeError) as exc:
         result['reason'] = f'{type(exc).__name__}: {exc}'

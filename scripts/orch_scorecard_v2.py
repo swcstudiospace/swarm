@@ -52,24 +52,24 @@ def run(args: argparse.Namespace, ctx: Any) -> dict[str, Any]:
             "projects": [str(spec).partition("=")[0] for spec in args.workspace],
             "summary": "dry-run: would compute scorecard v2 for the given workspaces",
         }
-    workspaces: list[tuple[str, str]] = []
-    for spec in args.workspace:
-        project, sep, path = str(spec).partition("=")
-        if not sep or not project.strip() or not path.strip():
-            return {"status": "error", "summary": f"--workspace must be PROJECT=PATH, got {spec!r}"}
-        workspaces.append((project.strip(), path.strip()))
+    # a spec without "=" partitions to an empty path, so the emptiness check below covers it
+    workspaces: list[tuple[str, str]] = [
+        (project.strip(), path.strip()) for project, _, path in (str(spec).partition("=") for spec in args.workspace)
+    ]
+    invalid = next((i for i, pair in enumerate(workspaces) if not all(pair)), None)
+    if invalid is not None:
+        return {"status": "error", "summary": f"--workspace must be PROJECT=PATH, got {args.workspace[invalid]!r}"}
     if not workspaces:
         return {"status": "error", "summary": "at least one --workspace PROJECT=PATH is required"}
     generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     document = compute_scorecard_v2(workspaces, milestone=args.milestone, generated_at=generated_at)
     result: dict[str, Any] = {"status": "ok", "scorecard": document}
-    lines = []
-    for row in document["projects"]:
-        metrics = row["metrics"]
-        parts = []
-        for name, metric in metrics.items():
-            parts.append(f"{name} {metric['value']} ({metric['status']}, n={metric['n']})")
-        lines.append(f"{row['project']}: " + ", ".join(parts))
+
+    def project_line(row: dict[str, Any]) -> str:
+        parts = [f"{name} {metric['value']} ({metric['status']}, n={metric['n']})" for name, metric in row["metrics"].items()]
+        return f"{row['project']}: " + ", ".join(parts)
+
+    lines = [project_line(row) for row in document["projects"]]
     if args.out_dir:
         result["publication"] = publish_scorecard(document, args.out_dir)
         lines.append(f"published -> {result['publication']['json_path']} (digest {result['publication']['digest']})")

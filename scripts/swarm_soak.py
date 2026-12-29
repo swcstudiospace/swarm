@@ -49,6 +49,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import ROOT, AgentScript, Ctx  # noqa: E402
 from swarm.taskstore import TaskStore  # noqa: E402
 from swarm.worktree_reaper import REGISTRY_FILENAME  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 # Mirrors scripts/swarm_selfhost.py's defaults; forwarded to it per iteration.
 DEFAULT_BRIEF = (
@@ -94,6 +95,14 @@ def _worktree_invariant(swarm_dir_path: Path, report_only: bool) -> dict[str, An
             "open": open_entries, "open_count": len(open_entries)}
 
 
+def _gate_task(envelope_json: str) -> str | None:
+    """The gate task that issued a signed verdict envelope, if it names one."""
+    env = _parse_json(envelope_json)
+    payload: Any = env.get("payload") if env is not None else None
+    gate_task: Any = payload.get("gate_task") if isinstance(payload, dict) else None
+    return gate_task if isinstance(gate_task, str) and gate_task else None
+
+
 def _invariants(swarm_dir_path: Path, correlation_id: str,
                 evidence: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
     """End invariants from one iteration's fresh store; returns (invariants, tasks_done, tasks_total)."""
@@ -129,34 +138,25 @@ def _invariants(swarm_dir_path: Path, correlation_id: str,
                 count_row = store.conn.execute(
                     f"SELECT COUNT(*) FROM verdicts WHERE task_id IN ({marks})", task_ids).fetchone()
                 recorded = int(count_row[0]) if count_row is not None else 0
-                for verdict_row in store.conn.execute(
-                        f"SELECT envelope_json FROM verdicts WHERE task_id IN ({marks})", task_ids):
-                    env = _parse_json(str(verdict_row[0] or ""))
-                    payload: Any = env.get("payload") if env is not None else None
-                    gate_task: Any = payload.get("gate_task") if isinstance(payload, dict) else None
-                    if isinstance(gate_task, str) and gate_task:
-                        issuers.add(gate_task)
-            gate_tasks: list[str] = []
-            expected_issuers: set[str] = set()
-            expected_rows = 0
-            attempts_total = 0
-            for row in rows:
-                notes: dict[str, Any] = row.get("notes_json") or {}
-                if not notes.get("gate"):
-                    continue
-                attempts = sum(1 for h in store.history(row["task_id"]) if h.get("to_state") == "IN_REVIEW")
-                if not attempts:
-                    continue
-                gate_tasks.append(row["task_id"])
-                attempts_total += attempts
-                gate_for = notes.get("gate_for")
-                targets = len(gate_for) if isinstance(gate_for, list) else 0
-                expected_rows += attempts * targets
-                if targets:
-                    expected_issuers.add(row["task_id"])
+
+                issuers.update(
+                    gate_task for verdict_row in store.conn.execute(
+                        f"SELECT envelope_json FROM verdicts WHERE task_id IN ({marks})", task_ids)
+                    if (gate_task := _gate_task(str(verdict_row[0] or "")))
+                )
+            # (task id, IN_REVIEW attempts, gate_for targets) of every gate task that reached IN_REVIEW
+            reviewed: list[tuple[str, int, int]] = [
+                (row["task_id"], attempts, len(gate_for) if isinstance(gate_for := notes.get("gate_for"), list) else 0)
+                for row in rows
+                if (notes := row.get("notes_json") or {}).get("gate")
+                and (attempts := sum(1 for h in store.history(row["task_id"]) if h.get("to_state") == "IN_REVIEW"))
+            ]
+            expected_rows = sum(tries * targets for _, tries, targets in reviewed)
+            expected_issuers = {task_id for task_id, _, targets in reviewed if targets}
             verdicts = {"ok": recorded == expected_rows and issuers == expected_issuers,
                         "recorded_rows": recorded, "expected_rows": expected_rows,
-                        "gate_tasks_in_review": sorted(gate_tasks), "gate_task_attempts": attempts_total,
+                        "gate_tasks_in_review": sorted(task_id for task_id, _, _ in reviewed),
+                        "gate_task_attempts": sum(tries for _, tries, _ in reviewed),
                         "issuers": sorted(issuers)}
         finally:
             store.close()
@@ -216,12 +216,11 @@ def _canned_invariants() -> dict[str, Any]:
 
 
 def _blocked_summary(iterations: list[dict[str, Any]]) -> str:
-    parts: list[str] = []
-    for entry in iterations:
-        reasons: Any = entry.get("blocked_reasons")
-        if isinstance(reasons, list) and reasons:
-            parts.append(f" [{int(entry['index'])}] " + "; ".join(str(r) for r in reasons))
-    return "; ".join(parts)
+    return "; ".join(
+        f" [{int(entry['index'])}] " + "; ".join(str(r) for r in reasons)
+        for entry in iterations
+        if isinstance(reasons := entry.get("blocked_reasons"), list) and reasons
+    )
 
 
 def run(args: argparse.Namespace, ctx: Ctx) -> dict[str, Any]:
@@ -247,20 +246,20 @@ def run(args: argparse.Namespace, ctx: Ctx) -> dict[str, Any]:
     started = time.monotonic()
     deadline = started + args.seconds if args.seconds > 0 else None
     iterations: list[dict[str, Any]] = []
-    stopped_reason = ""
-    for index in range(1, args.iterations + 1):
+
+    def soak_once(index: int) -> str | None:
+        """Run iteration `index`; the answer is why the soak must stop, if it must."""
         timeout_s: float | None = None
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                stopped_reason = "seconds_cap"
-                break
+                return "seconds_cap"
             timeout_s = remaining
         entry = _run_iteration(index, args, root, base_correlation, timeout_s)
         iterations.append(entry)
-        if entry["timed_out"]:
-            stopped_reason = "seconds_cap"
-            break
+        return "seconds_cap" if entry["timed_out"] else None
+
+    stopped_reason = kernel.first(soak_once, range(1, args.iterations + 1)) or ""
     elapsed = round(time.monotonic() - started, 3)
     all_ok = (not stopped_reason and len(iterations) == int(args.iterations)
               and all(bool(entry["ok"]) for entry in iterations))

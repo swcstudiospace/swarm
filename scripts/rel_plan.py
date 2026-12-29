@@ -27,6 +27,7 @@ from swarm.taskstore import TaskStore, GATES_BY_RISK  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.atomic_file import write_text_atomic  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 RISK_ORDER = ["low", "medium", "high"]
 GUARDRAILS = {"low": {"error_rate_max": 0.01, "p95_ms_max": 500, "slo_burn_max": 6.0, "soak_min": 5},
@@ -110,7 +111,7 @@ def run(args, ctx) -> dict:
             ids.insert(0, ctx.task_id)
     if ctx.correlation_id and not ids:
         ids = [t["task_id"] for t in store.list(correlation_id=ctx.correlation_id)]
-    findings, own, per_task, artifacts, risk = [], {}, {}, [], "low"  # own: target → its own findings (D-13)
+    findings, own, per_task, artifacts = [], {}, {}, []  # own: target → its own findings (D-13)
 
     def add(tid: str, severity: str, kind: str, summary: str, owner: str) -> None:
         findings.append(make_finding(f"RF-{len(findings)+1:03d}", severity, kind, summary, owner_suggestion=owner))
@@ -119,7 +120,9 @@ def run(args, ctx) -> dict:
     if not ids:
         findings.append(make_finding("RF-000", "major", "input", "no task identified (pass --task-id/--task-ids/--correlation-id)",
                                      owner_suggestion="A01"))
-    for tid in ids:
+
+    def gate_target(tid: str) -> int:
+        """Record one target's gate state and findings; its RISK_ORDER rank (0 for an unknown task)."""
         own.setdefault(tid, [])
         try:
             task = store.get(tid)
@@ -128,9 +131,8 @@ def run(args, ctx) -> dict:
                 raise
             per_task[tid] = {"gates": {}, "verdicts": {}, "required": [], "overall": "fail", "problems": ["task:unknown"]}
             add(tid, "major", "input", f"unknown task {tid} in Task Store", "A01")
-            continue
-        if RISK_ORDER.index(task["risk_class"]) > RISK_ORDER.index(risk):
-            risk = task["risk_class"]
+            return 0
+        rank = RISK_ORDER.index(task["risk_class"])
         required = [g for g in store.required_gates(tid) if g != "release"]
         # D-14: only verified signed envelopes count; any other row reads as its verification reason
         reasons = {g: r for g, r in store.missing_gate_reasons(tid).items() if g != "release"}
@@ -139,17 +141,23 @@ def run(args, ctx) -> dict:
         per_task[tid] = {"state": task["state"], "risk_class": task["risk_class"], "required": required,
                          "gates": status, "verdicts": status, "overall": "fail" if problems else "pass",
                          "problems": problems, "expired": [g for g, r in reasons.items() if r == "expired"]}
-        artifacts += [o.get("uri") for o in task["outputs"] if o.get("kind") == "build.artifact"]
-        for gate, why in reasons.items():
+        artifacts.extend(o.get("uri") for o in task["outputs"] if o.get("kind") == "build.artifact")
+
+        def add_gate_finding(gate: str, why: str) -> None:
             add(tid, "major", "gate", f"{tid}: {gate} gate {why}",
                 {"review": "A09", "quality": "A08", "security": "A10"}.get(gate, "A01"))
+
+        kernel.each_star(add_gate_finding, reasons.items())
         if not artifacts and task["risk_class"] != "low":
             add(tid, "minor", "provenance", f"{tid}: no build.artifact registered — A11 provenance required before promote",
                 "A11")
+        return rank
+
+    risk = RISK_ORDER[max(map(gate_target, ids), default=0)]
     if frozen:  # a freeze fails every target
-        findings.append(freeze_finding(ctx.root, frozen, f"RF-{len(findings)+1:03d}"))
-        for mine in own.values():
-            mine.append(findings[-1])
+        freeze = freeze_finding(ctx.root, frozen, f"RF-{len(findings)+1:03d}")
+        findings.append(freeze)
+        kernel.each(lambda mine: mine.append(freeze), own.values())
 
     primary = ids[0] if ids else "T-unassigned"
     release_id = check_task_id(args.release_id or f"REL-{primary}", "release id")  # a file name below (CR-01)

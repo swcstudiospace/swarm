@@ -38,6 +38,18 @@ def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ci-verdict-hash", default="", help="CI verdict hash for the F5 closeout block")
 
 
+def _summary_line(row: dict[str, Any]) -> str:
+    metrics = row["metrics"]
+    return (
+        f"{row['project']}: loop-back {metrics['loop_back_rate']['value']} "
+        f"(n={metrics['loop_back_rate']['n']}), first-pass {metrics['first_pass_gate_rate']['value']} "
+        f"(n={metrics['first_pass_gate_rate']['n']}), trace {metrics['trace_completeness']['value']} "
+        f"(n={metrics['trace_completeness']['n']}), makespan-err {metrics['makespan_prediction_error']['value']} "
+        f"(n={metrics['makespan_prediction_error']['n']}), foreign {metrics['foreign_node_success_rate']['value']} "
+        f"(n={metrics['foreign_node_success_rate']['n']})"
+    )
+
+
 def run(args: argparse.Namespace, ctx: Any) -> dict[str, Any]:
     if ctx.dry_run:
         return {
@@ -45,12 +57,13 @@ def run(args: argparse.Namespace, ctx: Any) -> dict[str, Any]:
             "projects": [str(spec).partition("=")[0] for spec in args.workspace],
             "summary": "dry-run: would compute the scorecard for the given workspaces",
         }
-    workspaces: list[tuple[str, str]] = []
-    for spec in args.workspace:
-        project, sep, path = str(spec).partition("=")
-        if not sep or not project.strip() or not path.strip():
-            return {"status": "error", "summary": f"--workspace must be PROJECT=PATH, got {spec!r}"}
-        workspaces.append((project.strip(), path.strip()))
+    parts = [str(spec).partition("=") for spec in args.workspace]
+    malformed = next(
+        (i for i, (project, sep, path) in enumerate(parts) if not sep or not project.strip() or not path.strip()), None
+    )
+    if malformed is not None:
+        return {"status": "error", "summary": f"--workspace must be PROJECT=PATH, got {args.workspace[malformed]!r}"}
+    workspaces = [(project.strip(), path.strip()) for project, _, path in parts]
     if not workspaces:
         return {"status": "error", "summary": "at least one --workspace PROJECT=PATH is required"}
     generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -65,21 +78,11 @@ def run(args: argparse.Namespace, ctx: Any) -> dict[str, Any]:
         }
     if args.out:
         Path(args.out).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    lines = []
-    for row in document["projects"]:
-        metrics = row["metrics"]
-        lines.append(
-            f"{row['project']}: loop-back {metrics['loop_back_rate']['value']} "
-            f"(n={metrics['loop_back_rate']['n']}), first-pass {metrics['first_pass_gate_rate']['value']} "
-            f"(n={metrics['first_pass_gate_rate']['n']}), trace {metrics['trace_completeness']['value']} "
-            f"(n={metrics['trace_completeness']['n']}), makespan-err {metrics['makespan_prediction_error']['value']} "
-            f"(n={metrics['makespan_prediction_error']['n']}), foreign {metrics['foreign_node_success_rate']['value']} "
-            f"(n={metrics['foreign_node_success_rate']['n']})"
-        )
     return {
         "status": "ok",
         "scorecard": document,
-        "summary": f"scorecard for {args.milestone or 'unspecified milestone'}: " + "; ".join(lines),
+        "summary": f"scorecard for {args.milestone or 'unspecified milestone'}: "
+        + "; ".join(map(_summary_line, document["projects"])),
     }
 
 

@@ -52,10 +52,11 @@ def resolve_caller(data: dict, ident: str | None) -> dict:
     if not isinstance(ident, str) or not ident.strip():
         raise SwarmError(ErrorCode.E_INPUT, "--caller is required: an agent id (A05) or slug (a05-backend)")
     wanted = ident.strip()
-    for agent in data.get("agents") or []:
-        if isinstance(agent, dict) and wanted in (agent.get("id"), agent.get("slug")):
-            return agent
-    known = ", ".join(str(a.get("id")) for a in data.get("agents") or [] if isinstance(a, dict))
+    agents = data.get("agents") or []
+    match = next((a for a in agents if isinstance(a, dict) and wanted in (a.get("id"), a.get("slug"))), None)
+    if match is not None:
+        return match
+    known = ", ".join(str(a.get("id")) for a in agents if isinstance(a, dict))
     raise SwarmError(ErrorCode.E_INPUT, f"unknown caller {wanted!r}; use one of {known} or an agent slug")
 
 
@@ -70,17 +71,14 @@ def catalog(data: dict, agent: dict, kind: str, query: str | None) -> dict:
     """Tools the agent may call and its skills (own plus shared), filtered by kind and query."""
     out: dict = {"caller": agent["id"], "caller_slug": agent["slug"], "kind": kind}
     if kind in ("tools", "all"):
-        rows = []
-        for _container, tool in tool_registry.iter_entries(data):
-            if not isinstance(tool, dict) or agent["id"] not in (tool.get("permitted_callers") or []):
-                continue
-            if _matches(query, str(tool.get("name")), str(tool.get("purpose"))):
-                rows.append({
-                    "name": tool["name"],
-                    "purpose": tool.get("purpose"),
-                    "tier": tool_registry.tool_tier(tool),
-                    "timeout_s": tool.get("timeout_s"),
-                })
+        permitted = (tool for _, tool in tool_registry.iter_entries(data)
+                     if isinstance(tool, dict) and agent["id"] in (tool.get("permitted_callers") or []))
+        rows = [{
+            "name": tool["name"],
+            "purpose": tool.get("purpose"),
+            "tier": tool_registry.tool_tier(tool),
+            "timeout_s": tool.get("timeout_s"),
+        } for tool in permitted if _matches(query, str(tool.get("name")), str(tool.get("purpose")))]
         out["tools"] = sorted(rows, key=lambda row: row["name"])
     if kind in ("skills", "all"):
         out["skills"], problem = _skills(agent["slug"], query)

@@ -65,6 +65,8 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.tools.a30_tools import _path_label as path_label  # noqa: E402  (one definition of "secret-shaped path")
+from swarm.continuum import kernel  # noqa: E402
+from itertools import chain, islice, starmap  # noqa: E402
 
 AGENT = "A30"
 FRAGMENT = Path(__file__).resolve().parent.parent / "registry" / "intake" / "a30-custody-compliance.tools.json"
@@ -101,11 +103,12 @@ def registry_data() -> dict | None:
         entries = json.loads(FRAGMENT.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    for agent in document.get("agents") or []:
-        if isinstance(agent, dict) and agent.get("id") == AGENT:
-            agent["registered_tools"] = entries
-            return document
-    return None
+
+    owner = next((a for a in document.get("agents") or [] if isinstance(a, dict) and a.get("id") == AGENT), None)
+    if owner is None:
+        return None
+    owner["registered_tools"] = entries
+    return document
 
 
 def call(document: dict, name: str, payload: dict) -> dict:
@@ -151,11 +154,14 @@ def walk(base: Path, reasons: list[str], root: Path):
         unlistable += 1
         reasons.append(f"{dir_label(error.filename or str(base), root, unlistable)} directory not listed: {type(error).__name__}")
 
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False, onerror=unreadable):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        linked_dirs = [d for d in dirnames if (Path(dirpath) / d).is_symlink()]
-        for name in sorted([*filenames, *linked_dirs]):
-            yield Path(dirpath) / name
+    def listed(step: tuple[str, list[str], list[str]]):
+        dirpath, dirnames, filenames = step
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)  # in place: os.walk prunes by it
+        parent = Path(dirpath)
+        linked_dirs = [d for d in dirnames if (parent / d).is_symlink()]
+        return (parent / name for name in sorted([*filenames, *linked_dirs]))
+
+    yield from chain.from_iterable(map(listed, os.walk(base, followlinks=False, onerror=unreadable)))
 
 
 def read_text(path: Path) -> tuple[str | None, str]:
@@ -210,25 +216,21 @@ def check_policy(document: dict, rel: str, text: str, yaml, shown: str | None = 
         return [finding("policy-unparseable", "major", f"cannot parse {shown}: {type(exc).__name__}", shown)], False
     if not isinstance(parsed, dict):
         return [finding("policy-not-an-object", "major", "the policy document must be a mapping of sections", shown)], False
-    out: list[dict] = []
-    found = False
-    for section, tool in SECTIONS.items():
-        if section not in parsed:
-            continue
-        found = True
+
+    def section_findings(section: str, tool: str) -> list[dict]:
         body = parsed[section]
         if not isinstance(body, dict) or "probe" in body:
-            out.append(finding(f"{section}:policy-section-malformed", "major", f"section {section} must be a mapping of the {tool} inputs", shown, section=section))
-            continue
+            return [finding(f"{section}:policy-section-malformed", "major", f"section {section} must be a mapping of the {tool} inputs", shown, section=section)]
         result = call(document, tool, body)
         if result.get("state") == "SUCCESS":
-            for item in result["findings"]:
-                out.append(finding(f"{section}:{item['id']}", item["severity"], item["summary"], shown, section=section))
-        elif result.get("state") == "INVALID_INPUT":
-            out.append(finding(f"{section}:policy-invalid", "major", invalid_summary(document, tool, section, body, result), shown, section=section))
-        else:
-            out.append(finding(f"{section}:check-failed", "major", f"{tool} returned {result.get('state')}", shown, section=section))
-    return out, found
+            return [finding(f"{section}:{item['id']}", item["severity"], item["summary"], shown, section=section)
+                    for item in result["findings"]]
+        if result.get("state") == "INVALID_INPUT":
+            return [finding(f"{section}:policy-invalid", "major", invalid_summary(document, tool, section, body, result), shown, section=section)]
+        return [finding(f"{section}:check-failed", "major", f"{tool} returned {result.get('state')}", shown, section=section)]
+
+    present = [(section, tool) for section, tool in SECTIONS.items() if section in parsed]
+    return list(chain.from_iterable(starmap(section_findings, present))), bool(present)
 
 
 def scan_secrets(document: dict, rel: str, text: str) -> tuple[list[dict], int, bool]:
@@ -262,35 +264,37 @@ def run(args, ctx) -> dict:
     skipped_counts = {"binary": 0, "symlink": 0, "too_large": 0, "unreadable": 0}
     skipped: list[dict] = []
     yaml_policies = scanned = policies = omitted = 0
-    truncated = False
-    for index, path in enumerate(walk(target, reasons, ctx.root)):
-        if index >= MAX_FILES:
-            truncated = True
-            break
+
+    def scan_file(index: int, path: Path) -> None:
+        nonlocal omitted, policies, scanned, yaml_policies
         rel = path.relative_to(ctx.root).as_posix()
         shown = path_label(rel, index + 1)
         text, reason = read_text(path)
         if text is None:
             skipped_counts[reason] += 1
             reasons.append(f"{shown} skipped: {reason}")
-            continue
+            return
         scanned += 1
         secret_findings, more, complete = scan_secrets(document, shown, text)
-        findings += secret_findings
+        findings.extend(secret_findings)
         omitted += more
         if not complete:
             reasons.append(f"{shown} not scanned for key material")
         if not is_policy_candidate(rel):
-            continue
+            return
         if not rel.lower().endswith(".json") and yaml is None:
             yaml_policies += 1
             reasons.append(f"{shown} policy not checked: PyYAML is missing")
-            continue
+            return
         policies += 1
         policy_findings, found = check_policy(document, rel, text, yaml, shown)
-        findings += policy_findings
+        findings.extend(policy_findings)
         if not found:
             reasons.append(f"{shown} policy not analysed: no recognised section, or not a parseable mapping")
+
+    paths = enumerate(walk(target, reasons, ctx.root))
+    kernel.each_star(scan_file, islice(paths, MAX_FILES))
+    truncated = next(paths, None) is not None
     if yaml_policies:
         skipped.append({"check": "yaml-policy-files", "status": "skipped:tool-missing", "tool": "PyYAML", "files": yaml_policies})
     if truncated:

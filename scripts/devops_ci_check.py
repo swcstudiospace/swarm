@@ -12,11 +12,14 @@ otherwise a regex-based fallback. Never crashes on malformed files.
 from __future__ import annotations
 import re
 import sys
+from collections import Counter
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding, derive_verdict  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 try:  # optional third-party parser; fallback is regex
     import yaml  # type: ignore
@@ -64,10 +67,9 @@ def _add(findings, sev, kind, summary, path, evidence="", owner="A11"):
 
 
 def check_workflow(text: str, rel: str, findings: list) -> None:
-    for m in re.finditer(r"^\s*-?\s*uses:\s*['\"]?([^\s'\"#]+)", text, re.M):
-        ref = m.group(1)
+    def check_ref(ref: str) -> None:
         if ref.startswith(("./", "docker://")):
-            continue
+            return
         action, _, ver = ref.partition("@")
         if not ver:
             _add(findings, "major", "supply-chain", f"unpinned action {action}", rel, ref)
@@ -75,6 +77,8 @@ def check_workflow(text: str, rel: str, findings: list) -> None:
             _add(findings, "major", "supply-chain", f"action pinned to mutable branch {ref}", rel, ref)
         elif not re.match(r"^(v?\d[\w.-]*|[0-9a-f]{40})$", ver):
             _add(findings, "minor", "supply-chain", f"action ref {ref} is neither tag nor SHA", rel, ref)
+
+    kernel.each(check_ref, re.findall(r"^\s*-?\s*uses:\s*['\"]?([^\s'\"#]+)", text, re.M))
     if re.search(r"pull_request_target", text) and re.search(r"ref:\s*\$\{\{\s*github\.event\.pull_request", text):
         _add(findings, "critical", "supply-chain", "pull_request_target checks out PR head (pwn-request)", rel)
 
@@ -82,13 +86,16 @@ def check_workflow(text: str, rel: str, findings: list) -> None:
 def check_dockerfile(text: str, rel: str, findings: list) -> None:
     froms = re.findall(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", text, re.M | re.I)
     aliases = {a.lower() for a in re.findall(r"^\s*FROM\s+\S+\s+AS\s+(\S+)", text, re.M | re.I)}
-    for img in froms:
+
+    def check_image(img: str) -> None:
         if img.lower() in aliases or img.lower() == "scratch":
-            continue
+            return
         if "@sha256:" in img:
-            continue
+            return
         if ":" not in img.split("/")[-1] or img.endswith(":latest"):
             _add(findings, "major", "supply-chain", f"base image not pinned ({img})", rel, img)
+
+    kernel.each(check_image, froms)
     users = re.findall(r"^\s*USER\s+(\S+)", text, re.M | re.I)
     if not users or users[-1] in ("root", "0"):
         _add(findings, "major", "hardening", "container runs as root (no non-root USER)", rel)
@@ -98,12 +105,21 @@ def check_dockerfile(text: str, rel: str, findings: list) -> None:
 
 def _walk(obj, path=""):
     if isinstance(obj, dict):
-        for k, v in obj.items():
-            yield f"{path}.{k}", v
-            yield from _walk(v, f"{path}.{k}")
+        keyed = ((f"{path}.{k}", v) for k, v in obj.items())
+        yield from chain.from_iterable(chain(((key, v),), _walk(v, key)) for key, v in keyed)
     elif isinstance(obj, list):
-        for i, v in enumerate(obj):
-            yield from _walk(v, f"{path}[{i}]")
+        yield from chain.from_iterable(_walk(v, f"{path}[{i}]") for i, v in enumerate(obj))
+
+
+def _coarse_workload(chunk: str) -> dict | None:
+    """Regex reading of one YAML document, for when no parser answered."""
+    km = re.search(r"^kind:\s*(\w+)", chunk, re.M)
+    if not km or km.group(1) not in K8S_WORKLOADS:
+        return None
+    nm = re.search(r"^\s+name:\s*(\S+)", chunk, re.M)
+    return {"kind": km.group(1), "metadata": {"name": nm.group(1) if nm else "?"},
+            "_limits": bool(re.search(r"^\s+limits:", chunk, re.M)),
+            "_ready": "readinessProbe" in chunk}
 
 
 def check_k8s(text: str, rel: str, findings: list) -> None:
@@ -114,16 +130,11 @@ def check_k8s(text: str, rel: str, findings: list) -> None:
         except Exception:  # noqa: BLE001
             docs = []
     if not docs:  # regex fallback: one coarse pass over the whole file
-        for chunk in re.split(r"^---\s*$", text, flags=re.M):
-            km = re.search(r"^kind:\s*(\w+)", chunk, re.M)
-            if km and km.group(1) in K8S_WORKLOADS:
-                nm = re.search(r"^\s+name:\s*(\S+)", chunk, re.M)
-                docs.append({"kind": km.group(1), "metadata": {"name": nm.group(1) if nm else "?"},
-                             "_limits": bool(re.search(r"^\s+limits:", chunk, re.M)),
-                             "_ready": "readinessProbe" in chunk})
-    for d in docs:
+        docs = list(filter(None, map(_coarse_workload, re.split(r"^---\s*$", text, flags=re.M))))
+
+    def check_workload(d: dict) -> None:
         if d.get("kind") not in K8S_WORKLOADS:
-            continue
+            return
         name = f"{d['kind']}/{(d.get('metadata') or {}).get('name', '?')}"
         if "_limits" in d:
             has_limits, has_ready = d["_limits"], d["_ready"]
@@ -137,13 +148,16 @@ def check_k8s(text: str, rel: str, findings: list) -> None:
         if not has_ready:
             _add(findings, "major", "resilience", f"{name} missing readinessProbe", rel)
 
+    kernel.each(check_workload, docs)
+
 
 def check_secrets(text: str, rel: str, findings: list) -> None:
-    for i, line in enumerate(text.splitlines(), 1):
-        m = SECRET_RE.search(line)
-        if m and not SAFE_REF_RE.search(line):
-            _add(findings, "critical", "secret", "possible plaintext credential", f"{rel}:{i}",
-                 line.strip()[:80], owner="A10")
+    def report(i: int, line: str) -> None:
+        _add(findings, "critical", "secret", "possible plaintext credential", f"{rel}:{i}",
+             line.strip()[:80], owner="A10")
+
+    kernel.each_star(report, ((i, line) for i, line in enumerate(text.splitlines(), 1)
+                              if SECRET_RE.search(line) and not SAFE_REF_RE.search(line)))
 
 
 def run(args, ctx) -> dict:
@@ -157,13 +171,14 @@ def run(args, ctx) -> dict:
     else:
         configs = discover(root)
     findings: list[dict] = []
-    for kind, p in configs:
+
+    def lint(kind: str, p: Path) -> None:
         rel = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
         try:
             text = p.read_text(errors="ignore")
         except OSError as e:
             _add(findings, "minor", "io", f"unreadable config: {e}", rel)
-            continue
+            return
         check_secrets(text, rel, findings)
         if kind == "gha":
             check_workflow(text, rel, findings)
@@ -171,10 +186,10 @@ def run(args, ctx) -> dict:
             check_dockerfile(text, rel, findings)
         elif kind == "k8s":
             check_k8s(text, rel, findings)
+
+    kernel.each_star(lint, configs)
     verdict = derive_verdict(findings)
-    counts = {}
-    for k, _ in configs:
-        counts[k] = counts.get(k, 0) + 1
+    counts = dict(Counter(k for k, _ in configs))
     return {"status": "ok" if verdict == "pass" else "fail", "verdict": verdict,
             "configs": [{"kind": k, "path": str(p.relative_to(root))} for k, p in configs],
             "counts": counts, "findings": findings, "yaml_parser": "pyyaml" if yaml else "regex-fallback",

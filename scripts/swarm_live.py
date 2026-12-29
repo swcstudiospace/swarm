@@ -23,6 +23,8 @@ from swarm.paths import swarm_dir  # noqa: E402
 from swarm.runlog import digest_events  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm import live_truth, telemetry  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from typing import NamedTuple  # noqa: E402
 
 _ACTIVE = ("running", "handing_off", "starting", "queued", "waiting")
 _MARK = {"running": "●", "handing_off": "⇄", "starting": "○", "queued": "○", "waiting": "◌", "completed": "✓",
@@ -55,12 +57,15 @@ def _current(root: Path, correlation_id: str | None) -> tuple[dict, str]:
         doc = {"schema": doc["schema"], **{k: v for k, v in doc.items() if k != "schema"}}
     if source == "live.json":
         age = max(0.0, now - float(doc["updated_wall"]))
-        for r in doc["runs"]:
-            if r["state"] in _ACTIVE:  # consumer-side extrapolation; wall-based because the producer is another process
-                r["elapsed_s"] += age
-                r["state_elapsed_s"] += age
-                if r.get("since_activity_s") is not None:
-                    r["since_activity_s"] += age
+
+        def extrapolate(r: dict) -> None:
+            r["elapsed_s"] += age
+            r["state_elapsed_s"] += age
+            if r.get("since_activity_s") is not None:
+                r["since_activity_s"] += age
+
+        # consumer-side extrapolation; wall-based because the producer is another process
+        kernel.each(extrapolate, (r for r in doc["runs"] if r["state"] in _ACTIVE))
         doc["swarm"]["elapsed_s"] += age if doc["swarm"]["state"] == "running" else 0.0
     return doc, source
 
@@ -96,22 +101,54 @@ def _host_line(host: dict) -> str:
 
 
 
+def _row(r: dict) -> str:
+    state = "STALL" if r["stalled"] else r["state"]
+    idle = format_elapsed(r["since_activity_s"]) if r.get("since_activity_s") is not None else "-"
+    return (f"{_MARK.get(r['state'], '?'):<2}{r['agent'][:19]:<20}{state:<12}"
+            f"{format_elapsed(r['elapsed_s']):<9}{idle:<8}{r.get('activity') or r.get('error') or ''}")
+
+
 def _table(doc: dict) -> str:
     s = doc["swarm"]
     head = (f"swarm {s['state']} {format_elapsed(s['elapsed_s'])} | {s['running']} run | {s['queued']} queued | "
             f"{s['waiting']} wait | {s['completed']} done | {s['failed']} fail | {s['timed_out']} timeout | "
             f"{s['stalled']} stalled | slots {s['running']}/{s['effective_parallel']}")
     lines = [head, f"{'':2}{'AGENT':<20}{'STATE':<12}{'ELAPSED':<9}{'IDLE':<8}ACTIVITY"]
-    for r in doc["runs"]:
-        state = "STALL" if r["stalled"] else r["state"]
-        idle = format_elapsed(r["since_activity_s"]) if r.get("since_activity_s") is not None else "-"
-        lines.append(f"{_MARK.get(r['state'], '?'):<2}{r['agent'][:19]:<20}{state:<12}"
-                     f"{format_elapsed(r['elapsed_s']):<9}{idle:<8}{r.get('activity') or r.get('error') or ''}")
+    lines.extend(map(_row, doc["runs"]))
     if not doc["runs"]:
         lines.append("(no runs)")
     if s.get("degraded"):
         lines.append(f"degraded: {s['degraded'].get('reason')}")
     return "\n".join(lines)
+
+
+class _Watch(NamedTuple):
+    """What the watch summary reports: the latest frame's source and host, and the frames printed."""
+
+    source: str
+    host: dict
+    frames: int
+
+
+def _watch(args, ctx, seen: _Watch) -> _Watch:
+    """Redraw every ``args.watch`` seconds until ``--ticks`` frames or an interrupt."""
+
+    def frame(state: _Watch) -> _Watch | kernel.Land[_Watch]:
+        source, host, frames = state
+        try:
+            doc, source = _current(ctx.root, ctx.correlation_id)
+            host = _host_section()
+            print(json.dumps({**doc, "host": host}, separators=(",", ":")) if args.json
+                  else "\x1b[2J\x1b[H" + _table(doc) + "\n" + _host_line(host), flush=True)
+            frames += 1
+            if args.ticks is None or frames < args.ticks:
+                time.sleep(args.watch)
+                return _Watch(source, host, frames)
+        except KeyboardInterrupt:
+            pass
+        return kernel.Land(_Watch(source, host, frames))
+
+    return kernel.drive(frame, seen)
 
 
 def add_args(p):
@@ -137,19 +174,7 @@ def run(args, ctx) -> dict:
         doc, source = _current(ctx.root, ctx.correlation_id)
     host = _host_section()
     if args.watch is not None and not ctx.dry_run:
-        frames = 0
-        try:
-            while True:
-                doc, source = _current(ctx.root, ctx.correlation_id)
-                host = _host_section()
-                print(json.dumps({**doc, "host": host}, separators=(",", ":")) if args.json
-                      else "\x1b[2J\x1b[H" + _table(doc) + "\n" + _host_line(host), flush=True)
-                frames += 1
-                if args.ticks is not None and frames >= args.ticks:
-                    break
-                time.sleep(args.watch)
-        except KeyboardInterrupt:
-            pass
+        source, host, frames = _watch(args, ctx, _Watch(source, host, 0))
         return {"status": "ok", "source": source, "frames": frames, "host": host,
                 "summary": f"watched {frames} frame(s)"}
     return {"status": "ok", "source": source, "live": doc, "host": host,

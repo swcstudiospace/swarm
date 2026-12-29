@@ -65,16 +65,11 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(entries, list):
         print(f"check_deny_ignores: {args.deny_toml}: [advisories].ignore must be an array", file=sys.stderr)
         return 2
-    violations: list[str] = []
-    expiries: list[date] = []
-    for index, entry in enumerate(entries):
-        problems, expiry = check_entry(entry, index, today)
-        violations.extend(problems)
-        if expiry is not None:
-            expiries.append(expiry)
+    checked = [check_entry(entry, index, today) for index, entry in enumerate(entries)]
+    violations = [problem for problems, _ in checked for problem in problems]
+    expiries = [expiry for _, expiry in checked if expiry is not None]
     if violations:
-        for line in violations:
-            print(line)
+        print(*violations, sep="\n")
         return 1
     nearest = min(expiries).isoformat() if expiries else "none"
     print(f"check_deny_ignores: {len(entries)} ignores, nearest expiry {nearest}")

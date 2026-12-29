@@ -27,14 +27,17 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from functools import reduce
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from swarm import tool_registry  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 # examples.unauthorized_caller once every agent is permitted: a name that is no agent at all
 NO_AGENT_PROBE = "ghost-agent"
@@ -42,6 +45,7 @@ GRANTS_FILE = "grants.json"
 TOOLS_SUFFIX = ".tools.json"
 LOCK_FILE = ".lock"
 _DECODER = json.JSONDecoder()
+_NOT_JSON_WS = re.compile(r"[^ \t\r\n]")
 # canonical key order of a tool entry: the contract's required fields (the order agents.json uses), then the rest
 _KEY_ORDER = [*tool_registry.REQUIRED_FIELDS]
 _KEY_ORDER.insert(_KEY_ORDER.index("idempotency") + 1, "side_effect_tier")
@@ -87,9 +91,12 @@ def plan_merge(agents_file: Path, intake_dir: Path, root: Path | None = None) ->
     taken: set = set()
 
     tool_files = sorted(intake_dir.glob(f"*{TOOLS_SUFFIX}")) if intake_dir.is_dir() else []
-    for path in tool_files:
+
+    def read_fragment(path: Path) -> None:
         plan.files.append(path)
         _read_tools(path, containers, merged, taken, existing, plan)
+
+    kernel.each(read_fragment, tool_files)
     grants_path = intake_dir / GRANTS_FILE
     if grants_path.is_file():
         plan.files.append(grants_path)
@@ -121,26 +128,28 @@ def apply_merge(agents_file: Path, intake_dir: Path, root: Path | None = None) -
                 plan.errors.append(f"merge refused, agents.json untouched: {exc}")
                 return plan
             _atomic_write(Path(agents_file), text)
-        for path in plan.files:
+
+        def retire_fragment(path: Path) -> None:
             try:
                 unchanged = hashlib.sha256(path.read_bytes()).hexdigest() == plan.digests.get(path)
             except FileNotFoundError:
-                continue
+                return
             if unchanged:
                 path.unlink(missing_ok=True)
             else:
                 plan.kept.append(path.name)
+
+        kernel.each(retire_fragment, plan.files)
         return plan
 
 
 def _containers(document: dict) -> dict[str, str | None]:
     """Fragment owner names (shared, agent id, agent slug) -> container id."""
     names: dict[str, str | None] = {"shared": "shared"}
-    for agent in document["agents"]:
-        if isinstance(agent, dict) and isinstance(agent.get("id"), str):
-            names[agent["id"]] = agent["id"]
-            if isinstance(agent.get("slug"), str):
-                names[agent["slug"]] = agent["id"]
+    names.update(
+        (alias, agent["id"])
+        for agent in document["agents"] if isinstance(agent, dict) and isinstance(agent.get("id"), str)
+        for alias in (agent["id"], agent.get("slug")) if isinstance(alias, str))
     return names
 
 
@@ -168,10 +177,13 @@ def _same_tool(entry: dict, existing: dict) -> bool:
     callers, held = mine.get("permitted_callers"), theirs.get("permitted_callers")
     if not (isinstance(callers, list) and isinstance(held, list) and all(c in held for c in callers)):
         return False
-    for tool in (mine, theirs):
+
+    def drop_grant_fields(tool: dict) -> None:
         tool.pop("permitted_callers", None)
         if isinstance(tool.get("examples"), dict):
             tool["examples"].pop("unauthorized_caller", None)
+
+    kernel.each(drop_grant_fields, (mine, theirs))
     return mine == theirs
 
 
@@ -189,14 +201,15 @@ def _read_tools(path: Path, containers: dict, merged: dict, taken: set, existing
         plan.errors.append(f"{path.name}: a fragment must be a JSON array of tool entries")
         return
     target = _tool_list(merged, container)
-    for position, entry in enumerate(entries):
+
+    def merge_entry(position: int, entry) -> None:
         if not isinstance(entry, dict):
             plan.errors.append(f"{path.name}[{position}]: tool entry must be an object")
-            continue
+            return
         name = entry.get("name")
         if not isinstance(name, str):
             plan.errors.append(f"{path.name}[{position}]: tool name must be a string, got {type(name).__name__}")
-            continue
+            return
         if entry.get("owner") != container:
             plan.errors.append(f"{path.name}[{position}] ({name}): owner must be {container!r}, the owner named by the file")
         if name in existing and name not in taken:
@@ -205,14 +218,16 @@ def _read_tools(path: Path, containers: dict, merged: dict, taken: set, existing
                 # a crash (or a restored fragment) left it behind after agents.json already took it: nothing to merge
                 taken.add(name)
                 plan.already.append(f"{path.name}: tool {name}")
-                continue
+                return
         if name in taken or name in existing:
             plan.errors.append(f"{path.name}[{position}]: tool {name!r} already exists in the registry or another fragment")
-            continue
+            return
         taken.add(name)
         entry = _canonical(entry)
         target.append(entry)
         plan.adds.append((container, copy.deepcopy(entry)))
+
+    kernel.each_star(merge_entry, enumerate(entries))
 
 
 def _read_grants(path: Path, merged: dict, plan: Plan) -> None:
@@ -224,34 +239,35 @@ def _read_grants(path: Path, merged: dict, plan: Plan) -> None:
         return
     agent_ids = {a.get("id") for a in merged["agents"] if isinstance(a, dict)}
     by_name = {t["name"]: (c, t) for c, t in tool_registry.iter_entries(merged) if isinstance(t, dict) and "name" in t}
-    for name, ids in grants.items():
+
+    def apply_grant(name: str, ids) -> None:
         if name not in by_name:
             plan.errors.append(f"{path.name}: tool {name!r} is not registered")
-            continue
+            return
         if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
             plan.errors.append(f"{path.name}: {name} must grant a non-empty list of agent ids")
-            continue
+            return
         unknown = [i for i in ids if i not in agent_ids]
         if unknown:
             plan.errors.append(f"{path.name}: {name} grants unknown agent id(s) {', '.join(unknown)}")
-            continue
+            return
         container, tool = by_name[name]
         callers = tool.get("permitted_callers")
         if not isinstance(callers, list):
             plan.errors.append(f"{path.name}: tool {name!r} has no permitted_callers list to extend")
-            continue
+            return
         if len(set(ids)) == len(ids) and container not in ids and all(i in callers for i in ids):
             # every id is already a permitted caller: the grant landed before (crash, restored file); nothing to do
             plan.already.append(f"{path.name}: grant {name} -> {', '.join(ids)}")
-            continue
+            return
         repeated = sorted({i for i in ids if ids.count(i) > 1} | {i for i in ids if i in callers})
         if repeated:
             plan.errors.append(f"{path.name}: {name} would list {', '.join(repeated)} twice in permitted_callers")
-            continue
+            return
         callers.extend(ids)
         if container != "shared" and container not in callers:
             plan.errors.append(f"{path.name}: owner {container} must stay a permitted caller of {name}")
-            continue
+            return
         plan.grants[name] = list(ids)
         examples = tool.get("examples")
         if isinstance(examples, dict) and examples.get("unauthorized_caller") in callers:
@@ -260,14 +276,16 @@ def _read_grants(path: Path, merged: dict, plan: Plan) -> None:
             examples["unauthorized_caller"] = free[0] if free else NO_AGENT_PROBE
             plan.probe_fixes[name] = examples["unauthorized_caller"]
 
+    kernel.each_star(apply_grant, grants.items())
+
 
 def _tool_list(document: dict, container: str) -> list:
     if container == "shared":
         return document.setdefault("shared_tools", [])
-    for agent in document["agents"]:
-        if isinstance(agent, dict) and agent.get("id") == container:
-            return agent.setdefault("registered_tools", [])
-    raise KeyError(container)
+    owner = next((a for a in document["agents"] if isinstance(a, dict) and a.get("id") == container), None)
+    if owner is None:
+        raise KeyError(container)
+    return owner.setdefault("registered_tools", [])
 
 
 def _canonical(entry: dict) -> dict:
@@ -287,9 +305,8 @@ def _validate(merged: dict, root: Path) -> list[str]:
 
 
 def _ws(text: str, i: int) -> int:
-    while i < len(text) and text[i] in " \t\r\n":
-        i += 1
-    return i
+    found = _NOT_JSON_WS.search(text, i)
+    return found.start() if found else max(i, len(text))
 
 
 def _members(text: str, start: int):
@@ -301,7 +318,9 @@ def _members(text: str, start: int):
         raise ValueError(f"offset {start} is not a container")
     i = _ws(text, i + 1)
     index = 0
-    while text[i] != closer:
+
+    def member():
+        nonlocal i, index
         key: str | int = index
         if opener == "{":
             key, i = _DECODER.raw_decode(text, i)
@@ -315,18 +334,20 @@ def _members(text: str, start: int):
         if text[i] == ",":
             i = _ws(text, i + 1)
 
+    yield from kernel.emit_while(lambda: text[i] != closer, member)
+
 
 def _span(text: str, path: list) -> tuple[int, int]:
     begin = _ws(text, 0)
     end = _DECODER.raw_decode(text, begin)[1]
-    for key in path:
-        for found, child_begin, child_end in _members(text, begin):
-            if found == key:
-                begin, end = child_begin, child_end
-                break
-        else:
+
+    def child(span: tuple[int, int], key) -> tuple[int, int]:
+        found = next(((b, e) for name, b, e in _members(text, span[0]) if name == key), None)
+        if found is None:
             raise KeyError(f"path {path!r}: no member {key!r}")
-    return begin, end
+        return found
+
+    return reduce(child, path, (begin, end))
 
 
 def _line_indent(text: str, offset: int) -> str:
@@ -342,15 +363,14 @@ def _dump(value, indent: str, nl: str = "\n") -> str:
 def _splice(text: str, plan: Plan) -> str:
     nl = "\r\n" if "\r\n" in text else "\n"  # keep the file's own line ending; never mix
     grouped: dict[str, list[dict]] = {}
-    for container, tool in plan.adds:
+
+    def group(container: str, tool: dict) -> None:
         grouped.setdefault(container, []).append(tool)
-    for container, tools in grouped.items():
-        text = _append_tools(text, container, tools, nl)
-    for name, ids in plan.grants.items():
-        text = _extend_callers(text, name, ids, nl)
-    for name, probe in plan.probe_fixes.items():
-        text = _replace_probe(text, name, probe)
-    return text
+
+    kernel.each_star(group, plan.adds)
+    text = reduce(lambda done, item: _append_tools(done, *item, nl), grouped.items(), text)
+    text = reduce(lambda done, grant: _extend_callers(done, *grant, nl), plan.grants.items(), text)
+    return reduce(lambda done, fix: _replace_probe(done, *fix), plan.probe_fixes.items(), text)
 
 
 def _append_tools(text: str, container: str, tools: list[dict], nl: str = "\n") -> str:
@@ -374,14 +394,19 @@ def _append_tools(text: str, container: str, tools: list[dict], nl: str = "\n") 
 
 def _tool_path(text: str, name: str) -> list:
     document = json.loads(text)
-    for i, tool in enumerate(document.get("shared_tools") or []):
-        if isinstance(tool, dict) and tool.get("name") == name:
-            return ["shared_tools", i]
-    for ai, agent in enumerate(document["agents"]):
-        for ti, tool in enumerate(agent.get("registered_tools") or []):
-            if isinstance(tool, dict) and tool.get("name") == name:
-                return ["agents", ai, "registered_tools", ti]
-    raise KeyError(name)
+    # Sequential scans, as before: a shared match returns without touching document["agents"],
+    # so its KeyError keeps its original precedence (only when the tool is not shared).
+    shared = next((["shared_tools", i] for i, tool in enumerate(document.get("shared_tools") or [])
+                   if isinstance(tool, dict) and tool.get("name") == name), None)
+    if shared is not None:
+        return shared
+    owned = next((["agents", ai, "registered_tools", ti]
+                  for ai, agent in enumerate(document["agents"])
+                  for ti, tool in enumerate(agent.get("registered_tools") or [])
+                  if isinstance(tool, dict) and tool.get("name") == name), None)
+    if owned is None:
+        raise KeyError(name)
+    return owned
 
 
 def _replace_probe(text: str, name: str, probe: str) -> str:
@@ -451,10 +476,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     verb = "applied" if args.apply else "would apply"
     print(f"registry intake {verb}: {len(plan.adds)} tool(s), {len(plan.grants)} grant(s) from {len(plan.files)} fragment(s)")
-    for line in plan.already:
+
+    def report_already(line: str) -> None:
         print(f"  already applied (no change needed): {line}")
-    for name in plan.kept:
+
+    kernel.each(report_already, plan.already)
+
+    def report_kept(name: str) -> None:
         print(f"  kept {name}: it changed after planning, so it was not merged and not deleted; run --apply again", file=sys.stderr)
+
+    kernel.each(report_kept, plan.kept)
     return 0
 
 

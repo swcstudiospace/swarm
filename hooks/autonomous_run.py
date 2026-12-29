@@ -28,6 +28,7 @@ import sys
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swarm.continuum import kernel
 from swarm.runlog import log_phase
 from swarm.paths import logging_paths
 from swarm.signal_detector import classify as sd_classify
@@ -102,6 +103,10 @@ def _on_sigterm(signum: int, frame: object) -> None:
     raise _Terminated(signum)
 
 
+def _close_pipes(proc: subprocess.Popen) -> None:
+    kernel.each(lambda pipe: pipe.close(), (p for p in (proc.stdout, proc.stderr) if p is not None))
+
+
 def _stop_group(proc: subprocess.Popen, grace: float) -> None:
     """Terminate the child's process group, wait `grace` seconds for the leader, SIGKILL the group, then reap the leader.
     run_capped starts the child as its own session and group leader, so its pid is the group id."""
@@ -112,9 +117,7 @@ def _stop_group(proc: subprocess.Popen, grace: float) -> None:
         pass
     _signal_group(proc.pid, signal.SIGKILL)
     proc.wait()
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
-            pipe.close()
+    _close_pipes(proc)
 
 
 def run_capped(cmd: list[str], *, cwd: str, env: dict, timeout: float, grace: float,
@@ -144,9 +147,7 @@ def run_capped(cmd: list[str], *, cwd: str, env: dict, timeout: float, grace: fl
                 except subprocess.TimeoutExpired:
                     # A grandchild that inherited the pipes can outlive the SIGKILL of its parent and hold them open, so
                     # communicate() would never return. Close the pipes, reap the killed direct child and abandon its output.
-                    for pipe in (proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    _close_pipes(proc)
                     proc.wait()
                     out, err = None, None
     except BaseException:

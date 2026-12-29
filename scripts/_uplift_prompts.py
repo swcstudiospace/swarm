@@ -3,6 +3,8 @@
 from __future__ import annotations
 import json
 import re
+import sys
+from functools import reduce
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,24 +137,26 @@ CAP_STEPS = {
 }
 
 
+def _add_twin(text: str, stem: str) -> str:
+    py = f"python3 scripts/{stem}.py"
+    bun = f"bun scripts/ts/{stem}.ts"
+    if bun in text:
+        return text
+    if py in text:
+        return text.replace(py, f"{py}\n  {bun}")
+    # still mention the twin in tools
+    return text.replace(
+        "</tools>",
+        f'<script path="scripts/ts/{stem}.ts" purpose="TypeScript twin of scripts/{stem}.py; same flags and JSON keys">\n'
+        f"  bun scripts/ts/{stem}.ts --json\n"
+        f"</script>\n</tools>",
+        1,
+    )
+
+
 def ts_twins(text: str, stems: list[str]) -> str:
     """Add bun scripts/ts/<stem>.ts next to python3 scripts/<stem>.py invocations."""
-    out = text
-    for stem in stems:
-        py = f"python3 scripts/{stem}.py"
-        bun = f"bun scripts/ts/{stem}.ts"
-        if bun not in out and py in out:
-            out = out.replace(py, f"{py}\n  {bun}")
-        elif bun not in out:
-            # still mention the twin in tools
-            out = out.replace(
-                "</tools>",
-                f'<script path="scripts/ts/{stem}.ts" purpose="TypeScript twin of scripts/{stem}.py; same flags and JSON keys">\n'
-                f"  bun scripts/ts/{stem}.ts --json\n"
-                f"</script>\n</tools>",
-                1,
-            )
-    return out
+    return reduce(_add_twin, stems, text)
 
 
 def block(agent: dict) -> str:
@@ -166,18 +170,17 @@ def block(agent: dict) -> str:
         for s in stems
     )
     steps = "\n".join(f"{i}. {s}" for i, s in enumerate(CAP_STEPS[aid], 1))
-    proc_parts = []
-    for cap in agent.get("capabilities") or []:
-        proc_parts.append(
-            f"  <capability name=\"{cap}\">\n"
-            f"    1. Confirm task.assign.capability is {cap} (or an alias in the manifest).\n"
-            f"    2. Gather consumes {json.dumps(agent.get('consumes', []))}.\n"
-            f"    3. Run the scripts listed above; keep findings attached to this capability.\n"
-            f"    4. Produce {json.dumps(agent.get('produces', []))} only as allowed by &lt;outputs&gt;.\n"
-            f"    5. If autonomy_ceiling for this action is L3/L4, stop with BLOCKED needs=human-approval.\n"
-            f"    6. Emit task.result with capability={cap}.\n"
-            f"  </capability>"
-        )
+    proc_parts = [
+        f"  <capability name=\"{cap}\">\n"
+        f"    1. Confirm task.assign.capability is {cap} (or an alias in the manifest).\n"
+        f"    2. Gather consumes {json.dumps(agent.get('consumes', []))}.\n"
+        f"    3. Run the scripts listed above; keep findings attached to this capability.\n"
+        f"    4. Produce {json.dumps(agent.get('produces', []))} only as allowed by &lt;outputs&gt;.\n"
+        f"    5. If autonomy_ceiling for this action is L3/L4, stop with BLOCKED needs=human-approval.\n"
+        f"    6. Emit task.result with capability={cap}.\n"
+        f"  </capability>"
+        for cap in agent.get("capabilities") or []
+    ]
     procedures = "\n".join(proc_parts) or "  <capability name=\"default\">Follow &lt;workflow&gt;.</capability>"
     spawn = ""
     if aid == "A01":
@@ -275,7 +278,8 @@ TypeScript twins live at scripts/ts/&lt;stem&gt;.ts and are invoked with bun.
 
 def main() -> None:
     by_id = {a["id"]: a for a in AGENTS}
-    for path in sorted((ROOT / "prompts").glob("A*.md")):
+
+    def uplift(path: Path) -> str:
         aid = path.name[:3]
         agent = by_id[aid]
         stems = [Path(s).stem for s in agent["scripts"]]
@@ -319,7 +323,10 @@ Third gate failure → do not retry; A01 escalates.
             text = re.sub(r"\n</agent>\s*$", example + "\n</agent>\n", text)
         path.write_text(text)
         lines = text.count("\n") + 1
-        print(f"{path.name}: {lines} lines")
+        return f"{path.name}: {lines} lines\n"
+
+    # writelines pulls lazily: each prompt is reported as soon as it is rewritten.
+    sys.stdout.writelines(map(uplift, sorted((ROOT / "prompts").glob("A*.md"))))
 
 
 if __name__ == "__main__":

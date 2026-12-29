@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from itertools import starmap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,9 +34,11 @@ def check_manifest(root: Path) -> list[str]:
     if "crates/gsd-nif-core" not in members:
         problems.append("crates/gsd-nif-core is not a workspace member")
     profiles = root_cargo.get("profile", {})
-    for name, body in profiles.items():
-        if isinstance(body, dict) and body.get("panic") == "abort":
-            problems.append(f"profile {name!r} sets panic = \"abort\" (NIF-reachable crates must unwind)")
+    problems.extend(
+        f"profile {name!r} sets panic = \"abort\" (NIF-reachable crates must unwind)"
+        for name, body in profiles.items()
+        if isinstance(body, dict) and body.get("panic") == "abort"
+    )
     leaf_cargo = tomllib.loads((root / "crates/gsd-nif-core/Cargo.toml").read_text(encoding="utf-8"))
     deps = set((leaf_cargo.get("dependencies") or {}).keys())
     bad = sorted(deps & FORBIDDEN_LEAF_DEPS)
@@ -48,19 +51,18 @@ def check_manifest(root: Path) -> list[str]:
 
 
 def check_classification(root: Path) -> list[str]:
-    problems: list[str] = []
     text = (root / "crates/gsd-nif/src/lib.rs").read_text(encoding="utf-8")
     decls = NIF_DECL.findall(text)
     if not decls:
         return ["no #[rustler::nif] functions found in gsd-nif"]
-    for attrs, name in decls:
+
+    def scheduling_problem(attrs: str, name: str) -> str | None:
         scheduled = re.search(r'schedule\s*=\s*"(DirtyCpu|DirtyIo)"', attrs)
         if name in PURE_NIF_ALLOWLIST:
-            if scheduled:
-                problems.append(f"pure NIF {name} must stay on the normal scheduler")
-        elif not scheduled:
-            problems.append(f"NIF {name} must declare schedule = \"DirtyCpu\" or \"DirtyIo\"")
-    return problems
+            return f"pure NIF {name} must stay on the normal scheduler" if scheduled else None
+        return None if scheduled else f"NIF {name} must declare schedule = \"DirtyCpu\" or \"DirtyIo\""
+
+    return list(filter(None, starmap(scheduling_problem, decls)))
 
 
 def check_cargo_tree(root: Path) -> tuple[list[str], str]:
@@ -82,11 +84,8 @@ def check_cargo_tree(root: Path) -> tuple[list[str], str]:
 
 
 def find_cdylib(root: Path) -> Path | None:
-    for rel in ("target/debug/libgsd_nif.so", "target/release/libgsd_nif.so"):
-        candidate = root / rel
-        if candidate.is_file():
-            return candidate
-    return None
+    candidates = (root / rel for rel in ("target/debug/libgsd_nif.so", "target/release/libgsd_nif.so"))
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
 
 
 def check_artifact(root: Path, *, build: bool) -> tuple[list[str], dict[str, object]]:
@@ -135,8 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, sort_keys=True))
     else:
         print("nif-purity: ok" if report["ok"] else "nif-purity: FAILED")
-        for p in problems:
-            print(f"  - {p}", file=sys.stderr)
+        sys.stderr.writelines(f"  - {p}\n" for p in problems)
     return 0 if report["ok"] else 1
 
 

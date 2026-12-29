@@ -182,6 +182,7 @@ This makes swarm activation default observable.
 |---|---|
 | `swarm/` | Runtime toolkit: `envelope`, `taskstore`, `gates`, `errors`, `script_base`, `runlog`, `manifest`; v2.2: `lifecycle`, `clock`, `redact`, `telemetry`, `claims`, `retry`, `limiter`, `subagent_lifecycle`, `handover`, `tool_registry`, `tool_generate`, `skill_registry`; `atomic_file` (unique-temp atomic text write for the JSON projections), with `swarm/schemas/` (`swarm.event.v1`, `swarm.live.v1`, `handover.v1`, `tool.contract.v1`, `task.result.v1`) and `swarm/tools/` (`aNN_tools.py` per agent, `shared_handover.py`, `shared_runtime.py`, `shared_pool.py`, `support.py`) |
 | `scripts/` | Per-agent tools (`<lane>_<verb>.py`), orchestration (`orch_plan`, `swarm_run`, `orch_status`), the v2.2 `swarm_live.py` (live view) and `swarm_tool.py` (registry call bridge), and generators (`build_agents`, `_write_skills`, `_registry_intake`, `_install_*`) |
+| `swarm/continuum/` | Loop-free kernel (`kernel.py`), lifecycle charts (`charts/*.json`) and the task and phase statecharts (`*.mjs`) |
 | `scripts/ts/` | Bun twins. 40 pass through to Python via `passthrough.ts`. 1 is a native **subset**: `req_lint`. `build_agents.ts` calls the Python generator |
 | `prompts/` | **Source of truth** for agent behaviour: XML-tagged system prompts. `prompts/skills/<owner>/<short>.md` are the skill sources (`<owner>` an agent slug or `shared`) |
 | `registry/intake/` | Pending tool fragments (`<slug>.tools.json`, `grants.json`) merged into `agents.json` by `scripts/_registry_intake.py --apply`; empty in a clean tree (a `.lock` file may remain) |
@@ -273,6 +274,8 @@ sys.exit(AgentScript("A08", "qa_gate", run, description=__doc__, add_args=add_ar
 **Optional tools degrade.** If an external tool is missing, the script reports `skipped:tool-missing` instead of failing. A scanner that could not analyse an in-scope input fails closed (next paragraph). This covers ruff, mypy, eslint, pip-audit, git, PyYAML and similar. `sec_gate.py --strict` turns a missing tool into a finding.
 
 **Scanners fail closed.** The A16–A30 scanners share `swarm/scan_status.py`. An in-scope input that was skipped (a missing tool, a symlink, a file or entry limit), unreadable, binary, oversized, truncated or unanalysed adds one major `scan-incomplete` finding, and a run that analysed no input is incomplete too. `status` is `fail` until every in-scope input is analysed. `sol_contract_lint.py` lists excluded dependency directories such as `node_modules` or `lib` by name under `excluded_dirs` and does not fail on them.
+
+**No loop statements.** First-party source uses no `for`, `while`, `do` or `loop`: use comprehensions, iterator adapters or array methods, and a kernel only for effects, early exit or state machines. The kernels are `swarm/continuum/kernel.py`, `omp/src/continuum.ts` and `crates/gsd-continuum`. `python3 scripts/_check_no_loops.py` enforces the rule. Details: [docs/continuum.md](docs/continuum.md).
 
 **State writes.**
 - Only through `TaskStore.transition`, which logs to the `transitions` table. Each transition reads, checks and writes under one `BEGIN IMMEDIATE` transaction, and the state write is conditional on the expected from-state, so concurrent callers cannot both apply it. Notes writes go through `set_notes`/`append_feedback`, which re-read inside a transaction.
