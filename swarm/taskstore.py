@@ -715,6 +715,27 @@ class TaskStore:
         commit on success, rollback on exception. Nested entries join the outer one."""
         mirrors: builtins.list[tuple[TaskRow, TaskRow, str]] = []
         with self._tx_lock:
+            if self._tx_depth > 0:
+                # Nested entry: a SAVEPOINT, so an inner failure rolls back only the inner
+                # writes (and this caller's queued mirrors) while the outer transaction
+                # stays usable; joining the outer transaction would keep partial writes.
+                seq = getattr(self, "_savepoint_seq", 0) + 1
+                self._savepoint_seq = seq
+                mark = len(self._pending_mirrors)
+                name = f"swarm_sp_{seq}"
+                self.conn.execute(f"SAVEPOINT {name}")
+                self._tx_depth += 1
+                try:
+                    yield self
+                except BaseException:
+                    self._tx_depth -= 1
+                    del self._pending_mirrors[mark:]
+                    self.conn.execute(f"ROLLBACK TO {name}")
+                    self.conn.execute(f"RELEASE {name}")
+                    raise
+                self._tx_depth -= 1
+                self.conn.execute(f"RELEASE {name}")
+                return
             if self._tx_depth == 0:
                 if self.conn.in_transaction:
                     # Parity contract (tests/parity/_scheduler_corpus.py, reconcile vectors):
@@ -1709,6 +1730,12 @@ class TaskStore:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
                 ) from None
+            from .dataplane.schema import record_state  # lazy: taskstore import cost unchanged
+
+            if record_state(self.conn, "CF-SWARM-01", "chart") == "authoritative":
+                from .dataplane import statechart
+
+                statechart.guard(self, task, to_state.value)
             extra = {}
             # U9: RETRY-edge budget, counted per (task, edge) from the existing
             # U3-stamped transition rows (no new store). Exhaustion escalates
