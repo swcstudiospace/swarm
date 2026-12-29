@@ -92,7 +92,8 @@ def _declared_lanes(seat_text: str, missing: list[str]) -> set[str]:
     lanes: set[str] = set()
     roles = seat_doc.get("roles") if isinstance(seat_doc, dict) else None
     if isinstance(roles, list):
-        lanes.update(lane for role in roles if isinstance(role, dict) and isinstance(lane := role.get("lane"), str) and lane)
+        lanes = {lane for role in roles if isinstance(role, dict)
+                 if isinstance(lane := role.get("lane"), str) and lane}
     if not lanes:
         missing.append(f"{SEAT_MAP_REL} (no lanes)")
     return lanes

@@ -121,6 +121,15 @@ def test_ratchet_only_goes_down(tmp_path: Path) -> None:
     assert run(root).returncode == 0
 
 
+def test_report_emits_no_extra_newline(capsys: pytest.CaptureFixture[str]) -> None:
+    assert gate.report({}, {}) == 0
+    assert capsys.readouterr().out == "loop gate: ok, 0 loop statements in source\n"
+    assert gate.report({"a.py": [(2, "for")]}, {}) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "a.py:2: for loop statement\na.py: 1 loop statements, baseline 0\n"
+    assert not captured.out.endswith("\n\n")
+
+
 def test_unparsable_source_is_an_error(tmp_path: Path) -> None:
     root = repo(tmp_path, {"pkg/bad.py": "def (:\n"})
     assert run(root).returncode == 2

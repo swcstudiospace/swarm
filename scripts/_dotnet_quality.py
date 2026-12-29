@@ -326,6 +326,7 @@ def run_dotnet(root: Path, *, target: str | None = None, configuration: str = 'R
             raise ValueError('dotnet quality requires global.json test.runner=Microsoft.Testing.Platform (SDK10)')
         required_modules = required_modules or []
 
+        # Validate before _cancellation()/tempdir setup: fail fast, outside signal handling.
         kernel.each(_check_required_module, required_modules)
         directory = Path(tempfile.mkdtemp(prefix='agent-swarm-dotnet-'))
         result['results_directory'] = str(directory)

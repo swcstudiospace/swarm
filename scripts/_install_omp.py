@@ -159,6 +159,8 @@ def _block_list(lines: list[str], indent: int) -> list[str] | None:
 
 def _read_list(text: str, *keys: str) -> list[str] | None:
     """Lenient reader for a (nested) YAML string list, block or flow style; None when absent or unreadable."""
+    if not keys:
+        return None
     lines = text.removeprefix(_BOM).splitlines()
 
     def enter(position: tuple[int, int] | None, numbered: tuple[int, str]) -> tuple[int, int] | None:
