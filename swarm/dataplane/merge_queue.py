@@ -250,65 +250,54 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
 
     candidates = [r for r in plane.records(FEATURE) if r.state in ("queued", "speculating", "gating") and approved(r)]
     base = _sha(repo, f"refs/heads/{base_ref}")
-    pool = list(candidates)
-    built, fallback, conflicted = _build(repo, base, candidates)
+    pool = list(candidates)  # neither merged nor ejected yet
+    built, fallback, conflicted = _build(repo, base, pool)
     batch_id = hashlib.sha256(" ".join([base, *(r.data["head"] for r, _ in built)]).encode()).hexdigest()[:16]
-    with plane.tx():
-        def gating(item: tuple[Record, str]) -> None:
-            record = item[0]
-            record.data["batch_id"] = batch_id
-            if record.state == "queued":
-                plane.move(record, "speculating", actor=actor.principal)
-            if record.state == "speculating":
-                plane.move(record, "gating", actor=actor.principal)
-
-        each(gating, built)
-        if built:
-            plane.emit("swarm.merge.batched", {"batch_id": batch_id, "base": base,
-                                               "branches": [r.key for r, _ in built], "fallback": fallback})
     ejected: list[str] = []
     rebuilds = 0
 
-    def eject(record: Record, **why: str) -> None:
-        plane.move(record, "ejected", actor=actor.principal)
-        plane.emit("swarm.merge.ejected", {"batch_id": batch_id, "branch": record.key, "head": record.data["head"], **why})
-        ejected.append(record.key)
-
     def to_gating(record: Record) -> None:
+        record.data["batch_id"] = batch_id
         if record.state == "queued":
             plane.move(record, "speculating", actor=actor.principal)
         if record.state == "speculating":
             plane.move(record, "gating", actor=actor.principal)
 
+    with plane.tx():
+        each(lambda item: to_gating(item[0]), built)
+        if built:
+            plane.emit("swarm.merge.batched", {"batch_id": batch_id, "base": base,
+                                               "branches": [r.key for r, _ in built], "fallback": fallback})
+
+    def eject(record: Record, **why: str) -> None:
+        to_gating(record)
+        plane.move(record, "ejected", actor=actor.principal)
+        plane.emit("swarm.merge.ejected", {"batch_id": batch_id, "branch": record.key, "head": record.data["head"], **why})
+        ejected.append(record.key)
+        pool[:] = [r for r in pool if r.key != record.key]
+
+    def eject_conflicting() -> None:
+        """Eject what is proven not to merge onto the stack that was just built: everything left out of a speculative
+        stack, or, without speculation, the candidate whose own merge conflicted."""
+        stacked = {r.key for r, _ in built}
+        lost = ([r for r in (conflicted,) if r is not None] if fallback
+                else [r for r in pool if r.key not in stacked])
+        with plane.tx():
+            each(lambda record: eject(record, reason="conflict"), lost)
+
     def settle_round() -> SwarmMergeBatch | None:
         nonlocal base, built, fallback, rebuilds, conflicted
         if not built:
-            if fallback and conflicted is not None:
-                # The fallback merge proved this candidate conflicts with the base: eject
-                # it (through the chart) and rebuild from the rest instead of returning
-                # an empty batch with the candidate stuck in gating/queued forever.
-                bad = conflicted
-                conflicted = None
-                pool[:] = [r for r in pool if r.key != bad.key]
-                with plane.tx():
-                    to_gating(bad)
-                    eject(bad, reason="conflict")
-                if not pool:
-                    return SwarmMergeBatch(batch_id, base, (), tuple(ejected))
-                base = _sha(repo, f"refs/heads/{base_ref}")
-                built, fallback, conflicted = _build(repo, base, pool)
-                with plane.tx():
-                    each(lambda item: to_gating(item[0]), built)
-                return None
-            return SwarmMergeBatch(batch_id, base, (), tuple(ejected))
-        if not gate(built[-1][1]):
+            eject_conflicting()
+            if not fallback or not pool:
+                return SwarmMergeBatch(batch_id, base, (), tuple(ejected))
+        elif not gate(built[-1][1]):
             if not gate(base):
                 raise SwarmError(ErrorCode.E_DEP, f"{base_ref} fails the gate at {base[:12]}; nothing was ejected")
+            # candidates left out of this stack stay: they may only have conflicted with the one that broke it
             bad = built[_first_failing(built, gate)][0]
             with plane.tx():
                 eject(bad)
-            rest = [r for r, _ in built if r.key != bad.key]
-            pool[:] = rest
         else:
             if not held():
                 raise SwarmError(ErrorCode.E_CONTRACT, "the merge lease was lost; the base was not updated")
@@ -316,20 +305,15 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
             if _advance(repo, base_ref, base, tip):
                 with plane.tx():
                     each(lambda item: plane.move(item[0], "merged", actor=actor.principal), built)
+                    eject_conflicting()
                 return SwarmMergeBatch(batch_id, tip, tuple(r.key for r, _ in built), tuple(ejected))
             rebuilds += 1
             if rebuilds > _REBUILDS:
                 raise SwarmError(ErrorCode.E_DEP, f"{base_ref} keeps moving; the batch stays in gating")
-            rest = [r for r, _ in built]
-            pool[:] = rest
         base = _sha(repo, f"refs/heads/{base_ref}")
-        built, fallback, conflicted = _build(repo, base, rest)
-        # without speculation only one is rebuilt at a time, so only a speculative restack can prove a conflict
-        if not fallback:
-            stacked = {r.key for r, _ in built}
-            with plane.tx():
-                each(lambda record: eject(record, reason="conflict"), [r for r in rest if r.key not in stacked])
-        pool[:] = [r for r, _ in built]
+        built, fallback, conflicted = _build(repo, base, pool)
+        with plane.tx():
+            each(lambda item: to_gating(item[0]), built)
         return None
 
     return next(filter(None, (settle_round() for _ in itertools.count())))

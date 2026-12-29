@@ -121,54 +121,16 @@ def _offered_to_realm(store: TaskStore, task_id: str) -> bool:
         " AND json_extract(data,'$.task_id')=?", (task_id,)).fetchone() is not None
 
 
-_PLANE_DONE = frozenset({"ready", "completed", "complete", "done", "resolved", "up", "available"})
-
-
-def _lease_expired(value: Any, now: float) -> bool:
-    if isinstance(value, bool) or value is None:
-        return False
-    if isinstance(value, (int, float)):
-        return float(value) <= now
-    if isinstance(value, str):
-        try:
-            return float(value) <= now
-        except ValueError:
-            try:
-                from datetime import datetime
-
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() <= now
-            except ValueError:
-                return False
-    return False
-
-
-def _stale_wait(task: dict[str, Any], found: dict[str, Any], now: float) -> bool:
-    """A wait note whose own evidence says the wait is over: an expired foreign lease, or a plane no longer waiting."""
-    kind = found["kind"]
-    if kind == "foreign":
-        return _lease_expired(found.get("lease_expires_at"), now)
-    if kind == "plane":
-        return str((task["notes_json"].get("plane_wait") or {}).get("state") or "").lower() in _PLANE_DONE
-    return False
-
-
 def _external_wait(store: TaskStore, task: dict[str, Any]) -> str | None:
     """The wait kind another project holds the task in (realm, foreign, bus, plane), from the producers' records.
 
-    Note records outlive their wait, so they explain only a BLOCKED task (and, for a realm child graph, a live one);
-    a stale foreign/plane note (expired lease, finished plane) is dropped here and the next evidence wins, since
-    only bus_wait has a clearer at its producer."""
+    Note records outlive their wait, so they explain only a BLOCKED task (and, for a realm child graph, a live one)."""
     state = task["state"]
     if state in _LIVE and _offered_to_realm(store, task["task_id"]):
         return "realm"
     if state != "BLOCKED" and state not in _LIVE:
         return None
-    now = time.time()
-    found = explain_task(task, now_s=now)
-    if found is not None and _stale_wait(task, found, now):
-        drop = "foreign_wait" if found["kind"] == "foreign" else "plane_wait"
-        trimmed = {**task, "notes_json": {k: v for k, v in task["notes_json"].items() if k != drop}}
-        found = explain_task(trimmed, now_s=now)
+    found = explain_task(task, now_s=time.time())
     if found is None or (state in _LIVE and found["kind"] != "realm"):
         return None
     return str(found["kind"])
@@ -232,20 +194,9 @@ def _actor_key(task_id: str) -> str:
     return f"task:{task_id}"
 
 
-def _forget_actors(plane: Plane, record: Record | None = None) -> None:
-    """Drop the appended actor transitions and any snapshots they judged; a refold from the start rewrites both.
-
-    Clearing snapshots here matters on a chart-version bump: an untouched or deleted task would otherwise keep
-    a snapshot judged by the old chart indefinitely. The caller's record is cleared in place (its next
-    save/move persists it); without one, the stored record is cleared and saved."""
+def _forget_actors(plane: Plane) -> None:
+    """Drop the appended actor transitions; a refold from the start writes them again."""
     plane.store.conn.execute("DELETE FROM dp_transitions WHERE feature=? AND key<>?", (FEATURE, CHART_KEY))
-    if record is None:
-        record = plane.get(FEATURE, CHART_KEY)
-        if record is not None and record.data.get("snapshots"):
-            record.data["snapshots"] = {}
-            plane.save(record)
-    elif record.data.get("snapshots"):
-        record.data["snapshots"] = {}
 
 
 def restore(plane: Plane, task_id: str) -> dict[str, Any] | None:
@@ -277,7 +228,7 @@ def fold(plane: Plane) -> Record:
             return record
         data = record.data
         if data.setdefault("chart_version", CHART_VERSION) != CHART_VERSION:
-            _forget_actors(plane, record)  # another chart judged these: fold the whole ledger again
+            _forget_actors(plane)  # another chart judged these: fold the whole ledger again
             data = record.data = _fresh(data["min_transitions"])
         states: dict[str, str] = data["states"]
         snapshots: dict[str, dict[str, Any]] = data.setdefault("snapshots", {})
@@ -300,12 +251,9 @@ def fold(plane: Plane) -> Record:
                         data["divergences"] = [*data["divergences"], vars(divergence)][-MAX_ITEMS:]
                         plane.emit("swarm.task.diverged", dict(vars(divergence)), correlation_id=correlation_id,
                                    task_id=task_id)
-                    try:  # separate from validation: an append failure must not lose this row's folded count
-                        plane.store.conn.execute(
-                            "INSERT INTO dp_transitions (feature, key, from_state, to_state, actor, ts) VALUES (?,?,?,?,?,?)",
-                            (FEATURE, _actor_key(task_id), from_state, to_state, "chart", plane.now()))
-                    except Exception:  # noqa: BLE001 - duplicate/constraint on the append is idempotent here
-                        pass
+                    plane.store.conn.execute(
+                        "INSERT INTO dp_transitions (feature, key, from_state, to_state, actor, ts) VALUES (?,?,?,?,?,?)",
+                        (FEATURE, _actor_key(task_id), from_state, to_state, "chart", plane.now()))
                 if depends_on is not None:  # a deleted task has no actor left to snapshot
                     touched[task_id] = None
                 states[task_id] = to_state
@@ -363,18 +311,24 @@ def _still_refused(store: TaskStore) -> bool:
 
 
 def replay(plane: Plane, *, actor: Actor) -> Record:
-    """After the chart or table was corrected: a clean replay of every stored transition returns to shadow."""
+    """After the chart or table was corrected: a clean replay of every stored transition returns a diverged chart to
+    shadow. An equivalent chart that counted a later divergence or drop restarts its count and stays equivalent (the
+    catalogue has no edge out of it but enforcement)."""
     if not actor.human:
         raise SwarmError(ErrorCode.E_POLICY, "only a human operates the chart switch")
     with plane.tx():
         record = plane.require(FEATURE, CHART_KEY)
-        if record.state != "diverged":
-            raise SwarmError(ErrorCode.E_CONTRACT, f"replay applies to a diverged chart, not {record.state}")
+        dirty = record.state == "equivalent" and (record.data["diverged_total"] or record.data["dropped"])
+        if record.state != "diverged" and not dirty:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"replay applies to a chart that diverged, not {record.state}")
         if _still_refused(plane.store):
             raise SwarmError(ErrorCode.E_CONTRACT, "replay still diverges; correct the chart or the table first")
         record.data = _fresh(record.data["min_transitions"])
-        _forget_actors(plane, record)
-        plane.move(record, "shadow", actor=actor.principal)
+        _forget_actors(plane)
+        if record.state == "diverged":
+            plane.move(record, "shadow", actor=actor.principal)
+        else:
+            plane.save(record)
         return fold(plane)
 
 

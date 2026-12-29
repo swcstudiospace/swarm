@@ -276,19 +276,12 @@ def _tools_call(session: Session, rid: Any, params: object) -> dict[str, Any]:
 
 
 def _capture_receipt(params: object, reply: dict[str, Any], duration_s: float) -> None:
-    """CDP-158-05: one `tool.receipt` per call of a served tool, as the orchestrator's read surface; off by default.
-
-    This stdio server is the orchestrator (A01) reading on a caller's behalf and carries no caller identity of
-    its own, so the receipt names A01 unless the caller says otherwise (`_meta.agent`, else SWARM_AGENT). Outcome
-    reads the tool result itself (isError covers both structured and text content); a JSON-RPC error reply is an error.
-    """
+    """CDP-158-05: one `tool.receipt` per call of a served tool, as the orchestrator's read surface; off by default."""
     if not isinstance(params, dict) or params.get("name") not in (TOOL_NAME, HEALTH_TOOL_NAME, RESULTS_TOOL_NAME):
         return
-    meta = params.get("_meta")
-    agent = (meta.get("agent") if isinstance(meta, dict) else None) or os.environ.get("SWARM_AGENT") or "A01"
     result = reply.get("result")
-    outcome = "ok" if "error" not in reply and isinstance(result, dict) and not result.get("isError") else "error"
-    tool_receipt.report(params["name"], str(agent), params.get("arguments", {}), outcome=outcome, duration_s=duration_s)
+    outcome = "ok" if isinstance(result, dict) and not result.get("isError") else "error"
+    tool_receipt.report(params["name"], "A01", params.get("arguments", {}), outcome=outcome, duration_s=duration_s)
 
 
 def _request(session: Session, rid: Any, method: str, params: object) -> dict[str, Any]:

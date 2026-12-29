@@ -267,11 +267,14 @@ def test_a_terminal_is_a_human_only_with_a_key_this_account_cannot_vouch_for(tmp
     digest = tmp_path / "operator.sha256"
     digest.write_text(__import__("hashlib").sha256(KEY.encode()).hexdigest())
     digest.chmod(0o644)
-    monkeypatch.setenv("SWARM_OPERATOR_DIGEST_FILE", str(digest))
+    monkeypatch.setattr(cli, "_OPERATOR_DIGEST", str(digest))
     monkeypatch.setenv(config.OPERATOR_KEY_ENV, KEY)
     assert not cli.current_actor().human  # the caller owns the file, so could have written it
     monkeypatch.setattr(cli.os, "getuid", lambda: digest.stat().st_uid + 1)
     assert cli.current_actor().human
+    monkeypatch.setattr(cli, "_OPERATOR_DIGEST", str(tmp_path / "absent"))
+    monkeypatch.setenv("SWARM_OPERATOR_DIGEST_FILE", str(digest))
+    assert not cli.current_actor().human  # the caller does not choose which file vouches for its key
 
 
 def test_a_reused_snapshot_sequence_with_different_state_is_refused(tmp_path):

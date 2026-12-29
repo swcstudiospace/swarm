@@ -2123,8 +2123,6 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
 
     try:
         kernel.unfold(poll_surface)
-        if result is None:  # final read after polling: a completion landing just after the last poll still resolves
-            result = surface.result_of(dispatch_id)
     finally:
         if result is None:  # wait bound, cancel or lost lease: a later worker must not run this offer
             surface.withdraw(dispatch_id, now=datetime.now(timezone.utc))

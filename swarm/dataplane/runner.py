@@ -187,48 +187,21 @@ class RunnerPlane:
             self.hitl = relay.hitl_relay(remote, self.env, path=self.config.hitl_store,
                                          approver=self.config.hitl_approver, graph_id=graph, project=self.project)
         self.hitl.sync()
-        self._bus_waits(self.hitl.store.ledger_view().items)
-
-    def _bus_note(self, item: Any, held: Any) -> dict[str, Any]:
-        """The bus_wait note for an OPEN item, preserving the held record's project/sla/created_s across restarts."""
-        held = held if isinstance(held, dict) else None
-        if held is not None and held.get("item_id") == item.id:
-            note = dict(held)
-            note.setdefault("project", self.project or "swarm")
-            note.setdefault("sla_class", "standard")
-            note.setdefault("created_s", time.time())
-            note.setdefault("published", True)
-            return note
-        return {"item_id": item.id,
-                "project": (held or {}).get("project") or self.project or "swarm",
-                "sla_class": (held or {}).get("sla_class") or "standard",
-                "created_s": time.time(), "published": True}
-
-    def _bus_waits(self, items: Any) -> None:
-        """Sync every item's bus_wait note in one query; only tasks that change are written."""
-        store = self.plane().store
-        items = list(items)
-        if not items:
-            return
-        marks = ",".join("?" for _ in items)
-        rows = store.conn.execute(
-            f"SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id IN ({marks})",
-            (self.corr, *[item.id for item in items])).fetchall()
-        notes = {str(tid): json.loads(raw or "{}") for tid, raw in rows}
-        for item in items:
-            if item.id not in notes:
-                continue
-            held = notes[item.id].get("bus_wait")
-            if item.status == "OPEN":
-                note = self._bus_note(item, held)
-                if note != held:
-                    store.set_notes(item.id, bus_wait=note)
-            elif isinstance(held, dict) and held.get("item_id") == item.id:
-                store.set_notes(item.id, bus_wait=None)
+        each(self._bus_wait, self.hitl.store.ledger_view().items)
 
     def _bus_wait(self, item: Any) -> None:
         """A task whose question is on the bus waits on the bus (the `bus_wait` record of `swarm.waiting`)."""
-        self._bus_waits([item])
+        store = self.plane().store
+        row = store.conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND correlation_id=?",
+                                 (item.id, self.corr)).fetchone()
+        if row is None:
+            return
+        held = store.get(item.id)["notes_json"].get("bus_wait")
+        if item.status == "OPEN" and held is None:
+            store.set_notes(item.id, bus_wait={"item_id": item.id, "project": self.project or "swarm",
+                                               "sla_class": "standard", "created_s": time.time(), "published": True})
+        elif item.status != "OPEN" and held is not None and held.get("item_id") == item.id:
+            store.set_notes(item.id, bus_wait=None)
 
     # -- one dispatch
     def admit(self, task: dict[str, Any], agent: str) -> str | None:
@@ -292,14 +265,19 @@ class RunnerPlane:
 
         self._safe("handover offer", offer)
 
-    def finished(self, task_id: str, agent: str, outcome: str, reason: str) -> None:
+    def _surrender(self, task_id: str, agent: str) -> _Flight | None:
+        """Drop the flight: its hedge is stopped and settled before the fleet admission it runs under is returned."""
         flight = self.flights.pop(task_id, None)
+        if flight is not None and flight.hedge is not None:
+            self._safe("hedge settlement", lambda: self._end_hedge(task_id, flight))
         self.unsubmitted(task_id, agent)
+        return flight
+
+    def finished(self, task_id: str, agent: str, outcome: str, reason: str) -> None:
+        flight = self._surrender(task_id, agent)
         if flight is None or outcome == "SKIPPED":
             return
         ok = outcome in _PASSED
-        if flight.hedge is not None:
-            self._safe("hedge settlement", lambda: self._end_hedge(task_id, flight))
         if self._on("subagents"):
             self._safe("subagent result", lambda: subagents.deliver_result(
                 self.plane(), flight.subagent, outcome, actor=Actor(flight.agent), epoch=1))
@@ -399,7 +377,7 @@ class RunnerPlane:
         """Flush, seal and merge. Returns what happened, for the run log."""
         self._halt.set()
         report: dict[str, str] = {}
-        each(lambda item: self.unsubmitted(item[0], item[1].agent), list(self.flights.items()))
+        each(lambda item: self._surrender(item[0], item[1].agent), list(self.flights.items()))
         if self._on("merge") and self.config.merge_base and self.config.merge_gate and complete:
             batch = self._safe("merge batch", lambda: triggers.merge_branches(
                 self.plane(), self.repo, self.corr, base=self.config.merge_base, gate=self.config.merge_gate,

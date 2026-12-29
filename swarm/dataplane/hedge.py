@@ -125,9 +125,13 @@ def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: 
                 return None
         record = plane.create(FEATURE, task_id, {"ordinal": 0, "attempts": {}})
         record.data["ordinal"] = ordinal
-        record.data["attempts"].setdefault(PRIMARY, {"agent": task["assigned_to"] or task["agent_id"],
-                                                     "worktree": str(Path(primary).resolve()) if primary else ""})
-        record.data["attempts"][attempt_id] = {"agent": agent_id, "worktree": str(path)}
+        # each race has its own primary session: nothing recorded about an earlier one applies to it
+        record.data["task_attempt"] = task["attempt"]
+        record.data["failed"] = [a for a in record.data.get("failed", []) if a != PRIMARY]
+        record.data["attempts"] = {
+            PRIMARY: {"agent": task["assigned_to"] or task["agent_id"],
+                      "worktree": str(Path(primary).resolve()) if primary else ""},
+            attempt_id: {"agent": agent_id, "worktree": str(path)}}
         plane.move(record, "racing", actor=actor.principal)
         plane.emit("swarm.hedge.started", {"task_id": task_id, "attempt_id": attempt_id, "agent": agent_id},
                    correlation_id=run_id, task_id=task_id)
@@ -218,6 +222,9 @@ def may_merge(plane: Plane, task_id: str, attempt_id: str) -> bool:
         return True
     if record.state == "racing":
         return False
+    raced = record.data.get("task_attempt")
+    if attempt_id == PRIMARY and raced is not None and plane.store.get(task_id)["attempt"] > raced:
+        return True  # a race decides only the task attempt it ran for
     if record.state == "single":
         return attempt_id not in record.data.get("failed", [])
     return bool(attempt_id == record.data["winner"])
