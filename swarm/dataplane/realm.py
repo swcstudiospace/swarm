@@ -130,12 +130,8 @@ def _current(plane: Plane, dispatch_id: str, epoch: int, operation: str, body: s
              key_for: KeyFor) -> Record:
     record = plane.require(FEATURE, dispatch_id)
     _authenticate(record.data["realm"], signature, operation, dispatch_id, epoch, body, key_for)
-    if epoch != record.data["epoch"]:
-        raise SwarmError(ErrorCode.E_POLICY, f"{dispatch_id}: stale epoch {epoch}")
-    newer = plane.store.conn.execute(
-        "SELECT 1 FROM dp_records WHERE feature=? AND CAST(json_extract(data,'$.epoch') AS INTEGER)>?"
-        " AND json_extract(data,'$.task_id')=? LIMIT 1", (FEATURE, epoch, record.data["task_id"])).fetchone()
-    if newer is not None:
+    if epoch != record.data["epoch"] or any(
+            r.data.get("task_id") == record.data["task_id"] and r.data["epoch"] > epoch for r in plane.records(FEATURE)):
         raise SwarmError(ErrorCode.E_POLICY, f"{dispatch_id}: stale epoch {epoch}")
     return record
 
@@ -163,8 +159,6 @@ def bind(plane: Plane, dispatch_id: str, *, epoch: int, sandbox_id: str, signatu
             plane.move(record, "running", actor=f"realm:{record.data['realm']}")
         elif record.state != "running" or record.data.get("sandbox_id") != sandbox_id:
             raise SwarmError(ErrorCode.E_CONTRACT, f"{dispatch_id} is {record.state}")
-        elif plane.now() > record.data["deadline"]:
-            raise SwarmError(ErrorCode.E_TIMEOUT, f"{dispatch_id}: lease is past its deadline; sweep expires it")
     return _view(record)
 
 

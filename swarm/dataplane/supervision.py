@@ -101,8 +101,6 @@ def child_exit(plane: Plane, pool_id: str, child_id: str, *, epoch: int, actor: 
         if record.state == "escalated":
             plane.save(record)
         elif record.state == "degraded":
-            plane.emit("swarm.pool.child_failed", {"pool_id": pool_id, "child_id": child_id,
-                                                   "state": record.state, "over_limit": over})
             if over:
                 _escalate(plane, record, f"restart limit exceeded after {child_id}")
             else:
@@ -120,29 +118,12 @@ def child_exit(plane: Plane, pool_id: str, child_id: str, *, epoch: int, actor: 
             else:
                 def restart(target: str) -> None:
                     node = data["children"][target]
-                    if node["status"] == "awaiting":
-                        return  # already awaiting from an earlier failure: do not orphan its next claim
                     node.update(epoch=node["epoch"] + 1, ordinal=node["ordinal"] + 1, status="awaiting", result=None)
                     plane.emit("swarm.pool.child_restarted", {"pool_id": pool_id, "child_id": target,
                                                               "ordinal": node["ordinal"], "epoch": node["epoch"]})
 
                 each(restart, _targets(data["children"], data["strategy"], child_id))
                 plane.save(record)
-    return _view(record)
-
-
-def stand_down(plane: Plane, pool_id: str, *, actor: Actor) -> SwarmSupervisorNode:
-    """Human/coordinator escape from `escalated`: failed children await replacement again."""
-    with plane.tx():
-        record = plane.require(FEATURE, pool_id)
-        if not actor.human and actor.principal != record.data["coordinator"]:
-            raise SwarmError(ErrorCode.E_POLICY, "stand-down needs the coordinator or a human")
-        if record.state != "escalated":
-            raise SwarmError(ErrorCode.E_CONTRACT, f"pool is {record.state}; only an escalated pool stands down")
-        for child in record.data["children"].values():
-            if child["status"] == "failed":
-                child["status"] = "awaiting"
-        plane.move(record, "supervising", actor=actor.principal)
     return _view(record)
 
 

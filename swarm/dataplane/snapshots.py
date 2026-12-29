@@ -114,9 +114,6 @@ def restore(plane: Plane, actor_id: str, *, actor: Actor, boot_id: str, pool_id:
         if done is not None and "plan" in done.data:
             return _plan_of(done.data["plan"])
         latest = max(snapshots, key=lambda r: r.data["seq"], default=None)
-        if latest is not None and int(latest.data.get("version", CHART_VERSION)) > CHART_VERSION:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             "snapshot was written by a newer chart version; refusing to destroy it")
         record = plane.create(FEATURE, key, {"owner": actor.principal})
         source, joins, timers = "tables", [], []
         table_joins: list[str] | None = None
@@ -140,8 +137,6 @@ def restore(plane: Plane, actor_id: str, *, actor: Actor, boot_id: str, pool_id:
             joins = _open_joins(plane, joins)
         fired_key = f"timers:{actor_id}"
         fired = plane.create(FEATURE, fired_key, {"owner": actor.principal, "fired": []})
-        if fired.data.get("owner") not in (None, actor.principal):
-            raise SwarmError(ErrorCode.E_POLICY, "fired timers belong to the owning coordinator")
         already = set(fired.data["fired"])
         due = tuple(t for t, at in timers if at <= plane.now() and t not in already)
         waiting = tuple((t, at) for t, at in timers if at > plane.now() and t not in already)

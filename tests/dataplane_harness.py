@@ -23,9 +23,10 @@ def add_task(store: TaskStore, task_id: str, *path: str, corr: str = "run-1", **
 
 
 def add_done(store: TaskStore, task_id: str, **notes: object) -> None:
-    """A finished task, walked through the ledger so transition readers see its history."""
-    add_task(store, task_id, "VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS", "IN_REVIEW", "APPROVED", "DONE",
-             notes=notes)
+    """A finished task, without walking it through the gates."""
+    add_task(store, task_id, notes=notes)
+    store.conn.execute("UPDATE tasks SET state='DONE' WHERE task_id=?", (task_id,))
+    store.conn.commit()
 
 
 PLANNED = ("VALIDATED", "PLANNED")

@@ -59,11 +59,8 @@ def _seen(record: Record, delivery_id: str) -> bool:
     return delivery_id in record.data.get("deliveries", [])
 
 
-_DELIVERY_WINDOW = MAX_ITEMS * 20  # wider idempotency window; deliveries older than this are forgotten
-
-
 def _mark(record: Record, delivery_id: str) -> None:
-    record.data["deliveries"] = [*record.data.get("deliveries", []), delivery_id][-_DELIVERY_WINDOW:]
+    record.data["deliveries"] = [*record.data.get("deliveries", []), delivery_id][-MAX_ITEMS:]
 
 
 def hold(plane: Plane, phase_id: str, *, actor: Actor, delivery_id: str, reason: str = "") -> SwarmPhaseRegions:
@@ -113,14 +110,6 @@ def release(plane: Plane, phase_id: str, *, actor: Actor, delivery_id: str) -> S
                     record.data["needs_human"] = False
                     plane.move(record, "running", actor=actor.principal)
                     plane.emit("swarm.phase.resumed", {"phase_id": phase_id, "stage": origin, "by": actor.principal})
-                elif record.state == "resumed" and actor.human:
-                    # a human force-release is the escape from a resumed phase whose stage moved
-                    record.data["needs_human"] = False
-                    plane.move(record, "running", actor=actor.principal)
-                    plane.emit("swarm.phase.resumed", {"phase_id": phase_id, "stage": stage, "by": actor.principal})
-                elif record.state == "resumed":
-                    raise SwarmError(ErrorCode.E_POLICY,
-                                     "phase is resumed but its stage moved; a human must move the stage or force-release")
                 _verify(plane, record)
     _apply_deferred(plane, phase_id)
     return regions(plane, phase_id)
@@ -136,20 +125,13 @@ def _apply_deferred(plane: Plane, phase_id: str) -> None:
     if record.state not in ("running", "verified") or not deferred:
         return
     value = record.data["verdict"]
-    with plane.tx():  # pop first (committed) so a crash after apply cannot re-apply the verdict
+    if value in (PhaseVerdict.PASSED.value, PhaseVerdict.GAPS_FOUND.value, PhaseVerdict.FAILED.value):
+        PhaseStateStore(plane.store.path).apply_verdict(
+            phase_id, value, correlation_id=deferred["correlation_id"], evidence_digest=deferred["evidence_digest"])
+    with plane.tx():
         record = plane.require(FEATURE, phase_id)
         record.data.pop("deferred", None)
         plane.save(record)
-    if value in (PhaseVerdict.PASSED.value, PhaseVerdict.GAPS_FOUND.value, PhaseVerdict.FAILED.value):
-        try:
-            PhaseStateStore(plane.store.path).apply_verdict(
-                phase_id, value, correlation_id=deferred["correlation_id"], evidence_digest=deferred["evidence_digest"])
-        except Exception:
-            with plane.tx():
-                record = plane.require(FEATURE, phase_id)
-                record.data.setdefault("deferred", deferred)
-                plane.save(record)
-            raise
 
 
 def apply_verdict(plane: Plane, phase_id: str, verdict: PhaseVerdict | str, *, correlation_id: str,

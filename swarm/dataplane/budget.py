@@ -78,8 +78,6 @@ def _evaluate(plane: Plane, record: Record, demand: int = 0) -> None:
         warn()
     if record.state == "warning" and (committed + demand > limit or full):
         plane.move(record, "throttled", actor="budget")
-    if record.state == "warning" and not demand and committed < soft and not full:
-        plane.move(record, "within", actor="budget")
     if record.state == "throttled":
         if full:
             plane.move(record, "exhausted", actor="budget")
@@ -89,7 +87,7 @@ def _evaluate(plane: Plane, record: Record, demand: int = 0) -> None:
             plane.move(record, "within", actor="budget")
 
 
-def reserve(plane: Plane, run_id: str, key: str, tokens: int, *, task_id: str, attempt: int, hedge: bool = False) -> SwarmBudgetDecision:
+def reserve(plane: Plane, run_id: str, key: str, tokens: int, *, task_id: str, attempt: int) -> SwarmBudgetDecision:
     amount = _tokens(tokens, "tokens", minimum=1)
     ident(key, "reservation key")
     with plane.tx():
@@ -103,7 +101,7 @@ def reserve(plane: Plane, run_id: str, key: str, tokens: int, *, task_id: str, a
             # to warning/throttled for work that was never admitted, and throttled only relaxes when
             # no demand is presented, so the run would stay throttled on a hedge that never ran.
             return SwarmBudgetDecision(False, record.state, "deferred: budget would be exceeded")
-        data["reservations"][key] = {"task_id": task_id, "attempt": attempt, "tokens": amount, **({"hedge": True} if hedge else {})}
+        data["reservations"][key] = {"task_id": task_id, "attempt": attempt, "tokens": amount}
         plane.save(record)
         _evaluate(plane, record, 0)
         return SwarmBudgetDecision(True, record.state, "reserved")
@@ -134,19 +132,8 @@ def release(plane: Plane, run_id: str, key: str) -> SwarmBudget:
 
 
 def _started(plane: Plane, reservation: dict[str, Any]) -> bool:
-    if reservation.get("hedge"):
-        return False  # a hedge is not a task attempt; a later retry must not make it unreleasable
     row = plane.store.conn.execute("SELECT attempt FROM tasks WHERE task_id=?", (reservation["task_id"],)).fetchone()
     return row is not None and row[0] >= reservation["attempt"]
-
-
-def release_task(plane: Plane, run_id: str, task_id: str, attempt: int, rework_loops: int) -> None:
-    """Release a never-started reservation for a deferred task, under either attempt keying."""
-    for key in (f"{task_id}:{attempt}:{rework_loops}", f"{task_id}:{attempt + 1}:{rework_loops}"):
-        try:
-            release(plane, run_id, key)
-        except SwarmError:
-            pass
 
 
 def reconcile(plane: Plane, run_id: str) -> None:
@@ -161,8 +148,8 @@ def reconcile(plane: Plane, run_id: str) -> None:
                 return
             if _started(plane, reservation):
                 settle(plane, run_id, key)
-            elif state in (None, "CANCELLED", "ESCALATED", "DONE", "CREATED", "VALIDATED", "PLANNED", "RETRY"):
-                release(plane, run_id, key)  # never started: a deferred reservation must not hold tokens
+            elif state in (None, "CANCELLED", "ESCALATED", "DONE"):
+                release(plane, run_id, key)
 
         each(reconcile, list(record.data["reservations"].items()))
 

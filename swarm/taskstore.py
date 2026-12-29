@@ -715,9 +715,8 @@ class TaskStore:
         commit on success, rollback on exception. Nested entries join the outer one."""
         mirrors: builtins.list[tuple[TaskRow, TaskRow, str]] = []
         with self._tx_lock:
-            if self._tx_depth > 0 or self.conn.in_transaction:
-                # Nested entry (explicit depth, or a caller-held implicit transaction this
-                # store did not begin): a SAVEPOINT, so an inner failure rolls back only the inner
+            if self._tx_depth > 0:
+                # Nested entry: a SAVEPOINT, so an inner failure rolls back only the inner
                 # writes (and this caller's queued mirrors) while the outer transaction
                 # stays usable; joining the outer transaction would keep partial writes.
                 seq = getattr(self, "_savepoint_seq", 0) + 1
@@ -725,20 +724,16 @@ class TaskStore:
                 mark = len(self._pending_mirrors)
                 name = f"swarm_sp_{seq}"
                 self.conn.execute(f"SAVEPOINT {name}")
-                nested = self._tx_depth > 0
-                if nested:
-                    self._tx_depth += 1
+                self._tx_depth += 1
                 try:
                     yield self
                 except BaseException:
-                    if nested:
-                        self._tx_depth -= 1
+                    self._tx_depth -= 1
                     del self._pending_mirrors[mark:]
                     self.conn.execute(f"ROLLBACK TO {name}")
                     self.conn.execute(f"RELEASE {name}")
                     raise
-                if nested:
-                    self._tx_depth -= 1
+                self._tx_depth -= 1
                 self.conn.execute(f"RELEASE {name}")
                 return
             if self._tx_depth == 0:

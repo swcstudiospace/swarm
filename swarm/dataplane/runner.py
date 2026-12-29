@@ -82,7 +82,6 @@ class RunnerPlane:
         self.host = config.host or substrate_tee.replica_id(self.env)
         self.project = substrate_tee.repo_slug(repo)[:128]
         self.flights: dict[str, _Flight] = {}
-        self._planes: list[Plane] = []
         self.won: dict[str, HedgeWin] = {}
         self.failures: dict[str, str] = {}
         self.fair: fleet.FairShare | None = None
@@ -105,7 +104,6 @@ class RunnerPlane:
         plane: Plane | None = getattr(self._local, "plane", None)
         if plane is None:
             plane = self._local.plane = Plane(TaskStore(self.store_path), correlation_id=self.corr)
-            self._planes.append(plane)
         return plane
 
     def graph_id(self) -> str | None:
@@ -299,14 +297,9 @@ class RunnerPlane:
         name = f"{task_id}-a{flight.attempt}"
         branch = f"hedge/{name}"
         tree = prepare_slice_worktree(self.repo, self.store_path.parent / "worktrees" / f"hedge-{name}", branch)
-        previous_owner = task["assigned_to"]
         plane.store.update(task_id, assigned_to=flight.agent)  # the primary attempt is this agent's to report
         started = hedge.start(plane, task_id, actor=triggers.RUNNER, agent_id=flight.agent, worktree=tree)
         if started is None:
-            plane.store.update(task_id, assigned_to=previous_owner)
-            subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(tree)],
-                           capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(self.repo), "branch", "-D", branch], capture_output=True, check=False)
             return
         attempt_id, watch = started.attempts[-1], self.new_watch()
         racer = {**task, "notes_json": {**notes, "branch": branch}}
@@ -349,8 +342,7 @@ class RunnerPlane:
         return win
 
     def _end_hedge(self, task_id: str, flight: _Flight) -> None:
-        if flight.hedge is None:
-            return  # take_hedge on the primary thread already settled it
+        assert flight.hedge is not None
         attempt_id, agent, watch, thread = flight.hedge
         with self._hedge_lock:
             self.won.pop(task_id, None)
@@ -376,11 +368,6 @@ class RunnerPlane:
         graph, remote = self.graph_id(), self.remote
         if complete and graph is not None and remote is not None and "runroot" in self.config.remote:
             report["run_root"] = self._safe("run root", lambda: relay.seal_run(remote, graph)) or "pending:error"
-        for plane in self._planes:
-            try:
-                plane.store.conn.close()
-            except Exception:  # noqa: BLE001 - closing per-thread stores is best-effort at shutdown
-                pass
         return report
 
     def _checked(self, branch: str, head: str, tip: str, passed: bool) -> None:

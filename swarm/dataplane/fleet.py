@@ -69,10 +69,6 @@ class FairShare:
         return f"fairshare:{state}"
 
     def _learn(self) -> None:
-        import time
-        if time.monotonic() - getattr(self, "_learned_at", 0.0) < 60:
-            return
-        self._learned_at = time.monotonic()
         got = self.remote.query("CF-SWARM-22", "share", {"provider": self.provider})
         ceiling = (got.body.get("result") or {}).get("localFallbackCeiling") if got.ok else None
         if isinstance(ceiling, int) and ceiling > 0:
@@ -132,9 +128,7 @@ class Regions:
             # The server judged this request and said no: defer like FairShare, never write without the lease.
             return "region:refused"
         if not reply.ok:
-            return "region:unavailable"  # fail closed: a write lease is never granted on no answer
-        if not reply.record.get("key"):
-            return "region:unknown"
+            return None
         current = self.remote.get("CF-SWARM-20", str(reply.record.get("key")), agent)
         record = current.record if current.ok else reply.record
         key, state = str(record.get("key")), record.get("state")

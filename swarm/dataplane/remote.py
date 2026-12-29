@@ -76,12 +76,8 @@ class Remote:
         if outcome.status == "ok" and value is not None and value.get("ok") is not False:
             return Reply("ok", value)
         body = value or {}
-        def _code(node: Any) -> Any:
-            if not isinstance(node, dict):
-                return None
-            return node.get("code") or _code(node.get("error")) or _code(node.get("result")) or _code(node.get("body"))
         # the server words every error this way, an outage included: only the verdict codes are refusals
-        status = "refused" if _code(body) in _VERDICTS else "down"
+        status = "refused" if body.get("code") in _VERDICTS else "down"
         return Reply(status, body, (outcome.detail or str(body.get("error", "")) or outcome.status)[:300])
 
     def create(self, feature: str, data: dict[str, Any], agent: str = "A01") -> Reply:

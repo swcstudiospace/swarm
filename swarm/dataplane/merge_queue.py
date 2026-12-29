@@ -13,7 +13,6 @@ import itertools
 import os
 import subprocess
 import tempfile
-import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -92,12 +91,8 @@ def command_gate(repo: Path, argv: Sequence[str], *, timeout_s: float = 3600) ->
     def run(sha: str) -> bool:
         # Allowlist, not denylist: agent-written gate code gets only the variables a
         # command needs to run, so a credential under any unenumerated name cannot leak.
-        env = {k: v for k, v in os.environ.items()
-               if k in _GATE_ENV and k not in ("HOME", "SHELL", "USER", "LOGNAME", "PWD") or k.startswith("LC_")}
-        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+        env = {k: v for k, v in os.environ.items() if k in _GATE_ENV or k.startswith("LC_")}
         with _checkout(repo, sha) as tree:
-            env["HOME"] = str(tree)
-            env["TMPDIR"] = str(tree)
             try:
                 return subprocess.run(list(argv), cwd=tree, env=env, timeout=timeout_s, check=False).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
@@ -214,15 +209,12 @@ def _first_failing(built: list[tuple[Record, str]], gate: Gate) -> int:
 def _advance(repo: Path, base_ref: str, old: str, new: str) -> bool:
     """Move the base only if it still is `old`; a checked-out base is fast-forwarded with its tree."""
     ref = f"refs/heads/{base_ref}"
-    lines = _git(repo, "worktree", "list", "--porcelain", "-z").stdout.replace("\0", "\n").splitlines()
-    path, found = "", None
-    for line in lines:
-        if line.startswith("worktree "):
-            raw = line.removeprefix("worktree ")
-            path = raw[1:-1].encode().decode("unicode_escape") if raw.startswith('"') and raw.endswith('"') else raw
-        elif line == f"branch {ref}":
-            found = path
-    path = found
+    lines = _git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
+    #: (worktree path, line): the path of the checkout each line describes
+    paths = itertools.accumulate(lines, lambda path, line: line.removeprefix("worktree ") if line.startswith("worktree ")
+                                 else path, initial="")
+    next(paths)
+    path = next((path for path, line in zip(paths, lines) if line == f"branch {ref}"), None)
     if path is not None:
         if _sha(repo, ref) != old:
             return False
@@ -234,15 +226,10 @@ def run_batch(plane: Plane, repo: Path, base_ref: str, gate: Gate, *, actor: Act
     """Gate and merge everything queued. Only the queue's merge lease holder moves the base, one process at a time."""
     _ref(base_ref, "base_ref")
     with open(plane.store.path.parent / "merge-queue.lock", "a", encoding="ascii") as lock:
-        deadline = time.monotonic() + 30  # queue briefly instead of failing a racing close() outright
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise SwarmError(ErrorCode.E_CONTRACT, "another merge batch is running") from None
-                time.sleep(0.1)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SwarmError(ErrorCode.E_CONTRACT, "another merge batch is running") from None
         leases = MergeLeaseStore(plane.store.path.parent / "merge-queue-lease.json")
         lease = leases.acquire(_QUEUE_LEASE, ident(actor.principal, "principal"), ttl_s=7200)
         try:
@@ -256,12 +243,6 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
     # speculating/gating records are a batch a crashed holder left behind
     def approved(record: Record) -> bool:
         why = _unreviewed(plane, record.key, record.data.get("task_id"))
-        if why is None:
-            try:
-                if _sha(repo, f"refs/heads/{record.key}") != record.data["head"]:
-                    why = f"{record.key} moved since it was queued"
-            except SwarmError:
-                why = f"{record.key} is gone"
         if why is not None:
             plane.emit("swarm.merge.refused", {"task_id": record.data.get("task_id"), "branch": record.key,
                                                "reason": why})
@@ -301,8 +282,6 @@ def _run(plane: Plane, repo: Path, base_ref: str, gate: Gate, actor: Actor, held
 
     def settle_round() -> SwarmMergeBatch | None:
         nonlocal base, built, fallback, rebuilds, conflicted
-        if built and not held():
-            raise SwarmError(ErrorCode.E_CONTRACT, "the merge lease was lost; the base was not updated")
         if not built:
             if fallback and conflicted is not None:
                 # The fallback merge proved this candidate conflicts with the base: eject

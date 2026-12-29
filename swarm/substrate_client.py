@@ -404,10 +404,7 @@ def mcp_call_outcome(tool: str, arguments: dict[str, Any], env: Mapping[str, str
             except (TypeError, ValueError):
                 said = None
             if isinstance(said, dict) and "error" in said:
-                # Only the verdict fields travel onward; an arbitrary server dict must not
-                # leak to callers that historically received None for a refusal.
-                slim = {k: said[k] for k in ("error", "code") if k in said}
-                return Outcome("refused", slim, str(said["error"])[:DETAIL_MAX])
+                return Outcome("refused", said, str(said["error"])[:DETAIL_MAX])
             return Outcome("error", None, str(raw)[:DETAIL_MAX])
         parsed = json.loads(raw)
         if not isinstance(parsed, (dict, list)):

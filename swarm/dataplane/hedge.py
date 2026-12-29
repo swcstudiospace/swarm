@@ -73,26 +73,16 @@ def critical(plane: Plane, task: dict[str, Any]) -> bool:
     each(lambda edge: children.get(edge[1], []).append(edge[0]),
          ((tid, parent) for tid, parents in deps.items() for parent in parents))
 
-    def longest_all(edges: dict[str, list[str]]) -> dict[str, int]:
-        depth: dict[str, int] = {n: 1 for n in edges}
-        remaining = {n: {m for m in edges.get(n, []) if m in edges} for n in edges}
-        while remaining:
-            ready = [n for n, ds in remaining.items() if not ds]
-            if not ready:
-                break  # a cycle contributes no further depth instead of recursing forever
-            for n in ready:
-                ds = remaining.pop(n)
-                if ds:
-                    depth[n] = 1 + max(depth[d] for d in ds)
-            for ds in remaining.values():
-                ds.difference_update(ready)
-        return depth
+    def longest(node: str, edges: dict[str, list[str]], memo: dict[str, int]) -> int:
+        if node not in memo:
+            memo[node] = 0  # a cycle contributes nothing instead of recursing forever
+            memo[node] = 1 + max((longest(n, edges, memo) for n in edges.get(node, []) if n in edges), default=0)
+        return memo[node]
 
-    if task["task_id"] not in deps:
-        return False
-    up, down = longest_all(deps), longest_all(children)
-    total = max(up.values(), default=0)
-    return up[task["task_id"]] + down.get(task["task_id"], 1) - 1 == total
+    up: dict[str, int] = {}
+    down: dict[str, int] = {}
+    total = max(longest(t, deps, up) for t in deps)
+    return longest(task["task_id"], deps, up) + longest(task["task_id"], children, down) - 1 == total
 
 
 def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: str | Path) -> SwarmHedge | None:
@@ -131,7 +121,7 @@ def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: 
             # reserving under the primary's attempt number reads as "started" to the budget,
             # so a hedge that never ran could neither be released nor escape being settled.
             if not budget.reserve(plane, run_id, f"{task_id}:{attempt_id}", tokens, task_id=task_id,
-                                  attempt=task["attempt"] + 1, hedge=True).admitted:
+                                  attempt=task["attempt"] + 1).admitted:
                 return None
         record = plane.create(FEATURE, task_id, {"ordinal": 0, "attempts": {}})
         record.data["ordinal"] = ordinal
