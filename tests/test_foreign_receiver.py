@@ -686,24 +686,6 @@ def test_shared_replay_store_blocks_replay_to_fresh_instance():
     assert len(cap.calls) == 1
 
 
-def test_positional_arity_stops_at_varargs_in_exotic_signature():
-    import inspect
-
-    def exotic(op, *args):
-        pass
-
-    exotic.__signature__ = inspect.Signature([
-        inspect.Parameter("op", inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
-        inspect.Parameter("payload", inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        inspect.Parameter("cancel", inspect.Parameter.POSITIONAL_OR_KEYWORD),
-        inspect.Parameter("key", inspect.Parameter.POSITIONAL_OR_KEYWORD),
-    ])
-    assert fd._positional_arity(exotic) == (1, True)
-    assert fd._accepts_cancel_argument(exotic)  # varargs counts for the 3rd argument
-    assert not fd._accepts_idempotency_argument(exotic)  # never for the 4th
-
-
 def test_four_arg_capability_receives_idempotency_key():
     seen: dict = {}
 

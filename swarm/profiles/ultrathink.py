@@ -224,7 +224,8 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
             raise ValueError(f"node {node.node_id!r}: unknown wait_kind {node.wait_kind!r}")
         by_id[node.node_id] = node
 
-    deque((index(node) for node in nodes), maxlen=0)
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
+    deque(map(index, nodes), maxlen=0)
     ordered: list[UpliftNode] = []
     done: set[str] = set()
 
@@ -369,6 +370,6 @@ def execute_uplift_dag(
 
         emit(nid, NodeState.NODE_COMPLETED, {})
 
-    deque((run_node(node) for node in _topological(nodes)), maxlen=0)
+    deque(map(run_node, _topological(nodes)), maxlen=0)
 
     return result

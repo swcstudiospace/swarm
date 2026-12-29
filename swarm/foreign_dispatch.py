@@ -658,17 +658,11 @@ def _positional_arity(capability: Callable[..., Any]) -> tuple[int, bool]:
         signature = inspect.signature(capability)
     except (TypeError, ValueError):
         return 0, False
-    # Stop at *args/**kwargs: parameters after them are not counted, and a
-    # VAR_POSITIONAL appearing only there does not make this a varargs callable.
-    explicit = 0
-    for param in signature.parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return explicit, True
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            break
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            explicit += 1
-    return explicit, False
+    # Signature orders positional parameters before *args, keyword-only ones and **kwargs.
+    kinds = [param.kind for param in signature.parameters.values()]
+    explicit = sum(
+        kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) for kind in kinds)
+    return explicit, inspect.Parameter.VAR_POSITIONAL in kinds
 
 
 def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:

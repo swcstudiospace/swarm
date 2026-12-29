@@ -80,43 +80,8 @@ TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCE
 
 #: The run statechart: `transitions` is state -> {event: next state} (event order is table order), `waitKinds`
 #: names each wait kind's `await_*` entry event and its resolution event.
-_CHART_FALLBACK: dict = {
-    "waitKinds": {
-        "dependency": {"entry": "await_dependency", "resolved": "deps_satisfied"},
-        "input": {"entry": "await_input", "resolved": "input_received"},
-        "realm": {"entry": "await_realm", "resolved": "realm_resolved"},
-        "foreign": {"entry": "await_foreign", "resolved": "foreign_resolved"},
-        "bus": {"entry": "await_bus", "resolved": "bus_resolved"},
-        "plane": {"entry": "await_plane", "resolved": "plane_resolved"},
-    },
-    "transitions": {
-        "waiting": {"cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed", "await_dependency": "waiting_dependency", "await_input": "waiting_input", "await_realm": "waiting_realm", "await_foreign": "waiting_foreign", "await_bus": "waiting_bus", "await_plane": "waiting_plane"},
-        "waiting_dependency": {"deps_satisfied": "queued", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "waiting_input": {"input_received": "running", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "waiting_realm": {"realm_resolved": "running", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "waiting_foreign": {"foreign_resolved": "running", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "waiting_bus": {"bus_resolved": "running", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "waiting_plane": {"plane_resolved": "running", "cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed"},
-        "queued": {"slot_acquired": "starting", "cancel": "cancelled", "deadline_exceeded": "timed_out"},
-        "starting": {"process_started": "running", "finish_error": "failed", "cancel": "cancelled", "deadline_exceeded": "timed_out"},
-        "running": {"begin_handoff": "handing_off", "finish_ok": "completed", "finish_error": "failed", "cancel": "cancelled", "deadline_exceeded": "timed_out", "await_dependency": "waiting_dependency", "await_input": "waiting_input", "await_realm": "waiting_realm", "await_foreign": "waiting_foreign", "await_bus": "waiting_bus", "await_plane": "waiting_plane"},
-        "handing_off": {"handoff_done": "completed", "finish_error": "failed", "cancel": "cancelled", "deadline_exceeded": "timed_out"},
-        "completed": {}, "failed": {}, "cancelled": {}, "timed_out": {},
-    },
-}
-
-
-def _load_chart() -> dict:
-    try:
-        chart = json.loads((Path(__file__).parent / "continuum" / "charts" / "run.chart.json").read_text(encoding="utf-8"))
-        if not isinstance(chart, dict) or not isinstance(chart.get("transitions"), dict) or not isinstance(chart.get("waitKinds"), dict):
-            raise ValueError("malformed run chart")
-        return chart
-    except (OSError, ValueError):
-        return _CHART_FALLBACK
-
-
-_CHART = _load_chart()
+# The chart ships inside the package (the wheel gate imports this module): a missing file is a broken install.
+_CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "run.chart.json").read_text(encoding="utf-8"))
 
 #: (state, event) -> next state. `waiting` is further constrained by `wait_kind` (see `_WAIT_KIND_REQUIRED`).
 #: Legacy `waiting` only refines into a kind state (`await_*`, gated by a matching wait_kind, F-66/F-72) or exits:

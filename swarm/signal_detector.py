@@ -17,8 +17,9 @@ SDLC = re.compile(
 )
 
 UPLIFT_ROOT = re.compile(r"^<(BUILD_PROMPT|FIX_PROMPT|RESEARCH_PROMPT|CHANGE_PROMPT|UPLIFTED_PROMPT|uplifted|ultrathink)\b", re.I)
-# "<original" as a whole tag name; Unicode word boundary so <originalé...> is a longer tag name, not this one.
-ORIGINAL_OPEN = re.compile(r"(?i:<original)(?!\w)")
+# "<original" as a whole tag name; ASCII case-insensitive (parity with omp/src/hooks.ts).
+# `(?!\w)` is Unicode-aware on purpose: any `str.isalnum()` character continues the tag name here.
+ORIGINAL_OPEN = re.compile(r"(?ai:<original)(?!\w)")
 ORIGINAL_CLOSE = re.compile(r"</original>", re.I | re.A)
 
 

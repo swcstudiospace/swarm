@@ -7,8 +7,7 @@ typed ``SwarmError(E_INPUT)`` messages rather than partially scheduled.
 """
 from __future__ import annotations
 
-from collections import deque
-from typing import Any
+from typing import Any, Iterator
 from .errors import ErrorCode, SwarmError
 from .continuum import kernel
 
@@ -59,40 +58,36 @@ def validate_graph(tasks: list[dict[str, Any]]) -> None:
     if dangling is not None:
         raise SwarmError(ErrorCode.E_INPUT, f"graph-dangling-ref: {dangling[0]} depends on missing {dangling[1]}")
 
-    # Cycle detection: iterative-order-preserving DFS (input order), following
-    # task -> dependency edges. A grey (on-stack) dependency closes a cycle.
+    # Cycle detection: input-order DFS over task -> dependency edges with an explicit stack, so a long
+    # dependency chain cannot hit the recursion limit. A grey (on-stack) dependency closes a cycle.
     WHITE, GREY, BLACK = 0, 1, 2
     color = {tid: WHITE for tid in ids}
     stack: list[str] = []
+    pending: list[Iterator[str]] = []  # the dependencies still to visit, one iterator per node on `stack`
 
-    def visit(root: str) -> None:
-        if color[root] == GREY:
-            cycle = stack[stack.index(root) :] + [root]
+    def enter(node: str) -> None:
+        if color[node] == GREY:
+            cycle = stack[stack.index(node) :] + [node]
             raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
-        if color[root] == BLACK:
-            return
-        # Explicit work stack, not recursion: a long dependency chain keeps
-        # no Python frames per level, so it cannot hit RecursionError early.
-        work: list[tuple[str, Any]] = []
-
-        def push(node: str) -> None:
+        if color[node] == WHITE:
             color[node] = GREY
             stack.append(node)
-            work.append((node, iter(deps_by_id[node])))
+            pending.append(iter(deps_by_id[node]))
 
-        push(root)
-        while work:
-            node, deps_left = work[-1]
-            dep = next(deps_left, None)
-            if dep is None:
-                work.pop()
-                stack.pop()
-                color[node] = BLACK
-            elif color[dep] == GREY:
-                cycle = stack[stack.index(dep) :] + [dep]
-                raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
-            elif color[dep] == WHITE:
-                push(dep)
+    def advance() -> bool | None:
+        if not pending:
+            return True
+        dep = next(pending[-1], None)
+        if dep is None:
+            pending.pop()
+            color[stack.pop()] = BLACK
+        else:
+            enter(dep)
+        return None
+
+    def visit(root: str) -> None:
+        enter(root)
+        kernel.unfold(advance)
 
     kernel.each(visit, ids)
 

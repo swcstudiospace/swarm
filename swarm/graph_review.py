@@ -40,6 +40,7 @@ import json
 import sys
 import time
 from collections import deque
+from itertools import starmap
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -132,7 +133,8 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
 
-    deque((add_edge(frm, to) for frm, to in edges), maxlen=0)
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
+    deque(starmap(add_edge, edges), maxlen=0)
 
     # Tarjan's strongly connected components, with an explicit work stack instead of recursion.
     stack: list[str] = []
@@ -181,7 +183,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
             enter(root)
             deque(iter(explore, False), maxlen=0)
 
-    deque((search_from(root) for root in adjacency), maxlen=0)
+    deque(map(search_from, adjacency), maxlen=0)
     return cycles
 
 
@@ -203,7 +205,7 @@ def check_anti_patterns(graph: Any) -> list[dict[str, Any]]:
         if isinstance(state, str) and state.strip().lower() in WAITING_STATES and not _decorated_waiting(node):
             violations.append({"kind": "undecorated-waiting", "nodes": [node["id"]]})
 
-    deque((check_node(node) for node in nodes), maxlen=0)
+    deque(map(check_node, nodes), maxlen=0)
     return violations
 
 
@@ -387,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             sub_parser.add_argument("--reviewer", required=True)
             sub_parser.add_argument("--verdict", required=True, help="approve|reject")
 
-    deque((add_command(name) for name in ("check", "request", "record")), maxlen=0)
+    deque(map(add_command, ("check", "request", "record")), maxlen=0)
     args = parser.parse_args(argv)
     reviews_path = Path(reviews_value) if reviews_value else DEFAULT_REVIEWS_PATH
     try:

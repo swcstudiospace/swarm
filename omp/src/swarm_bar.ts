@@ -131,15 +131,16 @@ function nameTokens(name: string): string[] {
 
 function sensitiveTokens(toks: string[], strict: boolean): boolean {
   if (toks.length > 1 && PATH_TOKENS[toks[toks.length - 1]!] === true) return false;
-  return toks.some((t, i) => {
-    if (SENSITIVE_TOKENS[t] === true) return !(strict && WEAK_TOKENS[t] === true);
-    if (SENSITIVE_SUFFIXES.some((suffix) => t.endsWith(suffix))) return true;
-    if (i === 0) return false;
+  // `first` visits holes (as `undefined`, failing every check below) where `some` would skip them.
+  return first(toks, (t, i) => {
+    if (SENSITIVE_TOKENS[t] === true) return !(strict && WEAK_TOKENS[t] === true) ? true : undefined;
+    if (typeof t === "string" && SENSITIVE_SUFFIXES.some((suffix) => t.endsWith(suffix))) return true;
+    if (i === 0) return undefined;
     const prev = toks[i - 1]!;
     return (KEY_WORDS[t] === true && KEY_PREFIXES[prev] === true) ||
       (PASS_TOKENS[t] === true && PASS_CONTEXT[prev] === true) ||
-      (PLURAL_WORDS[t] === true && PLURAL_CONTEXT[prev] === true);
-  });
+      (PLURAL_WORDS[t] === true && PLURAL_CONTEXT[prev] === true) ? true : undefined;
+  }) !== undefined;
 }
 
 /** Verdicts are memoized per name (a dense `a=b c=d ...` line repeats a few names thousands of times); the cache is bounded. */
@@ -1400,10 +1401,11 @@ function collectSpans(s: string): number[] {
 /** Disjoint, ascending `[start, end)` ranges as a flat list (`[s0, e0, s1, e1, ...]`): the union of every detector's spans, overlapping or touching spans merged. */
 function unionSpans(text: string): number[] {
   if (text.length < 6) return [];
-  const spans = collectSpans(text);
+  // an empty span hides nothing: its pair is dropped here
+  const spans = collectSpans(text).filter((v, i, all) => (i % 2 === 0 ? v < all[i + 1]! : all[i - 1]! < v));
   if (spans.length <= 2) return spans;
   // union by coverage: the starts and the ends sorted separately (the cost follows the number of spans, not the length of the text); a new
-  // range begins at a start that lies past every end before it, so overlapping and touching spans stay one (no detector reports an empty one)
+  // range begins at a start that lies past every end before it, so overlapping and touching spans stay one
   const starts = new Int32Array(spans.length / 2);
   const ends = new Int32Array(spans.length / 2);
   let ordered = true; // one detector reports in ascending order: the usual case needs no sort
