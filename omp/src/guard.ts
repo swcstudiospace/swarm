@@ -11,6 +11,7 @@ import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GATE_AGENTS } from "./context.ts";
 import type { ToolCallEvent, ToolCallResult } from "./omp-api.ts";
+import { each, first, iterate, unfold, walkIndex } from "./continuum.ts";
 
 export const ORCHESTRATOR = "a01-orchestrator";
 
@@ -43,17 +44,17 @@ const ADVISOR_REVIEW_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "glob
 /** True when every active tool is an advisor review tool and the set is not a read-only stub. */
 export function isAdvisorReviewSurface(tools: readonly string[] | undefined): boolean {
   if (tools === undefined || tools.length === 0) return false;
-  let review = false;
   const seen = new Set<string>();
-  for (const raw of tools) {
+  // `first` visits holes (as `undefined`, failing the typeof check) where `every` would skip them.
+  const bad = first(tools, (raw) => {
     if (typeof raw !== "string") return false;
     const name = raw.trim().toLowerCase();
-    if (name === "") continue;
-    if (!ADVISOR_REVIEW_TOOLS.has(name)) return false;
+    if (name === "") return undefined;
     seen.add(name);
-    if (name === "grep" || name === "glob") review = true;
-  }
-  return review && seen.size > 0;
+    if (!ADVISOR_REVIEW_TOOLS.has(name)) return false;
+    return undefined;
+  });
+  return bad !== false && (seen.has("grep") || seen.has("glob"));
 }
 export const SWARM_STATE_REASON = "BLOCKED needs: human-approval (swarm-state)";
 export const SWARM_ASSIGNMENT_REASON = "BLOCKED needs: human-approval (swarm-assignment)";
@@ -361,10 +362,12 @@ export function editTargets(input: unknown): string[] {
   };
   add(path);
   add(file_path);
-  if (Array.isArray(edits)) for (const e of edits) if (typeof e === "object" && e !== null && "rename" in e) add(e.rename);
+  if (Array.isArray(edits)) edits.forEach((e) => {
+    if (typeof e === "object" && e !== null && "rename" in e) add(e.rename);
+  });
   if (typeof text === "string") {
-    for (const re of [HASHLINE_HEADER, HASHLINE_MOVE, APPLY_PATCH_FILE]) for (const m of text.matchAll(re)) add(m[1]);
-    for (const m of text.matchAll(SLOPPY_OPEN)) {
+    [HASHLINE_HEADER, HASHLINE_MOVE, APPLY_PATCH_FILE].forEach((re) => each(text.matchAll(re), (m) => add(m[1])));
+    each(text.matchAll(SLOPPY_OPEN), (m) => {
       let target = m[1];
       if (target.startsWith('"')) {
         try {
@@ -375,7 +378,7 @@ export function editTargets(input: unknown): string[] {
       }
       add(target);
       add(target.replace(/\s+all$/i, ""));
-    }
+    });
   }
   const astEdit = [path, file_path].some((p) => typeof p === "string" && AST_EDIT_DEVICE.test(ompPath(p.trim(), true)));
   if (astEdit && typeof content === "string") {
@@ -390,7 +393,7 @@ export function editTargets(input: unknown): string[] {
       return out;
     }
     const paths = (args as { paths?: unknown } | null)?.paths;
-    if (Array.isArray(paths)) for (const p of paths) add(p);
+    if (Array.isArray(paths)) paths.forEach(add);
   }
   return out;
 }
@@ -476,19 +479,19 @@ function kubectlProdChange({ words, marked }: Segment): boolean {
   const positional: string[] = [];
   let dryRun = false; // only kubectl's own flag counts: not a flag value, not the pod command after `--`
   let afterDashes: string[] = []; // the words after a `--`: operands, unless the verb runs them as the pod command
-  for (let i = k + 1; i < words.length; i++) {
+  walkIndex(k + 1, words.length, (i) => {
     const w = words[i];
     if (w === "--") {
       afterDashes = words.slice(i + 1);
-      break;
+      return undefined;
     }
     if (!w.startsWith("-") || w === "-") {
       positional.push(w);
-      continue;
+      return i + 1;
     }
     if (isDryRun(w)) {
       dryRun = true;
-      continue;
+      return i + 1;
     }
     const long = /^(--[^=]+)(?:=(.*))?$/.exec(w);
     const flag = long === null ? w.slice(0, 2) : long[1];
@@ -496,7 +499,8 @@ function kubectlProdChange({ words, marked }: Segment): boolean {
     const target = KUBECTL_TARGET_FLAG.test(flag);
     if (value === undefined && (target || KUBECTL_VALUE_FLAG.test(flag))) value = words[++i];
     if (target && value !== undefined) targets.push(value);
-  }
+    return i + 1;
+  });
   const at = positional.findIndex((w) => Object.hasOwn(KUBECTL_VERB, w));
   if (dryRun || at === -1 || !Object.hasOwn(KUBECTL_CHANGE, positional[at])) return false;
   const [verb, sub] = [positional[at], positional[at + 1]];
@@ -619,7 +623,7 @@ const ANSI_ESCAPE: Record<string, string> = {
  */
 function scanQuoted(word: string, start: number, end: number, out: string[] | undefined): boolean {
   let quote: string | undefined;
-  for (let i = start; i < end; i++) {
+  walkIndex(start, end, (i) => {
     const c = word[i];
     if (quote === "'") {
       if (c === "'") quote = undefined;
@@ -640,7 +644,8 @@ function scanQuoted(word: string, start: number, end: number, out: string[] | un
     } else if (c === "$" && i + 1 < end && (word[i + 1] === "'" || word[i + 1] === '"')) quote = word[++i] === "'" ? "$'" : '"';
     else if (c === "'" || c === '"') quote = c;
     else out?.push(c);
-  }
+    return i + 1;
+  });
   return quote === undefined;
 }
 
@@ -672,7 +677,7 @@ function shellWords(text: string): string[] {
 /** Whether shellWords' quoting leaves a quote open at the end of `text` (the blanks then split everywhere). */
 function shellQuoteOpen(text: string): boolean {
   let quote: string | undefined;
-  for (let i = 0; i < text.length; i++) {
+  walkIndex(0, text.length, (i) => {
     const c = text[i];
     if (quote !== undefined) {
       if (c === "\\" && quote !== "'" && i + 1 < text.length) i++;
@@ -684,7 +689,8 @@ function shellQuoteOpen(text: string): boolean {
       if (c === "'" || c === '"') quote = c;
       else if (c === "\\" && i + 1 < text.length) i++;
     }
-  }
+    return i + 1;
+  });
   return quote !== undefined;
 }
 
@@ -692,39 +698,41 @@ function shellQuoteOpen(text: string): boolean {
  * The words of shellWords, one at a time: a caller that reads only the leading words never builds the array of a
  * long line (a 1 MB segment of one-character words is a million strings).
  */
-function* shellWordsEach(text: string): Generator<string> {
+function shellWordsEach(text: string): IterableIterator<string> {
   if (shellQuoteOpen(text)) {
     // the blanks split everywhere (as `text.split(/\s+/)`): each run of non-blanks is a word
-    let from = -1;
-    for (let i = 0; i <= text.length; i++) {
-      if (i < text.length && !isBlankCode(text.charCodeAt(i))) {
-        if (from === -1) from = i;
-      } else if (from !== -1) {
-        yield text.slice(from, i);
-        from = -1;
-      }
-    }
-    return;
+    const runs = text.matchAll(/\S+/g);
+    return iterate(() => runs.next().value?.[0]);
   }
   let start = 0;
+  let cursor = 0;
   let quote: string | undefined;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quote !== undefined) {
-      if (c === "\\" && quote !== "'" && i + 1 < text.length) i++;
-      else if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
-    } else if (c === " " || c === "\t" || c === "\n" || c === "\r") {
-      if (start < i) yield text.slice(start, i);
-      start = i + 1;
-    } else if (c === "$" && text[i + 1] === "'") {
-      quote = "$'";
-      i++;
-    } else {
-      if (c === "'" || c === '"') quote = c;
-      else if (c === "\\" && i + 1 < text.length) i++;
+  return iterate(() => {
+    let word: string | undefined;
+    cursor = walkIndex(cursor, text.length, (i) => {
+      if (word !== undefined) return undefined;
+      const c = text[i];
+      if (quote !== undefined) {
+        if (c === "\\" && quote !== "'" && i + 1 < text.length) i++;
+        else if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
+      } else if (c === " " || c === "\t" || c === "\n" || c === "\r") {
+        if (start < i) word = text.slice(start, i);
+        start = i + 1;
+      } else if (c === "$" && text[i + 1] === "'") {
+        quote = "$'";
+        i++;
+      } else {
+        if (c === "'" || c === '"') quote = c;
+        else if (c === "\\" && i + 1 < text.length) i++;
+      }
+      return i + 1;
+    });
+    if (word === undefined && start < text.length) {
+      word = text.slice(start);
+      start = text.length;
     }
-  }
-  if (start < text.length) yield text.slice(start);
+    return word;
+  });
 }
 
 /**
@@ -739,42 +747,42 @@ const simplifyWords = (text: string): string => {
   let copied = 0; // text before `copied` is already in `out`
   const plain: string[] = []; // one accumulator for every token: the pieces of the token's unquoted text
   const n = text.length;
-  let i = 0;
-  while (i < n) {
-    if (isBlankCode(text.charCodeAt(i))) {
-      i++;
-      continue;
-    }
-    const start = i;
+  walkIndex(0, n, (start) => {
+    if (isBlankCode(text.charCodeAt(start))) return start + 1;
     let special = false;
-    for (; i < n && !isBlankCode(text.charCodeAt(i)); i++) {
+    const end = walkIndex(start, n, (i) => {
       const c = text.charCodeAt(i);
+      if (isBlankCode(c)) return undefined;
       if (c === 34 || c === 39 || c === 92) special = true; // `"`, `'`, `\`
-    }
-    if (!special) continue;
+      return i + 1;
+    });
     // a token that leaves a quote open is kept as written: that is found with nothing built (no array push, no string)
-    if (scanQuoted(text, start, i, undefined)) {
+    if (special && scanQuoted(text, start, end, undefined)) {
       plain.length = 0;
-      scanQuoted(text, start, i, plain);
+      scanQuoted(text, start, end, plain);
       const unquoted = plain.join("");
       if (unquoted !== "" && !/[\s"'\\<>|&;()`$*?[\]{}=#!~\u0001]/.test(unquoted)) {
         out += text.slice(copied, start) + unquoted;
-        copied = i;
+        copied = end;
       }
     }
-  }
+    return end;
+  });
   return copied === 0 ? text : out + text.slice(copied);
 };
 
 /** The value of a `-c LINE` / `-cLINE` / `--command[=]LINE` option among `words` (unquoted). */
 function dashC(words: string[]): string | undefined {
-  for (let i = 0; i < words.length; i++) {
-    const w = unquote(words[i]);
-    if (w === "-c" || w === "--command") return words[i + 1] === undefined ? undefined : unquote(words[i + 1]);
-    const m = /^(?:-c|--command=)(.+)$/.exec(w);
-    if (m !== null) return m[1];
-  }
-  return undefined;
+  const isOption = (w: string) => w === "-c" || w === "--command";
+  const attached = /^(?:-c|--command=)(.+)$/;
+  const at = words.findIndex((raw) => {
+    const w = unquote(raw);
+    return isOption(w) || attached.test(w);
+  });
+  if (at === -1) return undefined;
+  const w = unquote(words[at]);
+  if (!isOption(w)) return attached.exec(w)![1];
+  return words[at + 1] === undefined ? undefined : unquote(words[at + 1]);
 }
 
 /**
@@ -790,19 +798,19 @@ function shellDashC(text: string): string[] | undefined {
   if (head.done === true || !SHELL_WORD.test(posix.basename(unquote(head.value)))) return undefined;
   let c = false;
   const out: string[] = [];
-  for (let next = words.next(); next.done !== true; next = words.next()) {
-    const w = unquote(next.value);
+  // the lines the first deciding word gives; undefined when the options run out before one
+  const lines = first(words, (raw) => {
+    const w = unquote(raw);
     if (/^(?:[-+][oO]|--(?:rcfile|init-file))$/.test(w)) words.next();
     else if (/^-[A-Za-z]*c/.test(w)) {
       c = true;
       const attached = w.slice(w.indexOf("c") + 1);
-      if (attached === "") continue;
+      if (attached === "") return;
       if (!/^[A-Za-z]+$/.test(attached)) return [attached];
       out.push(attached);
-    } else if (w === "--" || /^[-+]/.test(w)) continue;
-    else return c ? [...out, w] : undefined;
-  }
-  return c ? out : undefined;
+    } else if (w !== "--" && !/^[-+]/.test(w)) return [...out, w];
+  });
+  return c ? (lines ?? out) : undefined;
 }
 
 /**
@@ -874,16 +882,17 @@ function splitPushBoundary(scan: SplitScan, text: string, end: Op, next: number)
 }
 /** The index of the newline that ends the heredoc delimiter line at or after `from` (text.length when absent). */
 function splitHeredocEnd(text: string, from: number, delimiter: string): number {
-  for (let j = from; j < text.length; ) {
+  let found = text.length;
+  walkIndex(from, text.length, (j) => {
     // the line matches once its leading tabs (`<<-`) are skipped; compared in place, so no line is copied
-    let start = j;
-    while (text[start] === "\t") start++;
+    const start = walkIndex(j, text.length, (i) => (text[i] === "\t" ? i + 1 : undefined));
     const nl = text.indexOf("\n", start);
     const end = nl === -1 ? text.length : nl;
-    if (end - start === delimiter.length && text.startsWith(delimiter, start)) return end;
-    j = end + 1;
-  }
-  return text.length;
+    if (end - start !== delimiter.length || !text.startsWith(delimiter, start)) return end + 1;
+    found = end;
+    return undefined;
+  });
+  return found;
 }
 /** A heredoc operator and delimiter at `at`, if any. */
 function splitHeredocAt(text: string, at: number): RegExpExecArray | null {
@@ -990,17 +999,14 @@ function splitTopLevel(text: string, quotesOn = true): Piece[] {
     quote: undefined, quoteAt: 0, quoteOut: 0, quoteFrom: 0,
     heredoc: undefined, redirect: false, plain: "", extglob: 0, out: [],
   };
-  for (let i = 0; i < text.length; i++) {
+  walkIndex(0, text.length, (i) => {
     const afterRedirect = scan.redirect;
     const before = scan.plain;
     scan.redirect = false;
     scan.plain = "";
-    if (scan.quote !== undefined) {
-      i = stepSplitQuoted(scan, text, i);
-      continue;
-    }
-    i = stepSplitUnquoted(scan, text, i, quotesOn, before, afterRedirect);
-  }
+    if (scan.quote !== undefined) return stepSplitQuoted(scan, text, i) + 1;
+    return stepSplitUnquoted(scan, text, i, quotesOn, before, afterRedirect) + 1;
+  });
   splitPushBoundary(scan, text, "", text.length);
   if (scan.quote !== undefined) repairSplitUnbalancedQuote(text, scan);
   return scan.out;
@@ -1058,11 +1064,11 @@ const COMPOUND_LEAD = /^(?:(?:do|then|else|elif|!)\s+)+/;
 export function normalize(command: string): string[] {
   const texts: string[] = [];
   const collect = (items: Normalized[]) => {
-    for (const item of items) {
+    items.forEach((item) => {
       const text = item.text.replace(CUT_TOKEN, " ").trim();
       if (text !== "") texts.push(text);
       collect(item.payload);
-    }
+    });
   };
   collect(normalizeSegments(command, 0, []));
   return texts;
@@ -1088,16 +1094,16 @@ function cutBody(cuts: string[], body: string): string {
  * paren after the cut is a `)`. That one is leftmost, so it is cut next, and so on (`$(a$(b)c)`). No text is copied per cut.
  */
 function cutSubstitutions(text: string, cuts: string[]): { rest: string; count: number } {
-  const parens: number[] = [];
-  const paren = /[()]/g;
-  for (let m = paren.exec(text); m !== null; m = paren.exec(text)) parens.push(m.index);
+  const parens = Array.from(text.matchAll(/[()]/g), (m) => m.index);
   const substitution = /\$\(([^()]*)\)|`([^`]*)`/g;
   const out: string[] = []; // the cut text before `from`: text pieces, markers and the parens kept
   const kept: { at: number; pos: number }[] = []; // the parens kept: `at` indexes `out`, `pos` indexes `text`
   let from = 0;
   let next = 0; // parens[next]: the first paren at or after `from` that is neither kept nor cut
   let count = 0;
-  while (count < 256 && cuts.length < MAX_CUTS) {
+  /** Cuts the leftmost complete substitution; true when none is left or a cap is reached. */
+  const cutNext = (): true | undefined => {
+    if (count >= 256 || cuts.length >= MAX_CUTS) return true;
     const top = kept[kept.length - 1];
     if (top !== undefined && next < parens.length && text[top.pos] === "(" && text[top.pos - 1] === "$" && text[parens[next]] === ")") {
       // the `$(` whose paren is the last one kept now runs to a `)`: complete, and leftmost of what is left
@@ -1110,27 +1116,31 @@ function cutSubstitutions(text: string, cuts: string[]): { rest: string; count: 
       next++;
       from = close + 1;
       count++;
-      continue;
+      return;
     }
     substitution.lastIndex = from;
     const m = substitution.exec(text);
-    if (m === null) break;
+    if (m === null) return true;
     const start = m.index;
     const end = start + m[0].length;
     let at = from;
-    while (next < parens.length && parens[next] < start) {
-      const p = parens[next++];
+    next = walkIndex(next, parens.length, (i) => {
+      const p = parens[i];
+      if (p >= start) return undefined;
       if (p > at) out.push(text.slice(at, p));
       kept.push({ at: out.length, pos: p });
       out.push(text[p]);
       at = p + 1;
-    }
+      return i + 1;
+    });
     if (start > at) out.push(text.slice(at, start));
-    while (next < parens.length && parens[next] < end) next++; // the parens inside a substitution are cut with it
+    // the parens inside a substitution are cut with it
+    next = walkIndex(next, parens.length, (i) => (parens[i] < end ? i + 1 : undefined));
     out.push(cutBody(cuts, m[1] ?? m[2] ?? ""));
     from = end;
     count++;
-  }
+  };
+  unfold(cutNext);
   return { rest: out.join("") + text.slice(from), count };
 }
 
@@ -1150,13 +1160,13 @@ function cutInput(command: string): string {
 }
 /** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
 function attachCutPayload(item: Normalized, text: string, depth: number, cuts: string[], attached: Set<number>): void {
-  for (const m of text.matchAll(CUT_TOKEN)) {
+  each(text.matchAll(CUT_TOKEN), (m) => {
     const n = m[1].charCodeAt(0) - 0xe000;
     attached.add(n);
     if (n < cuts.length) {
       item.payload.push(...normalizeSegments(cuts[n], depth, cuts).map((sub) => ({ ...sub, substitution: true })));
     }
-  }
+  });
 }
 /** Prefix info for one stripped piece (chdirs, runtime operands, sudoedit flag). */
 interface SegmentPrefixInfo {
@@ -1176,9 +1186,12 @@ function classifySegment(pieceText: string): ClassifiedSegment {
   // sticky: each match starts where the last one ended, so k prefixes cost O(n), not O(k·n) (WR-09)
   let at = 0;
   let joinFrom = -1;
-  for (PREFIX.lastIndex = 0; PREFIX.test(seg); at = PREFIX.lastIndex) {
+  PREFIX.lastIndex = 0;
+  unfold(() => {
+    if (!PREFIX.test(seg)) return true;
     if (joinFrom === -1 && JOINS_ARGS.test(seg.slice(at, PREFIX.lastIndex))) joinFrom = PREFIX.lastIndex;
-  }
+    at = PREFIX.lastIndex;
+  });
   // eval (and kin) joins every argument after it, each unquoted (a leading `--` aside), and runs the result as a new command line
   const joinedWords = joinFrom === -1 ? [] : shellWords(seg.slice(joinFrom)).map(unquote);
   const joined = joinFrom === -1 ? undefined : (joinedWords[0] === "--" ? joinedWords.slice(1) : joinedWords).join(" ");
@@ -1199,17 +1212,17 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
     if (shellLines !== undefined) {
       // a literal `-c` body runs with the shell's stdin: the pipe, and `< file` / `0<file` (not `bash -c "$VAR"`)
       const suffix = stdinFileSuffix(`${prefix} ${seg}`);
-      for (const line of shellLines) {
+      shellLines.forEach((line) => {
         if (!literalShellLine(line)) {
           payload.push(...normalizeSegments(line, depth + 1, cuts));
-          continue;
+          return;
         }
         const text = suffix === "" ? line : `${line}${suffix}`;
         const inner = normalizeSegments(text, depth + 1, cuts);
         payload.push(...(pipeIn ? inheritPipe(inner) : inner));
-      }
+      });
     } else {
-      for (const line of otherCommandLines(seg)) payload.push(...normalizeSegments(line, depth + 1, cuts));
+      otherCommandLines(seg).forEach((line) => payload.push(...normalizeSegments(line, depth + 1, cuts)));
     }
     if (joined !== undefined) payload.push(...normalizeSegments(joined, depth + 1, cuts));
     if (/^(?:\S*\/)?find\s/.test(seg)) payload.push(...findCommands(seg, depth, cuts));
@@ -1217,17 +1230,21 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
   return { payload, unjudged };
 }
 /** Normalized bodies no piece holds (heredoc bodies are their piece's; comments are none): they run unknown. */
-function collectOrphanCuts(cuts: string[], first: number, depth: number, attached: Set<number>): Normalized[] {
+function collectOrphanCuts(cuts: string[], from: number, depth: number, attached: Set<number>): Normalized[] {
   const extra: Normalized[] = [];
-  for (let n = first; n < cuts.length; n++) {
-    if (attached.has(n) || (cutHolders.get(cuts)?.get(n) ?? -1) >= first) continue;
-    for (const item of normalizeSegments(cuts[n], depth, cuts)) extra.push({ ...item, chdirs: [CUT, ...item.chdirs] });
-  }
+  // `cuts` grows while its bodies are normalized, so its length is read at every step
+  walkIndex(from, Infinity, (n) => {
+    if (n >= cuts.length) return undefined;
+    if (!attached.has(n) && (cutHolders.get(cuts)?.get(n) ?? -1) < from) {
+      normalizeSegments(cuts[n], depth, cuts).forEach((item) => extra.push({ ...item, chdirs: [CUT, ...item.chdirs] }));
+    }
+    return n + 1;
+  });
   return extra;
 }
 function normalizeSegments(command: string, depth: number, cuts: string[]): Normalized[] {
   const input = cutInput(command);
-  const first = cuts.length;
+  const from = cuts.length;
   const { rest, count: n } = cutSubstitutions(input, cuts);
   // OSA-01: past the cut cap a substitution left in the text is unjudged: every item of this level is refused.
   // The cut loop ends on no match (none left) or on a cap, so the cap state alone says whether one was left. Exactly
@@ -1237,7 +1254,7 @@ function normalizeSegments(command: string, depth: number, cuts: string[]): Norm
   const attached = new Set<number>();
   // stdin of the current piece is a pipe: the previous piece ended in `|`/`|&` (a `(`/`{` opener in between keeps it)
   let pipeIn = false;
-  for (const piece of splitTopLevel(rest)) {
+  splitTopLevel(rest).forEach((piece) => {
     const { seg, prefix, info, joined, compound, at } = classifySegment(piece.text);
     const built = buildSegmentPayload(seg, prefix, joined, depth, cuts, pipeIn);
     let payload = built.payload;
@@ -1249,8 +1266,8 @@ function normalizeSegments(command: string, depth: number, cuts: string[]): Norm
     attachCutPayload(item, `${prefix} ${seg} ${piece.body ?? ""}`, depth, cuts, attached);
     items.push(item);
     pipeIn = piece.end === "|" || (pipeIn && seg === "" && (piece.end === "(" || piece.end === "{"));
-  }
-  const extra = collectOrphanCuts(cuts, first, depth, attached);
+  });
+  const extra = collectOrphanCuts(cuts, from, depth, attached);
   return [...extra.reverse(), ...items];
 }
 
@@ -1271,15 +1288,16 @@ function shellReadsStdin({ words, marked, piped }: Segment): boolean {
   if (cmd === "source" || cmd === ".") return (piped || redirected) && (words[1] === undefined || STDIN_FILE.test(words[1]));
   if (!SHELL_WORD.test(cmd)) return false;
   let dashS = false;
-  for (let i = 1; i < words.length; i++) {
+  let verdict: boolean | undefined; // set by the first word that decides alone
+  walkIndex(1, words.length, (i) => {
     const w = words[i];
-    if (/^(?:[-+][oO]|--(?:rcfile|init-file))$/.test(w)) i++;
-    else if (/^-[A-Za-z]*c/.test(w)) return false;
+    if (/^(?:[-+][oO]|--(?:rcfile|init-file))$/.test(w)) return i + 2;
+    if (/^-[A-Za-z]*c/.test(w)) verdict = false;
     else if (/^-[A-Za-z]*s/.test(w)) dashS = true;
-    else if (w === "--" || (/^[-+]/.test(w) && w !== "-")) continue;
-    else return dashS || (STDIN_FILE.test(w) && (piped || redirected));
-  }
-  return dashS || piped || redirected;
+    else if (w !== "--" && !(/^[-+]/.test(w) && w !== "-")) verdict = dashS || (STDIN_FILE.test(w) && (piped || redirected));
+    return verdict === undefined ? i + 1 : undefined;
+  });
+  return verdict ?? (dashS || piped || redirected);
 }
 
 /** `items` and their payloads with words holding one of `replace` read as run-time operands. */
@@ -1298,16 +1316,15 @@ function withReplace(items: Normalized[], replace: string[]): Normalized[] {
 function findCommands(seg: string, depth: number, cuts: string[]): Normalized[] {
   const words = shellWords(seg);
   const out: Normalized[] = [];
-  for (let i = 1; i < words.length; i++) {
+  walkIndex(1, words.length, (i) => {
     const action = unquote(words[i]);
-    if (!/^-(?:exec|execdir|ok|okdir)$/.test(action)) continue;
-    let j = i + 1;
-    while (j < words.length && !/^[;+]$/.test(unquote(words[j]))) j++;
-    for (const item of withReplace(normalizeSegments(words.slice(i + 1, j).join(" "), depth + 1, cuts), ["{}"])) {
+    if (!/^-(?:exec|execdir|ok|okdir)$/.test(action)) return i + 1;
+    const end = walkIndex(i + 1, words.length, (j) => (/^[;+]$/.test(unquote(words[j])) ? undefined : j + 1));
+    withReplace(normalizeSegments(words.slice(i + 1, end).join(" "), depth + 1, cuts), ["{}"]).forEach((item) => {
       out.push(action.endsWith("dir") ? { ...item, chdirs: [CUT, ...item.chdirs] } : item);
-    }
-    i = j;
-  }
+    });
+    return end + 1;
+  });
   return out;
 }
 
@@ -1329,7 +1346,7 @@ function prefixInfo(prefix: string): { chdirs: string[]; runtime: RuntimeArgs | 
   const words = shellWords(prefix).map(unquote);
   const info: { chdirs: string[]; runtime: RuntimeArgs | undefined; edit: boolean } = { chdirs: [], runtime: undefined, edit: false };
   let wrapper = "";
-  for (let i = 0; i < words.length; i++) {
+  walkIndex(0, words.length, (i) => {
     const w = words[i];
     if (!w.startsWith("-")) {
       const name = w.includes("=") ? "" : posix.basename(w);
@@ -1339,7 +1356,7 @@ function prefixInfo(prefix: string): { chdirs: string[]; runtime: RuntimeArgs | 
         if (name === "xargs") info.runtime = { append: true, replace: [] };
         if (name === "parallel") info.runtime = { append: true, replace: ["{"] };
       }
-      continue;
+      return i + 1;
     }
     const option = Object.hasOwn(CHDIR_OPTION, wrapper) ? CHDIR_OPTION[wrapper] : undefined;
     const attached = option?.[0].exec(w);
@@ -1351,7 +1368,8 @@ function prefixInfo(prefix: string): { chdirs: string[]; runtime: RuntimeArgs | 
       const replace = w === "-I" ? words[++i] : /^(?:-I|-i|--replace=)(.+)$/.exec(w)?.[1] ?? (w === "-i" || w === "--replace" ? "{}" : undefined);
       if (replace !== undefined && replace !== "") info.runtime = { append: false, replace: [replace] };
     }
-  }
+    return i + 1;
+  });
   return info;
 }
 
@@ -1366,15 +1384,13 @@ const REDIRECT_WORD = new RegExp(`^${REDIRECT_OP}`);
 function parseSegment(item: Pick<Normalized, "text" | "runtime" | "prefix" | "opaque" | "piped" | "unjudged" | "uncut">): Segment {
   const all: string[] = [];
   const raw = shellWords(item.text);
-  for (let i = 0; i < raw.length; i++) {
+  walkIndex(0, raw.length, (i) => {
     const op = REDIRECT_WORD.exec(raw[i]);
-    if (op !== null) {
-      if (op[0] === raw[i]) i++;
-      continue;
-    }
+    if (op !== null) return op[0] === raw[i] ? i + 2 : i + 1;
     const word = unquote(raw[i]);
     all.push(...(/["'\\]/.test(raw[i]) ? [word] : (braceAlternatives(word) ?? [word])));
-  }
+    return i + 1;
+  });
   const argv0 = all[0] ?? "";
   if (all.length > 0) all[0] = posix.basename(all[0]);
   const { runtime } = item;
@@ -1395,8 +1411,8 @@ const GIT_VALUE_OPTION = /^(?:-C|-c|--work-tree|--git-dir|--namespace|--exec-pat
 /** The git subcommand and its arguments, skipping global options (`-C dir`, `-c k=v`, `--work-tree x`, `--no-pager`). */
 function git(words: string[]): { sub: string | undefined; args: string[] } {
   if (words[0] !== "git") return { sub: undefined, args: [] };
-  let i = 1;
-  while (i < words.length && words[i].startsWith("-")) i += GIT_VALUE_OPTION.test(words[i]) ? 2 : 1;
+  const i = walkIndex(1, words.length, (at) =>
+    words[at].startsWith("-") ? at + (GIT_VALUE_OPTION.test(words[at]) ? 2 : 1) : undefined);
   return { sub: words[i], args: words.slice(i + 1) };
 }
 const gitIs = (seg: Segment, sub: string) => git(seg.words).sub === sub;
@@ -1434,11 +1450,11 @@ export function parseSignerDenyPaths(value: string | undefined): readonly string
   }
   if (!Array.isArray(paths) || paths.length > 32) throw invalid();
   const normalized: string[] = [];
-  for (const path of paths) {
+  each(paths, (path) => {
     if (typeof path !== "string" || path.length > 4096 || !posix.isAbsolute(path) || path.includes("\0")) throw invalid();
     const source = posix.normalize(path);
     if (!normalized.includes(source)) normalized.push(source);
-  }
+  });
   return normalized;
 }
 
@@ -1497,16 +1513,16 @@ function signerReadTarget(target: string, facts: GuardFacts, cwd: string | undef
       const names = key.split("/");
       if (!GLOB_CHAR.test(resolved)) return false;
       let positions = new Set([0]);
-      for (const part of parts) {
+      const reachable = parts.every((part) => {
         const next = new Set<number>();
-        for (const name of positions) {
-          if (part === "**") for (let i = name; i <= names.length; i++) next.add(i);
+        positions.forEach((name) => {
+          if (part === "**") walkIndex(name, names.length + 1, (i) => (next.add(i), i + 1));
           else if (name < names.length && mayName(part, names[name])) next.add(name + 1);
-        }
+        });
         positions = next;
-        if (positions.size === 0) return false;
-      }
-      return recursive ? positions.size > 0 : positions.has(names.length);
+        return positions.size > 0;
+      });
+      return reachable && (recursive ? positions.size > 0 : positions.has(names.length));
     });
   });
 }
@@ -1529,9 +1545,9 @@ function signerShellReads(seg: Segment, facts: GuardFacts): boolean {
   // Here-doc delimiters and here-strings are data; only real file redirects consume a signer source.
   const redirects = shellWords(seg.marked).flatMap(splitStdinRedirect);
   const targets: string[] = [];
-  for (let i = 0; i < redirects.length; i++) {
+  walkIndex(0, redirects.length, (i) => {
     const raw = redirects[i];
-    if (!hasUnquoted(raw, (c) => c === "<")) continue;
+    if (!hasUnquoted(raw, (c) => c === "<")) return i + 1;
     const word = unquote(raw);
     const op = /^(?:\d*<>)|^(?:\d*<)(?!<)/.exec(word);
     if (op !== null) {
@@ -1539,7 +1555,8 @@ function signerShellReads(seg: Segment, facts: GuardFacts): boolean {
       if (attached) targets.push(attached);
       else if (redirects[i + 1] !== undefined) targets.push(unquote(redirects[++i]));
     }
-  }
+    return i + 1;
+  });
   const cmd = seg.words[0] ?? "";
   const args = seg.words.slice(1);
   const search = /^(?:grep|egrep|fgrep|rg|ripgrep|ag)$/.test(cmd);
@@ -1554,36 +1571,42 @@ function signerShellReads(seg: Segment, facts: GuardFacts): boolean {
   if (scripted) {
     let program = false;
     let endOptions = false;
-    for (let i = 0; i < args.length; i++) {
+    walkIndex(0, args.length, (i) => {
       const word = args[i];
-      if (!endOptions && word === "--") { endOptions = true; continue; }
+      if (!endOptions && word === "--") {
+        endOptions = true;
+        return i + 1;
+      }
       const clusteredProgram = endOptions ? null : /^-([A-Za-z]*?)([ef])(.*)$/.exec(word);
       if (clusteredProgram !== null) {
         const value = clusteredProgram[3] || args[++i];
         if (clusteredProgram[2] === "f" && value !== undefined) targets.push(value);
         program = true;
-        continue;
+        return i + 1;
       }
       if (!endOptions && /^(?:-e|--regexp|--expression|-f|--file)$/.test(word)) {
         if (/^(?:-f|--file)$/.test(word) && args[i + 1] !== undefined) targets.push(args[i + 1]);
         program = true;
-        i++;
-        continue;
+        return i + 2;
       }
-      if (!endOptions && /^(?:-e.|--(?:regexp|expression)=)/.test(word)) { program = true; continue; }
+      if (!endOptions && /^(?:-e.|--(?:regexp|expression)=)/.test(word)) {
+        program = true;
+        return i + 1;
+      }
       if (!endOptions && /^(?:-f.|--file=)/.test(word)) {
         targets.push(word.startsWith("-f") ? word.slice(2) : word.slice(word.indexOf("=") + 1));
         program = true;
-        continue;
+        return i + 1;
       }
       if (!endOptions && word.startsWith("-")) {
-        if (/^(?:-A|-B|-C|-m|--max-count|--include|--exclude|--exclude-dir|--glob|-g|-t|-T|-F|-v|--field-separator)$/.test(word) &&
-            !(search && /^(?:-F|-v)$/.test(word))) i++;
-        continue;
+        const takesValue = /^(?:-A|-B|-C|-m|--max-count|--include|--exclude|--exclude-dir|--glob|-g|-t|-T|-F|-v|--field-separator)$/.test(word) &&
+            !(search && /^(?:-F|-v)$/.test(word));
+        return takesValue ? i + 2 : i + 1;
       }
       if (!program) program = true;
       else targets.push(word);
-    }
+      return i + 1;
+    });
     if (recursive && targets.length === 0) targets.push(".");
   } else if (/^(?:cat|tac|head|tail|nl|less|more|strings|xxd|od|hexdump|base64|basenc|wc|sort|uniq|cut|paste|join|comm|file|cp|mv|install|rsync|tar|zip|gzip|bzip2|xz|zstd|jq|yq|openssl|sha256sum|sha512sum|sha1sum|md5sum|cksum|sum|source|\.)$/.test(cmd)) {
     targets.push(...operands(args));
@@ -1660,13 +1683,12 @@ function enablesDotglob({ words, targetWords, marked }: Segment): boolean {
   const attachedOption = args.some((w) => named(/^-[abd-zA-Z]*?[Oo](\S+)$/.exec(w)?.[1] ?? ""));
   if (cmd === "set" && (optionAfter(/^-o$/) || attachedOption)) return true;
   if (SHELL_WORD.test(cmd) && (optionAfter(/^-[A-Za-z]*[Oo]$/) || attachedOption || args.some((w) => w.startsWith("--") && isDotglobOption(w.slice(2))))) return true;
-  for (const w of shellWords(marked).map(unquote)) {
+  // only the leading assignments and declaration words are read: the first other word ends them
+  return first(shellWords(marked).map(unquote), (w) => {
     const assignment = /^([A-Za-z_]\w*)\+?=/.exec(w);
-    if (assignment !== null) {
-      if (assignment[1] === "GLOBIGNORE" || assignment[1] === "BASHOPTS") return true;
-    } else if (!/^(?:export|declare|typeset|local|readonly|env|-\w+)$/.test(w)) break;
-  }
-  return false;
+    if (assignment !== null) return assignment[1] === "GLOBIGNORE" || assignment[1] === "BASHOPTS" ? true : undefined;
+    return /^(?:export|declare|typeset|local|readonly|env|-\w+)$/.test(w) ? undefined : false;
+  }) ?? false;
 }
 
 /** A glob character or an extglob group in a word (brace lists are expanded first, by braceAlternatives). */
@@ -1674,44 +1696,61 @@ const GLOB_CHAR = /[*?[]|[@!+]\(/;
 /** More brace alternatives than this in one word leave it unjudgeable. */
 const MAX_ALTERNATIVES = 64;
 
-/** The first brace group bash expands in `word`: its bounds and its comma parts (none for a `{a..z}` sequence). */
-function braceGroup(word: string): { start: number; end: number; parts: string[] | undefined } | undefined {
-  for (let start = word.indexOf("{"); start !== -1; start = word.indexOf("{", start + 1)) {
-    if (word[start - 1] === "$") continue;
-    const parts: string[] = [];
-    let depth = 0;
-    let from = start + 1;
-    for (let i = start; i < word.length; i++) {
-      if (word[i] === "{") depth++;
-      else if (word[i] === "," && depth === 1) {
-        parts.push(word.slice(from, i));
-        from = i + 1;
-      } else if (word[i] === "}" && --depth === 0) {
-        parts.push(word.slice(from, i));
-        if (parts.length > 1) return { start, end: i, parts };
-        if (/\.\./.test(parts[0])) return { start, end: i, parts: undefined };
-        break;
-      }
+/** A brace group of a word: its bounds and its comma parts (none for a `{a..z}` sequence). */
+interface BraceGroup {
+  start: number; end: number; parts: string[] | undefined;
+}
+
+/** The brace group opening at `start`, if bash expands one there. */
+function braceGroupAt(word: string, start: number): BraceGroup | undefined {
+  const parts: string[] = [];
+  let depth = 0;
+  let from = start + 1;
+  let group: BraceGroup | undefined;
+  walkIndex(start, word.length, (i) => {
+    if (word[i] === "{") depth++;
+    else if (word[i] === "," && depth === 1) {
+      parts.push(word.slice(from, i));
+      from = i + 1;
+    } else if (word[i] === "}" && --depth === 0) {
+      parts.push(word.slice(from, i));
+      if (parts.length > 1) group = { start, end: i, parts };
+      else if (/\.\./.test(parts[0])) group = { start, end: i, parts: undefined };
+      return undefined;
     }
-  }
-  return undefined;
+    return i + 1;
+  });
+  return group;
+}
+
+/** The first brace group bash expands in `word`. */
+function braceGroup(word: string): BraceGroup | undefined {
+  let start = word.indexOf("{");
+  return unfold<BraceGroup | null>(() => {
+    if (start === -1) return null;
+    const group = word[start - 1] === "$" ? undefined : braceGroupAt(word, start);
+    start = word.indexOf("{", start + 1);
+    return group;
+  }) ?? undefined;
 }
 
 /** The words brace expansion makes of `word` (a `{a..z}` sequence read as `*`); undefined past MAX_ALTERNATIVES. */
 function braceAlternatives(word: string): string[] | undefined {
   const done: string[] = [];
   const todo = [word];
-  for (let next = todo.pop(); next !== undefined; next = todo.pop()) {
+  const complete = unfold<boolean>(() => {
+    const next = todo.pop();
+    if (next === undefined) return true;
     const group = braceGroup(next);
     if (group === undefined) done.push(next);
     else {
       const [head, tail] = [next.slice(0, group.start), next.slice(group.end + 1)];
       // pushed last-first, so they come off the stack (and out) in written order, as bash expands them
-      for (const part of [...(group.parts ?? ["*"])].reverse()) todo.push(head + part + tail);
+      [...(group.parts ?? ["*"])].reverse().forEach((part) => todo.push(head + part + tail));
     }
-    if (done.length + todo.length > MAX_ALTERNATIVES) return undefined;
-  }
-  return done;
+    if (done.length + todo.length > MAX_ALTERNATIVES) return false;
+  });
+  return complete ? done : undefined;
 }
 
 /**
@@ -1720,24 +1759,28 @@ function braceAlternatives(word: string): string[] | undefined {
  */
 function globRegex(pattern: string): RegExp | undefined {
   let re = "";
-  for (let i = 0; i < pattern.length; i++) {
+  walkIndex(0, pattern.length, (i) => {
     const c = pattern[i];
     if (/[@!+*?]/.test(c) && pattern[i + 1] === "(") {
       let depth = 0;
-      for (i++; i < pattern.length; i++) {
-        if (pattern[i] === "(") depth++;
-        else if (pattern[i] === ")" && --depth === 0) break;
-      }
+      const close = walkIndex(i + 1, pattern.length, (j) => {
+        if (pattern[j] === "(") depth++;
+        else if (pattern[j] === ")" && --depth === 0) return undefined;
+        return j + 1;
+      });
       re += ".*";
-    } else if (c === "*") re += ".*";
+      return close + 1;
+    }
+    if (c === "*") re += ".*";
     else if (c === "?") re += ".";
     else if (c === "[" && pattern.indexOf("]", i + 2) !== -1) {
       const close = pattern.indexOf("]", i + 2);
       const body = pattern.slice(i + 1, close).replace(/^[!^]/, "^").replace(/\\/g, "\\\\");
       re += `[${body}]`;
-      i = close;
+      return close + 1;
     } else re += c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-  }
+    return i + 1;
+  });
   try {
     return new RegExp(`^${re}$`, "i");
   } catch {
@@ -1811,7 +1854,7 @@ function rmProtected(seg: Segment, facts: GuardFacts): boolean {
   let force = false;
   let endOfOptions = false;
   const targets: string[] = [];
-  for (const w of words.slice(1)) {
+  words.slice(1).forEach((w) => {
     if (!endOfOptions && w === "--") endOfOptions = true;
     else if (!endOfOptions && w.startsWith("--")) {
       recursive ||= w === "--recursive";
@@ -1820,7 +1863,7 @@ function rmProtected(seg: Segment, facts: GuardFacts): boolean {
       recursive ||= /[rR]/.test(w);
       force ||= w.includes("f");
     } else targets.push(w);
-  }
+  });
   return targets.some((t) => {
     if (protectedTarget(t, seg, facts)) return true;
     if (!recursive) return false;
@@ -1842,10 +1885,11 @@ function ghArgs(words: string[]): string[] | undefined {
   const at = toolAt(words, /^gh$/);
   if (at === -1) return undefined;
   const out: string[] = [];
-  for (let i = at + 1; i < words.length; i++) {
-    if (/^(?:-R|--repo|--hostname)$/.test(words[i])) i++;
-    else if (!words[i].startsWith("-")) out.push(words[i]);
-  }
+  walkIndex(at + 1, words.length, (i) => {
+    if (/^(?:-R|--repo|--hostname)$/.test(words[i])) return i + 2;
+    if (!words[i].startsWith("-")) out.push(words[i]);
+    return i + 1;
+  });
   return out;
 }
 
@@ -1913,10 +1957,11 @@ function guardedRoots(facts: Pick<GuardFacts, "cwd" | "runtimeRoots">): string[]
 /** The values of `flags` (`-C dir`) and of `long=` (`--directory=dir`) in `words`. */
 function optionValues(words: string[], flags: string[], long?: string): string[] {
   const out: string[] = [];
-  for (let i = 1; i < words.length; i++) {
+  walkIndex(1, words.length, (i) => {
     if (flags.includes(words[i]) && words[i + 1] !== undefined) out.push(words[++i]);
     else if (long !== undefined && words[i].startsWith(`${long}=`)) out.push(words[i].slice(long.length + 1));
-  }
+    return i + 1;
+  });
   return out;
 }
 
@@ -1973,11 +2018,10 @@ function flagValue(word: string, next: string | undefined, flag: string): { valu
  */
 function shellWriteTargets({ marked, targetWords: words }: Segment): string[] {
   const targets: string[] = [];
-  for (const m of marked.matchAll(REDIRECT)) {
+  each(marked.matchAll(REDIRECT), (m) => {
     const target = unquote(m[5]);
-    if (m[4] === "&" && /^(?:\d+-?|-)$/.test(target)) continue;
-    targets.push(target);
-  }
+    if (m[4] !== "&" || !/^(?:\d+-?|-)$/.test(target)) targets.push(target);
+  });
   const cmd = words[0] ?? "";
   const args = operands(words.slice(1));
   if (cmd === "tee") targets.push(...args);
@@ -1991,15 +2035,11 @@ function shellWriteTargets({ marked, targetWords: words }: Segment): string[] {
   }
   // long options first, so `-coverprofile=x` is never read as a `-o` cluster
   const flags = Object.hasOwn(OUTPUT_FLAGS, cmd) ? [...OUTPUT_FLAGS[cmd]].sort((a, b) => b.length - a.length) : [];
-  for (let i = 1; i < words.length && flags.length > 0; i++) {
-    for (const flag of flags) {
-      const hit = flagValue(words[i], words[i + 1], flag);
-      if (hit === undefined) continue;
-      targets.push(hit.value);
-      if (hit.consumed) i++;
-      break;
-    }
-  }
+  if (flags.length > 0) walkIndex(1, words.length, (i) => {
+    const hit = first(flags, (flag) => flagValue(words[i], words[i + 1], flag));
+    if (hit !== undefined) targets.push(hit.value);
+    return hit?.consumed ? i + 2 : i + 1;
+  });
   if (cmd === "uniq" || cmd === "xxd") targets.push(...args.slice(1, 2));
   if (cmd === "ffmpeg" || cmd === "convert" || cmd === "magick" || ((cmd === "docker" || cmd === "podman") && words[1] === "cp")) {
     targets.push(...args.slice(-1));
@@ -2008,7 +2048,8 @@ function shellWriteTargets({ marked, targetWords: words }: Segment): string[] {
     (cmd === "curl" && words.some((w) => /^(?:-[A-Za-z]*O[A-Za-z]*|--remote-name(?:-all)?)$/.test(w))) ||
     (cmd === "wget" && !ownWords(words).some((w) => /^(?:-O|--output-document)/.test(w)));
   if (remoteName) {
-    for (const url of args.filter((a) => /^[a-z][\w+.-]*:\/\//i.test(a))) targets.push(posix.basename(url.replace(/[?#].*$/, "")) || "index.html");
+    args.filter((a) => /^[a-z][\w+.-]*:\/\//i.test(a))
+      .forEach((url) => targets.push(posix.basename(url.replace(/[?#].*$/, "")) || "index.html"));
   }
   return targets;
 }
@@ -2036,11 +2077,13 @@ function shellMutateTargets({ targetWords: words, opaque }: Segment): string[] {
   if (COMPRESSOR.test(cmd)) {
     // writing to stdout / testing / listing leaves the operands alone: only as the tool's own flag, not an option's value (`-S -c`)
     const own = ownWords(words);
-    for (let i = 1; i < own.length; i++) {
-      if (/^(?:-[SDTFM]|--(?:suffix|threads|format|memlimit|memory))$/.test(own[i])) i++;
-      else if (/^(?:-[A-Za-z]*[ctl][A-Za-z]*|--(?:stdout|to-stdout|test|list))$/.test(own[i])) return [];
-    }
-    return args;
+    let readsOnly = false;
+    walkIndex(1, own.length, (i) => {
+      if (/^(?:-[SDTFM]|--(?:suffix|threads|format|memlimit|memory))$/.test(own[i])) return i + 2;
+      readsOnly = /^(?:-[A-Za-z]*[ctl][A-Za-z]*|--(?:stdout|to-stdout|test|list))$/.test(own[i]);
+      return readsOnly ? undefined : i + 1;
+    });
+    return readsOnly ? [] : args;
   }
   if (cmd === "mv") {
     // `-t DIR` / `--target-directory[=]DIR` makes every other operand a source; otherwise the last one is the destination
@@ -2065,10 +2108,11 @@ function shellMutateTargets({ targetWords: words, opaque }: Segment): string[] {
     const out = optionValues(words, ["-C", "--directory"], "--directory");
     const creating = has(/^--(?:create|append|update|concatenate)$/) || /^-?[A-Za-z]*[cru]/.test(words[1] ?? "");
     if (!creating) return out;
-    for (let i = 1; i < words.length; i++) {
+    walkIndex(1, words.length, (i) => {
       if (words[i].startsWith("--file=")) out.push(words[i].slice("--file=".length));
       else if ((words[i] === "--file" || (i === 1 ? /^-?[A-Za-z]*f$/ : /^-[A-Za-z]*f$/).test(words[i])) && words[i + 1] !== undefined) out.push(words[++i]);
-    }
+      return i + 1;
+    });
     return out;
   }
   if (cmd === "unzip") return optionValues(words, ["-d"]);
@@ -2076,16 +2120,20 @@ function shellMutateTargets({ targetWords: words, opaque }: Segment): string[] {
   if (cmd === "split") return args.slice(1, 2);
   if (cmd === "script") {
     const out: string[] = [];
-    for (let i = 1; i < words.length; i++) {
-      if (/^(?:-c|--command|-E|--echo|-m|--logging-format)$/.test(words[i])) i++;
-      else if (/^(?:-[OBTI]|--log-(?:out|in|io|timing)|--timing)$/.test(words[i]) && words[i + 1] !== undefined) out.push(words[++i]);
+    walkIndex(1, words.length, (i) => {
+      if (/^(?:-c|--command|-E|--echo|-m|--logging-format)$/.test(words[i])) return i + 2;
+      if (/^(?:-[OBTI]|--log-(?:out|in|io|timing)|--timing)$/.test(words[i]) && words[i + 1] !== undefined) out.push(words[++i]);
       else if (!words[i].startsWith("-")) out.push(words[i]);
-    }
+      return i + 1;
+    });
     return out;
   }
   if (cmd === "find") {
     const out = has(/^-delete$/) ? [CUT] : [];
-    for (let i = 1; i < words.length; i++) if (/^-(?:fprint0?|fprintf|fls)$/.test(words[i]) && words[i + 1] !== undefined) out.push(words[++i]);
+    walkIndex(1, words.length, (i) => {
+      if (/^-(?:fprint0?|fprintf|fls)$/.test(words[i]) && words[i + 1] !== undefined) out.push(words[++i]);
+      return i + 1;
+    });
     return out;
   }
   if (cmd === "git") return gitPaths(words);
@@ -2096,13 +2144,14 @@ function shellMutateTargets({ targetWords: words, opaque }: Segment): string[] {
 function gitPaths(words: string[]): string[] {
   let base = "";
   const out: string[] = [];
-  let i = 1;
-  for (; i < words.length && words[i].startsWith("-"); i += GIT_VALUE_OPTION.test(words[i]) ? 2 : 1) {
-    const w = words[i];
-    const value = GIT_VALUE_OPTION.test(w) ? (words[i + 1] ?? "") : w.slice(w.indexOf("=") + 1);
+  const i = walkIndex(1, words.length, (at) => {
+    const w = words[at];
+    if (!w.startsWith("-")) return undefined;
+    const value = GIT_VALUE_OPTION.test(w) ? (words[at + 1] ?? "") : w.slice(w.indexOf("=") + 1);
     if (w === "-C") base = value.startsWith("/") || HOME_PREFIX.test(value) ? value : posix.join(base || ".", value);
     else if (/^--work-tree(?:=|$)/.test(w)) out.push(value);
-  }
+    return at + (GIT_VALUE_OPTION.test(w) ? 2 : 1);
+  });
   const sub = words[i] ?? "";
   const args = words.slice(i + 1);
   const at = (p: string) => (base === "" || p.startsWith("/") || HOME_PREFIX.test(p) ? p : posix.join(base, p));
@@ -2147,9 +2196,17 @@ const RUNNER_MODULES: Record<string, true> = { runpy: true, cProfile: true, prof
  * `python3 -m pytest scripts/x.py`) is not a run.
  */
 function executedScript({ words, argv0 }: Segment): { stems: string[]; args: string[] } | undefined {
-  let i = 0;
-  while (i < words.length && (INTERPRETER.test(words[i]) || words[i] === "run" || (i > 0 && words[i].startsWith("-")))) {
-    const mod = i > 0 ? MODULE_OPTION.exec(words[i]) : null;
+  const leads = (at: number) =>
+    INTERPRETER.test(words[at]) || words[at] === "run" || (at > 0 && words[at].startsWith("-"));
+  // past the interpreter and its options: stops at the script word, or at `-m` / stdin, which decide here
+  const i = walkIndex(0, words.length, (at) => {
+    if (!leads(at) || (at > 0 && (MODULE_OPTION.test(words[at]) || STDIN_FILE.test(words[at])))) return undefined;
+    return at + (INTERPRETER_VALUE_FLAG.test(words[at]) ? 2 : 1); // `python -X dev`, `bun --cwd dir`, `node -r mod` take a value
+  });
+  if (i > 0 && i < words.length && leads(i)) {
+    const mod = MODULE_OPTION.exec(words[i]);
+    // `python3 -` names stdin as the program. The next word is an argument, not the script file.
+    if (mod === null && STDIN_FILE.test(words[i])) return undefined;
     if (mod !== null) {
       const at = mod[1] === "" ? i + 1 : i; // `-m mod` or `-mmod`
       const name = /(?:^|\.)([A-Za-z0-9_]+)$/.exec(mod[1] === "" ? (words[at] ?? "") : mod[1]);
@@ -2161,10 +2218,6 @@ function executedScript({ words, argv0 }: Segment): { stems: string[]; args: str
       }
       return { stems: [name[1]], args };
     }
-    // `python3 -` names stdin as the program. The next word is an argument, not the script file.
-    if (i > 0 && STDIN_FILE.test(words[i])) return undefined;
-    if (INTERPRETER_VALUE_FLAG.test(words[i])) i++; // `python -X dev`, `bun --cwd dir`, `node -r mod` take a value
-    i++;
   }
   const word = i === 0 ? argv0 : words[i];
   const m = /(?:^|\/)([A-Za-z0-9_-]+)\.(?:py|ts)$/.exec(word ?? "");
@@ -2183,44 +2236,10 @@ function scriptStemOf(path: string): string | undefined {
  * at the operator (`0<file`, `<file`, `<<EOF`) stays one word. A quoted or backslash-escaped `<` stays inside the word.
  */
 function splitStdinRedirect(word: string): string[] {
-  let quote: string | undefined;
-  for (let i = 0; i < word.length; i++) {
-    const c = word[i];
-    if (quote !== undefined) {
-      if (c === "\\" && quote !== "'" && i + 1 < word.length) i++;
-      else if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
-      continue;
-    }
-    if (c === "$" && word[i + 1] === "'") {
-      quote = "$'";
-      i++;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      quote = c;
-      continue;
-    }
-    if (c === "\\" && i + 1 < word.length) {
-      i++;
-      continue;
-    }
-    if (c !== "<") continue;
-    const before = word.slice(0, i);
-    let fd = before.length === 0;
-    if (!fd) {
-      fd = true;
-      for (let j = 0; j < before.length; j++) {
-        const d = before[j];
-        if (d < "0" || d > "9") {
-          fd = false;
-          break;
-        }
-      }
-    }
-    if (fd) return [word];
-    return [before, word.slice(i)];
-  }
-  return [word];
+  const at = unquotedIndex(word, (c) => c === "<");
+  if (at === -1) return [word];
+  const before = word.slice(0, at);
+  return /^[0-9]*$/.test(before) ? [word] : [before, word.slice(at)];
 }
 
 /** A `< file` or `0<file` word (a bare `<` / `0<` included), not a heredoc, here-string, `<>`, or fd copy (`<&`). */
@@ -2231,33 +2250,31 @@ function isStdinFileWord(plain: string): boolean {
   return rest === undefined || (rest !== "<" && rest !== ">" && rest !== "&");
 }
 
-/** True when `match` hits a character outside quotes and not backslash-escaped. Indexes stay on `word`. */
-function hasUnquoted(word: string, match: (ch: string) => boolean): boolean {
+/** The index of the first character `match` accepts outside quotes and not backslash-escaped; -1 when there is none. */
+function unquotedIndex(word: string, match: (ch: string) => boolean): number {
   let quote: string | undefined;
-  for (let i = 0; i < word.length; i++) {
+  let found = -1;
+  walkIndex(0, word.length, (i) => {
     const c = word[i];
     if (quote !== undefined) {
-      if (c === "\\" && quote !== "'" && i + 1 < word.length) i++;
-      else if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
-      continue;
-    }
-    if (c === "$" && word[i + 1] === "'") {
+      if (c === "\\" && quote !== "'" && i + 1 < word.length) return i + 2;
+      if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
+    } else if (c === "$" && word[i + 1] === "'") {
       quote = "$'";
-      i++;
-      continue;
+      return i + 2;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "\\" && i + 1 < word.length) return i + 2;
+    else if (match(c)) {
+      found = i;
+      return undefined;
     }
-    if (c === "'" || c === '"') {
-      quote = c;
-      continue;
-    }
-    if (c === "\\" && i + 1 < word.length) {
-      i++;
-      continue;
-    }
-    if (match(c)) return true;
-  }
-  return false;
+    return i + 1;
+  });
+  return found;
 }
+
+/** True when `match` hits a character outside quotes and not backslash-escaped. */
+const hasUnquoted = (word: string, match: (ch: string) => boolean): boolean => unquotedIndex(word, match) !== -1;
 
 /** Outer `< file` / `0<file` words of a shell command, as written, to append to a literal `-c` payload.
  *
@@ -2265,16 +2282,17 @@ function hasUnquoted(word: string, match: (ch: string) => boolean): boolean {
 function stdinFileSuffix(text: string): string {
   const words = shellWords(text);
   const kept: string[] = [];
-  for (let i = 0; i < words.length; i++) {
+  walkIndex(0, words.length, (i) => {
     const raw = words[i];
     // `-<file` stays one shell word here; splitStdinRedirect handles it on the interpreter argv, not as a `-c` suffix.
-    if (splitStdinRedirect(raw).length !== 1 || !hasUnquoted(raw, (c) => c === "<")) continue;
+    if (splitStdinRedirect(raw).length !== 1 || !hasUnquoted(raw, (c) => c === "<")) return i + 1;
     const plain = unquote(raw);
-    if (!isStdinFileWord(plain)) continue;
+    if (!isStdinFileWord(plain)) return i + 1;
     const op = plain.startsWith("0<") ? 2 : 1;
     if (plain.length > op) kept.push(words[i]);
     else if (words[i + 1] !== undefined) kept.push(words[i], words[++i]);
-  }
+    return i + 1;
+  });
   return kept.length === 0 ? "" : ` ${kept.join(" ")}`;
 }
 
@@ -2294,16 +2312,17 @@ function inheritPipe(items: Normalized[]): Normalized[] {
 function stdinTargets(marked: string): string[] {
   const words = shellWords(marked).flatMap(splitStdinRedirect);
   const out: string[] = [];
-  for (let i = 0; i < words.length; i++) {
+  walkIndex(0, words.length, (i) => {
     const raw = words[i];
-    if (!hasUnquoted(raw, (c) => c === "<")) continue;
+    if (!hasUnquoted(raw, (c) => c === "<")) return i + 1;
     const plain = unquote(raw);
     const op = STDIN_REDIRECT.exec(plain);
-    if (op === null) continue;
+    if (op === null) return i + 1;
     const attached = plain.slice(op[0].length);
     if (attached !== "") out.push(attached);
     else if (words[i + 1] !== undefined) out.push(unquote(words[++i]));
-  }
+    return i + 1;
+  });
   return out;
 }
 
@@ -2322,19 +2341,16 @@ function stdinTargets(marked: string): string[] {
 function programWords(text: string): string[] {
   const raw = shellWords(text);
   const all: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
+  walkIndex(0, raw.length, (i) => {
     const op = REDIRECT_WORD.exec(raw[i]);
-    if (op !== null) {
-      if (op[0] === raw[i]) i++;
-      continue;
-    }
-    for (const part of splitStdinRedirect(raw[i])) {
+    if (op !== null) return op[0] === raw[i] ? i + 2 : i + 1;
+    splitStdinRedirect(raw[i]).forEach((part) => {
       const plain = unquote(part);
       // A quoted `<` is an argument (`-W '<x'`). Only an unquoted operator is a redirect.
-      if (hasUnquoted(part, (c) => c === "<") && STDIN_REDIRECT.test(plain)) continue;
-      all.push(plain);
-    }
-  }
+      if (!hasUnquoted(part, (c) => c === "<") || !STDIN_REDIRECT.test(plain)) all.push(plain);
+    });
+    return i + 1;
+  });
   if (all.length > 0) all[0] = posix.basename(all[0]);
   return all.filter((w, i) => i === 0 || !/^(?:\u0001[\uE000-\uF8FF]?)+$/.test(w));
 }
@@ -2342,56 +2358,36 @@ function programWords(text: string): string[] {
 function readsProgramFromStdin(seg: Segment): boolean {
   const { marked, piped } = seg;
   const words = programWords(seg.text);
-  let i = 0;
   let saw = false;
-  while (i < words.length) {
+  let data = false; // set when a word shows stdin is data, not the program
+  const stdinIsData = (): undefined => void (data = true);
+  walkIndex(0, words.length, (i) => {
     const w = words[i];
     if (INTERPRETER.test(w) || (saw && w === "run")) {
       saw = true;
-      i++;
-      continue;
+      return i + 1;
     }
-    if (!saw) return false;
-    if (MODULE_OPTION.test(w) || w === "-c" || w.startsWith("-c") || w === "--command" || w.startsWith("--command=")) return false;
-    if (w === "--version" || w === "--help" || w.startsWith("--version=") || w.startsWith("--help=")) return false;
-    if (INTERPRETER_VALUE_FLAG.test(w)) {
-      i += 2;
-      continue;
-    }
+    if (!saw) return stdinIsData();
+    if (MODULE_OPTION.test(w) || w === "-c" || w.startsWith("-c") || w === "--command" || w.startsWith("--command=")) return stdinIsData();
+    if (w === "--version" || w === "--help" || w.startsWith("--version=") || w.startsWith("--help=")) return stdinIsData();
+    if (INTERPRETER_VALUE_FLAG.test(w)) return i + 2;
     if (/^-[A-Za-z]+$/.test(w)) {
-      let rest = w.slice(1);
-      let consumeNext = false;
-      while (rest !== "") {
-        const flag = rest[0];
-        rest = rest.slice(1);
-        if (flag === "c" || flag === "m" || flag === "h" || flag === "V") return false;
-        if (flag === "W" || flag === "X") {
-          consumeNext = rest === "";
-          break;
-        }
-      }
-      i += consumeNext ? 2 : 1;
-      continue;
+      const at = w.slice(1).search(/[cmhVWX]/) + 1;
+      if (at === 0) return i + 1;
+      if (w[at] !== "W" && w[at] !== "X") return stdinIsData();
+      return i + (at === w.length - 1 ? 2 : 1); // `-W` / `-X` ending the cluster takes the next word
     }
-    if (STDIN_FILE.test(w)) break; // `python3 -`: the program is stdin, and the rest are its arguments
-    if (w.startsWith("-")) {
-      i++;
-      continue;
-    }
-    return false; // a real script word: stdin is data, not the program
-  }
-  if (!saw) return false;
+    if (STDIN_FILE.test(w)) return undefined; // `python3 -`: the program is stdin, and the rest are its arguments
+    return w.startsWith("-") ? i + 1 : stdinIsData(); // a real script word
+  });
+  if (data || !saw) return false;
   return piped || shellWords(marked).flatMap(splitStdinRedirect).some((w) => hasUnquoted(w, (c) => c === "<") && STDIN_REDIRECT.test(unquote(w)));
 }
 
 /** The stem of the file an interpreter is reading as its program, when that file is named by a stdin redirect. */
 function stdinScriptStem(seg: Segment): string | undefined {
   if (!readsProgramFromStdin(seg)) return undefined;
-  for (const target of stdinTargets(seg.marked)) {
-    const stem = scriptStemOf(target);
-    if (stem !== undefined) return stem;
-  }
-  return undefined;
+  return first(stdinTargets(seg.marked), (target) => scriptStemOf(target));
 }
 
 /** A glob basename longer than this is not matched (the command is left alone, not failed closed). */
@@ -2399,21 +2395,20 @@ const GLOB_PATTERN_MAX = 256;
 
 /** `ch` is in the class body `pattern[start, end)`, a linear `[abc]` / `[a-z]` scan. */
 function classMatches(pattern: string, start: number, end: number, ch: string): boolean {
-  let i = start;
-  while (i < end) {
+  let matched = false;
+  walkIndex(start, end, (i) => {
     const a = pattern[i];
-    if (i + 2 < end && pattern[i + 1] === "-" && a !== "-" && pattern[i + 2] !== "-") {
+    const range = i + 2 < end && pattern[i + 1] === "-" && a !== "-" && pattern[i + 2] !== "-";
+    if (range) {
       const b = pattern[i + 2];
       const lo = a < b ? a : b;
       const hi = a < b ? b : a;
-      if (ch >= lo && ch <= hi) return true;
-      i += 3;
-    } else {
-      if (a === ch) return true;
-      i++;
-    }
-  }
-  return false;
+      matched = ch >= lo && ch <= hi;
+    } else matched = a === ch;
+    if (matched) return undefined;
+    return i + (range ? 3 : 1);
+  });
+  return matched;
 }
 
 /** Linear `*` / `?` / `[abc]` / `[a-z]` match. No RegExp. A pattern longer than GLOB_PATTERN_MAX does not match. */
@@ -2423,37 +2418,38 @@ function globMatch(pattern: string, text: string): boolean {
   let ti = 0;
   let starP = -1;
   let starT = -1;
-  while (ti < text.length) {
+  // one comparison per step, backtracking to the last `*` on a miss
+  const matched = unfold<boolean>(() => {
+    if (ti >= text.length) return true;
     if (pi < pattern.length && pattern[pi] === "*") {
       starP = pi;
       starT = ti;
       pi++;
-      continue;
+      return;
     }
     if (pi < pattern.length && pattern[pi] === "?") {
       pi++;
       ti++;
-      continue;
+      return;
     }
     if (pi < pattern.length && pattern[pi] === "[") {
-      let end = pi + 1;
-      while (end < pattern.length && pattern[end] !== "]") end++;
-      if (end < pattern.length && classMatches(pattern, pi + 1, end, text[ti])) {
-        pi = end + 1;
+      const close = pattern.indexOf("]", pi + 1);
+      if (close !== -1 && classMatches(pattern, pi + 1, close, text[ti])) {
+        pi = close + 1;
         ti++;
-        continue;
+        return;
       }
     } else if (pi < pattern.length && pattern[pi] === text[ti]) {
       pi++;
       ti++;
-      continue;
+      return;
     }
     if (starP === -1) return false;
     pi = starP + 1;
     ti = ++starT;
-  }
-  while (pi < pattern.length && pattern[pi] === "*") pi++;
-  return pi === pattern.length;
+  });
+  if (!matched) return false;
+  return walkIndex(pi, pattern.length, (i) => (pattern[i] === "*" ? i + 1 : undefined)) === pattern.length;
 }
 
 /** A `cp`/`mv`/`install`/`ln` basename glob (`*`, `?`, `[`) that names a guarded `stem.py` or `stem.ts`. */
@@ -2461,16 +2457,8 @@ function globOperandMatches(path: string, stems: Record<string, true>): boolean 
   const slash = path.lastIndexOf("/");
   const base = slash === -1 ? path : path.slice(slash + 1);
   if (base.length === 0 || base.length > GLOB_PATTERN_MAX) return false;
-  let glob = false;
-  for (let i = 0; i < base.length && !glob; i++) {
-    const c = base[i];
-    glob = c === "*" || c === "?" || c === "[";
-  }
-  if (!glob) return false;
-  for (const stem of Object.keys(stems)) {
-    if (globMatch(base, `${stem}.py`) || globMatch(base, `${stem}.ts`)) return true;
-  }
-  return false;
+  if (!/[*?[]/.test(base)) return false;
+  return Object.keys(stems).some((stem) => globMatch(base, `${stem}.py`) || globMatch(base, `${stem}.ts`));
 }
 
 /** Commands that write a copy of their input under a name of their own choosing when the output is a file (`cat x > y`). */
@@ -2493,18 +2481,16 @@ function relocatesStem(seg: Segment, stems: Record<string, true>): boolean {
   const copies = /^(?:cp|mv|install|ln)$/.test(cmd) || (Object.hasOwn(STREAM_COPIER, cmd) && shellWords(seg.marked).some((w) => hasUnquoted(w, (c) => c === ">")));
   if (!copies) return false;
   const args: { raw: string; plain: string }[] = [];
-  for (let i = 1; i < raw.length; i++) {
+  walkIndex(1, raw.length, (i) => {
     const word = raw[i];
     const op = REDIRECT_WORD.exec(word);
-    if (op !== null) {
-      if (op[0] === word) i++;
-      continue;
-    }
+    if (op !== null) return op[0] === word ? i + 2 : i + 1;
     // an attached output redirection (`scripts/x.py>/tmp/y`) ends the operand at its `>`
     const plain = unquote(word).split(">")[0];
     const plains = /["'\\]/.test(word) ? [plain] : (braceAlternatives(plain) ?? [plain]);
-    for (const item of plains) args.push({ raw: word, plain: item });
-  }
+    plains.forEach((item) => args.push({ raw: word, plain: item }));
+    return i + 1;
+  });
   const cut = args.findIndex((a) => a.plain === "--");
   const head = cut === -1 ? args : args.slice(0, cut);
   const tail = cut === -1 ? [] : args.slice(cut + 1);
@@ -2586,22 +2572,23 @@ const NO_VALUE_FLAG = /(?!)/;
 function cliArgs(rest: string[], valueFlag: RegExp, operandsAfterDashes = false): { positional: string[]; flags: CliFlag[] } {
   const positional: string[] = [];
   const flags: CliFlag[] = [];
-  for (let i = 0; i < rest.length; i++) {
+  walkIndex(0, rest.length, (i) => {
     const w = rest[i];
     if (w === "--") {
       if (operandsAfterDashes) positional.push(...rest.slice(i + 1));
-      break;
+      return undefined;
     }
     if (!w.startsWith("-") || w === "-") {
       positional.push(w);
-      continue;
+      return i + 1;
     }
     const long = /^(--[^=]+)(?:=(.*))?$/.exec(w);
     const flag = long === null ? w.slice(0, 2) : long[1];
     let value = long === null ? (w.length > 2 ? w.slice(2).replace(/^=/, "") : undefined) : long[2];
     if (value === undefined && valueFlag.test(flag)) value = rest[++i];
     flags.push({ flag, value });
-  }
+    return i + 1;
+  });
   return { positional, flags };
 }
 
@@ -2827,13 +2814,10 @@ function execAssigns(prefix: string[]): boolean {
 
 /** `env -S LINE` / `--split-string LINE`: a split line that assigns or expands (`NAME=v`, `$X`) cannot be modelled, so its run needs approval. */
 function envSplitAssigns(words: string[]): boolean {
-  for (let i = 0; i < words.length; i++) {
-    const m = /^(?:-[A-Za-z]*S|--split-string=?)(.*)$/.exec(words[i]);
-    if (m === null) continue;
-    const line = m[1] !== "" ? m[1] : (words[i + 1] ?? "");
-    return /[=$`]/.test(line);
-  }
-  return false;
+  const option = /^(?:-[A-Za-z]*S|--split-string=?)(.*)$/;
+  const at = words.findIndex((w) => option.test(w));
+  if (at === -1) return false;
+  return /[=$`]/.test(option.exec(words[at])![1] || (words[at + 1] ?? ""));
 }
 /** Options foundry's cast and forge take a value for: the global ones that may precede the verb (`cast --color never send`) and the wallet selectors (so `cast wallet address --account deployer` has no key operand). */
 const FOUNDRY_VALUE_FLAG = /^(?:-r|--rpc-url|--fork-url|--color|-j|--threads|--network|--account|--keystore|--password|--password-file|--from|--mnemonic-index|--mnemonic-derivation-path|--hd-path)$/;
@@ -2855,11 +2839,11 @@ const WRAPPER_VALUE_OPTION = /^(?:-a|-u|-C|--unset|--chdir)$/;
 function prefixNetwork(prefix: string): string | undefined {
   let value: string | undefined;
   let operand = false;
-  for (const raw of shellWords(prefix)) {
+  shellWords(prefix).forEach((raw) => {
     if (operand) operand = false;
     else if (WRAPPER_VALUE_OPTION.test(unquote(raw))) operand = true;
     else if (/^HARDHAT_NETWORK=/.test(raw)) value = unquote(raw).slice("HARDHAT_NETWORK=".length);
-  }
+  });
   return value;
 }
 
@@ -2900,26 +2884,23 @@ const ARITHMETIC_COMMAND = /\(\(/;
 function activeText(text: string, inDoubleQuotes: boolean): string {
   let out = "";
   let quote: string | undefined;
-  for (let i = 0; i < text.length; i++) {
+  walkIndex(0, text.length, (i) => {
     const c = text[i];
     if (quote === "'") {
       if (c === "'") quote = undefined;
       out += " ";
-      continue;
-    }
-    if (c === "\\") {
-      i++;
+    } else if (c === "\\") {
       out += "  ";
-      continue;
-    }
-    if (c === "'" && quote === undefined) {
+      return i + 2;
+    } else if (c === "'" && quote === undefined) {
       quote = "'";
       out += " ";
-      continue;
+    } else {
+      if (c === '"') quote = quote === '"' ? undefined : '"';
+      out += quote === '"' && !inDoubleQuotes ? " " : c;
     }
-    if (c === '"') quote = quote === '"' ? undefined : '"';
-    out += quote === '"' && !inDoubleQuotes ? " " : c;
-  }
+    return i + 1;
+  });
   return quote === undefined ? out : text;
 }
 /** The wrappers that run their operand as the command (`command`, `builtin`, `exec`): what they wrap is classified instead. */
@@ -2935,22 +2916,19 @@ const dollarExpands = (raw: string, i: number): boolean => i + 1 < raw.length &&
  */
 function expandsWord(raw: string): boolean {
   let quote: string | undefined;
-  for (let i = 0; i < raw.length; i++) {
+  let expands = false;
+  walkIndex(0, raw.length, (i) => {
     const c = raw[i];
-    if (c === CUT) return true;
-    if (quote === "'") {
+    if (c === CUT) expands = true;
+    else if (quote === "'") {
       if (c === "'") quote = undefined;
-      continue;
-    }
-    if (c === "\\") {
-      i++;
-      continue;
-    }
-    if (c === "'" && quote === undefined) quote = "'";
+    } else if (c === "\\") return i + 2;
+    else if (c === "'" && quote === undefined) quote = "'";
     else if (c === '"') quote = quote === '"' ? undefined : '"';
-    else if (c === "`" || (c === "$" && dollarExpands(raw, i))) return true;
-  }
-  return false;
+    else if (c === "`" || (c === "$" && dollarExpands(raw, i))) expands = true;
+    return expands ? undefined : i + 1;
+  });
+  return expands;
 }
 /**
  * The literal text a raw shell word starts with: its unquoted characters before the first expansion (all of them when there
@@ -2959,25 +2937,24 @@ function expandsWord(raw: string): boolean {
 function literalStart(raw: string): string {
   let out = "";
   let quote: string | undefined;
-  for (let i = 0; i < raw.length; i++) {
+  walkIndex(0, raw.length, (i) => {
     const c = raw[i];
     if (quote === "'") {
-      if (c === CUT) break;
+      if (c === CUT) return undefined;
       if (c === "'") quote = undefined;
       else out += c;
-      continue;
+      return i + 1;
     }
     // `$"…"` is a locale-translated double-quoted string: its `$` is neither text nor an expansion, and the `"` opens the string
-    if (c === "$" && raw[i + 1] === '"' && quote === undefined) continue;
-    if (c === CUT || c === "`" || (c === "$" && dollarExpands(raw, i))) break;
+    if (c === "$" && raw[i + 1] === '"' && quote === undefined) return i + 1;
+    if (c === CUT || c === "`" || (c === "$" && dollarExpands(raw, i))) return undefined;
     if (c === "\\") {
       if (i + 1 < raw.length) out += raw[++i];
-      continue;
-    }
-    if (c === "'" && quote === undefined) quote = "'";
+    } else if (c === "'" && quote === undefined) quote = "'";
     else if (c === '"') quote = quote === '"' ? undefined : '"';
     else out += c;
-  }
+    return i + 1;
+  });
   return out;
 }
 
@@ -2991,10 +2968,10 @@ function networkValue(word: string): NetworkValue {
 /** The writes of the `HARDHAT_NETWORK=v` words among `words`; `NAME+=v` writes a value the guard cannot read. */
 function assignmentWrites(words: string[], plain: boolean): NetworkWrite[] {
   const writes: NetworkWrite[] = [];
-  for (const word of words) {
+  words.forEach((word) => {
     if (/^HARDHAT_NETWORK=/.test(word)) writes.push({ value: networkValue(word), plain });
     else if (/^HARDHAT_NETWORK\+=/.test(word)) writes.push({ value: UNREAD_NETWORK, plain: false });
-  }
+  });
   return writes;
 }
 
@@ -3013,14 +2990,15 @@ function plainUnset(args: string[]): boolean {
  */
 function redirectMayFail(text: string): boolean {
   const raw = shellWords(text);
-  for (let i = 0; i < raw.length; i++) {
+  let mayFail = false;
+  walkIndex(0, raw.length, (i) => {
     const op = REDIRECT_WORD.exec(raw[i]);
-    if (op === null) continue;
+    if (op === null) return i + 1;
     const target = unquote(op[0] === raw[i] ? (raw[++i] ?? "") : raw[i].slice(op[0].length));
-    const safe = op[0].endsWith("&") ? /^[12]$/.test(target) : target === "/dev/null";
-    if (!safe) return true;
-  }
-  return false;
+    mayFail = !(op[0].endsWith("&") ? /^[12]$/.test(target) : target === "/dev/null");
+    return mayFail ? undefined : i + 1;
+  });
+  return mayFail;
 }
 
 
@@ -3045,12 +3023,11 @@ function statementWrites(item: Normalized): NetworkWrite[] {
 
 /** The command a wrapper (`command`, `builtin`, `exec`) runs, with the wrapper's own flags dropped. */
 function unwrapCommand(cmd: string[]): string[] {
-  let i = 0;
-  while (i < cmd.length && WRAPPER_COMMAND.test(cmd[i])) {
-    i++;
-    while (i < cmd.length && cmd[i].startsWith("-")) i++;
-  }
-  return cmd.slice(i);
+  const end = walkIndex(0, cmd.length, (i) =>
+    WRAPPER_COMMAND.test(cmd[i])
+      ? walkIndex(i + 1, cmd.length, (j) => (cmd[j].startsWith("-") ? j + 1 : undefined))
+      : undefined);
+  return cmd.slice(end);
 }
 
 /**
@@ -3071,11 +3048,11 @@ function writerToken(raw: string[]): boolean {
 /** The words of a shell word list without its redirections: each operator word, and the target word a bare operator takes. */
 function commandWords(raw: string[]): string[] {
   const out: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
+  walkIndex(0, raw.length, (i) => {
     const op = REDIRECT_WORD.exec(raw[i]);
     if (op === null) out.push(raw[i]);
-    else if (op[0] === raw[i]) i++;
-  }
+    return op !== null && op[0] === raw[i] ? i + 2 : i + 1;
+  });
   return out;
 }
 
@@ -3131,13 +3108,12 @@ function hasNonPlainWriter(items: Normalized[]): boolean {
  * a `-v` after the format is a value.
  */
 function printfWrites(args: string[]): boolean {
-  for (const w of args) {
+  return first(args, (w) => {
     const lead = literalStart(w);
     if (expandsWord(w)) return lead === "" || lead.startsWith("-");
     if (lead === "--" || !lead.startsWith("-")) return false;
     if (lead.startsWith("-v")) return true;
-  }
-  return false;
+  }) ?? false;
 }
 
 /** Every value any write under `items` (payloads included) may leave, as if all of them ran. */
@@ -3157,11 +3133,11 @@ function enterLeave(groups: string[], item: Normalized): void {
 /** The index of the item that closes the compound opened at `start`, its groups counted as enterLeave counts them. */
 function compoundEnd(items: Normalized[], start: number): number {
   const groups: string[] = [];
-  for (let k = start; k < items.length; k++) {
+  const end = walkIndex(start, items.length, (k) => {
     enterLeave(groups, items[k]);
-    if (groups.length === 0) return k;
-  }
-  return items.length - 1;
+    return groups.length === 0 ? undefined : k + 1;
+  });
+  return Math.min(end, items.length - 1);
 }
 
 /**
@@ -3180,8 +3156,7 @@ function scanNetwork(
   const groups: string[] = inGroup ? ["payload"] : [];
   let prev: Op = "";
   let succeeded: NetworkValue[] | undefined;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
+  items.forEach((item, i) => {
     if (item.compound === "loop") {
       state.possible = [...new Set([...state.possible, ...collectWrites(items.slice(i, compoundEnd(items, i) + 1))])];
     }
@@ -3203,7 +3178,9 @@ function scanNetwork(
     if (state.unknownWriter || nonLocal) out.add(marked);
     const may = groups.length > 0 || prev === "&&" || prev === "||" || prev === "|" || prev === "&" || item.end === "|" || item.end === "&";
     let done = state.possible;
-    for (const write of statementWrites(item)) done = write.plain && !may ? [write.value] : [...new Set([...done, write.value])];
+    statementWrites(item).forEach((write) => {
+      done = write.plain && !may ? [write.value] : [...new Set([...done, write.value])];
+    });
     // `!` inverts the status its successor sees, so the successor runs on the path where this statement's write may not have
     // happened: a negated statement's writes stay possible, and no successor trusts its success path
     const negated = shellWords(item.prefix).some((w) => unquote(w) === "!");
@@ -3212,7 +3189,7 @@ function scanNetwork(
     state.possible = negated || redirectMayFail(marked) ? [...new Set([...state.possible, ...done])] : done;
     enterLeave(groups, item);
     prev = item.end;
-  }
+  });
 }
 
 /**
@@ -3656,11 +3633,13 @@ export const RULES: readonly Rule[] = [
       if (at === -1) return false;
       const positional: string[] = [];
       let dryRun = false;
-      for (let i = at + 1; i < words.length && words[i] !== "--"; i++) {
+      walkIndex(at + 1, words.length, (i) => {
+        if (words[i] === "--") return undefined;
         if (!words[i].startsWith("-")) positional.push(words[i]);
         else if (isDryRun(words[i])) dryRun = true;
-        else if (HELM_VALUE_FLAG.test(words[i])) i++;
-      }
+        else if (HELM_VALUE_FLAG.test(words[i])) return i + 2;
+        return i + 1;
+      });
       return !dryRun && positional[0] !== "plugin" && positional.some((w) => /^(?:install|upgrade|uninstall|delete|del|un|rollback)$/.test(w));
     },
     samples: ["helm upgrade app ./chart", "helm install app ./chart", "helm --kube-context prod upgrade --install app ./c", "helm uninstall app", "helm rollback app 1"],
@@ -3916,8 +3895,7 @@ const MAX_WORLDS = 16;
 
 /** Deduplicated worlds; past MAX_WORLDS, one unknown world (it blocks every relative write, a superset). */
 function distinct(worlds: World[]): World[] {
-  const byKey = new Map<string, World>();
-  for (const w of worlds) byKey.set(JSON.stringify([w.dir ?? null, w.stack ?? null]), w);
+  const byKey = new Map(worlds.map((w) => [JSON.stringify([w.dir ?? null, w.stack ?? null]), w]));
   return byKey.size > MAX_WORLDS ? [{ dir: undefined, stack: undefined }] : [...byKey.values()];
 }
 
@@ -3944,8 +3922,7 @@ function chdirTo(dirs: string[], from: string | undefined, facts: GuardFacts): s
  * the stack is unknown.
  */
 function changeDir(words: string[], w: World, conditional: boolean, loop: boolean, facts: GuardFacts): World[] {
-  let i = 1;
-  while (/^-[LPe@]+$/.test(words[i] ?? "")) i++;
+  let i = walkIndex(1, words.length, (at) => (/^-[LPe@]+$/.test(words[at]) ? at + 1 : undefined));
   if (words[i] === "--") i++;
   const args = words.slice(i);
   const unknown: World = { dir: undefined, stack: undefined };
@@ -3992,17 +3969,19 @@ function walk(items: Normalized[], start: World[], facts: GuardFacts, out: Segme
   const levels: Level[] = [
     { open: "", cond: false, inherited: false, compounds: [], list: cur, pipe: undefined, member: cur, saved: undefined },
   ];
-  for (const item of items) {
+  items.forEach((item) => {
     const level = levels[levels.length - 1];
     if (item.compound === "close") level.compounds.pop();
     else if (item.compound !== undefined) level.compounds.push(item.compound);
     let runIn = cur;
-    for (const dir of item.chdirs) runIn = distinct(runIn.map((w) => ({ dir: chdirTo([dir], w.dir, facts), stack: w.stack })));
+    item.chdirs.forEach((dir) => {
+      runIn = distinct(runIn.map((w) => ({ dir: chdirTo([dir], w.dir, facts), stack: w.stack })));
+    });
     // a payload (a substitution body, an `sh -c` line) runs even when nothing is left of the command itself (`$(…)`)
     walk(item.payload, runIn.map((w) => ({ dir: w.dir, stack: [] })), facts, out);
     if (item.text !== "") {
       const seg = parseSegment(item);
-      for (const cwd of new Set(runIn.map((w) => w.dir))) out.push({ ...seg, cwd });
+      new Set(runIn.map((w) => w.dir)).forEach((cwd) => out.push({ ...seg, cwd }));
       if (item.chdirs.length === 0 && /^(?:cd|pushd|popd)$/.test(seg.words[0] ?? "")) {
         const conditional = item.prefixed || level.cond || level.inherited || level.compounds.length > 0;
         const loop = levels.some((l) => l.compounds.includes("loop"));
@@ -4014,14 +3993,14 @@ function walk(items: Normalized[], start: World[], facts: GuardFacts, out: Segme
       const inherited = level.cond || level.inherited || level.compounds.length > 0;
       const saved = end === "(" ? cur : undefined;
       levels.push({ open: end, cond: false, inherited, compounds: [], list: cur, pipe: undefined, member: cur, saved });
-      continue;
+      return;
     }
     const pattern = end === ")" && level.compounds[level.compounds.length - 1] === "case";
     if (!pattern && levels.length > 1 && level.open === (end === ")" ? "(" : end === "}" ? "{" : undefined)) {
       if (level.pipe !== undefined) cur = distinct([...level.pipe, ...cur]);
       levels.pop();
       if (level.saved !== undefined) cur = level.saved;
-      continue;
+      return;
     }
     if (end === "|") {
       level.pipe ??= level.member;
@@ -4038,7 +4017,7 @@ function walk(items: Normalized[], start: World[], facts: GuardFacts, out: Segme
     }
     level.member = cur;
     if (end !== "&&" && end !== "||" && end !== "|") level.list = cur;
-  }
+  });
 }
 
 /**
@@ -4100,6 +4079,8 @@ function pushCut(cuts: string[], body: string): void {
     holders = new Map();
     cutHolders.set(cuts, holders);
   }
-  for (const held of body.matchAll(CUT_TOKEN)) holders.set(held[1].charCodeAt(0) - 0xe000, cuts.length);
+  each(body.matchAll(CUT_TOKEN), (held) => {
+    holders.set(held[1].charCodeAt(0) - 0xe000, cuts.length);
+  });
   cuts.push(body);
 }

@@ -88,6 +88,8 @@ describe("parseTokenSavings: required fields", () => {
       [],
     ];
     for (const entry of bad) expect({ entry, parsed: parseTokenSavings({ ...minimal, points: [entry] }) }).toEqual({ entry, parsed: undefined });
+    // a hole in a sparse array (an in-process bus payload can hold one) is a bad point too
+    expect(parseTokenSavings({ ...minimal, points: new Array(1) })).toBeUndefined();
     // one bad point among good ones rejects the whole snapshot
     expect(parseTokenSavings({ ...minimal, points: [point, point, { ...point, saved: 0 }] })).toBeUndefined();
     expect(parseTokenSavings({ ...minimal, points: "none" })).toBeUndefined();

@@ -8,6 +8,7 @@
 //     waiting    BLOCKED (substate per wait kind)  FAILED  RETRY  ESCALATED
 //   DONE  CANCELLED
 import { and, assign, not, or, setup, stateIn } from "xstate";
+import chart from "./charts/task.chart.json" with { type: "json" };
 
 export const TASK_MACHINE_VERSION = "1.1.0";
 export const GATES = ["review", "quality", "security", "release"];
@@ -52,16 +53,18 @@ export function stateValue(taskState) {
   return PATHS[taskState].reduceRight((value, key) => ({ [key]: value }), taskState);
 }
 
+/** Down the first branch of a state value to the first taskstore state it names, or its leaf. */
+const namedState = (node) => {
+  if (node === null || typeof node !== "object") return node;
+  const entry = Object.entries(node)[0];
+  if (entry === undefined) return node;
+  const [key, child] = entry;
+  return key in PATHS ? key : namedState(child);
+};
+
 /** The taskstore state name of a snapshot. */
 export function taskStateOf(snapshot) {
-  let node = snapshot.value;
-  while (node !== null && typeof node === "object") {
-    const entry = Object.entries(node)[0];
-    if (entry === undefined) break;
-    const [key, child] = entry;
-    if (key in PATHS) return key;
-    node = child;
-  }
+  const node = namedState(snapshot.value);
   if (typeof node !== "string") throw new Error("task snapshot names no state");
   return node;
 }
@@ -92,8 +95,9 @@ const transition = (from, state) => {
   };
 };
 
-/** The `on` map of state `from`: one event per state it may move to. */
-const to = (from, ...states) => Object.fromEntries(states.map((state) => [EVENT_FOR_STATE[state], transition(from, state)]));
+/** The `on` map of state `from`: one event per state the chart lets it move to. */
+const to = (from) =>
+  Object.fromEntries(chart.transitions[from].map((state) => [EVENT_FOR_STATE[state], transition(from, state)]));
 
 const gateRegion = (gate) => {
   const verdict = (value, target) => ({
@@ -145,17 +149,17 @@ export const taskStateMachine = setup({
         intake: {
           initial: "CREATED",
           states: {
-            CREATED: { id: "CREATED", on: to("CREATED", "VALIDATED", "CANCELLED") },
-            VALIDATED: { id: "VALIDATED", on: to("VALIDATED", "PLANNED", "BLOCKED", "CANCELLED") },
-            PLANNED: { id: "PLANNED", on: to("PLANNED", "CLAIMED", "BLOCKED", "FAILED", "CANCELLED") },
+            CREATED: { id: "CREATED", on: to("CREATED") },
+            VALIDATED: { id: "VALIDATED", on: to("VALIDATED") },
+            PLANNED: { id: "PLANNED", on: to("PLANNED") },
           },
         },
         execution: {
           initial: "CLAIMED",
           states: {
-            CLAIMED: { id: "CLAIMED", on: to("CLAIMED", "IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED") },
-            IN_PROGRESS: { id: "IN_PROGRESS", on: to("IN_PROGRESS", "IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED") },
-            CHANGES_REQUESTED: { id: "CHANGES_REQUESTED", on: to("CHANGES_REQUESTED", "IN_PROGRESS", "ESCALATED", "CANCELLED") },
+            CLAIMED: { id: "CLAIMED", on: to("CLAIMED") },
+            IN_PROGRESS: { id: "IN_PROGRESS", on: to("IN_PROGRESS") },
+            CHANGES_REQUESTED: { id: "CHANGES_REQUESTED", on: to("CHANGES_REQUESTED") },
           },
         },
         review: {
@@ -165,10 +169,10 @@ export const taskStateMachine = setup({
             IN_REVIEW: {
               id: "IN_REVIEW",
               type: "parallel",
-              on: to("IN_REVIEW", "APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"),
+              on: to("IN_REVIEW"),
               states: Object.fromEntries(GATES.map((gate) => [gate, gateRegion(gate)])),
             },
-            APPROVED: { id: "APPROVED", on: to("APPROVED", "DONE", "CANCELLED") },
+            APPROVED: { id: "APPROVED", on: to("APPROVED") },
           },
         },
         waiting: {
@@ -178,15 +182,15 @@ export const taskStateMachine = setup({
               id: "BLOCKED",
               initial: "unspecified",
               on: {
-                ...to("BLOCKED", "PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"),
+                ...to("BLOCKED"),
                 // What the task waits on can become known, or change, while it stays BLOCKED.
                 WAIT: WAIT_KINDS.map((kind) => ({ guard: ({ event }) => event.waitKind === kind, target: `.${kind}` })),
               },
               states: Object.fromEntries(["unspecified", ...WAIT_KINDS].map((kind) => [kind, {}])),
             },
-            FAILED: { id: "FAILED", on: to("FAILED", "RETRY", "ESCALATED", "CANCELLED") },
-            RETRY: { id: "RETRY", on: to("RETRY", "PLANNED", "CLAIMED", "ESCALATED") },
-            ESCALATED: { id: "ESCALATED", on: to("ESCALATED", "PLANNED", "CANCELLED") },
+            FAILED: { id: "FAILED", on: to("FAILED") },
+            RETRY: { id: "RETRY", on: to("RETRY") },
+            ESCALATED: { id: "ESCALATED", on: to("ESCALATED") },
           },
         },
       },

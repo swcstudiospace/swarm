@@ -207,15 +207,15 @@ export function readSwarmEvents(dir: string): Array<Record<string, unknown>> {
     const path = join(dir, "events.jsonl");
     if (!existsSync(path)) return [];
     const out: Array<Record<string, unknown>> = [];
-    for (const line of readFileSync(path, "utf8").split("\n")) {
-      if (!line.trim()) continue;
+    readFileSync(path, "utf8").split("\n").forEach((line) => {
+      if (!line.trim()) return;
       try {
         const parsed: unknown = JSON.parse(line);
         if (isRecord(parsed)) out.push(parsed);
       } catch {
         // a torn tail line is skipped, never fatal
       }
-    }
+    });
     return out;
   } catch {
     return [];

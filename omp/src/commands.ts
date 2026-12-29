@@ -14,6 +14,7 @@ import { DISPATCH_MARKER } from "./hooks.ts";
 import type { CommandContext, CommandDefinition, ExtensionAPI, SessionEntry } from "./omp-api.ts";
 import { phoenixConfigured, phoenixSessionId, triggerPhoenix } from "./phoenix.ts";
 import { PATTERNS, type PlanParams, planArgs, RISK_CLASSES } from "./tools.ts";
+import { unfoldAsync } from "./continuum.ts";
 
 export const USAGE = `usage: /swarm <brief> [--pattern=${PATTERNS.join("|")}] [--risk=${RISK_CLASSES.join("|")}]`;
 
@@ -225,7 +226,7 @@ async function awaitDispatchStart(
   { intervalMs = 10, startTimeoutMs = DEFAULT_START_TIMEOUT_MS, signal }: SwarmCommandOptions,
 ): Promise<boolean> {
   const deadline = performance.now() + startTimeoutMs;
-  for (;;) {
+  return unfoldAsync<boolean>(async () => {
     if (signal?.aborted) return false;
     if (!ctx.isIdle()) return true;
     const dispatched = (e: SessionEntry) => {
@@ -235,7 +236,7 @@ async function awaitDispatchStart(
     if (ctx.sessionManager.getBranch().slice(from).some(dispatched)) return true;
     if (performance.now() >= deadline) return false;
     await sleep(intervalMs);
-  }
+  });
 }
 
 /**
@@ -246,11 +247,11 @@ async function awaitDispatchStart(
  */
 async function awaitTurnEnd(ctx: CommandContext, capMs: number, { intervalMs = 10, signal }: SwarmCommandOptions): Promise<boolean> {
   const deadline = performance.now() + capMs;
-  while (!ctx.isIdle()) {
+  return unfoldAsync<boolean>(async () => {
+    if (ctx.isIdle()) return true;
     if (signal?.aborted || performance.now() >= deadline) return false;
     await sleep(intervalMs);
-  }
-  return true;
+  });
 }
 
 /** Python for the /swarm startup record: argv is [root, correlation id, workspace]; no user text is spliced into this source. */

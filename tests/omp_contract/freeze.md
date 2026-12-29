@@ -35,7 +35,7 @@ Path, `omp/src/bridge.ts:125`:
 
 Root, `omp/src/bridge.ts:124`: `  const root = swarmRoot();`
 
-Env, `omp/src/bridge.ts:127-132`:
+Env, `omp/src/bridge.ts:170-177`:
 
 ```ts
   const dir = swarmDir(cwd); // D-08: env SWARM_DIR (absolute) → <git toplevel of cwd>/.swarm → <cwd>/.swarm
@@ -43,7 +43,9 @@ Env, `omp/src/bridge.ts:127-132`:
   // python runs in the runtime root, so a relative key reference must be made absolute against the session workspace here
   const keyFile = env.SWARM_ED25519_KEY_FILE;
   if (keyFile && !isAbsolute(keyFile)) env.SWARM_ED25519_KEY_FILE = resolve(cwd, keyFile);
-  for (const key of STRIPPED_ENV) delete env[key];
+  STRIPPED_ENV.forEach((key) => {
+    delete env[key];
+  });
 ```
 
 Doc line, `omp/src/bridge.ts:120`: `/** Spawn \`python3 <SWARM_ROOT>/scripts/<script>.py <args> --json\` and map the exit contract (0/1/2) to a result or error. */`
@@ -79,7 +81,7 @@ Quoted argv lines:
 `omp/src/tools.ts:145` `  if (params.prefix) args.push(\`--prefix=${params.prefix}\`);`
 `omp/src/tools.ts:146` `  if (params.correlation_id) args.push(\`--correlation-id=${params.correlation_id}\`);`
 `omp/src/tools.ts:147` `  if (params.priority) args.push(\`--priority=${params.priority}\`);`
-`omp/src/tools.ts:148` `  for (const item of params.acceptance ?? []) args.push(\`--acceptance=${item}\`);`
+`omp/src/tools.ts:152` `  params.acceptance?.forEach((item) => args.push(\`--acceptance=${item}\`));`
 `omp/src/tools.ts:149` `  if (params.slices?.length) args.push(\`--slices-json=${JSON.stringify(params.slices)}\`);`
 `omp/src/tools.ts:150` `  if (params.dry_run) args.push("--dry-run");`
 `omp/src/tools.ts:316` `      return toolResult(await bridge({ script: "orch_plan", args: planArgs(ctx, params), cwd: ctx.cwd, signal }));`
@@ -258,7 +260,7 @@ function killGroup(pid: number, sig: "SIGTERM" | "SIGKILL"): void {
 5. **Triggers.**
    - Deadline: `omp/src/bridge.ts:162`: `  const timer = setTimeout(() => stop("timeout"), timeoutMs);`; default `DEFAULT_TIMEOUT_MS = 600_000` (`bridge.ts:55`). `swarm_gate` quality overrides with `QA_GATE_TIMEOUT_MS` (`tools.ts:426`).
    - Abort: `omp/src/bridge.ts:160-161`: `  const onAbort = () => stop("abort");` / `  signal?.addEventListener("abort", onAbort, { once: true });`
-   - Session shutdown: `omp/src/bridge.ts:91-93`: `export function killInflight(inflight: Inflight): void {` / `  for (const stop of [...inflight]) stop("abort");` / `}`. Registry insert at `bridge.ts:159`: `  inflight?.add(stop);`.
+   - Session shutdown: `omp/src/bridge.ts:115-117`: `export function killInflight(inflight: Inflight): void {` / `  [...inflight].forEach((stop) => stop("abort"));` / `}`. Registry insert at `bridge.ts:159`: `  inflight?.add(stop);`.
 6. **Cleanup.** `omp/src/bridge.ts:187-191`:
 
 ```ts
