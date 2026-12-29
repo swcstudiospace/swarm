@@ -286,6 +286,7 @@ def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> di
         else:
             misses += 1
 
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
     deque(map(replay, range(replays)), maxlen=0)
     try:
         plane.delete(frontier_cache._frontier_key(graph))

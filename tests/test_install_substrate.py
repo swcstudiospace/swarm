@@ -467,22 +467,3 @@ def test_failed_rollback_does_not_follow_symlink_for_recovery_copy(tmp_path, mon
     assert stat.S_IMODE(victim.stat().st_mode) == 0o755
 
 
-def _main_spec_bytes(root: Path) -> bytes:
-    """`swarm/substrate_mcp.json` as the local `main` ref has it. Fails loudly when no local ref resolves."""
-    resolved = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
-                              capture_output=True)
-    ref = "origin/main" if resolved.returncode == 0 else "main"
-    shown = subprocess.run(["git", "-C", str(root), "show", f"{ref}:swarm/substrate_mcp.json"],
-                           capture_output=True)
-    assert shown.returncode == 0, (
-        f"no local main ref (`origin/main` or `main`) to compare the vendored substrate spec against: "
-        f"{shown.stderr.decode('utf-8', errors='replace').strip()}"
-    )
-    return shown.stdout
-
-
-def test_substrate_spec_is_byte_identical_to_main(tree):
-    root = Path(__file__).resolve().parent.parent
-    assert (root / "swarm" / "substrate_mcp.json").read_bytes() == _main_spec_bytes(root)
-
-

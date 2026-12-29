@@ -1257,13 +1257,34 @@ fn load_per_target(
 mod tests {
     use super::{
         committed, count, has_dotnet_project, is_node_test_script, literal_commands, node_evidence,
-        node_ok, pytest_importable, run_cmd, write_plan_file, NodeEvidence,
+        node_ok, parse, pytest_importable, run_cmd, write_plan_file, NodeEvidence,
     };
     use gsd_envelope::{KeyFilePresence, KeyMaterial};
     use gsd_failure::ErrorCode;
     use gsd_route::{Json, SeamError};
     use gsd_taskwriter::{GateFile, GateIssueRequest, GatePlan, GateWrite};
     use std::ffi::OsString;
+
+    #[test]
+    fn a_flag_value_is_consumed_once_and_never_read_again_as_a_flag() {
+        let argv = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let task_id = |words: &[&str]| parse(&argv(words)).map(|args| args.task_id);
+        let t1 = Some(Some("T1".to_string()));
+        assert_eq!(task_id(&["--json", "--task-id", "T1", "--json"]), t1);
+        // A following word that starts with `-` is refused, so `--json` cannot be swallowed as a value.
+        assert_eq!(task_id(&["--task-id", "--json", "--json"]), None);
+        // An inline value is data: it does not count as the `--json` the route requires.
+        assert_eq!(task_id(&["--task-id=--json"]), None);
+        assert_eq!(
+            task_id(&["--task-id=--json", "--json"]),
+            Some(Some("--json".to_string()))
+        );
+    }
 
     #[test]
     fn the_count_sums_the_first_digit_group_of_each_match() {

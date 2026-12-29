@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, TextIO, TypeVar
 from collections import deque
 from functools import reduce
-from itertools import accumulate, chain, repeat, starmap, takewhile
+from itertools import accumulate, chain, repeat, takewhile
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

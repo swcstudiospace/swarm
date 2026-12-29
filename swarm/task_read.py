@@ -124,9 +124,10 @@ def _join_value_options(argv: list[str]) -> list[str]:
     (``--limit --5``, ``--task-id --help``) reach validation as values
     instead of tripping argparse's option detection (exit 2)."""
     tokens = iter(argv)
+    missing = object()  # unique sentinel: an actual None value token is consumed as --opt=None
     # An option takes the following token as its value; a trailing option has none and passes through.
     return [
-        tok if tok not in _VALUE_OPTIONS or (value := next(tokens, None)) is None else f"{tok}={value}"
+        tok if tok not in _VALUE_OPTIONS or (value := next(tokens, missing)) is missing else f"{tok}={value}"
         for tok in tokens
     ]
 

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from . import substrate_client
+from .continuum import kernel
 from .errors import ErrorCode, SwarmError
 
 # swarm kind -> substrate MemoryKind. The substrate's MEMORY_KINDS is not widened for the swarm.
@@ -269,13 +270,14 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     if expected_version is not None:
         body["expected_version"] = expected_version
 
-    def post(posts: int, waits: int, resubmits: int) -> WriteOutcome:
-        """One POST with what was spent before it; a retry recurses, at most as deep as the two retry caps allow."""
+    def step(state: tuple[int, int, int]) -> tuple[int, int, int] | kernel.Land[WriteOutcome]:
+        """One POST advancing explicit (posts, waits, resubmits) state; kernel.drive loops it flat, never recurses."""
+        posts, waits, resubmits = state
         got = substrate_client.rest_post("/memory", body, env)
         posts += 1
         if got is None:  # off, unreachable, back-off, or the reply was lost after the server got it: result UNKNOWN, not "nothing written"
             why = "substrate.disabled" if not substrate_client.enabled(env) else "substrate.unreachable"
-            return WriteOutcome(UNAVAILABLE, reason=why, idempotency_key=key, attempts=posts)
+            return kernel.Land(WriteOutcome(UNAVAILABLE, reason=why, idempotency_key=key, attempts=posts))
         http, raw = got
         reply = _json(raw)
         outcome = reply.get("outcome") if reply else None
@@ -283,21 +285,21 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
         if reply is None or outcome is None:  # not a MemoryWriteResult: an auth refusal, a 5xx from the audit gate, a proxy page
             if http in (401, 403):
                 raise SwarmError(ErrorCode.E_POLICY, f"memory write refused (HTTP {http})", http_status=http, idempotency_key=key)
-            return WriteOutcome(UNAVAILABLE, reason=f"http.{http}", idempotency_key=key, attempts=posts)
+            return kernel.Land(WriteOutcome(UNAVAILABLE, reason=f"http.{http}", idempotency_key=key, attempts=posts))
 
         if outcome == "denied":
             if http == 503 or reason.startswith("store."):  # the substrate's store is down: an outage, not a policy decision
-                return _outcome(UNAVAILABLE, reply, key, posts)
+                return kernel.Land(_outcome(UNAVAILABLE, reply, key, posts))
             remedy = _str(reply, "remedy")
             raise SwarmError(ErrorCode.E_POLICY, f"{reason}: {remedy}" if remedy else (reason or "memory write denied"),
                              reason=reason, remedy=remedy, writer=_str(reply, "writer"), idempotency_key=key)
 
         if outcome == "quarantined":  # recorded by the server, surfaced to the caller, never retried
-            return _outcome(QUARANTINED, reply, key, posts)
+            return kernel.Land(_outcome(QUARANTINED, reply, key, posts))
 
         if outcome == "conflict":
             if reason == REVIEW_REASON:  # a global write is a proposal until a reviewer releases it; never retried
-                return _outcome(PROPOSAL, reply, key, posts)
+                return kernel.Land(_outcome(PROPOSAL, reply, key, posts))
             if reason in VERSION_REASONS and kind == "decision" and body.get("subject") and resubmits < MAX_VERSION_RESUBMITS:
                 reported = reply.get("current_version")
                 if "current_version" in reply and (reported is None or (isinstance(reported, int) and not isinstance(reported, bool))):
@@ -309,23 +311,23 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
                         body.pop("expected_version", None)
                     else:
                         body["expected_version"] = version
-                    return post(posts, waits, resubmits + 1)
+                    return (posts, waits, resubmits + 1)
             if reason == IN_FLIGHT_REASON and waits < MAX_UNVERIFIED_POSTS - 1:
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                return post(posts, waits + 1, resubmits)
-            return _outcome(CONFLICT, reply, key, posts)
+                return (posts, waits + 1, resubmits)
+            return kernel.Land(_outcome(CONFLICT, reply, key, posts))
 
         if outcome == "accepted":
             if reply.get("verified_persisted") is True and 200 <= http < 300:
-                return _outcome(ACCEPTED, reply, key, posts)
+                return kernel.Land(_outcome(ACCEPTED, reply, key, posts))
             if waits < MAX_UNVERIFIED_POSTS - 1:  # same key: the server replays and re-verifies instead of writing again
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                return post(posts, waits + 1, resubmits)
-            return _outcome(ACCEPTED_UNVERIFIED, reply, key, posts, verified_persisted=False)
+                return (posts, waits + 1, resubmits)
+            return kernel.Land(_outcome(ACCEPTED_UNVERIFIED, reply, key, posts, verified_persisted=False))
 
-        return WriteOutcome(UNAVAILABLE, reason=f"outcome.unknown:{outcome}", idempotency_key=key, attempts=posts)
+        return kernel.Land(WriteOutcome(UNAVAILABLE, reason=f"outcome.unknown:{outcome}", idempotency_key=key, attempts=posts))
 
-    return post(0, 0, 0)
+    return kernel.drive(step, (0, 0, 0))
 
 
 def _search(query: str, scope: str | None, limit: int, env: Mapping[str, str] | None) -> list[dict[str, Any]] | None:

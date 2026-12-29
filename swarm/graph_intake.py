@@ -7,8 +7,7 @@ typed ``SwarmError(E_INPUT)`` messages rather than partially scheduled.
 """
 from __future__ import annotations
 
-from collections import deque
-from typing import Any
+from typing import Any, Iterator
 from .errors import ErrorCode, SwarmError
 from .continuum import kernel
 
@@ -59,24 +58,36 @@ def validate_graph(tasks: list[dict[str, Any]]) -> None:
     if dangling is not None:
         raise SwarmError(ErrorCode.E_INPUT, f"graph-dangling-ref: {dangling[0]} depends on missing {dangling[1]}")
 
-    # Cycle detection: iterative-order-preserving DFS (input order), following
-    # task -> dependency edges. A grey (on-stack) dependency closes a cycle.
+    # Cycle detection: input-order DFS over task -> dependency edges with an explicit stack, so a long
+    # dependency chain cannot hit the recursion limit. A grey (on-stack) dependency closes a cycle.
     WHITE, GREY, BLACK = 0, 1, 2
     color = {tid: WHITE for tid in ids}
     stack: list[str] = []
+    pending: list[Iterator[str]] = []  # the dependencies still to visit, one iterator per node on `stack`
 
-    def visit(node: str) -> None:
+    def enter(node: str) -> None:
         if color[node] == GREY:
             cycle = stack[stack.index(node) :] + [node]
             raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
-        if color[node] == BLACK:
-            return
-        color[node] = GREY
-        stack.append(node)
-        # ``map`` keeps the recursion at one Python frame per dependency level.
-        deque(map(visit, deps_by_id[node]), maxlen=0)
-        stack.pop()
-        color[node] = BLACK
+        if color[node] == WHITE:
+            color[node] = GREY
+            stack.append(node)
+            pending.append(iter(deps_by_id[node]))
+
+    def advance() -> bool | None:
+        if not pending:
+            return True
+        dep = next(pending[-1], None)
+        if dep is None:
+            pending.pop()
+            color[stack.pop()] = BLACK
+        else:
+            enter(dep)
+        return None
+
+    def visit(root: str) -> None:
+        enter(root)
+        kernel.unfold(advance)
 
     kernel.each(visit, ids)
 

@@ -17,7 +17,7 @@ import threading
 import queue
 import time
 from collections import deque
-from itertools import repeat, starmap, takewhile
+from itertools import repeat, takewhile
 
 # Optional wave5 validation (enhance without hard fail if absent)
 try:

@@ -94,6 +94,7 @@ class AwaitingKind(str, Enum):
 # runnable) are NOT enforced by these tables: the real gate is
 # swarm.phase_state_store (PhaseStateStore._check_guards and
 # PhaseStateStore.transition_phase).
+# The chart ships inside the package (the wheel gate imports this module): a missing file is a broken install.
 _CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "stage.chart.json").read_text(encoding="utf-8"))
 
 

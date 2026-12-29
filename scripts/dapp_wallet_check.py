@@ -1083,14 +1083,13 @@ def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> 
     markup = rel.lower().endswith(_MARKUP_SUFFIXES)  # `<!-- -->` is a comment in markup files only
     # each line starts inside what the previous one left open: the constructs and the previous token (see _scan_line)
     scans = accumulate(lines, lambda previous, raw: _scan_line(raw, previous[2], markup), initial=("", [], ((), "")))
-    first_send = 0
-    has_chain = False
-    has_simulation = False
+    code_lines: list[str] = []
     spent_reported = False  # the budget reason is given once per file, however many key lines follow
 
     def check_line(number: int, raw: str, scan: tuple) -> None:
-        nonlocal spent_reported, first_send, has_chain, has_simulation
+        nonlocal spent_reported
         line, strings, _ = scan
+        code_lines.append(line)
         if not line.strip():
             return
         loc = f"{rel}:{number}"
@@ -1108,11 +1107,10 @@ def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> 
                                      "setApprovalForAll grants control of a whole collection; show a dedicated confirmation naming operator and collection", loc))
         try:
             _key_material_findings(line, raw, strings, loc, reasons, lines, number - 1, budget, findings)  # every assignment on the line counts, not one per line
-        except _BudgetSpent:  # the scan's window-line budget ran out: this key line and the rest of the file are not analysed
+        except _BudgetSpent:  # the key-material window budget ran out: no more key analysis; the checks below still run
             if not spent_reported:
                 reasons.append(f"scan-line-budget-spent:{rel}")
                 spent_reported = True
-            return  # never analysed: it must not count toward chain/simulation/send (or the checks below)
         if _CLIENT_SIGNER.search(line):
             findings.append(_finding("DAPP-CLIENT-SIGNER", "major", "a key-holding signer is constructed in frontend code; sign through the user's wallet instead", loc))
         if _KEY_STORAGE.search(line):
@@ -1127,12 +1125,11 @@ def _scan_code(rel: str, text: str, reasons: list[str], budget: _LineBudget) -> 
         findings.extend(chain.from_iterable(
             _url_findings(url, loc, rpc_context=rpc_context or bool(_RPC_CONTEXT.search(url))) for url in _URL.findall(line)
         ))
-        if not first_send and _SEND.search(line):
-            first_send = number
-        has_chain = has_chain or bool(_CHAIN.search(line))
-        has_simulation = has_simulation or bool(_SIMULATE.search(line))
 
     kernel.each_star(check_line, zip(count(1), lines, islice(scans, 1, None)))
+    first_send = next((number for number, line in enumerate(code_lines, start=1) if _SEND.search(line)), 0)
+    has_chain = any(map(_CHAIN.search, code_lines))
+    has_simulation = any(map(_SIMULATE.search, code_lines))
     if first_send and not has_chain:
         findings.append(_finding("DAPP-NO-CHAIN-CHECK", "major",
                                  "file sends transactions or signs typed data but never reads or enforces a chain id; verify the wallet chain before signing", f"{rel}:{first_send}"))
@@ -1301,7 +1298,7 @@ def _scan_data(rel: str, text: str, suffix: str, yaml_module, findings: _Finding
         except (RecursionError, _WalkLimit):  # too deep or too aliased to walk completely: keep what was found, scan the other files
             findings.append(_finding("DAPP-CONFIG-PARSE", "info", "configuration is nested or aliased too deeply to check completely", rel))
             skipped.append(f"{rel}: only partly checked (nested or aliased too deeply)")
-            return budget[0] < 0  # stop only when the visit budget is spent; a merely deep document must not hide later documents
+            return True  # this file's later documents are not walked either
         return None
 
     kernel.first(walk_document, documents)
