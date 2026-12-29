@@ -38,15 +38,67 @@ def chart(name):
     return json.loads((CONTINUUM / "charts" / f"{name}.chart.json").read_text(encoding="utf-8"))
 
 
+# Independent literal expectations: deliberately NOT derived from the chart
+# files or from lifecycle.TRANSITIONS / scheduler_ports.LEGAL_TRANSITIONS
+# (both are built from the charts), so a wrong chart edit fails here.
+EXPECTED_RUN_TRANSITIONS = {
+    "waiting": {"cancel": "cancelled", "deadline_exceeded": "timed_out", "finish_error": "failed",
+                "await_dependency": "waiting_dependency", "await_input": "waiting_input",
+                "await_realm": "waiting_realm", "await_foreign": "waiting_foreign",
+                "await_bus": "waiting_bus", "await_plane": "waiting_plane"},
+    "waiting_dependency": {"deps_satisfied": "queued", "cancel": "cancelled",
+                           "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "waiting_input": {"input_received": "running", "cancel": "cancelled",
+                      "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "waiting_realm": {"realm_resolved": "running", "cancel": "cancelled",
+                      "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "waiting_foreign": {"foreign_resolved": "running", "cancel": "cancelled",
+                        "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "waiting_bus": {"bus_resolved": "running", "cancel": "cancelled",
+                    "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "waiting_plane": {"plane_resolved": "running", "cancel": "cancelled",
+                      "deadline_exceeded": "timed_out", "finish_error": "failed"},
+    "queued": {"slot_acquired": "starting", "cancel": "cancelled", "deadline_exceeded": "timed_out"},
+    "starting": {"process_started": "running", "finish_error": "failed",
+                 "cancel": "cancelled", "deadline_exceeded": "timed_out"},
+    "running": {"begin_handoff": "handing_off", "finish_ok": "completed", "finish_error": "failed",
+                "cancel": "cancelled", "deadline_exceeded": "timed_out",
+                "await_dependency": "waiting_dependency", "await_input": "waiting_input",
+                "await_realm": "waiting_realm", "await_foreign": "waiting_foreign",
+                "await_bus": "waiting_bus", "await_plane": "waiting_plane"},
+    "handing_off": {"handoff_done": "completed", "finish_error": "failed",
+                    "cancel": "cancelled", "deadline_exceeded": "timed_out"},
+    "completed": {}, "failed": {}, "cancelled": {}, "timed_out": {},
+}
+
+EXPECTED_STAGE_TRANSITIONS = {
+    "undiscussed": ["discussing", "gaps_found", "human_needed", "blocked_hold"],
+    "discussing": ["discussed", "gaps_found", "human_needed", "blocked_hold"],
+    "discussed": ["planning", "gaps_found", "human_needed", "blocked_hold"],
+    "planning": ["planned", "gaps_found", "human_needed", "blocked_hold"],
+    "planned": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "executing": ["verification", "gaps_found", "human_needed", "blocked_hold"],
+    "verification": ["passed", "passed_with_recorded_debt", "gaps_found", "human_needed", "blocked_hold"],
+    "done-hold": ["gaps_found", "human_needed", "blocked_hold"],
+    "passed": [], "passed_with_recorded_debt": [],
+    "gaps_found": ["verification", "human_needed", "blocked_hold"],
+    "human_needed": ["verification", "blocked_hold"],
+    "failed": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "blocked_hold": ["verification"],
+}
+
+
 def test_run_chart_matches_lifecycle_table():
     transitions = chart("run")["transitions"]
-    assert set(transitions) == {state.value for state in lifecycle.RunState}
-    assert {(source, event, target) for source, row in transitions.items() for event, target in row.items()} \
-        == {(source.value, event.value, target.value) for (source, event), target in lifecycle.TRANSITIONS.items()}
+    assert transitions == EXPECTED_RUN_TRANSITIONS
+    assert {(source.value, event.value, target.value) for (source, event), target in lifecycle.TRANSITIONS.items()} \
+        == {(source, event, target) for source, row in EXPECTED_RUN_TRANSITIONS.items()
+            for event, target in row.items()}
 
 
 def test_stage_chart_matches_scheduler_tables():
-    pairs = {(source, target) for source, row in chart("stage")["transitions"].items() for target in row}
+    assert chart("stage")["transitions"] == EXPECTED_STAGE_TRANSITIONS
+    pairs = {(source, target) for source, row in EXPECTED_STAGE_TRANSITIONS.items() for target in row}
     assert pairs == scheduler_ports.LEGAL_TRANSITIONS
     # Every move lands in exactly one of the three namespace tables.
     assert len(pairs) == sum(map(len, (scheduler_ports.STAGE_TRANSITIONS, scheduler_ports.VERDICT_TRANSITIONS,

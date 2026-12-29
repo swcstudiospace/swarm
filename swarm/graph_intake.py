@@ -65,17 +65,34 @@ def validate_graph(tasks: list[dict[str, Any]]) -> None:
     color = {tid: WHITE for tid in ids}
     stack: list[str] = []
 
-    def visit(node: str) -> None:
-        if color[node] == GREY:
-            cycle = stack[stack.index(node) :] + [node]
+    def visit(root: str) -> None:
+        if color[root] == GREY:
+            cycle = stack[stack.index(root) :] + [root]
             raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
-        if color[node] == BLACK:
+        if color[root] == BLACK:
             return
-        color[node] = GREY
-        stack.append(node)
-        kernel.each(visit, deps_by_id[node])
-        stack.pop()
-        color[node] = BLACK
+        # Explicit work stack, not recursion: a long dependency chain keeps
+        # no Python frames per level, so it cannot hit RecursionError early.
+        work: list[tuple[str, Any]] = []
+
+        def push(node: str) -> None:
+            color[node] = GREY
+            stack.append(node)
+            work.append((node, iter(deps_by_id[node])))
+
+        push(root)
+        while work:
+            node, deps_left = work[-1]
+            dep = next(deps_left, None)
+            if dep is None:
+                work.pop()
+                stack.pop()
+                color[node] = BLACK
+            elif color[dep] == GREY:
+                cycle = stack[stack.index(dep) :] + [dep]
+                raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
+            elif color[dep] == WHITE:
+                push(dep)
 
     kernel.each(visit, ids)
 

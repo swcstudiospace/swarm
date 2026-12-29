@@ -49,6 +49,12 @@ def test_valid_diamond_waves_order_stable():
     validate_graph(DIAMOND)  # no raise
 
 
+def test_long_dependency_chain_validates_without_recursion():
+    # Iterative DFS: no per-level Python frames, so no RecursionError.
+    tasks = [_task(f"t{i}", [f"t{i - 1}"] if i else []) for i in range(3000)]
+    validate_graph(tasks)
+
+
 def _custom_plan(tmp_path: Path, tasks: list[dict]) -> Path:
     plan = tmp_path / "plan.json"
     full = [{"capability": "code.backend", "agent": "A05", "title": t["id"], **t} for t in tasks]

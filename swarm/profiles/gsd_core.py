@@ -413,8 +413,9 @@ def archetype_stats(
     def add_sample(step: str, seconds: float) -> None:
         local.setdefault(step, []).append(seconds)
 
-    durations = list(filter(None, map(step_duration, events)))
-    kernel.each_star(add_sample, durations)
+    step_samples = list(filter(None, map(step_duration, events)))
+    kernel.each_star(add_sample, step_samples)
+    durations: list[float] = [seconds for _step, seconds in step_samples]
 
     corpus = fetch_corpus(env)
     unavailable_note = f"store index/corpus unavailable ({MISSING_SUBSTRATE_SURFACE}); local ledger durations used"
