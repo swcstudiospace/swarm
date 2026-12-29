@@ -183,7 +183,10 @@ _RUST_TEST_MODULE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\b[^\]]*\]\s*(?:pub(?:\
 _RUST_LOOP = re.compile(
     # A for pattern may contain `=` (range patterns such as `1..=5`, bindings) and braces
     # nested two deep (struct destructuring); a lone `{...}` group alone is not the pattern.
-    r"(?<![\w.])(?:(?P<for>for)\s+(?!<)(?:[^;{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})*?\s+in\s|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
+    # The pattern is only looked ahead at, so an `impl ... for` header cannot consume later loops,
+    # and `in` needs no surrounding space: `for x in(0..3)`, `for (a, b)in v`.
+    r"(?<![\w.])(?:(?P<for>for\b)(?!\s*<)(?=(?:[^;{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})+?(?<![\w$])in\b)"
+    r"|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
 )
 _RUST_IMPL_BEFORE = re.compile(r"\bimpl\b[^;{}]*$")
 
