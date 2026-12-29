@@ -452,5 +452,6 @@ def test_a_winning_hedge_acks_the_primary_cancel_and_the_task_can_be_hedged_agai
     assert record.state == "cancelled" and hedge_mod.cancels(plane, "work") == []
     tree = tmp_path / "hedge-tree-2"
     (tree / ".git").mkdir(parents=True)
-    restarted = hedge_mod.start(plane, "work", actor=A01, agent_id="A06", worktree=tree)
+    # The runner's plane: lateness is measured on the wall clock that stamped the transitions, not the fake one.
+    restarted = hedge_mod.start(run.plane(), "work", actor=A01, agent_id="A06", worktree=tree)
     assert restarted is not None and restarted.state == "racing" and restarted.attempts[-1] == "hedge-2"
