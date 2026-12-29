@@ -279,7 +279,7 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
     writes: dict[str, str] = {}
     refusals: list[str] = []
 
-    def visit_rel_2(rel: str, content: str) -> None:
+    def visit_source(rel: str, content: str) -> None:
         dest = _dest(target, rel)
         require_real_dirs(target, dest.parent)
         if dest.is_symlink():
@@ -297,7 +297,7 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
         else:
             refusals.append(rel)
 
-    kernel.each_star(visit_rel_2, sources.items())
+    kernel.each_star(visit_source, sources.items())
     if raw is None:
         writes[STAMP_REL] = expected
     elif raw != expected:
@@ -542,10 +542,10 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
     replaced: list[tuple[Path, bytes | None]] = []
     removed: list[tuple[Path, bytes]] = []
     try:
-        def visit_rel_2(rel: str) -> None:
+        def publish_write(rel: str) -> None:
             _publish(_dest(dest_root, rel), writes[rel], replaced, dest_root)
 
-        kernel.each(visit_rel_2, sorted(r for r in writes if r != STAMP_REL))
+        kernel.each(publish_write, sorted(r for r in writes if r != STAMP_REL))
 
         def visit_rel(rel: str) -> None:
             if not _agents_rel(rel):
@@ -691,10 +691,10 @@ def install_cursor(
         kernel.each(visit_rel_3, removals)
         return 1 if paths or removals else 0
     if dry_run:
-        def visit_rel_2(rel: str) -> None:
+        def print_write(rel: str) -> None:
             print(rel, file=stdout)
 
-        kernel.each(visit_rel_2, paths)
+        kernel.each(print_write, paths)
 
         def visit_rel(rel: str) -> None:
             print(f"remove: {rel}", file=stdout)

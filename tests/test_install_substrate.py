@@ -468,14 +468,16 @@ def test_failed_rollback_does_not_follow_symlink_for_recovery_copy(tmp_path, mon
 
 
 def _main_spec_bytes(root: Path) -> bytes:
-    """`swarm/substrate_mcp.json` as `main` has it, fetched when a remote is reachable, else skipped."""
-    fetched = subprocess.run(["git", "-C", str(root), "fetch", "--depth=1", "origin", "main"],
-                             capture_output=True)
-    ref = "FETCH_HEAD" if fetched.returncode == 0 else "origin/main"
+    """`swarm/substrate_mcp.json` as the local `main` ref has it. Fails loudly when no local ref resolves."""
+    resolved = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
+                              capture_output=True)
+    ref = "origin/main" if resolved.returncode == 0 else "main"
     shown = subprocess.run(["git", "-C", str(root), "show", f"{ref}:swarm/substrate_mcp.json"],
                            capture_output=True)
-    if shown.returncode != 0:
-        pytest.skip("main is not available to compare the vendored substrate spec against")
+    assert shown.returncode == 0, (
+        f"no local main ref (`origin/main` or `main`) to compare the vendored substrate spec against: "
+        f"{shown.stderr.decode('utf-8', errors='replace').strip()}"
+    )
     return shown.stdout
 
 
