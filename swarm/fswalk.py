@@ -17,7 +17,9 @@ def walk_files(
 
     def listing(entry: tuple[str, list[str], list[str]]) -> Iterator[tuple[str, str]]:
         folder, dirs, files = entry
-        dirs[:] = [name for name in sorted(dirs) if keep_dir(folder, name)]  # pruned before os.walk descends
+        dirs[:] = [  # pruned before os.walk descends; a symlink is never descended, whatever keep_dir says
+            name for name in sorted(dirs) if keep_dir(folder, name) and not os.path.islink(os.path.join(folder, name))
+        ]
         return ((folder, name) for name in sorted(files))
 
     return chain.from_iterable(map(listing, os.walk(base, followlinks=False, onerror=onerror)))

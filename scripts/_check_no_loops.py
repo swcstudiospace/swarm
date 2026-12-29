@@ -21,7 +21,7 @@ import json
 import re
 import subprocess
 import sys
-from itertools import accumulate, count
+from itertools import accumulate, count, islice
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -129,6 +129,12 @@ def script_loops(text: str) -> list[Loop]:
     tokens = script_tokens(text)
     words = [word for _, word in tokens]
 
+    def after_parens(index: int) -> int | None:
+        """Index just past the `)` matching the `(` at index+1, or None."""
+        depths = accumulate(1 if w == "(" else -1 if w == ")" else 0 for w in islice(words, index + 1, None))
+        end = next((index + 2 + offset for offset, depth in enumerate(depths) if depth == 0), None)
+        return end
+
     def kind(index: int) -> str | None:
         word, after = words[index], words[index + 1 : index + 3]
         if index and words[index - 1] == ".":
@@ -139,7 +145,14 @@ def script_loops(text: str) -> list[Loop]:
             return "for await"
         if word == "while" and after[:1] == ["("]:
             return "while"
-        return "do" if word == "do" and after[:1] == ["{"] else None
+        if word == "do":
+            if not after or after[0] in (":", ",", "}", "="):
+                return None  # a property, shorthand or destructured name, not a statement
+            if after[0] == "(":
+                end = after_parens(index)
+                return None if end is not None and end < len(words) and words[end] == "{" else "do"  # a method named do
+            return "do"  # bare body: `do stmt; while (...)` counts too, not only `do { ... }`
+        return None
 
     return [
         (line_of(text, offset), found)
@@ -223,9 +236,11 @@ def rust_loops(text: str) -> list[Loop]:
     code = strip_tests(rust_code(text))
 
     def is_loop(m: re.Match[str]) -> bool:
-        # `impl Trait for Type { ... }` is a header, not a loop: skip a `for` whose line
-        # prefix (since the last `;`/`{`/`}`) is an impl header with no intervening item.
-        return m.lastgroup != "for" or not _RUST_IMPL_BEFORE.search(code[code.rfind("\n", 0, m.start()) + 1 : m.start()])
+        # `impl Trait for Type { ... }` is a header, not a loop: skip a `for` in the same item
+        # segment (since the last `;`/`{`/`}`) as an `impl`, however many lines that segment spans.
+        # A `for` after an intervening `{`/`}`/`;` (e.g. in a method body) starts a fresh segment.
+        start = max(code.rfind(mark, 0, m.start()) for mark in ";{}") + 1
+        return m.lastgroup != "for" or not _RUST_IMPL_BEFORE.search(code[start:m.start()])
 
     return [(line_of(code, m.start()), m.lastgroup or "loop") for m in _RUST_LOOP.finditer(code) if is_loop(m)]
 
