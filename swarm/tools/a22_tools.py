@@ -2339,7 +2339,8 @@ _SECRET_PATTERNS = (
     ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
 )
 _URL_PASSWORD_AT = re.compile(r"[^:]*:(.+)")  # the userinfo of a URL: the user, then the password, which may itself hold colons
-_URL_USERINFO_AT = re.compile(r"[^/\s@]+@")
+# `://` preceded by a scheme character (str.isalnum() or one of `+.-`), then `user[:password]@`: no `/` or blank in the userinfo
+_URL_USERINFO_SPAN = re.compile(r"://(?<=(?:[^\W_]|[+.\-])://)[^/\s@]+@")
 _EXTERNAL_SECRET_GROUPS = ("external-secrets.io",)
 
 # What a finding may repeat of a caller-supplied value. Findings name keys, paths and kinds, never values, and every finding passes
@@ -2355,12 +2356,8 @@ _MAX_ECHO = 120
 
 def _userinfo_spans(text: str) -> Iterator[tuple[int, int]]:
     """(start, end) of the `user[:password]` part of every `scheme://user[:password]@host` in text (end is the index of the @)."""
-    # `_URL_USERINFO_AT` admits no `/`, so no userinfo holds a second `://`: matching at every `://` gives the same ascending,
-    # disjoint spans as resuming the search after each match.
-    separators = (found.start() for found in re.finditer("://", text))
-    matches = (_URL_USERINFO_AT.match(text, index + 3) for index in separators
-               if index and (text[index - 1].isalnum() or text[index - 1] in "+.-"))
-    return ((match.start(), match.end() - 1) for match in matches if match)
+    # finditer resumes after each match, so the spans are ascending and disjoint
+    return ((match.start() + 3, match.end() - 1) for match in _URL_USERINFO_SPAN.finditer(text))
 
 
 def _bare_token(userinfo: str) -> bool:
