@@ -17,6 +17,7 @@ Everything here reads the Task Store through a read-only connection; the only wr
 """
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import errno
@@ -40,6 +41,7 @@ from .paths import swarm_dir
 from .redact import redact, redact_text
 from .schema import load_schema, validate
 from .taskstore import connect_readonly
+from .continuum import kernel
 
 log = logging.getLogger(__name__)
 
@@ -158,10 +160,11 @@ def _sized(doc: dict[str, Any]) -> dict[str, Any]:
     out = _plain(doc)
     out["bytes"] = 0
     base = len(canonical({**out, "digest": _DIGEST_PLACEHOLDER})) - 1
-    for width in range(1, 12):
-        if len(str(base + width)) == width:
-            out["bytes"] = base + width
-            return out
+
+    width = next((w for w in range(1, 12) if len(str(base + w)) == w), None)
+    if width is not None:
+        out["bytes"] = base + width
+        return out
     raise SwarmError(ErrorCode.E_INTERNAL, "cannot size handover")  # unreachable: a width always exists
 
 
@@ -201,26 +204,32 @@ def validate_handover(doc: object, *, max_bytes: int | None = None) -> list[str]
 
     if "digest" in doc and (not isinstance(doc["digest"], str) or not _DIGEST_RE.match(doc["digest"])):
         add("/digest", "must be sha256:<64 lowercase hex>")
-    for key in ("task_id", "correlation_id"):
+
+    def check_id(key: str) -> None:
         value = doc.get(key)
         if isinstance(value, str) and value and not _ID_RE.match(value):
             add(f"/{key}", "must start with a letter or digit and use only letters, digits, '.', '_' and '-' (max 128)")
+
+    kernel.each(check_id, ("task_id", "correlation_id"))
     if isinstance(doc.get("goal"), str) and not doc["goal"].strip():
         add("/goal", "must not be blank: state what the receiver is to achieve")
-    for key in STRING_LISTS:
-        items = doc.get(key)
-        if isinstance(items, list):
-            for index, item in enumerate(items):
-                if _blank(item):
-                    add(f"/{key}/{index}", "must be a non-empty string")
+
+    kernel.each(
+        lambda path: add(path, "must be a non-empty string"),
+        (f"/{key}/{index}"
+         for key in STRING_LISTS if isinstance(items := doc.get(key), list)
+         for index, item in enumerate(items) if _blank(item)),
+    )
     created = doc.get("created_wall")
     if isinstance(created, (int, float)) and not isinstance(created, bool) and not math.isfinite(created):
         add("/created_wall", "must be a finite number")
     decisions = doc.get("decisions")
     if isinstance(decisions, list):
-        for index, item in enumerate(decisions):
-            if isinstance(item, dict) and _blank(item.get("decision")):
-                add(f"/decisions/{index}/decision", "must be a non-empty string")
+        kernel.each(
+            lambda index: add(f"/decisions/{index}/decision", "must be a non-empty string"),
+            (index for index, item in enumerate(decisions)
+             if isinstance(item, dict) and _blank(item.get("decision"))),
+        )
     ids = known_agent_ids()
     slugs = _agents()[1]
 
@@ -235,13 +244,14 @@ def validate_handover(doc: object, *, max_bytes: int | None = None) -> list[str]
     check_agent("/to_agent", doc.get("to_agent"))
     artifacts = doc.get("artifacts")
     if isinstance(artifacts, list):
-        for index, item in enumerate(artifacts):
+        def check_artifact(index: int, item: object) -> None:
             if not isinstance(item, dict):
-                continue
+                return
             where = f"/artifacts/{index}"
-            for key in ("kind", "uri"):
-                if isinstance(item.get(key), str) and not item[key].strip():
-                    add(f"{where}/{key}", "must be a non-empty string")
+            kernel.each(
+                lambda key: add(f"{where}/{key}", "must be a non-empty string"),
+                (key for key in ("kind", "uri") if isinstance(item.get(key), str) and not item[key].strip()),
+            )
             if isinstance(item.get("digest"), str) and not _DIGEST_RE.match(item["digest"]):
                 add(f"{where}/digest", "must be sha256:<64 lowercase hex>")
             if isinstance(item.get("producer"), str):
@@ -249,6 +259,8 @@ def validate_handover(doc: object, *, max_bytes: int | None = None) -> list[str]
                     add(f"{where}/producer", "must be an agent id")
                 else:
                     check_agent(f"{where}/producer", item["producer"])
+
+        kernel.each_star(check_artifact, enumerate(artifacts))
     verification = doc.get("verification")
     if isinstance(verification, dict):
         confidence = verification.get("confidence")
@@ -276,14 +288,7 @@ def _first_fit(count: int, fits: Callable[[int], bool]) -> int | None:
     dropping everything does not fit."""
     if not fits(count):
         return None
-    lo, hi = 0, count
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if fits(mid):
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
+    return bisect.bisect_left(range(count), True, key=fits)
 
 
 def summarize_handover(doc: dict[str, Any], max_bytes: int | None = None, *, best_effort: bool = False) -> dict[str, Any]:
@@ -333,10 +338,13 @@ def summarize_handover(doc: dict[str, Any], max_bytes: int | None = None, *, bes
     )
     if fits(0, 0, 0, 0):
         return _sized(build(0, 0, 0, 0))
-    for count, ks in stages:
+
+    def shrink(count: int, ks: Callable[[int], tuple[int, int, int, int]]) -> tuple[int, int, int, int] | None:
         found = _first_fit(count, lambda k: fits(*ks(k)))
-        if found is not None:
-            return _sized(build(*ks(found)))
+        return None if found is None else ks(found)
+
+    if chosen := kernel.first_star(shrink, stages):
+        return _sized(build(*chosen))
     mandatory = stored_size(build(len(completed), len(decisions), len(artifacts), len(checks)))
     if best_effort:
         return _sized(build(len(completed), len(decisions), len(artifacts), len(checks)))
@@ -377,25 +385,32 @@ def list_handovers(task_id: str, *, root: str | Path | None = None, correlation_
         return []
     pattern = re.compile(re.escape(task_id) + r"\.(\d+)\.json\Z")
     dirs = [base / _safe_id(correlation_id, "correlation_id")] if correlation_id else sorted(p for p in base.iterdir() if p.is_dir())
-    found: list[Candidate] = []
-    for folder in dirs:
+
+    def names_in(folder: Path) -> list[str]:
         try:
-            names = os.listdir(folder)
+            return os.listdir(folder)
         except OSError:
-            continue
-        for name in names:
-            match = pattern.match(name)
-            if not match:
-                continue
-            try:
-                info = (folder / name).stat()
-            except OSError:
-                continue
-            if info.st_size > 0:
-                found.append(Candidate(folder.name, int(match.group(1)), folder / name, info.st_mtime_ns))
+            return []
+
+    def candidate(folder: Path, name: str) -> Candidate | None:
+        match = pattern.match(name)
+        if not match:
+            return None
+        try:
+            info = (folder / name).stat()
+        except OSError:
+            return None
+        if info.st_size <= 0:
+            return None
+        return Candidate(folder.name, int(match.group(1)), folder / name, info.st_mtime_ns)
+
+    found = [cand for folder in dirs for name in names_in(folder) if (cand := candidate(folder, name)) is not None]
     newest: dict[str, int] = {}
-    for cand in found:
+
+    def note_mtime(cand: Candidate) -> None:
         newest[cand.correlation_id] = max(newest.get(cand.correlation_id, 0), cand.mtime_ns)
+
+    kernel.each(note_mtime, found)
     planned = ""
     if len(newest) > 1:
         with StoreReader(root) as store:
@@ -424,7 +439,9 @@ def _publish_exclusive(folder: Path, task_id: str, build: Callable[[int], bytes]
     a malformed newest file as malformed (never skipped) and an empty file is not listed, and the seq is never reused."""
     seq = _next_seq(folder, task_id)
     use_links = True
-    for _ in range(_PUBLISH_ATTEMPTS):
+
+    def publish(_: int) -> tuple[int, Path, bytes] | None:
+        nonlocal seq, use_links
         data = build(seq)
         path = folder / f"{task_id}.{seq}.json"
         if use_links:
@@ -439,12 +456,12 @@ def _publish_exclusive(folder: Path, task_id: str, build: Callable[[int], bytes]
                     return seq, path, data
                 except FileExistsError:  # another writer published this seq first
                     seq = max(seq + 1, _next_seq(folder, task_id))
-                    continue
+                    return None
                 except OSError as exc:
                     if exc.errno not in _NO_HARDLINKS:
                         raise
                     use_links = False  # same seq again through the O_EXCL fallback
-                    continue
+                    return None
             finally:
                 with contextlib.suppress(OSError):
                     tmp.unlink()
@@ -452,12 +469,16 @@ def _publish_exclusive(folder: Path, task_id: str, build: Callable[[int], bytes]
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             seq = max(seq + 1, _next_seq(folder, task_id))
-            continue
+            return None
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         return seq, path, data
+
+    published = kernel.first(publish, range(_PUBLISH_ATTEMPTS))
+    if published is not None:
+        return published
     raise SwarmError(ErrorCode.E_INTERNAL, f"no free handover seq for {task_id} after {_PUBLISH_ATTEMPTS} attempts")
 
 
@@ -519,8 +540,9 @@ class StoreReader:
         if row is None:
             return None
         task = dict(row)
-        for col, default in (("inputs", []), ("outputs", []), ("acceptance", []), ("budget", {}), ("depends_on", [])):
-            task[col] = _loads(task.get(col), default)
+
+        defaults: tuple[tuple[str, object], ...] = (("inputs", []), ("outputs", []), ("acceptance", []), ("budget", {}), ("depends_on", []))
+        task.update({col: _loads(task.get(col), default) for col, default in defaults})
         task["notes_json"] = _loads(task.get("notes"), {})
         return task
 
@@ -547,14 +569,16 @@ class StoreReader:
             since = float(((task or {}).get("notes_json") or {}).get("verdicts_since") or 0)
         except (TypeError, ValueError):
             since = 0.0
-        latest: dict[str, dict[str, Any]] = {}
-        for row in self.conn.execute("SELECT * FROM verdicts WHERE task_id=? ORDER BY id", (task_id,)):
+
+        def verdict(row: Any) -> dict[str, Any]:
             item = dict(row)
             item["findings"] = _loads(item.get("findings"), [])
             ts = item.get("ts")
             item["stale"] = bool(isinstance(ts, (int, float)) and ts < since)
-            latest[str(item.get("gate"))] = item
-        return list(latest.values())
+            return item
+
+        rows = self.conn.execute("SELECT * FROM verdicts WHERE task_id=? ORDER BY id", (task_id,))
+        return list({str(item.get("gate")): item for item in map(verdict, rows)}.values())
 
 
 def read_task(task_id: str, *, root: str | Path | None = None) -> dict[str, Any] | None:
@@ -627,11 +651,10 @@ def latest_handover(task_id: str, *, root: str | Path | None = None, to_agent: s
                     correlation_id: str | None = None) -> dict[str, Any] | None:
     """The newest handover of a task (optionally only one addressed to `to_agent`), None when there is none.
     A malformed newest file raises HandoverInvalid: it is never skipped to an older one."""
-    for cand in reversed(list_handovers(task_id, root=root, correlation_id=correlation_id)):
-        doc = read_handover(cand.path, root=root)
-        if to_agent is None or doc["to_agent"] == to_agent:
-            return doc
-    return None
+
+    docs = (read_handover(cand.path, root=root)
+            for cand in reversed(list_handovers(task_id, root=root, correlation_id=correlation_id)))
+    return next((doc for doc in docs if to_agent is None or doc["to_agent"] == to_agent), None)
 
 
 # ---- status ----------------------------------------------------------------------------------------------------
@@ -665,14 +688,17 @@ def inspect_handover(task_id: str, *, root: str | Path | None = None, clock: Clo
     try:
         doc = read_handover(latest.path, root=root)
         if to_agent is not None and seq is None and doc["to_agent"] != to_agent:
-            for cand in reversed(scoped[:-1]):
+            def addressed_to_receiver(cand: Candidate) -> dict[str, Any] | None:
+                nonlocal info
                 info = {"seq": cand.seq, "correlation_id": cand.correlation_id}  # a malformed file is reported under its own seq
                 older = read_handover(cand.path, root=root)
-                if older["to_agent"] == to_agent:
-                    doc = older
-                    break
-            else:
+                return older if older["to_agent"] == to_agent else None
+
+            addressed = kernel.first(addressed_to_receiver, reversed(scoped[:-1]))
+            if addressed is None:
                 info = {"seq": latest.seq, "correlation_id": latest.correlation_id}
+            else:
+                doc = addressed
     except HandoverInvalid as exc:
         return {"status": "malformed", "reasons": [p[:MAX_REASON] for p in exc.problems], **info}, None
     if to_agent is not None and doc["to_agent"] != to_agent:
@@ -732,16 +758,14 @@ def _restore_identity(clean: dict[str, Any], original: dict[str, Any]) -> dict[s
     """`clean` with the identity fields of `original` put back: ids, agent ids and digests are validated identifiers,
     not free text, and a token-shaped id (`sk-onboarding-flow-v2`) must not be rewritten to `[REDACTED]` (which then
     fails validation after the fact). Only free text is redacted."""
-    for key in _IDENTITY:
-        if key in original:
-            clean[key] = original[key]
+    clean.update({key: original[key] for key in _IDENTITY if key in original})
     cleaned, source = clean.get("artifacts"), original.get("artifacts")
     if isinstance(cleaned, list) and isinstance(source, list) and len(cleaned) == len(source):
-        for new, old in zip(cleaned, source):
+        def restore_artifact(new: Any, old: Any) -> None:
             if isinstance(new, dict) and isinstance(old, dict):
-                for key in ("producer", "digest"):
-                    if key in old:
-                        new[key] = old[key]
+                new.update({key: old[key] for key in ("producer", "digest") if key in old})
+
+        kernel.each_star(restore_artifact, zip(cleaned, source))
     return clean
 
 
@@ -861,13 +885,15 @@ def write_receipt(task_id: str, *, by: str, digest: str, understood: list[str] |
         raise HandoverInvalid(["/digest: must be sha256:<64 lowercase hex>"])
     understood = _receipt_list("understood", understood or [])
     questions = _receipt_list("questions", questions or [])
-    doc = None
-    for cand in reversed(list_handovers(task_id, root=root, correlation_id=correlation_id)):
+
+    def with_digest(cand: Candidate) -> dict[str, Any] | None:
         with contextlib.suppress(HandoverInvalid):
             candidate = read_handover(cand.path, root=root)
             if candidate["digest"] == digest:
-                doc = candidate
-                break
+                return candidate
+        return None
+
+    doc = kernel.first(with_digest, reversed(list_handovers(task_id, root=root, correlation_id=correlation_id)))
     if doc is None:
         raise HandoverInvalid([f"/digest: no valid handover of task {task_id} has digest {digest}"])
     if doc["to_agent"] != by:
@@ -893,7 +919,8 @@ def _create_receipt(path: Path, receipt: dict[str, Any]) -> tuple[dict[str, Any]
             fh.write(canonical(receipt))
             fh.flush()
             os.fsync(fh.fileno())
-        for _attempt in range(2):
+
+        def claim(_attempt: int) -> tuple[dict[str, Any], bool] | None:
             try:
                 os.link(tmp, path)
                 return receipt, False
@@ -902,13 +929,16 @@ def _create_receipt(path: Path, receipt: dict[str, Any]) -> tuple[dict[str, Any]
                     info = path.stat()
                     if info.st_size == 0 and time.time() - info.st_mtime > RECEIPT_RECLAIM_S:
                         path.unlink()  # a crashed legacy writer's husk: take the key over
-                        continue
+                        return None
                     return json.loads(path.read_text(encoding="utf-8")), True
                 except FileNotFoundError:
-                    continue  # removed between the link and the read: try to create it again
+                    return None  # removed between the link and the read: try to create it again
                 except (OSError, ValueError):  # an empty file of a writer still at work: report the key as taken
                     return receipt, True
-        return receipt, True
+            return None
+
+        claimed = kernel.first(claim, range(2))
+        return claimed if claimed is not None else (receipt, True)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence, cast
 
@@ -85,10 +86,7 @@ class Index:
 
 def build_index(docs: Sequence[Doc]) -> Index:
     """Build the corpus index (document frequencies over texts)."""
-    df: dict[str, int] = {}
-    for doc in docs:
-        for token in tokenize(doc.text):
-            df[token] = df.get(token, 0) + 1
+    df = Counter(token for doc in docs for token in tokenize(doc.text))
     return Index(tuple(docs), df)
 
 
@@ -134,14 +132,13 @@ def semantic_scores(
     fall back to the local IDF cosine.
     """
     query_tokens = tokenize(query_text)
-    out: dict[str, float] = {}
-    for doc in index.docs:
-        if semantic_override is not None and doc.doc_id in semantic_override:
-            score = float(semantic_override[doc.doc_id])
-            out[doc.doc_id] = min(max(score, 0.0), 1.0)
-        else:
-            out[doc.doc_id] = _cosine(index, query_tokens, tokenize(doc.text))
-    return out
+    overrides = semantic_override if semantic_override is not None else {}
+    return {
+        doc.doc_id: min(max(float(overrides[doc.doc_id]), 0.0), 1.0)
+        if doc.doc_id in overrides
+        else _cosine(index, query_tokens, tokenize(doc.text))
+        for doc in index.docs
+    }
 
 
 def fused_scores(
@@ -154,16 +151,11 @@ def fused_scores(
     """Per-doc ``{"structural", "semantic", "fused"}`` scores."""
     alpha = min(max(float(alpha), 0.0), 1.0)
     semantic = semantic_scores(index, query_text, semantic_override)
-    out: dict[str, dict[str, float]] = {}
-    for doc in index.docs:
-        structural = structural_score(query_template, doc)
-        sem = semantic[doc.doc_id]
-        out[doc.doc_id] = {
-            "structural": structural,
-            "semantic": sem,
-            "fused": alpha * structural + (1.0 - alpha) * sem,
-        }
-    return out
+
+    def blend(structural: float, sem: float) -> dict[str, float]:
+        return {"structural": structural, "semantic": sem, "fused": alpha * structural + (1.0 - alpha) * sem}
+
+    return {doc.doc_id: blend(structural_score(query_template, doc), semantic[doc.doc_id]) for doc in index.docs}
 
 
 def rank(
@@ -246,14 +238,9 @@ def golden_queries() -> list[dict[str, Any]]:
 def _top1(index: Index, query: Mapping[str, Any], alpha: float, mode: str) -> str | None:
     scores = fused_scores(index, query["template"], query["text"], alpha)
     key = {"structural": "structural", "semantic": "semantic", "fused": "fused"}[mode]
-    best: str | None = None
-    best_score = -1.0
-    for doc in index.docs:  # corpus order breaks ties deterministically
-        score = scores[doc.doc_id][key]
-        if score > best_score:
-            best_score = score
-            best = doc.doc_id
-    return best
+    # max() keeps the first of equals, so corpus order breaks ties deterministically
+    scored = (doc.doc_id for doc in index.docs if scores[doc.doc_id][key] > -1.0)
+    return max(scored, key=lambda doc_id: scores[doc_id][key], default=None)
 
 
 def evaluate_golden(alpha: float = ALPHA_DEFAULT) -> dict[str, Any]:
@@ -268,27 +255,15 @@ def evaluate_golden(alpha: float = ALPHA_DEFAULT) -> dict[str, Any]:
     index = golden_corpus()
     queries = golden_queries()
     n = len(queries)
-    counts = {"structural": 0, "semantic": 0, "fused": 0}
-    top1: dict[str, dict[str, str | None]] = {}
-    disagreements: list[str] = []
-    for query in queries:
-        tops = {
-            "structural": _top1(index, query, alpha, "structural"),
-            "semantic": _top1(index, query, alpha, "semantic"),
-            "fused": _top1(index, query, alpha, "fused"),
-        }
-        top1[query["query_id"]] = tops
-        for mode, top in tops.items():
-            if top == query["expected"]:
-                counts[mode] += 1
-        if len({tops["structural"], tops["semantic"], tops["fused"]}) > 1:
-            disagreements.append(query["query_id"])
+    signals = ("structural", "semantic", "fused")
+    results = [(query, {mode: _top1(index, query, alpha, mode) for mode in signals}) for query in queries]
+    correct = {mode: sum(tops[mode] == query["expected"] for query, tops in results) for mode in signals}
     return {
         "n": n,
         "alpha": alpha,
-        "structural_correct": counts["structural"],
-        "semantic_correct": counts["semantic"],
-        "fused_correct": counts["fused"],
-        "top1": top1,
-        "disagreements": disagreements,
+        "structural_correct": correct["structural"],
+        "semantic_correct": correct["semantic"],
+        "fused_correct": correct["fused"],
+        "top1": {query["query_id"]: tops for query, tops in results},
+        "disagreements": [query["query_id"] for query, tops in results if len(set(tops.values())) > 1],
     }

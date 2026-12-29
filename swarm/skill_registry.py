@@ -16,10 +16,13 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 from dataclasses import dataclass, field
+from itertools import accumulate, combinations
+from operator import xor
 from pathlib import Path
+from .continuum import kernel
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS_SUBDIR = Path("prompts") / "skills"
@@ -71,10 +74,11 @@ def _split_frontmatter(text: str) -> tuple[list[str] | None, str]:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return None, text
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            return lines[1:i], "\n".join(lines[i + 1:]).strip("\n")
-    return None, text
+
+    closing = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if closing is None:
+        return None, text
+    return lines[1:closing], "\n".join(lines[closing + 1:]).strip("\n")
 
 
 def _unquote(value: str) -> str:
@@ -103,9 +107,7 @@ def parse_skill(text: str, rel_path: str, owner_dir: str, stem: str) -> Skill:
     if fm_lines is None:
         errors.append("missing frontmatter: the file must open with a `---` block")
     else:
-        for line in fm_lines:
-            if not line.strip():
-                continue
+        def add_field(line: str) -> None:
             key, sep, value = line.partition(":")
             key = key.strip()
             if not sep or not key:
@@ -116,9 +118,9 @@ def parse_skill(text: str, rel_path: str, owner_dir: str, stem: str) -> Skill:
                 errors.append(f"frontmatter key {key!r} is not allowed (allowed: {', '.join(FRONTMATTER_KEYS)})")
             else:
                 values[key] = value.strip()
-        for key in FRONTMATTER_KEYS:
-            if key not in values:
-                errors.append(f"frontmatter is missing {key!r}")
+
+        kernel.each(add_field, filter(str.strip, fm_lines))
+        errors.extend(f"frontmatter is missing {key!r}" for key in FRONTMATTER_KEYS if key not in values)
         if "tools" in values:
             tools, problem = _parse_tools(values["tools"])
             if problem:
@@ -141,14 +143,18 @@ def load_skills(root: Path | str | None = None) -> list[Skill]:
     """Every prompts/skills/<owner>/*.md under `root`, ordered by owner then file name."""
     base = Path(root) if root is not None else ROOT
     skills_dir = base / SKILLS_SUBDIR
-    out: list[Skill] = []
     if not skills_dir.is_dir():
-        return out
-    for owner_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
-        for path in sorted(owner_dir.glob("*.md")):
-            rel = path.relative_to(base).as_posix()
-            out.append(parse_skill(path.read_text(encoding="utf-8"), rel, owner_dir.name, path.stem))
-    return out
+        return []
+
+    def load(path: Path) -> Skill:
+        rel = path.relative_to(base).as_posix()
+        return parse_skill(path.read_text(encoding="utf-8"), rel, path.parent.name, path.stem)
+
+    return [
+        load(path)
+        for owner_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir())
+        for path in sorted(owner_dir.glob("*.md"))
+    ]
 
 
 def skills_for_owner(skills: list[Skill], owner: str) -> list[Skill]:
@@ -163,36 +169,44 @@ def skills_for(owner: str, *, root: Path | str | None = None) -> list[dict[str, 
     ]
 
 
+def _fenced_lines(body: str) -> Iterator[tuple[str, bool]]:
+    """(line, inside a code fence) per line; an opening fence line counts as inside, a closing one as outside."""
+    lines = body.splitlines()
+    return zip(lines, accumulate((_FENCE_RE.match(line) is not None for line in lines), xor))
+
+
+def _section_lines(body: str, heading: str) -> Iterator[tuple[str, bool]]:
+    """The ``_fenced_lines`` under ``## heading``, heading lines excluded."""
+    inside = False
+
+    def under_heading(entry: tuple[str, bool]) -> bool:
+        nonlocal inside
+        line, fenced = entry
+        if not fenced and line.startswith("## "):
+            inside = line[3:].strip() == heading
+            return False
+        return inside
+
+    return filter(under_heading, _fenced_lines(body))
+
+
 def _h2_headings(body: str) -> list[str]:
-    headings: list[str] = []
-    fenced = False
-    for line in body.splitlines():
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-        elif not fenced and line.startswith("## "):
-            headings.append(line[3:].strip())
-    return headings
+    return [line[3:].strip() for line, fenced in _fenced_lines(body) if not fenced and line.startswith("## ")]
 
 
 def _procedure_steps(body: str) -> list[tuple[int, str]]:
     """(number, text) of each numbered step in the Procedure section; continuation lines join their step."""
-    steps: list[tuple[int, str]] = []
-    in_section = False
-    fenced = False
-    for line in body.splitlines():
-        if not fenced and line.startswith("## "):
-            in_section = line[3:].strip() == "Procedure"
-            continue
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-        if not in_section:
-            continue
+    steps: list[tuple[int, list[str]]] = []
+
+    def add_line(line: str, fenced: bool) -> None:
         match = _STEP_RE.match(line)
         if match and not fenced:
-            steps.append((int(match.group(1)), line))
+            steps.append((int(match.group(1)), [line]))
         elif steps and line.strip():
-            steps[-1] = (steps[-1][0], steps[-1][1] + " " + line.strip())
-    return steps
+            steps[-1][1].append(line.strip())
+
+    kernel.each_star(add_line, _section_lines(body, "Procedure"))
+    return [(number, " ".join(parts)) for number, parts in steps]
 
 
 def _names_tool_or_script(step: str, tools: tuple[str, ...]) -> bool:
@@ -228,18 +242,21 @@ def _min_enforced(entry: object) -> bool:
 
 def _tool_callers(agents_doc: dict[str, Any]) -> dict[str, set[str]]:
     """Registry tool name -> permitted caller agent ids, over agent registered_tools and shared_tools."""
-    callers: dict[str, set[str]] = {}
-    containers: list[dict[str, Any]] = []
-    for agent in agents_doc.get("agents") or []:
-        if isinstance(agent, dict):
-            containers.extend(t for t in agent.get("registered_tools") or [] if isinstance(t, dict))
+    containers: list[dict[str, Any]] = [
+        t
+        for agent in agents_doc.get("agents") or []
+        if isinstance(agent, dict)
+        for t in agent.get("registered_tools") or []
+        if isinstance(t, dict)
+    ]
     containers.extend(t for t in agents_doc.get("shared_tools") or [] if isinstance(t, dict))
-    for tool in containers:
-        name = tool.get("name")
-        if isinstance(name, str):
-            permitted = tool.get("permitted_callers")
-            callers[name] = {c for c in permitted if isinstance(c, str)} if isinstance(permitted, list) else set()
-    return callers
+    return {
+        name: {c for c in permitted if isinstance(c, str)}
+        if isinstance(permitted := tool.get("permitted_callers"), list)
+        else set()
+        for tool in containers
+        if isinstance(name := tool.get("name"), str)
+    }
 
 
 def validate_skills(skills: list[Skill], agents_doc: dict[str, Any], *, counts: bool = True) -> list[str]:
@@ -256,10 +273,9 @@ def validate_skills(skills: list[Skill], agents_doc: dict[str, Any], *, counts: 
     names: dict[str, str] = {}
     reserved = RESERVED_NAMES | frozenset(slug_to_id)
 
-    for s in skills:
+    def check_skill(s: Skill) -> None:
         err = errors.append
-        for problem in s.parse_errors:
-            err(f"{s.path}: {problem}")
+        errors.extend(f"{s.path}: {problem}" for problem in s.parse_errors)
         if s.owner_dir != SHARED_OWNER and s.owner_dir not in slug_to_id:
             err(f"{s.path}: owner directory {s.owner_dir!r} is neither an agent slug nor 'shared'")
         if s.owner and s.owner != s.owner_dir:
@@ -282,6 +298,8 @@ def validate_skills(skills: list[Skill], agents_doc: dict[str, Any], *, counts: 
         _check_tools(s, callers, agent_ids, slug_to_id, err)
         _check_cited_tools(s, callers, err)
         _check_sections(s, err)
+
+    kernel.each(check_skill, skills)
 
     if counts:
         errors.extend(_check_counts(skills, agents_doc, slug_to_id, policy, explicit_min))
@@ -308,10 +326,11 @@ def _check_name(s: Skill, err: Callable[[str], None], reserved: frozenset[str] =
 def _check_tools(s: Skill, callers: dict[str, set[str]], agent_ids: set[str], slug_to_id: dict[str, str],
                  err: Callable[[str], None]) -> None:
     seen: set[str] = set()
-    for tool in s.tools:
+
+    def check_tool(tool: str) -> None:
         if tool in seen:
             err(f"{s.path}: tool {tool!r} is listed twice")
-            continue
+            return
         seen.add(tool)
         if tool not in callers:
             err(f"{s.path}: tool {tool!r} is not in the registry")
@@ -322,23 +341,29 @@ def _check_tools(s: Skill, callers: dict[str, set[str]], agent_ids: set[str], sl
         elif s.owner_dir in slug_to_id and slug_to_id[s.owner_dir] not in callers[tool]:
             err(f"{s.path}: owner {s.owner_dir} ({slug_to_id[s.owner_dir]}) is not a permitted caller of {tool!r}")
 
+    kernel.each(check_tool, s.tools)
+
 
 def _check_cited_tools(s: Skill, callers: dict[str, set[str]], err: Callable[[str], None]) -> None:
     """Every registry tool a Procedure step calls (`call <tool>`, `Call `<tool>``) must be in the skill's own `tools`
     list: the list is what the agent page and the generated skill advertise. A tool only mentioned (`never call the
     <tool>`, `<tool> gives only names`) is prose, not a call."""
     listed = set(s.tools)
-    for number, text in _procedure_steps(s.body):
-        called = {m.group(1) for m in _CALL_RE.finditer(text.lower())}
-        for tool in sorted(called & callers.keys() - listed):
-            err(f"{s.path}: procedure step {number} calls tool {tool!r}, which is not in the skill's tools list")
+
+    kernel.each(
+        err,
+        (
+            f"{s.path}: procedure step {number} calls tool {tool!r}, which is not in the skill's tools list"
+            for number, text in _procedure_steps(s.body)
+            for tool in sorted({m.group(1) for m in _CALL_RE.finditer(text.lower())} & callers.keys() - listed)
+        ),
+    )
 
 
 def _check_sections(s: Skill, err: Callable[[str], None]) -> None:
     found = _h2_headings(s.body)
-    for section in SECTIONS:
-        if section not in found:
-            err(f"{s.path}: missing section '## {section}'")
+
+    kernel.each(err, (f"{s.path}: missing section '## {section}'" for section in SECTIONS if section not in found))
     extra = [h for h in found if h not in SECTIONS]
     if extra:
         err(f"{s.path}: unexpected section(s) {', '.join(repr('## ' + h) for h in extra)}")
@@ -351,11 +376,15 @@ def _check_sections(s: Skill, err: Callable[[str], None]) -> None:
         steps = _procedure_steps(s.body)
         if not steps:
             err(f"{s.path}: '## Procedure' needs numbered steps")
-        for index, (number, text) in enumerate(steps, 1):
+
+        def check_step(index: int, pair: tuple[int, str]) -> None:
+            number, text = pair
             if number != index:
                 err(f"{s.path}: procedure step {number} is out of sequence (expected {index})")
             if not _names_tool_or_script(text, s.tools):
                 err(f"{s.path}: procedure step {number} names no tool or script it uses")
+
+        kernel.each_star(check_step, enumerate(steps, 1))
 
 
 def _check_counts(skills: list[Skill], agents_doc: dict[str, Any], slug_to_id: dict[str, str], policy: dict[str, Any],
@@ -373,11 +402,12 @@ def _check_counts(skills: list[Skill], agents_doc: dict[str, Any], slug_to_id: d
         for a in agents_doc.get("agents") or []
         if isinstance(a, dict) and "slug" in a
     }
-    for slug in sorted(slug_to_id):
+
+    def check_slug(slug: str) -> None:
         count = len(skills_for_owner(skills, slug))
         where = f"prompts/skills/{slug}"
         if count == 0 and not (explicit_min and lo):
-            continue  # not authored yet: not an error until the registry demands a minimum
+            return  # not authored yet: not an error until the registry demands a minimum
         if lo is not None and count < lo:
             errors.append(f"{where}: {count} skills is below the policy minimum of {lo}")
         if hi is not None and count > hi:
@@ -388,6 +418,8 @@ def _check_counts(skills: list[Skill], agents_doc: dict[str, Any], slug_to_id: d
                 errors.append(f"{where}: {total} tools+skills is below the combined minimum of {clo}")
             if chi is not None and total > chi:
                 errors.append(f"{where}: {total} tools+skills exceeds the combined maximum of {chi}")
+
+    kernel.each(check_slug, sorted(slug_to_id))
     return errors
 
 
@@ -398,23 +430,24 @@ def _bounds(entry: object) -> tuple[int | None, int | None]:
     return (lo if isinstance(lo, int) else None), (hi if isinstance(hi, int) else None)
 
 
+def _near_duplicates(items: list[Skill]) -> list[str]:
+    words = {s.path: (_word_set(s.description), _word_set(s.body)) for s in items}
+    scored = (
+        (a, b, _jaccard(words[a.path][0], words[b.path][0]), _jaccard(words[a.path][1], words[b.path][1]))
+        for a, b in combinations(items, 2)
+    )
+    return [
+        f"{b.path}: near-duplicate of {a.path} (description {desc_sim:.2f}, body {body_sim:.2f}); "
+        "merge them or make the procedures distinct"
+        for a, b, desc_sim, body_sim in scored
+        if body_sim >= SIMILARITY_LIMIT or desc_sim >= SIMILARITY_LIMIT
+    ]
+
+
 def _check_duplicates(skills: list[Skill]) -> list[str]:
-    errors: list[str] = []
     by_owner: dict[str, list[Skill]] = {}
-    for s in skills:
-        by_owner.setdefault(s.owner_dir, []).append(s)
-    for items in by_owner.values():
-        words = {s.path: (_word_set(s.description), _word_set(s.body)) for s in items}
-        for i, a in enumerate(items):
-            for b in items[i + 1:]:
-                desc_sim = _jaccard(words[a.path][0], words[b.path][0])
-                body_sim = _jaccard(words[a.path][1], words[b.path][1])
-                if body_sim >= SIMILARITY_LIMIT or desc_sim >= SIMILARITY_LIMIT:
-                    errors.append(
-                        f"{b.path}: near-duplicate of {a.path} (description {desc_sim:.2f}, body {body_sim:.2f}); "
-                        "merge them or make the procedures distinct"
-                    )
-    return errors
+    kernel.each(lambda s: by_owner.setdefault(s.owner_dir, []).append(s), skills)
+    return [message for items in by_owner.values() for message in _near_duplicates(items)]
 
 
 def _check_baseline(agents_doc: dict[str, Any], names: dict[str, str]) -> list[str]:
@@ -434,18 +467,7 @@ AGENT_PAGES_DIR = f"{DOCS_DIR}/agents"
 
 def _section(body: str, heading: str) -> str:
     """Text of one `## heading` section (fence-aware), stripped; empty when absent."""
-    lines: list[str] = []
-    inside = False
-    fenced = False
-    for line in body.splitlines():
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-        elif not fenced and line.startswith("## "):
-            inside = line[3:].strip() == heading
-            continue
-        if inside:
-            lines.append(line)
-    return " ".join(part.strip() for part in lines if part.strip())
+    return " ".join(part for line, _fenced in _section_lines(body, heading) if (part := line.strip()))
 
 
 def _cell(text: str) -> str:
@@ -459,14 +481,14 @@ def _tools_cell(tools: tuple[str, ...]) -> str:
 def _owners(skills: list[Skill], agents_doc: dict[str, Any]) -> list[tuple[str, str]]:
     """(owner dir, display title) in page order: shared first, then agents in registry order."""
     owners = [(SHARED_OWNER, "Shared baseline")]
-    for agent in agents_doc.get("agents") or []:
-        if isinstance(agent, dict) and agent.get("slug"):
-            owners.append((agent["slug"], f"{agent.get('id', '')} {agent.get('code', '')} — {agent.get('name', agent['slug'])}".strip()))
+    owners.extend(
+        (agent["slug"], f"{agent.get('id', '')} {agent.get('code', '')} — {agent.get('name', agent['slug'])}".strip())
+        for agent in agents_doc.get("agents") or []
+        if isinstance(agent, dict) and agent.get("slug")
+    )
     known = {slug for slug, _ in owners}
-    for s in skills:
-        if s.owner_dir not in known:
-            known.add(s.owner_dir)
-            owners.append((s.owner_dir, s.owner_dir))
+
+    owners.extend((d, d) for d in dict.fromkeys(s.owner_dir for s in skills) if d not in known)
     return owners
 
 
@@ -484,10 +506,10 @@ def render_docs(skills: list[Skill], agents_doc: dict[str, Any]) -> dict[str, st
         "| --- | --- | --- | --- | --- |",
     ]
     pages: dict[str, str] = {}
-    for owner, heading in owners:
+
+    def add_owner(owner: str, heading: str) -> None:
         mine = sorted(skills_for_owner(skills, owner), key=lambda s: s.name)
-        for s in mine:
-            catalog.append(f"| `{s.name}` | {owner} | {_cell(s.description)} | {_tools_cell(s.tools)} | {s.size} |")
+        catalog.extend(f"| `{s.name}` | {owner} | {_cell(s.description)} | {_tools_cell(s.tools)} | {s.size} |" for s in mine)
         page = [
             DOCS_HEADER,
             "",
@@ -504,6 +526,8 @@ def render_docs(skills: list[Skill], agents_doc: dict[str, Any]) -> dict[str, st
         page += ["", "## Handover notes", ""]
         page += [f"- `{s.name}`: {_section(s.body, 'Handover') or 'none'}" for s in mine] or ["- none"]
         pages[f"{AGENT_PAGES_DIR}/{owner}.md"] = "\n".join(page) + "\n"
+
+    kernel.each_star(add_owner, owners)
     catalog.append("")
     return {CATALOG_PATH: "\n".join(catalog), **pages}
 
@@ -512,7 +536,8 @@ def write_docs(skills: list[Skill], agents_doc: dict[str, Any], root: Path, *, c
     """Write the generated docs under `root`, or with `check` fail naming each stale, missing or orphan file."""
     rendered = render_docs(skills, agents_doc)
     drifted: list[str] = []
-    for rel, text in rendered.items():
+
+    def sync_page(rel: str, text: str) -> None:
         dest = root / rel
         if check:
             if not dest.is_file() or dest.read_text(encoding="utf-8") != text:
@@ -520,14 +545,15 @@ def write_docs(skills: list[Skill], agents_doc: dict[str, Any], root: Path, *, c
         else:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(text, encoding="utf-8")
+
+    kernel.each_star(sync_page, rendered.items())
     pages_dir = root / AGENT_PAGES_DIR
-    for orphan in sorted(pages_dir.glob("*.md")) if pages_dir.is_dir() else []:
-        rel = orphan.relative_to(root).as_posix()
-        if rel not in rendered:
-            if check:
-                drifted.append(rel)
-            else:
-                orphan.unlink()
+    pages = sorted(pages_dir.glob("*.md")) if pages_dir.is_dir() else []
+    orphans = [page for page in pages if page.relative_to(root).as_posix() not in rendered]
+    if check:
+        drifted.extend(orphan.relative_to(root).as_posix() for orphan in orphans)
+    else:
+        kernel.each(Path.unlink, orphans)
     if drifted:
         print("skill docs drift:\n" + "\n".join(drifted), file=sys.stderr)
         return 1
@@ -552,9 +578,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     skills = load_skills(root)
     errors = validate_skills(skills, doc)
-    for message in errors:
-        print(message, file=sys.stderr)
     if errors:
+        print("\n".join(errors), file=sys.stderr)
         print(f"skill registry: {len(errors)} error(s) in {len(skills)} skill(s)", file=sys.stderr)
         return 1
     if args.command == "docs":

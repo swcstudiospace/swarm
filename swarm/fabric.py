@@ -19,9 +19,11 @@ fabric says so a caller can surface (and tee) a drift event.
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import Any, Iterable, Mapping
 
 from swarm import runlog, substrate_client
+from swarm.continuum import kernel
 
 __all__ = [
     "check_frontier",
@@ -41,19 +43,17 @@ DEFAULT_ESTIMATE_S = 300
 _READY_KEYS = ("ready", "ready_ids", "fabric_ready", "frontier", "ready_nodes", "nodes")
 
 
+def _node_id(item: Any) -> str | None:
+    if isinstance(item, Mapping):
+        item = item.get("node_id") or item.get("id")
+    return item if isinstance(item, str) else None
+
+
 def _ids_from(value: Any) -> list[str]:
     """Node ids out of a ready-list value (strings or ``{"node_id"/"id": ...}`` dicts)."""
     if not isinstance(value, (list, tuple)):
         return []
-    out: list[str] = []
-    for item in value:
-        if isinstance(item, str) and item:
-            out.append(item)
-        elif isinstance(item, Mapping):
-            node = item.get("node_id") or item.get("id")
-            if isinstance(node, str) and node:
-                out.append(node)
-    return out
+    return [node for item in value if (node := _node_id(item))]
 
 
 def _fabric_ready(reply: Any) -> list[str]:
@@ -62,17 +62,8 @@ def _fabric_ready(reply: Any) -> list[str]:
         return sorted(set(_ids_from(reply)))
     if not isinstance(reply, Mapping):
         return []
-    for key in _READY_KEYS:
-        value = reply.get(key)
-        if isinstance(value, Mapping):  # e.g. {"frontier": {"ready": [...]}}
-            nested = _fabric_ready(value)
-            if nested:
-                return nested
-            continue
-        ids = _ids_from(value)
-        if ids:
-            return sorted(set(ids))
-    return []
+    # a key may nest another reply, e.g. {"frontier": {"ready": [...]}}; one Python frame per nesting level
+    return next(filter(None, map(_fabric_ready, map(reply.get, _READY_KEYS))), [])
 
 
 def _health(reply: Any) -> dict[str, Any]:
@@ -131,19 +122,24 @@ def _map_down_functions() -> list[str]:
         from swarm import store_capabilities as caps
     except Exception:  # noqa: BLE001 - sibling absent: no evidence, generic absent
         return []
-    for attr in ("unavailable", "for_planning", "labels"):
-        fn = getattr(caps, attr, None)
-        if not callable(fn):
-            continue
-        try:
-            got = fn()
-        except Exception:  # noqa: BLE001 - a map read never disturbs the frontier verdict
-            continue
-        if isinstance(got, Mapping):
-            nested = got.get("functions")
-            states = nested if isinstance(nested, Mapping) else got
-            return [func for func in FUNCTIONS if _is_down(states.get(func))]
-    return []
+
+    readers = (getattr(caps, attr, None) for attr in ("unavailable", "for_planning", "labels"))
+    return kernel.first(_down_according_to, readers) or []
+
+
+def _down_according_to(reader: Any) -> list[str] | None:
+    """Down functions per one capability-map reader; None when that reader gives no mapping."""
+    if not callable(reader):
+        return None
+    try:
+        got = reader()
+    except Exception:  # noqa: BLE001 - a map read never disturbs the frontier verdict
+        return None
+    if not isinstance(got, Mapping):
+        return None
+    nested = got.get("functions")
+    states = nested if isinstance(nested, Mapping) else got
+    return [func for func in FUNCTIONS if _is_down(states.get(func))]
 
 
 def _health_down_functions(health: Any) -> list[str]:
@@ -155,29 +151,32 @@ def _health_down_functions(health: Any) -> list[str]:
     """
     candidates: list[Mapping[str, Any]] = []
     if isinstance(health, Mapping):
-        for key in ("stores", "functions", "states", "services"):
-            nested = health.get(key)
-            if isinstance(nested, Mapping):
-                candidates.append(nested)
-        candidates.append(health)
+        sections = (health.get(key) for key in ("stores", "functions", "states", "services"))
+        candidates = [*(nested for nested in sections if isinstance(nested, Mapping)), health]
     ordered = [func for func in FUNCTIONS if any(func in _health_function_set(m) for m in candidates)]
     return ordered
 
 
 def _health_function_set(mapping: Mapping[str, Any]) -> set[str]:
     """Down/degraded functions named by one health mapping (store or function keys)."""
-    found: set[str] = set()
-    for key, value in mapping.items():
-        if not isinstance(key, str):
-            continue
-        low = key.strip().lower()
-        func = _STORE_TO_FUNCTION.get(low, low if low in FUNCTIONS else None)
-        if func is None:
-            continue
-        state = value if isinstance(value, str) else (value.get("state") if isinstance(value, Mapping) else "")
-        if isinstance(state, str) and state.strip().lower() in _DOWN_STATES:
-            found.add(func)
-    return found
+    return {
+        func
+        for key, value in mapping.items()
+        if (func := _function_named(key)) is not None and _reports_down(value)
+    }
+
+
+def _function_named(key: object) -> str | None:
+    """The store function a health key names (store or function name), else None."""
+    if not isinstance(key, str):
+        return None
+    low = key.strip().lower()
+    return _STORE_TO_FUNCTION.get(low, low if low in FUNCTIONS else None)
+
+
+def _reports_down(value: Any) -> bool:
+    state = value if isinstance(value, str) else (value.get("state") if isinstance(value, Mapping) else "")
+    return isinstance(state, str) and state.strip().lower() in _DOWN_STATES
 
 
 def _report_outcome(function: str, ok: bool, kind: str) -> None:
@@ -339,29 +338,33 @@ def claim_via_fabric(graph_id: str, node_id: str, session_id: str, env: Mapping[
     return {"status": "absent"}
 
 
+def _listed_degradations(record: Mapping[str, Any]) -> list[Any]:
+    if not isinstance(record, Mapping):
+        return []
+    entries = record.get("degradations") or []
+    return entries if isinstance(entries, list) else []
+
+
 def collect_degradations(*records: Mapping[str, Any]) -> list[dict[str, str]]:
     """Handover-grade degradation list merged from fabric records / recall packs.
 
     Each entry is ``{"function", "window", "fallback"}``; first mention of a
     function wins, FUNCTIONS order is kept. Pure: never touches the substrate.
     """
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for record in records:
-        if not isinstance(record, Mapping):
-            continue
-        entries = record.get("degradations") or []
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, Mapping):
-                continue
-            func = entry.get("function")
-            if not isinstance(func, str) or not func or func in seen:
-                continue
-            seen.add(func)
-            out.append(
-                {"function": func, "window": str(entry.get("window") or "unknown"), "fallback": str(entry.get("fallback") or "unknown")}
-            )
+    merged: dict[str, dict[str, str]] = {}
+
+    def keep_first_mention(entry: Any) -> None:
+        if not isinstance(entry, Mapping):
+            return
+        func = entry.get("function")
+        if not isinstance(func, str) or not func or func in merged:
+            return
+        merged[func] = {
+            "function": func,
+            "window": str(entry.get("window") or "unknown"),
+            "fallback": str(entry.get("fallback") or "unknown"),
+        }
+
+    kernel.each(keep_first_mention, chain.from_iterable(map(_listed_degradations, records)))
     order = {func: index for index, func in enumerate(FUNCTIONS)}
-    return sorted(out, key=lambda entry: order.get(entry["function"], len(order)))
+    return sorted(merged.values(), key=lambda entry: order.get(entry["function"], len(order)))

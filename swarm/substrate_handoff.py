@@ -28,9 +28,11 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from itertools import takewhile
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import substrate_lease, substrate_tee
+from .continuum import kernel
 from .errors import SwarmError
 from .taskstore import MAX_REWORK_LOOPS, TaskStore
 
@@ -119,14 +121,8 @@ def _text(item: object) -> str:
 
 
 def _lines(items: Iterable[object] | None, limit: int = MAX_LINE) -> list[str]:
-    out: list[str] = []
-    for item in items or []:
-        if item is None:
-            continue
-        line = _text(item).strip()[:limit]
-        if line and line not in out:
-            out.append(line)
-    return out
+    lines = (_text(item).strip()[:limit] for item in items or [] if item is not None)
+    return list(dict.fromkeys(filter(None, lines)))
 
 
 def _merge(*lists: list[str]) -> list[str]:
@@ -228,34 +224,53 @@ def _fit_packet(args: dict[str, Any]) -> bool:
     def size() -> int:
         return len(json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + PACKET_OVERHEAD
 
-    notes()
-    for name in ("files", "blockers", "dod"):
+    def trim(more: Callable[[], object], cut: Callable[[], None]) -> None:
+        """Cut while there is something left to cut and the packet is over budget."""
+        def cut_once() -> bool | None:
+            if not (more() and size() > PACKET_BUDGET):
+                return True
+            cut()
+            notes()
+            return None
+
+        kernel.unfold(cut_once)
+
+    def trim_list(name: str) -> None:
         args[name] = list(args[name])
-        while args[name] and size() > PACKET_BUDGET:
+
+        def drop_last() -> None:
             args[name].pop()
             trimmed[name] = trimmed.get(name, 0) + 1
-            notes()
-    while body and size() > PACKET_BUDGET:
+
+        trim(lambda: args[name], drop_last)
+
+    def halve_body() -> None:
+        nonlocal body
         body = body[:len(body) // 2]
         trimmed["notes"] = 1
-        notes()
-    while len(args["goal"]) > 1 and size() > PACKET_BUDGET:
+
+    def halve_goal() -> None:
         args["goal"] = args["goal"][:max(1, len(args["goal"]) // 2)]
         trimmed["goal"] = 1
-        notes()
+
+    notes()
+    kernel.each(trim_list, ("files", "blockers", "dod"))
+    trim(lambda: body, halve_body)
+    trim(lambda: len(args["goal"]) > 1, halve_goal)
     return size() <= PACKET_BUDGET
 
 
 def escalation_owner(store: TaskStore, task: Mapping[str, Any]) -> str:
     """Who becomes accountable when the swarm gives up on `task`: A14 when a direct upstream task is A14's (the work
     order this task carries out), else A01."""
-    for dep_id in task.get("depends_on") or []:
+
+    def is_maintenance(dep_id: Any) -> bool:
         try:
-            if store.get(dep_id).get("agent_id") == MAINTENANCE:
-                return MAINTENANCE
+            return bool(store.get(dep_id).get("agent_id") == MAINTENANCE)
         except SwarmError:
-            continue
-    return ORCH
+            return False
+
+    return MAINTENANCE if any(map(is_maintenance, task.get("depends_on") or [])) else ORCH
 
 
 # --- the sending side: the runner's bridge ---------------------------------------------------------------------
@@ -307,19 +322,20 @@ class HandoffBridge:
         got = substrate_lease._call("coord_handoff_list", {"graph_id": graph}, ORCH, self.root, self.env)
         if got.status != "ok" or not isinstance(got.value, list):
             return None
-        keys: set[tuple[str, str, str]] = set()
-        for entry in got.value:
+        def reservation(entry: Any) -> tuple[str, str, str] | None:
             if not isinstance(entry, dict) or trust_of(entry.get("verdict")) == REJECTED:
-                continue
+                return None
             packet = entry.get("packet")
             if not isinstance(packet, dict) or not _valid_packet(packet, graph):
-                continue
+                return None
             node = packet["node_id"]
             key, sender = boundary_key(packet), packet["from"]["surface"]
             # Only well-formed, accepted entries can reserve a sender's boundary.
-            if (key and _round(key)
-                    and isinstance(sender, str) and sender in substrate_tee.AGENT_SURFACES.values()):
-                keys.add((sender, node, key))
+            if key and _round(key) and isinstance(sender, str) and sender in substrate_tee.AGENT_SURFACES.values():
+                return (sender, node, key)
+            return None
+
+        keys = {mark for mark in map(reservation, got.value) if mark is not None}
         with self._lock:
             if self._known is None:
                 self._known = keys
@@ -438,13 +454,8 @@ class HandoffBridge:
         cache update and its uncertain-write bookkeeping first. Entries not sent stay pending for a later flush."""
         with self._lock:
             pending = list(self._pending.values())
-        landed = 0
-        for b in pending:
-            if stop_requested is not None and stop_requested():
-                break
-            if self.send(b) == "sent":
-                landed += 1
-        return landed
+        wanted = takewhile(lambda _: stop_requested is None or not stop_requested(), pending)
+        return sum(self.send(b) == "sent" for b in wanted)
 
     # -- the boundaries
     def dispatched(self, task: dict[str, Any], agent_id: str) -> list[str]:
@@ -453,23 +464,24 @@ class HandoffBridge:
         Written once per edge: a rework or retry of the task finds them in the ledger."""
         try:
             store = self._store()
-            out = []
-            for dep_id in task["depends_on"]:
+
+            def hand_over(dep_id: Any) -> str | None:
                 dep = store.get(dep_id)
                 sender = dep.get("agent_id")
                 if not sender or sender == agent_id:
-                    continue
+                    return None
                 summary = str((dep["notes_json"].get("result") or {}).get("summary_md") or "").strip()
                 # Initial task context precedes every rework; a redispatch must not give it a newer timestamp.
-                out.append(self.send(boundary(
+                return self.send(boundary(
                     round_=f"dispatch@{task['task_id']}", part=f"dep:{dep_id}", sender=sender, receiver=agent_id,
                     node_id=task["task_id"], occurred_at=task["created_at"],
                     goal=f"{task['title'] or task['capability']} ({task['capability']}), building on {dep_id} "
                          f"({dep['title'] or dep['capability']}) from {sender}",
                     dod=dod_of(task), files=files_of(dep), blockers=[],
                     provenance=sandbox_provenance_of(task),
-                    body=f"{sender} produced {dep_id} ({dep['state']}): " + (summary or "no summary was reported"))))
-            return out
+                    body=f"{sender} produced {dep_id} ({dep['state']}): " + (summary or "no summary was reported")))
+
+            return [sent for sent in map(hand_over, task["depends_on"]) if sent is not None]
         except Exception as exc:  # noqa: BLE001
             self.emit("handoff.unsent", {"task_id": task.get("task_id"), "boundary": "dispatch",
                                          "reason": f"internal: {exc}"[:300]})
@@ -481,14 +493,15 @@ class HandoffBridge:
         transition made them stale."""
         try:
             task = self._store().get(task_id)
-            producer, out = task.get("agent_id"), []
-            for gate in failing:
+            producer = task.get("agent_id")
+
+            def hand_back(gate: str) -> str | None:
                 row = verdicts.get(gate) or {}
                 sender = _agent_in(row.get("agent_id")) or GATE_AGENTS.get(gate)
                 if not producer or not sender or sender == producer:
-                    continue
+                    return None
                 findings = row.get("findings") or []
-                out.append(self.send(boundary(
+                return self.send(boundary(
                     round_=f"rework{rework}@{task_id}", part=f"gate:{gate}", sender=sender, receiver=producer,
                     node_id=task_id, occurred_at=task["updated_at"],
                     goal=f"Rework {task['title'] or task_id}: the {gate} gate failed (rework {rework} of "
@@ -496,8 +509,9 @@ class HandoffBridge:
                     dod=dod_of(task), files=_merge(files_of(task), _finding_files(findings)),
                     blockers=[_finding_line(gate, f) for f in findings] or [f"{gate} gate failed with no findings"],
                     provenance=sandbox_provenance_of(task),
-                    body=f"{sender} failed the {gate} gate on {task_id}. Address every blocker, then report IN_REVIEW.")))
-            return out
+                    body=f"{sender} failed the {gate} gate on {task_id}. Address every blocker, then report IN_REVIEW."))
+
+            return [sent for sent in map(hand_back, failing) if sent is not None]
         except Exception as exc:  # noqa: BLE001
             self.emit("handoff.unsent", {"task_id": task_id, "boundary": "rework", "reason": f"internal: {exc}"[:300]})
             return ["unsent"]
@@ -579,20 +593,22 @@ def reconstruct(graph_id: str, node_id: str, *, agent: str, workspace: str | Pat
     queried = substrate_lease._call("events_query", {"graph_id": graph_id, "node_id": node_id, "order": "desc",
                                                      "limit": events_limit}, agent, workspace, e)
     events = queried.value.get("events") if queried.status == "ok" and isinstance(queried.value, dict) else None
-    packets = []
-    for entry in listed.value:
+
+    def packet_row(entry: Any) -> dict[str, Any] | None:
         packet = entry.get("packet") if isinstance(entry, dict) else None
         if not isinstance(packet, dict) or packet.get("node_id") != node_id:
-            continue
+            return None
         verdict = entry.get("verdict") if isinstance(entry.get("verdict"), dict) else {"ok": False, "reason": "malformed"}
         if not _valid_packet(packet, graph_id):
             verdict = {"ok": False, "reason": "malformed"}
         origin, destination = packet.get("from"), packet.get("to")
-        packets.append({"event_id": entry.get("event_id"), "ts": str(entry.get("ts") or packet.get("ts") or ""),
-                        "from": origin.get("surface") if isinstance(origin, dict) else None,
-                        "to": destination.get("surface") if isinstance(destination, dict) else None,
-                        "boundary": boundary_key(packet), "trust": trust_of(verdict), "verdict": verdict,
-                        "packet": packet})
+        return {"event_id": entry.get("event_id"), "ts": str(entry.get("ts") or packet.get("ts") or ""),
+                "from": origin.get("surface") if isinstance(origin, dict) else None,
+                "to": destination.get("surface") if isinstance(destination, dict) else None,
+                "boundary": boundary_key(packet), "trust": trust_of(verdict), "verdict": verdict,
+                "packet": packet}
+
+    packets = [row for row in map(packet_row, listed.value) if row is not None]
     packets.sort(key=lambda p: p["ts"])  # stable: the list's own order breaks ties
     ctx = Context("ok", graph_id, node_id, packets=packets, events=events if isinstance(events, list) else [],
                   detail="" if isinstance(events, list) else f"events_query {queried.status} {queried.detail}".strip())

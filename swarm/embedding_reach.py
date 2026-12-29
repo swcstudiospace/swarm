@@ -71,17 +71,13 @@ def plane_of(payload: Any) -> str | None:
     try:
         if not isinstance(payload, Mapping):
             return None
-        for key in _PROVENANCE_KEYS:
-            plane = normalise_plane(payload.get(key))
-            if plane is not None:
-                return plane
-        for key in _NESTED_KEYS:
-            nested = payload.get(key)
-            if isinstance(nested, Mapping):
-                plane = plane_of(nested)
-                if plane is not None:
-                    return plane
-        return None
+
+        hit = next(filter(None, map(normalise_plane, map(payload.get, _PROVENANCE_KEYS))), None)
+        if hit is not None:
+            return hit
+        # filter/map call the recursion straight from C: one Python frame per nesting level.
+        nested = (value for value in map(payload.get, _NESTED_KEYS) if isinstance(value, Mapping))
+        return next(filter(None, map(plane_of, nested)), None)
     except Exception:  # noqa: BLE001 - fail-open
         return None
 
@@ -145,19 +141,16 @@ def degradation_entries(window: str) -> list[dict[str, str]]:
     """
     try:
         states = plane_states()
-        entries: list[dict[str, str]] = []
-        for plane in PLANES:
-            state = states.get(plane, "").strip().lower()
-            if state in _DOWN_STATES:
-                entries.append(
-                    {
-                        "function": "embeddings",
-                        "plane": plane,
-                        "state": state,
-                        "window": window,
-                        "fallback": "surviving-plane",
-                    }
-                )
-        return entries
+        return [
+            {
+                "function": "embeddings",
+                "plane": plane,
+                "state": state,
+                "window": window,
+                "fallback": "surviving-plane",
+            }
+            for plane in PLANES
+            if (state := states.get(plane, "").strip().lower()) in _DOWN_STATES
+        ]
     except Exception:  # noqa: BLE001 - fail-open
         return []

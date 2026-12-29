@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, cast
+from .continuum import kernel
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENTS_FILE = Path(os.environ.get("SWARM_AGENTS_FILE", ROOT / "agents.json"))
@@ -42,17 +43,21 @@ def _check_list(label: str, field: str, value: object, problems: list[str]) -> N
         problems.append(f"{label}: {field} must contain only non-empty strings, got {bad!r}")
     seen: set[str] = set()
     dupes: list[str] = []
-    for v in value:
-        if _nonempty_str(v):
-            if v in seen and v not in dupes:
-                dupes.append(v)
-            seen.add(v)
+
+    def note_duplicate(v: str) -> None:
+        if v in seen and v not in dupes:
+            dupes.append(v)
+        seen.add(v)
+
+    kernel.each(note_duplicate, filter(_nonempty_str, value))
     if dupes:
         problems.append(f"{label}: {field} has duplicate entries {dupes!r}")
     if field == "scripts":
-        for v in value:
-            if _nonempty_str(v) and (not _SCRIPT.fullmatch(v) or ".." in v.split("/")):
-                problems.append(f"{label}: scripts entry {v!r} must be a repo-relative scripts/<name>.py path")
+        problems.extend(
+            f"{label}: scripts entry {v!r} must be a repo-relative scripts/<name>.py path"
+            for v in value
+            if _nonempty_str(v) and (not _SCRIPT.fullmatch(v) or ".." in v.split("/"))
+        )
 
 
 def _check_agent(index: int, agent: object, problems: list[str]) -> str:
@@ -84,26 +89,30 @@ def _check_agent(index: int, agent: object, problems: list[str]) -> str:
         code = agent["code"]
         if not (isinstance(code, str) and _CODE.fullmatch(code)):
             problems.append(f"{label}: code {code!r} must be a non-empty string of [A-Z0-9]")
-    for field in _TEXT_FIELDS:
-        if field in agent and not _nonempty_str(agent[field]):
-            problems.append(f"{label}: {field} must be a non-empty string, got {agent[field]!r}")
+    problems.extend(
+        f"{label}: {field} must be a non-empty string, got {agent[field]!r}"
+        for field in _TEXT_FIELDS
+        if field in agent and not _nonempty_str(agent[field])
+    )
     if "max_parallel" in agent:
         mp = agent["max_parallel"]
         if not isinstance(mp, int) or isinstance(mp, bool) or mp < 1:
             problems.append(f"{label}: max_parallel must be an integer >= 1, got {mp!r}")
-    for field in _LIST_FIELDS:
-        if field in agent:
-            _check_list(label, field, agent[field], problems)
+
+    def check_list_field(field: str) -> None:
+        _check_list(label, field, agent[field], problems)
+
+    kernel.each(check_list_field, (field for field in _LIST_FIELDS if field in agent))
     if "autonomy_ceiling" in agent:
         ceiling = agent["autonomy_ceiling"]
         if not isinstance(ceiling, dict):
             problems.append(f"{label}: autonomy_ceiling must be an object, got {type(ceiling).__name__}")
         else:
-            for action, level in ceiling.items():
-                if not isinstance(level, str) or level not in _AUTONOMY_LEVELS:
-                    problems.append(
-                        f"{label}: autonomy_ceiling[{action!r}] must be one of {sorted(_AUTONOMY_LEVELS)}, got {level!r}"
-                    )
+            problems.extend(
+                f"{label}: autonomy_ceiling[{action!r}] must be one of {sorted(_AUTONOMY_LEVELS)}, got {level!r}"
+                for action, level in ceiling.items()
+                if not isinstance(level, str) or level not in _AUTONOMY_LEVELS
+            )
     return label
 
 
@@ -113,19 +122,25 @@ def validate_agents(agents: object) -> list[str]:
         return [f"agents must be a non-empty list of objects, got {_describe(agents)}"]
     problems: list[str] = []
     seen: dict[str, dict[str, int]] = {"id": {}, "slug": {}, "code": {}}
-    for index, agent in enumerate(agents):
+
+    def check_entry(index: int, agent: Any) -> None:
         label = _check_agent(index, agent, problems)
         if not isinstance(agent, dict):
-            continue
-        for field in seen:
+            return
+
+        def claim(field: str) -> None:
             value = agent.get(field)
             if not isinstance(value, str) or not value:
-                continue
+                return
             key = value if field == "id" else value.lower()
             if key in seen[field]:
                 problems.append(f"{label}: duplicate {field} {value!r} (already used by agents[{seen[field][key]}])")
             else:
                 seen[field][key] = index
+
+        kernel.each(claim, seen)
+
+    kernel.each_star(check_entry, enumerate(agents))
     return problems
 
 
@@ -142,9 +157,11 @@ class _Record:
         self.all_text: str = json.dumps(agents)
         self.agent_texts: tuple[str, ...] = tuple(json.dumps(a) for a in agents)
         index: dict[str, int] = {}
-        for pos, a in enumerate(agents):
-            for key in (a["id"], a["code"], a["slug"]):
-                index.setdefault(key.lower(), pos)  # first agent wins, like the old first-match loop
+
+        def claim(key: str, pos: int) -> None:
+            index.setdefault(key.lower(), pos)  # first agent wins, matching _find_listed
+
+        kernel.each_star(claim, ((a[field], pos) for pos, a in enumerate(agents) for field in ("id", "code", "slug")))
         self.index: dict[str, int] = index
         self.capabilities: tuple[tuple[str, ...], ...] = tuple(tuple(a["capabilities"]) for a in agents)
         self.slugs: tuple[str, ...] = tuple(a["slug"] for a in agents)
@@ -211,13 +228,17 @@ def load_manifest(path: Path | None = None) -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], json.loads(rec.all_text))
 
 
+def _find_listed(agents: list[dict[str, Any]], ident_l: str) -> dict[str, Any] | None:
+    """The first agent whose id, code or slug lower-cases to `ident_l`."""
+    return next((a for a in agents if ident_l in (a["id"].lower(), a["code"].lower(), a["slug"].lower())), None)
+
+
 def get_agent(ident: str, path: Path | None = None) -> dict[str, Any]:
     ident_l = ident.lower()
     rec = _record(path)
     if isinstance(rec, list):
-        for a in rec:
-            if ident_l in (a["id"].lower(), a["code"].lower(), a["slug"].lower()):
-                return a
+        if (found := _find_listed(rec, ident_l)) is not None:
+            return found
     else:
         pos = rec.index.get(ident_l)
         if pos is not None:
@@ -231,9 +252,8 @@ def agent_slug(ident: str, path: Path | None = None) -> str:
     ident_l = ident.lower()
     rec = _record(path)
     if isinstance(rec, list):
-        for a in rec:
-            if ident_l in (a["id"].lower(), a["code"].lower(), a["slug"].lower()):
-                return str(a["slug"])
+        if (found := _find_listed(rec, ident_l)) is not None:
+            return str(found["slug"])
     else:
         pos = rec.index.get(ident_l)
         if pos is not None:

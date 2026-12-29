@@ -56,32 +56,43 @@ class MergeDecision:
     muse_ok: bool
 
 
+def _parse_check(idx: int, entry: Any) -> CheckResult:
+    if not isinstance(entry, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] is not an object")
+    name = entry.get("name")
+    status = entry.get("status")
+    conclusion = entry.get("conclusion")
+    if not isinstance(name, str) or not name.strip():
+        raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid name")
+    if not isinstance(status, str) or not status.strip():
+        raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid status")
+    if conclusion is not None and not isinstance(conclusion, str):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid conclusion")
+    return CheckResult(
+        name=name.strip(),
+        status=status.strip().lower(),
+        conclusion=None if conclusion is None else conclusion.strip().lower(),
+    )
+
+
+def _check_failure(name: str, result: CheckResult | None) -> tuple[str, bool] | None:
+    """Why a required check does not pass, and whether it concluded in failure (not missing, pending or blank)."""
+    if result is None:
+        return f"required check missing: {name}", False
+    if result.status != "completed":
+        return f"required check pending: {name} ({result.status})", False
+    conclusion = (result.conclusion or "").strip().lower()
+    if conclusion in ALLOWED_CONCLUSIONS:
+        return None
+    return f"required check failed: {name} ({result.conclusion})", bool(conclusion)
+
+
 def parse_checks(payload: Any) -> list[CheckResult]:
     """Parse a CI checks payload (list or ``{"checks": [...]}``); malformed entries raise E-CONTRACT."""
     raw = payload.get("checks") if isinstance(payload, dict) else payload
     if not isinstance(raw, list):
         raise SwarmError(ErrorCode.E_CONTRACT, "checks payload must be a list or {\"checks\": [...]}")
-    out: list[CheckResult] = []
-    for idx, entry in enumerate(raw):
-        if not isinstance(entry, dict):
-            raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] is not an object")
-        name = entry.get("name")
-        status = entry.get("status")
-        conclusion = entry.get("conclusion")
-        if not isinstance(name, str) or not name.strip():
-            raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid name")
-        if not isinstance(status, str) or not status.strip():
-            raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid status")
-        if conclusion is not None and not isinstance(conclusion, str):
-            raise SwarmError(ErrorCode.E_CONTRACT, f"check[{idx}] has an invalid conclusion")
-        out.append(
-            CheckResult(
-                name=name.strip(),
-                status=status.strip().lower(),
-                conclusion=None if conclusion is None else conclusion.strip().lower(),
-            )
-        )
-    return out
+    return [_parse_check(idx, entry) for idx, entry in enumerate(raw)]
 
 
 def parse_muse_verdict(payload: Any, *, status: int = 200, available: bool = True) -> MuseVerdict:
@@ -122,30 +133,13 @@ def evaluate_merge_gate(
     if not mergeable:
         reasons.append("pr is not mergeable")
 
-    by_name: dict[str, CheckResult] = {}
-    for check in checks:
-        by_name[check.name] = check
-
-    checks_ok = True
-    only_failed_conclusions = True
-    for name in required_checks:
-        result = by_name.get(name)
-        if result is None:
-            checks_ok = False
-            only_failed_conclusions = False
-            reasons.append(f"required check missing: {name}")
-            continue
-        if result.status != "completed":
-            checks_ok = False
-            only_failed_conclusions = False
-            reasons.append(f"required check pending: {name} ({result.status})")
-            continue
-        conclusion = (result.conclusion or "").strip().lower()
-        if conclusion not in ALLOWED_CONCLUSIONS:
-            checks_ok = False
-            if not conclusion:
-                only_failed_conclusions = False
-            reasons.append(f"required check failed: {name} ({result.conclusion})")
+    by_name = {check.name: check for check in checks}
+    failures = [
+        failure for name in required_checks if (failure := _check_failure(name, by_name.get(name))) is not None
+    ]
+    reasons.extend(reason for reason, _ in failures)
+    checks_ok = not failures
+    only_failed_conclusions = all(concluded for _, concluded in failures)
 
     muse_ok = True
     if not muse.available:

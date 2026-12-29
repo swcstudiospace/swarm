@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 __all__ = [
     "LOOP_PHASES",
@@ -73,33 +74,21 @@ _ACTIVE = {"IN_PROGRESS", "CLAIMED"}
 
 
 def _step_id_from_heading(heading: str) -> str | None:
-    for pattern in _HEADING_STEP_RES:
-        match = pattern.search(heading)
-        if match:
-            return match.group(1).strip()
-    return None
+    match = next(filter(None, (pattern.search(heading) for pattern in _HEADING_STEP_RES)), None)
+    return match.group(1).strip() if match else None
 
 
 def parse_steps(plan_text: str) -> list[str]:
     """Step ids of a PLAN.md, in document order (empty when the plan names none)."""
-    steps: list[str] = []
-    seen: set[str] = set()
-    for line in plan_text.splitlines():
-        match = _HEADING_RE.match(line)
-        if match is None:
-            continue
-        step = _step_id_from_heading(match.group(1))
-        if step is not None and step not in seen:
-            seen.add(step)
-            steps.append(step)
+    lines = plan_text.splitlines()
+    steps = list(dict.fromkeys(
+        step
+        for match in map(_HEADING_RE.match, lines)
+        if match is not None and (step := _step_id_from_heading(match.group(1))) is not None
+    ))
     if steps:
         return steps
-    for line in plan_text.splitlines():
-        match = _NUMBERED_HEADING_RE.match(line)
-        if match is not None and match.group(1) not in seen:
-            seen.add(match.group(1))
-            steps.append(match.group(1))
-    return steps
+    return list(dict.fromkeys(match.group(1) for match in map(_NUMBERED_HEADING_RE.match, lines) if match is not None))
 
 
 def load_sidecar(sidecar: Mapping[str, Any] | str | Path | None) -> dict[str, list[str]]:
@@ -156,9 +145,8 @@ def _match_task(step: str, task: Mapping[str, Any], bound_ids: Mapping[str, list
     notes = task.get("notes_json") or {}
     if isinstance(notes, dict) and str(notes.get("gsd_step") or "") == step:
         return True
-    for field in ("gsd_step", "step_id", "step"):
-        if str(task.get(field) or "") == step:
-            return True
+    if any(str(task.get(field) or "") == step for field in ("gsd_step", "step_id", "step")):
+        return True
     text = f"{task.get('title') or ''} {_task_id(task)}"
     return _mentions(step, text)
 
@@ -191,32 +179,36 @@ def bind(plan_path: str | Path, tasks: list[dict[str, Any]], sidecar: Mapping[st
 
     by_step: dict[str, list[dict[str, Any]]] = {step: [] for step in steps}
     unmatched: list[dict[str, Any]] = []
-    for task in tasks:
+
+    def assign(task: dict[str, Any]) -> None:
         match = next((step for step in steps if _match_task(step, task, sidecar_map)), None)
         if match is None:
             unmatched.append(task)
         else:
             by_step[match].append(task)
+
+    kernel.each(assign, tasks)
     if unmatched and not any(by_step.values()) and len(tasks) == len(steps):
         by_step = {step: [task] for step, task in zip(steps, tasks)}
         unmatched = []
 
-    for step, unit_tasks in by_step.items():
-        for task in unit_tasks:
-            _notes(task)["gsd_step"] = step
+    def mark(step: str, task: dict[str, Any]) -> None:
+        _notes(task)["gsd_step"] = step
 
-    summary: dict[str, Any] = {}
-    for step in steps:
-        unit_tasks = by_step[step]
+    kernel.each_star(mark, ((step, task) for step, unit_tasks in by_step.items() for task in unit_tasks))
+
+    def summarize(unit_tasks: list[dict[str, Any]]) -> dict[str, Any]:
         states = { _task_id(t): str(t.get("state") or "CREATED") for t in unit_tasks }
         state_list = list(states.values())
-        summary[step] = {
+        return {
             "task_ids": [ _task_id(t) for t in unit_tasks ],
             "states": states,
             "status": _step_status(state_list),
             "done": sum(1 for s in state_list if s in _DONE),
             "total": len(state_list),
         }
+
+    summary = {step: summarize(by_step[step]) for step in steps}
     bound_ids = [tid for step in steps for tid in summary[step]["task_ids"]]
     return {"steps": summary, "units": bound_ids}
 

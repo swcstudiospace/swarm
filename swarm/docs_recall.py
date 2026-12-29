@@ -36,6 +36,7 @@ The laws:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Any, Mapping
 
 from . import substrate_client
@@ -134,26 +135,27 @@ def _report_docs_outcome(ok: bool, kind: str) -> None:
         pass
 
 
+def _item(chunk: Any) -> dict[str, Any] | None:
+    if not isinstance(chunk, Mapping):
+        return None
+    snippet = chunk.get("snippet")
+    if not isinstance(snippet, str) or not snippet.strip():
+        return None
+    item: dict[str, Any] = {"text": snippet.strip()[:_TEXT_MAX], "plane": "docs"}
+    item.update(
+        (key, value.strip())
+        for key in ("title", "source_url", "dataset")
+        if isinstance(value := chunk.get(key), str) and value.strip()
+    )
+    return item
+
+
 def _items(reply: Mapping[str, Any], limit: int) -> list[dict[str, Any]]:
     chunks = reply.get("chunks")
     if not isinstance(chunks, list):
         return []
-    items: list[dict[str, Any]] = []
-    for chunk in chunks:
-        if not isinstance(chunk, Mapping):
-            continue
-        snippet = chunk.get("snippet")
-        if not isinstance(snippet, str) or not snippet.strip():
-            continue
-        item: dict[str, Any] = {"text": snippet.strip()[:_TEXT_MAX], "plane": "docs"}
-        for key in ("title", "source_url", "dataset"):
-            value = chunk.get(key)
-            if isinstance(value, str) and value.strip():
-                item[key] = value.strip()
-        items.append(item)
-        if len(items) >= limit:
-            break
-    return items
+    # max(): a limit below one still admits the first usable chunk.
+    return list(islice(filter(None, map(_item, chunks)), max(limit, 1)))
 
 
 def fetch_docs(query: str, env: Mapping[str, str] | None = None, *, limit: int = MAX_DOC_ITEMS, max_age_s: float = DEFAULT_MAX_AGE_S, now: datetime | None = None) -> dict[str, Any]:
@@ -221,6 +223,14 @@ def fetch_docs(query: str, env: Mapping[str, str] | None = None, *, limit: int =
         }
 
 
+def _item_line(item: Any) -> str:
+    line = f"- {item.get('text', '')}"
+    source_url = item.get("source_url")
+    if isinstance(source_url, str) and source_url.strip():
+        line += f" (source: {source_url.strip()})"
+    return line
+
+
 def render_docs_section(docs: Mapping[str, Any] | None) -> str:
     """The brief's ## Docs block; "" when there are no items.
 
@@ -246,12 +256,8 @@ def render_docs_section(docs: Mapping[str, Any] | None) -> str:
     if isinstance(count, int) and not isinstance(count, bool):
         signal += f"; {count} active documents"
     lines.append(f"({signal})")
-    for item in items:
-        line = f"- {item.get('text', '')}"
-        source_url = item.get("source_url")
-        if isinstance(source_url, str) and source_url.strip():
-            line += f" (source: {source_url.strip()})"
-        lines.append(line)
+
+    lines.extend(_item_line(item) for item in items)
     if state == "stale":
         lines.append("(stale: the docs corpus as-of is older than the freshness bound; treat this material as possibly out of date)")
     if (docs or {}).get("source") == "degraded":

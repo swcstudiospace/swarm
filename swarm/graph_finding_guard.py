@@ -64,6 +64,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 if TYPE_CHECKING:  # typing only; the seam is duck-typed at runtime
     from .hitl_ledger_store import HitlLedgerClient
@@ -315,16 +316,12 @@ def _record_anchors_finding(
     recorded_approver = field("approver")
     if recorded_approver is not _MISSING and str(recorded_approver).strip() != approver.strip():
         return False
-    for name in ("anchored", "recorded", "stored", "accepted", "verified_persisted"):
-        if field(name) is False:
-            return False
-    status: str | None = outcome if is_text else None
-    if status is None:
-        for name in ("status", "outcome", "result"):
-            value = field(name)
-            if isinstance(value, str) and value:
-                status = value
-                break
+
+    if any(field(name) is False for name in ("anchored", "recorded", "stored", "accepted", "verified_persisted")):
+        return False
+    status: str | None = outcome if is_text else next(
+        (value for value in map(field, ("status", "outcome", "result")) if isinstance(value, str) and value),
+        None)
     if status is not None:
         lowered = status.lower()
         if any(marker in lowered for marker in (
@@ -672,7 +669,8 @@ def require_phase_exit(
     key_bytes = _resolve_key(key)
     verified: list[str] = []
     seen: set[str] = set()
-    for finding in findings:
+
+    def verify_finding(finding: dict[str, Any]) -> None:
         fid = _finding_id_of(finding)
         try:
             reason = _verify_reason(finding, key_bytes)
@@ -706,6 +704,8 @@ def require_phase_exit(
                 f"{finding.get('repository')!r})",
                 finding_id=fid, reason="repository-mismatch")
         verified.append(fid)
+
+    kernel.each(verify_finding, findings)
     if expected is not None and set(verified) != set(expected):
         missing = tuple(x for x in expected if x not in seen)
         extra = tuple(x for x in verified if x not in set(expected))
@@ -722,7 +722,8 @@ def require_phase_exit(
     if hitl_client is not None:
         assert approver is not None  # checked above
         anchored_ids: list[str] = []
-        for finding in findings:
+
+        def anchor_finding(finding: dict[str, Any]) -> None:
             fid = _finding_id_of(finding)
             sig = finding["sig"]
             try:
@@ -742,5 +743,7 @@ def require_phase_exit(
             # this finding (full ledger_key/client check inside); do not
             # re-judge it here with a weaker bound-only check.
             anchored_ids.append(fid)
+
+        kernel.each(anchor_finding, findings)
         anchored = bool(findings) and len(anchored_ids) == len(findings)
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)

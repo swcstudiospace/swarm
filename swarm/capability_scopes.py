@@ -8,6 +8,8 @@ large manifest on every registry change. Published at `docs/capability-scopes.js
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from itertools import chain, starmap
 from typing import Any
 
 from . import tool_registry
@@ -17,31 +19,32 @@ __all__ = ["SCHEMA", "build_tool_scope_catalog", "render_scope_catalog", "valida
 SCHEMA = "swarm.capability-scopes.v1"
 
 
+def _scope_entry(owner: str, entry: dict[str, Any]) -> dict[str, Any]:
+    raw_scopes = entry.get("permitted_callers")
+    scopes = (
+        sorted({item for item in raw_scopes if isinstance(item, str)})
+        if isinstance(raw_scopes, list)
+        else []
+    )
+    timeout_s = entry.get("timeout_s")
+    idempotency = entry.get("idempotency")
+    return {
+        "owners": sorted({str(entry.get("owner") or owner)}),
+        "required_scopes": scopes,
+        "limits": {
+            "timeout_s": timeout_s if isinstance(timeout_s, int) and not isinstance(timeout_s, bool) else None,
+            "idempotency": str(idempotency) if isinstance(idempotency, str) else None,
+        },
+    }
+
+
 def build_tool_scope_catalog() -> dict[str, Any]:
     doc = tool_registry.load_document()
-    entries: dict[str, dict[str, Any]] = {}
-    for owner, entry in tool_registry.iter_entries(doc):
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        raw_scopes = entry.get("permitted_callers")
-        scopes = (
-            sorted({item for item in raw_scopes if isinstance(item, str)})
-            if isinstance(raw_scopes, list)
-            else []
-        )
-        timeout_s = entry.get("timeout_s")
-        idempotency = entry.get("idempotency")
-        entries[name] = {
-            "owners": sorted({str(entry.get("owner") or owner)}),
-            "required_scopes": scopes,
-            "limits": {
-                "timeout_s": timeout_s if isinstance(timeout_s, int) and not isinstance(timeout_s, bool) else None,
-                "idempotency": str(idempotency) if isinstance(idempotency, str) else None,
-            },
-        }
+    entries = {
+        name: _scope_entry(owner, entry)
+        for owner, entry in tool_registry.iter_entries(doc)
+        if isinstance(entry, dict) and isinstance(name := entry.get("name"), str) and name
+    }
     return {
         "schema": SCHEMA,
         "tools": {key: entries[key] for key in sorted(entries)},
@@ -53,6 +56,18 @@ def render_scope_catalog(catalog: dict[str, Any]) -> str:
     return json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n"
 
 
+def _entry_problems(name: Any, entry: Any) -> Iterator[str]:
+    if not isinstance(entry, dict):
+        yield f"{name}: entry must be an object"
+        return
+    scopes = entry.get("required_scopes")
+    limits = entry.get("limits")
+    if not isinstance(scopes, list) or any(not isinstance(item, str) for item in scopes):
+        yield f"{name}: required_scopes must be a list of strings"
+    if not isinstance(limits, dict) or set(limits) != {"timeout_s", "idempotency"}:
+        yield f"{name}: limits must carry timeout_s and idempotency"
+
+
 def validate_scope_catalog(catalog: dict[str, Any], expected_tools: set[str] | None = None) -> list[str]:
     problems: list[str] = []
     if catalog.get("schema") != SCHEMA:
@@ -61,16 +76,7 @@ def validate_scope_catalog(catalog: dict[str, Any], expected_tools: set[str] | N
     if not isinstance(tools, dict) or not tools:
         problems.append("tools must be a non-empty object")
         return problems
-    for name, entry in tools.items():
-        if not isinstance(entry, dict):
-            problems.append(f"{name}: entry must be an object")
-            continue
-        scopes = entry.get("required_scopes")
-        limits = entry.get("limits")
-        if not isinstance(scopes, list) or any(not isinstance(item, str) for item in scopes):
-            problems.append(f"{name}: required_scopes must be a list of strings")
-        if not isinstance(limits, dict) or set(limits) != {"timeout_s", "idempotency"}:
-            problems.append(f"{name}: limits must carry timeout_s and idempotency")
+    problems.extend(chain.from_iterable(starmap(_entry_problems, tools.items())))
     if expected_tools is not None:
         missing = sorted(expected_tools - set(tools))
         if missing:

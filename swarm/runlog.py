@@ -26,10 +26,12 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable, Iterator, Mapping
+from itertools import chain, count
 from pathlib import Path
 from typing import Any
 
 from .atomic_file import dir_lock
+from .continuum import kernel
 from .paths import append_text, swarm_dir
 from .redact import redact
 
@@ -69,10 +71,11 @@ def _redact_payload(payload: Mapping[str, object]) -> object:
     plain = redact_leases(payload)
     clean = _redact(plain)
     if isinstance(plain, dict) and isinstance(clean, dict):
-        for key in _ID_KEYS:
-            value = plain.get(key)
-            if isinstance(value, str) and key in clean and ID_RE.fullmatch(value):
-                clean[key] = value
+        clean.update(
+            (key, value)
+            for key in _ID_KEYS
+            if isinstance(value := plain.get(key), str) and key in clean and ID_RE.fullmatch(value)
+        )
     return clean
 
 DEFAULT_EVENTS_MAX_BYTES = 67108864
@@ -142,18 +145,21 @@ def _event_files(log_file: Path) -> list[Path]:
     return files
 
 
+def _file_lines(path: Path) -> Iterator[str]:
+    try:
+        if path.suffix == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                yield from fh
+        else:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                yield from fh
+    except (OSError, EOFError, zlib.error):
+        # A retention cleanup may remove an archive while a reader is scanning; skip it and continue.
+        return
+
+
 def _iter_event_lines(log_file: Path) -> Iterator[str]:
-    for path in _event_files(log_file):
-        try:
-            if path.suffix == ".gz":
-                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                    yield from fh
-            else:
-                with path.open("r", encoding="utf-8", errors="replace") as fh:
-                    yield from fh
-        except (OSError, EOFError, zlib.error):
-            # A retention cleanup may remove an archive while a reader is scanning; skip it and continue.
-            continue
+    yield from chain.from_iterable(map(_file_lines, _event_files(log_file)))
 
 
 def _archive_name_timestamp(path: Path) -> float | None:
@@ -172,12 +178,13 @@ def _cleanup_archives(log_file: Path) -> None:
     archives = _archive_paths(log_file)
     max_archives = _events_max_archives()
     cutoff = time.time() - _events_retention_days() * 86400.0
-    for index, path in enumerate(archives):
+
+    def prune(index: int, path: Path) -> None:
         over_count = len(archives) - index > max_archives
         try:
             mtime = path.stat().st_mtime
         except OSError:
-            continue
+            return
         named = _archive_name_timestamp(path)
         old = (min(mtime, named) if named is not None else mtime) < cutoff
         if over_count or old:
@@ -185,6 +192,8 @@ def _cleanup_archives(log_file: Path) -> None:
                 path.unlink()
             except OSError:
                 pass
+
+    kernel.each_star(prune, enumerate(archives))
 
 
 def _schema() -> dict[str, Any]:
@@ -242,28 +251,34 @@ def _validate_schema(value: object, schema: object, path: str, problems: list[st
     if isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
-            for index, entry in enumerate(value):
+            def check_item(index: int, entry: object) -> None:
                 _validate_schema(entry, items, f"{path}[{index}]", problems)
+
+            kernel.each_star(check_item, enumerate(value))
     if isinstance(value, dict):
         required = schema.get("required")
         if isinstance(required, list):
-            for key in required:
-                if isinstance(key, str) and key not in value:
-                    problems.append(f"{path}.{key} is required")
+            problems.extend(f"{path}.{key} is required" for key in required if isinstance(key, str) and key not in value)
         properties = schema.get("properties")
         if isinstance(properties, dict):
-            for key, sub in properties.items():
+            def check_property(key: str, sub: object) -> None:
                 if key in value:
                     _validate_schema(value[key], sub, f"{path}.{key}", problems)
+
+            kernel.each_star(check_property, properties.items())
         additional = schema.get("additionalProperties")
         if isinstance(additional, dict):
-            for key, entry in value.items():
+            def check_additional(key: object, entry: object) -> None:
                 if not (isinstance(properties, dict) and key in properties):
                     _validate_schema(entry, additional, f"{path}.{key}", problems)
+
+            kernel.each_star(check_additional, value.items())
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
-        for sub in all_of:
+        def check_sub(sub: object) -> None:
             _validate_schema(value, sub, path, problems)
+
+        kernel.each(check_sub, all_of)
     condition = schema.get("if")
     consequence = schema.get("then")
     if isinstance(condition, dict) and isinstance(consequence, dict):
@@ -275,18 +290,18 @@ def _validate_schema(value: object, schema: object, path: str, problems: list[st
 
 def _validate_event(record: Mapping[str, Any]) -> None:
     problems: list[str] = []
-    for key in ("ts", "type", "source", "payload", "msg_id"):
-        if key not in record:
-            problems.append(f"{key} is required")
-    for key in ("ts", "type", "source", "msg_id"):
-        value = record.get(key)
-        if not isinstance(value, str) or not value:
-            problems.append(f"{key} must be a non-empty string")
-    for key in ("correlation_id", "task_id"):
-        if key not in record:
-            problems.append(f"{key} is required")
-        elif record.get(key) is not None and not isinstance(record.get(key), str):
-            problems.append(f"{key} must be a string or null")
+    problems.extend(f"{key} is required" for key in ("ts", "type", "source", "payload", "msg_id") if key not in record)
+
+    problems.extend(
+        f"{key} must be a non-empty string"
+        for key in ("ts", "type", "source", "msg_id")
+        if not (isinstance(value := record.get(key), str) and value)
+    )
+    problems.extend(
+        f"{key} is required" if key not in record else f"{key} must be a string or null"
+        for key in ("correlation_id", "task_id")
+        if key not in record or not (record.get(key) is None or isinstance(record.get(key), str))
+    )
     if not isinstance(record.get("payload"), dict):
         problems.append("payload must be an object")
     schema = _schema()
@@ -295,14 +310,17 @@ def _validate_event(record: Mapping[str, Any]) -> None:
     if isinstance(event_type, str) and event_type in (type_enum if isinstance(type_enum, list) else []):
         branches = schema.get("allOf", [])
         if isinstance(branches, list):
-            for branch in branches:
-                if not isinstance(branch, dict):
-                    continue
-                cond = branch.get("if", {}).get("properties", {}).get("type", {}).get("const")
-                if cond == event_type:
-                    then = branch.get("then")
-                    _validate_schema(record, then, "event", problems)
-                    break
+            matching = next(
+                (
+                    branch
+                    for branch in branches
+                    if isinstance(branch, dict)
+                    and branch.get("if", {}).get("properties", {}).get("type", {}).get("const") == event_type
+                ),
+                None,
+            )
+            if matching is not None:
+                _validate_schema(record, matching.get("then"), "event", problems)
     if problems:
         from .errors import ErrorCode, SwarmError
         raise SwarmError(ErrorCode.E_INPUT, f"invalid event {event_type!r}: " + "; ".join(problems))
@@ -327,12 +345,8 @@ def _rotate_events_file(log_file: Path) -> None:
     to a plain append with the original still intact.
     """
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    seq = 1
-    while True:
-        dest = log_file.with_name(f"events-{stamp}-{seq}.jsonl.gz")
-        if not dest.exists():
-            break
-        seq += 1
+    candidates = (log_file.with_name(f"events-{stamp}-{seq}.jsonl.gz") for seq in count(1))
+    dest = next(candidate for candidate in candidates if not candidate.exists())
     tmp = log_file.with_name(f".{dest.name}.tmp-{uuid.uuid4().hex}")
     try:
         with log_file.open("rb") as src, gzip.open(tmp, "wb") as dst:
@@ -386,15 +400,17 @@ def digest_events(path: str | Path) -> dict[str, Any]:
     engine: dict[str, int] = {}
     days: dict[str, int] = {}
     records = 0
-    for line in _iter_event_lines(log_file):
+
+    def tally(line: str) -> None:
+        nonlocal records
         if not line.strip():
-            continue
+            return
         try:
             rec = json.loads(line)
         except ValueError:  # torn trailing line: skip, never fail the digest
-            continue
+            return
         if not isinstance(rec, dict):
-            continue
+            return
         records += 1
         rtype = rec.get("type")
         if rtype in _RUN_DIGEST_TYPES:
@@ -409,6 +425,8 @@ def digest_events(path: str | Path) -> dict[str, Any]:
         if isinstance(ts, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ts[:10]):
             day = ts[:10]
             days[day] = days.get(day, 0) + 1
+
+    kernel.each(tally, _iter_event_lines(log_file))
     return {"records": records,
             "by_type": {k: by_type[k] for k in sorted(by_type)},
             "engine": {k: engine[k] for k in sorted(engine)},
@@ -469,24 +487,28 @@ def read_events(*, correlation_id: str | None = None, task_id: str | None = None
         return []
     out: list[dict[str, Any]] = []
     skipped = 0
-    for line in _iter_event_lines(log_file):
+
+    def collect(line: str) -> None:
+        nonlocal skipped
         if not line.strip():
-            continue
+            return
         try:
             rec = json.loads(line)
         except ValueError:  # a torn trailing line from a crash mid-append must not fail every reader (telemetry skips it too)
             skipped += 1
-            continue
+            return
         if not isinstance(rec, dict):
             skipped += 1
-            continue
+            return
         if correlation_id and rec.get("correlation_id") != correlation_id:
-            continue
+            return
         if task_id and rec.get("task_id") != task_id:
-            continue
+            return
         if event_type and rec.get("type") != event_type:
-            continue
+            return
         out.append(rec)
+
+    kernel.each(collect, _iter_event_lines(log_file))
     if skipped:
         logging.getLogger(__name__).warning("skipped %d undecodable line(s) in %s", skipped, log_file)
     return out

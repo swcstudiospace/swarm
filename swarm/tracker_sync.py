@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from collections import Counter
+from functools import reduce
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -25,6 +26,7 @@ from .bulkhead import BulkheadRegistry
 from .circuit_breaker import CircuitBreaker
 from .errors import ErrorCode, SwarmError
 from .phase_content import ContentSnapshot, PhaseRecord, PhaseStep
+from .continuum import kernel
 
 __all__ = [
     "SyncIntent",
@@ -193,19 +195,19 @@ def remote_id_for(external_id: str) -> str:
 
 def redact(text: str, secrets: Iterable[str]) -> str:
     """Replace every non-empty secret in `text` with ``[redacted]`` (longest first)."""
-    output = text
-    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
-        output = output.replace(secret, "[redacted]")
-    return output
+    return reduce(
+        lambda output, secret: output.replace(secret, "[redacted]"),
+        sorted({s for s in secrets if s}, key=len, reverse=True),
+        text,
+    )
 
 
 def _intents(snapshot: ContentSnapshot) -> list[SyncIntent]:
-    out: list[SyncIntent] = []
-    for phase in snapshot.phases:
-        out.append(_phase_intent(phase))
-        for step in phase.steps:
-            out.append(_step_intent(phase, step))
-    return out
+    return [
+        intent
+        for phase in snapshot.phases
+        for intent in (_phase_intent(phase), *(_step_intent(phase, step) for step in phase.steps))
+    ]
 
 
 def _phase_intent(phase: PhaseRecord) -> SyncIntent:
@@ -285,10 +287,13 @@ class TrackerSync:
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync state {self._state_path}: {exc}") from exc
             if not isinstance(raw, dict) or not isinstance(raw.get("records"), dict):
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync state {self._state_path}: missing records map")
-            for key, value in raw["records"].items():
+
+            def load_record(key: Any, value: Any) -> None:
                 if not isinstance(key, str) or not isinstance(value, dict):
                     raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync state {self._state_path}: bad record {key!r}")
                 self._records[key] = SyncRecord.from_dict(value)
+
+            kernel.each_star(load_record, raw["records"].items())
         if self._mapping_path.exists():
             try:
                 raw = json.loads(self._mapping_path.read_text(encoding="utf-8"))
@@ -296,10 +301,13 @@ class TrackerSync:
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync mapping {self._mapping_path}: {exc}") from exc
             if not isinstance(raw, dict) or not isinstance(raw.get("external"), dict):
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync mapping {self._mapping_path}: missing external map")
-            for key, value in raw["external"].items():
+
+            def load_mapping_entry(key: Any, value: Any) -> None:
                 if not isinstance(key, str) or not isinstance(value, dict):
                     raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt sync mapping {self._mapping_path}: bad entry {key!r}")
                 self._mapping[key] = dict(value)
+
+            kernel.each_star(load_mapping_entry, raw["external"].items())
 
     def _commit_records(self, records: dict[str, SyncRecord], *, persist: bool) -> None:
         """The single writer for sync records (U8): validate every
@@ -312,25 +320,33 @@ class TrackerSync:
         ``persist=False`` (dry-run) validates and adopts in memory
         only: nothing is written and nothing is emitted, preserving
         the pre-existing dry-run semantics."""
-        for ext, record in records.items():
-            if not isinstance(record.state, SyncState):
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    f"tracker-sync record {ext!r} names unknown state {record.state!r}",
-                    field="state",
-                )
+        unknown = next(((ext, record) for ext, record in records.items() if not isinstance(record.state, SyncState)), None)
+        if unknown is not None:
+            ext, record = unknown
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"tracker-sync record {ext!r} names unknown state {record.state!r}",
+                field="state",
+            )
         previous_records = self._records
-        for ext, record in records.items():
-            previous = previous_records.get(ext)
-            if previous is None or previous.state is record.state:
-                continue
-            if record.state.value not in TRANSITIONS[previous.state.value]:
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    f"illegal tracker-sync transition {previous.state.value} -> "
-                    f"{record.state.value} for {ext!r}",
-                    field="state",
-                )
+        illegal = next(
+            (
+                (ext, previous, record)
+                for ext, record in records.items()
+                if (previous := previous_records.get(ext)) is not None
+                and previous.state is not record.state
+                and record.state.value not in TRANSITIONS[previous.state.value]
+            ),
+            None,
+        )
+        if illegal is not None:
+            ext, previous, record = illegal
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"illegal tracker-sync transition {previous.state.value} -> "
+                f"{record.state.value} for {ext!r}",
+                field="state",
+            )
         self._records = records
         if not persist:
             return
@@ -345,11 +361,11 @@ class TrackerSync:
             raise
         from . import loop_contract  # lazy: emission helpers stay out of import time
 
-        for ext in sorted(records):
+        def emit_changed(ext: str) -> None:
             record = records[ext]
             previous = previous_records.get(ext)
             if previous is not None and previous.state is record.state:
-                continue
+                return
             try:
                 loop_contract.emit_transition(
                     table="swarm.tracker-sync", entity_kind="tracker-sync", entity_id=ext,
@@ -359,7 +375,9 @@ class TrackerSync:
                     state_dir=self._state_path.parent,
                 )
             except Exception:  # noqa: BLE001 - post-commit audit is fail-open (drop already counted); continue remaining records
-                continue
+                return
+
+        kernel.each(emit_changed, sorted(records))
 
     def _save(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -385,11 +403,10 @@ class TrackerSync:
         )
 
     def _blocked_records(self, intents: list[SyncIntent], stamp: str) -> dict[str, SyncRecord]:
-        records: dict[str, SyncRecord] = {}
-        for intent in intents:
+        def blocked(intent: SyncIntent) -> SyncRecord:
             local_fp = content_fingerprint(intent.title, intent.body)
             previous = self._records.get(intent.external_id)
-            records[intent.external_id] = SyncRecord(
+            return SyncRecord(
                 external_id=intent.external_id,
                 kind=intent.kind,
                 phase_id=intent.phase_id,
@@ -404,7 +421,8 @@ class TrackerSync:
                 error="BLOCKED-ON-HITL-06: live tracker writes are blocked until HITL-06 is answered",
                 updated_at=stamp,
             )
-        return records
+
+        return {intent.external_id: blocked(intent) for intent in intents}
 
     def _write_remote(
         self,
@@ -510,7 +528,8 @@ class TrackerSync:
 
         records: dict[str, SyncRecord] = {}
         conflicts: list[str] = []
-        for intent in intents:
+
+        def reconcile(intent: SyncIntent) -> None:
             ext = intent.external_id
             local_fp = content_fingerprint(intent.title, intent.body)
             entry = self._mapping.get(ext)
@@ -550,7 +569,7 @@ class TrackerSync:
                     error=self._redacted(f"read failed ({label} {exc.code.value}): {exc}"),
                     updated_at=stamp,
                 )
-                continue
+                return
             remote_fp = _remote_fingerprint(remote_record)
 
             if remote_record is not None and remote_fp == local_fp:
@@ -567,7 +586,7 @@ class TrackerSync:
                     updated_at=stamp,
                 )
                 self._mapping[ext] = {"remote_id": remote_id, "fingerprint": local_fp, "last_synced_at": stamp}
-                continue
+                return
 
             if remote_record is not None and remote_fp != base_fp:
                 records[ext] = replace(
@@ -583,7 +602,7 @@ class TrackerSync:
                     updated_at=stamp,
                 )
                 conflicts.append(ext)
-                continue
+                return
 
             if dry_run:
                 records[ext] = replace(
@@ -598,7 +617,7 @@ class TrackerSync:
                     error="dry run: write not attempted",
                     updated_at=stamp,
                 )
-                continue
+                return
 
             record, mapping = self._attempt_write(
                 intent, remote_record, remote_id, local_fp, remote_fp, base_fp, previous, stamp
@@ -606,6 +625,8 @@ class TrackerSync:
             records[ext] = record
             if mapping is not None:
                 self._mapping[ext] = mapping
+
+        kernel.each(reconcile, intents)
 
         self._commit_records(records, persist=not dry_run)
         return self._report(records, conflicts, blocked=False)

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from itertools import chain, starmap
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +66,24 @@ def _omp_tools(root: Path) -> list[str]:
     return sorted(set(_OMP_TOOL.findall(text)))
 
 
+def _agent_record(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        raise SwarmError(ErrorCode.E_INPUT, "agents.json entry is missing an id")
+    capabilities = entry.get("capabilities") or []
+    scripts = entry.get("scripts") or []
+    if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
+        raise SwarmError(ErrorCode.E_INPUT, f"agent {entry['id']} capabilities must be strings")
+    if not isinstance(scripts, list) or any(not isinstance(item, str) for item in scripts):
+        raise SwarmError(ErrorCode.E_INPUT, f"agent {entry['id']} scripts must be strings")
+    return {
+        "id": entry["id"],
+        "code": str(entry.get("code") or ""),
+        "slug": str(entry.get("slug") or ""),
+        "capabilities": sorted(capabilities),
+        "scripts": sorted(scripts),
+    }
+
+
 def build_capability_manifest(root: Path) -> dict[str, Any]:
     """Build the deterministic capability manifest for the repository rooted at `root`."""
     try:
@@ -72,46 +92,23 @@ def build_capability_manifest(root: Path) -> dict[str, Any]:
         raise SwarmError(ErrorCode.E_INPUT, f"agents.json is not valid JSON: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("agents"), list):
         raise SwarmError(ErrorCode.E_INPUT, "agents.json must carry an agents list")
-    agents: list[dict[str, Any]] = []
-    for entry in doc["agents"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-            raise SwarmError(ErrorCode.E_INPUT, "agents.json entry is missing an id")
-        capabilities = entry.get("capabilities") or []
-        scripts = entry.get("scripts") or []
-        if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
-            raise SwarmError(ErrorCode.E_INPUT, f"agent {entry['id']} capabilities must be strings")
-        if not isinstance(scripts, list) or any(not isinstance(item, str) for item in scripts):
-            raise SwarmError(ErrorCode.E_INPUT, f"agent {entry['id']} scripts must be strings")
-        agents.append(
-            {
-                "id": entry["id"],
-                "code": str(entry.get("code") or ""),
-                "slug": str(entry.get("slug") or ""),
-                "capabilities": sorted(capabilities),
-                "scripts": sorted(scripts),
-            }
-        )
-    agents.sort(key=lambda agent: str(agent["id"]))
+    agents = sorted((_agent_record(entry) for entry in doc["agents"]), key=lambda agent: str(agent["id"]))
 
     registry_doc = tool_registry.load_document()
-    tools: list[dict[str, Any]] = []
-    for owner, entry in tool_registry.iter_entries(registry_doc):
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        owners = sorted({str(entry.get("owner") or owner)})
-        tools.append(
+    tools: list[dict[str, Any]] = sorted(
+        (
             {
                 "name": name,
-                "owners": owners,
+                "owners": [str(entry.get("owner") or owner)],
                 "entrypoint": str(entry.get("entrypoint") or ""),
                 "handler": str(entry.get("handler") or ""),
                 "serving_layers": ["python"],
             }
-        )
-    tools.sort(key=lambda tool: str(tool["name"]))
+            for owner, entry in tool_registry.iter_entries(registry_doc)
+            if isinstance(entry, dict) and isinstance(name := entry.get("name"), str) and name
+        ),
+        key=lambda tool: str(tool["name"]),
+    )
 
     nif_exports = _nif_exports(root)
     pyo3_exports = _pyo3_exports(root)
@@ -160,44 +157,51 @@ def validate_manifest(manifest: dict[str, Any], root: Path) -> list[str]:
 
     assert isinstance(agents, list) and isinstance(tools, list)
     seen_agents: set[str] = set()
-    for idx, agent in enumerate(agents):
+
+    def agent_problems(idx: int, agent: Any) -> Iterator[str]:
         if not isinstance(agent, dict):
-            problems.append(f"agent[{idx}] is not an object")
-            continue
+            yield f"agent[{idx}] is not an object"
+            return
         agent_id = agent.get("id")
         if not isinstance(agent_id, str) or not agent_id:
-            problems.append(f"agent[{idx}] has an invalid id")
-            continue
+            yield f"agent[{idx}] has an invalid id"
+            return
         if agent_id in seen_agents:
-            problems.append(f"duplicate agent id: {agent_id}")
+            yield f"duplicate agent id: {agent_id}"
         seen_agents.add(agent_id)
         scripts = agent.get("scripts")
         if not isinstance(scripts, list) or any(not isinstance(s, str) for s in scripts):
-            problems.append(f"agent {agent_id}: scripts must be a list of strings")
-            continue
-        for script in scripts:
-            candidates = (root / script, root / "scripts" / script)
-            if not any(candidate.is_file() for candidate in candidates):
-                problems.append(f"agent {agent_id}: script missing: {script}")
+            yield f"agent {agent_id}: scripts must be a list of strings"
+            return
+        yield from (
+            f"agent {agent_id}: script missing: {script}"
+            for script in scripts
+            if not any(candidate.is_file() for candidate in (root / script, root / "scripts" / script))
+        )
+
+    problems.extend(chain.from_iterable(starmap(agent_problems, enumerate(agents))))
 
     seen_tools: set[str] = set()
-    for idx, tool in enumerate(tools):
+
+    def tool_problems(idx: int, tool: Any) -> Iterator[str]:
         if not isinstance(tool, dict):
-            problems.append(f"tool[{idx}] is not an object")
-            continue
+            yield f"tool[{idx}] is not an object"
+            return
         name = tool.get("name")
         if not isinstance(name, str) or not name:
-            problems.append(f"tool[{idx}] has an invalid name")
-            continue
+            yield f"tool[{idx}] has an invalid name"
+            return
         if name in seen_tools:
-            problems.append(f"duplicate tool name: {name}")
+            yield f"duplicate tool name: {name}"
         seen_tools.add(name)
         layers = tool.get("serving_layers")
         if not isinstance(layers, list) or not layers:
-            problems.append(f"tool {name}: no serving layer recorded")
-            continue
+            yield f"tool {name}: no serving layer recorded"
+            return
         if "python" in layers:
             rel = _handler_file(str(tool.get("handler") or ""))
             if rel is None or not (root / rel).is_file():
-                problems.append(f"tool {name}: python handler file missing ({tool.get('handler')!r})")
+                yield f"tool {name}: python handler file missing ({tool.get('handler')!r})"
+
+    problems.extend(chain.from_iterable(starmap(tool_problems, enumerate(tools))))
     return problems

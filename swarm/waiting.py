@@ -79,9 +79,11 @@ def explain_task(task: Mapping[str, Any], *, now_s: float) -> dict[str, Any] | N
             "foreign_state": "pending",
             "item_id": bus.get("item_id"),
         }
-        for key in ("fingerprint", "published", "due_at", "graph_id", "node_id"):
-            if bus.get(key) is not None:
-                out[key] = bus[key]
+        out.update({
+            key: bus[key]
+            for key in ("fingerprint", "published", "due_at", "graph_id", "node_id")
+            if bus.get(key) is not None
+        })
         created, sla = bus.get("created_s"), bus.get("sla_class")
         if isinstance(created, (int, float)) and not isinstance(created, bool) and isinstance(sla, str):
             out["burn_s"] = fsm_map.htil_burn(str(bus["item_id"]), sla, now_s, float(created))["burn_s"]
@@ -103,11 +105,8 @@ def explain_task(task: Mapping[str, Any], *, now_s: float) -> dict[str, Any] | N
 
 def explain_waiting(tasks: Iterable[Mapping[str, Any]], *, now_s: float) -> list[dict[str, Any]]:
     """Every waiting node's explanation, in task order."""
-    out: list[dict[str, Any]] = []
-    for task in tasks:
-        if task.get("state") in _TERMINAL:
-            continue
-        got = explain_task(task, now_s=now_s)
-        if got is not None:
-            out.append(got)
-    return out
+    return [
+        got
+        for task in tasks
+        if task.get("state") not in _TERMINAL and (got := explain_task(task, now_s=now_s)) is not None
+    ]

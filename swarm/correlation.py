@@ -114,16 +114,15 @@ def _notes_dict(value: object) -> dict[str, Any] | None:
 
 
 def _node_id_from(row: object) -> str | None:
-    for notes_key in ("notes_json", "notes"):
-        notes = _notes_dict(_row_get(row, notes_key))
-        if not notes:
-            continue
-        for key in ("node_id", "graph_node_id"):
-            if key in notes:
-                node_id = validate_id(notes.get(key), "node_id")
-                if node_id is not None:
-                    return node_id
-    return None
+    parsed = (_notes_dict(_row_get(row, column)) for column in ("notes_json", "notes"))
+    node_ids = (
+        validate_id(notes.get(key), "node_id")
+        for notes in parsed
+        if notes
+        for key in ("node_id", "graph_node_id")
+        if key in notes
+    )
+    return next((node_id for node_id in node_ids if node_id is not None), None)
 
 
 def context_for_task(row: object) -> CorrelationContext:

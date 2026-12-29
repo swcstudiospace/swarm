@@ -27,8 +27,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, TypeGuard
+from functools import reduce
+from itertools import accumulate, repeat, starmap, takewhile
+from typing import Any, Literal, Mapping, TypeGuard, TypeVar
+
+from .continuum import kernel
 
 __all__ = [
     "HistoryRequest",
@@ -49,6 +55,21 @@ _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 _I32_MIN = -(2**31)
 _I32_MAX = 2**31 - 1
+
+# A quoted string (an unterminated one swallows the rest) or one container bracket.
+_DEPTH_TOKEN = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[{}\[\]]', re.DOTALL)
+_BRACKET_STEP = {"{": 1, "[": 1, "}": -1, "]": -1}
+# Characters json.dumps(ensure_ascii=True) may write as more than one byte.
+_ESCAPED_CHARS = re.compile(r"[^ !#-\[\]-~]+")
+_ASTRAL_CHAR = re.compile("[\U00010000-\U0010ffff]")
+
+_Item = TypeVar("_Item")
+
+
+def _popped(stack: list[_Item]) -> Iterator[_Item]:
+    """Pop ``stack`` lazily until it is empty; the consumer may push more between items."""
+    # All C: a walk over thousands of nodes pays no Python frame per pop.
+    return map(list.pop, takewhile(len, repeat(stack)))
 
 
 class OrchStatusCodecError(ValueError):
@@ -143,11 +164,11 @@ _KNOWN_FIELDS = frozenset(
 def _check_known_fields(fields: Mapping[str, Any]) -> None:
     """Whole-value wire checks over known fields only, at wire depth 1."""
     try:
-        items = [(key, fields[key]) for key in fields if key in _KNOWN_FIELDS]
+        values = [fields[key] for key in fields if key in _KNOWN_FIELDS]
     except Exception:
         raise OverflowError("unreadable mapping") from None
-    for _key, value in items:
-        _check_i64(value, 1)
+
+    kernel.each(lambda value: _check_i64(value, 1), values)
 
 
 class _RawObject(list[tuple[str, Any]]):
@@ -181,8 +202,8 @@ def _parse_int_literal(text: str) -> Any:
 def _check_parsed_strict(value: Any, depth: int) -> None:
     """Strict raw-parse walk: depth, duplicates, i64 range and finiteness."""
     stack: list[tuple[Any, int]] = [(value, depth)]
-    while stack:
-        item, item_depth = stack.pop()
+
+    def check_node(item: Any, item_depth: int) -> None:
         if item_depth > _MAX_DEPTH:
             raise _TooDeep()
         if isinstance(item, _ParsedBigInt):
@@ -195,26 +216,33 @@ def _check_parsed_strict(value: Any, depth: int) -> None:
                 raise OverflowError(item)
         elif isinstance(item, _RawObject):
             seen: set[str] = set()
-            for key, child in item:
+
+            def push_unique(key: str, child: Any) -> None:
                 if key in seen:
                     raise ValueError(key)
                 seen.add(key)
                 stack.append((child, item_depth + 1))
+
+            kernel.each_star(push_unique, item)
         elif isinstance(item, list):
             stack.extend((child, item_depth + 1) for child in item)
+
+    kernel.each_star(check_node, _popped(stack))
 
 
 def _check_parsed_depth(value: Any, depth: int) -> None:
     """Depth-only raw-parse walk for an unknown field on the bytes path."""
     stack: list[tuple[Any, int]] = [(value, depth)]
-    while stack:
-        item, item_depth = stack.pop()
+
+    def check_node(item: Any, item_depth: int) -> None:
         if item_depth > _MAX_DEPTH:
             raise _TooDeep()
         if isinstance(item, _RawObject):
             stack.extend((child, item_depth + 1) for _key, child in item)
         elif isinstance(item, list):
             stack.extend((child, item_depth + 1) for child in item)
+
+    kernel.each_star(check_node, _popped(stack))
 
 
 def _convert_parsed(value: Any) -> Any:
@@ -226,30 +254,26 @@ def _convert_parsed(value: Any) -> Any:
     """
     converted: dict[int, Any] = {}
     stack: list[tuple[Any, int, bool]] = [(value, 0, False)]
-    while stack:
-        item, depth, expanded = stack.pop()
+
+    def convert_node(item: Any, depth: int, expanded: bool) -> None:
         if depth > _MAX_DEPTH:
             raise _TooDeep()
         if isinstance(item, _RawObject):
+            fields: dict[str, Any] = {}
+            kernel.each(lambda pair: fields.setdefault(*pair), item)
             if expanded:
-                obj: dict[str, Any] = {}
-                for key, child in item:
-                    if key not in obj:
-                        obj[key] = converted.get(id(child), child)
-                converted[id(item)] = obj
+                converted[id(item)] = {key: converted.get(id(child), child) for key, child in fields.items()}
             else:
                 stack.append((item, depth, True))
-                seen_keys: set[str] = set()
-                for key, child in item:
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        stack.append((child, depth + 1, False))
+                stack.extend((child, depth + 1, False) for child in fields.values())
         elif isinstance(item, list):
             if expanded:
                 converted[id(item)] = [converted.get(id(child), child) for child in item]
             else:
                 stack.append((item, depth, True))
                 stack.extend((child, depth + 1, False) for child in item)
+
+    kernel.each_star(convert_node, _popped(stack))
     return converted.get(id(value), value)
 
 
@@ -262,25 +286,10 @@ def _check_text_depth(text: str) -> None:
     ``_MAX_DEPTH + 1`` sits at node depth ``_MAX_DEPTH``; anything deeper is
     past the bound for every node it contains.
     """
-    depth = 0
-    in_string = False
-    escaped = False
-    for char in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char in "{[":
-            depth += 1
-            if depth > _MAX_DEPTH + 1:
-                raise _TooDeep()
-        elif char in "}]" and depth > 0:
-            depth -= 1
+    steps = (_BRACKET_STEP.get(token[0], 0) for token in _DEPTH_TOKEN.finditer(text))
+    depths = accumulate(steps, lambda depth, step: max(depth + step, 0), initial=0)
+    if any(depth > _MAX_DEPTH + 1 for depth in depths):
+        raise _TooDeep()
 
 
 def _check_and_convert_request(value: Any) -> Any:
@@ -296,7 +305,8 @@ def _check_and_convert_request(value: Any) -> Any:
         _check_parsed_strict(value, 0)
         return _convert_parsed(value)
     seen_known: set[str] = set()
-    for key, child in value:
+
+    def check_field(key: str, child: Any) -> None:
         if key in _KNOWN_FIELDS:
             if key in seen_known:
                 raise ValueError(key)
@@ -304,6 +314,8 @@ def _check_and_convert_request(value: Any) -> Any:
             _check_parsed_strict(child, 1)
         else:
             _check_parsed_depth(child, 1)
+
+    kernel.each_star(check_field, value)
     return _convert_parsed(value)
 
 
@@ -318,8 +330,8 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
     """
     stack: list[tuple[Any, int]] = [(value, depth)]
     seen: set[tuple[int, int]] = set()
-    while stack:
-        item, depth = stack.pop()
+
+    def check_node(item: Any, depth: int) -> None:
         # Same counting as Rust Parser::value / ensure_finite_at: every node
         # (scalars included) deeper than _MAX_DEPTH is refused, so boundary
         # rows are accepted/rejected identically on all three paths.
@@ -339,7 +351,7 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
             # at ever-greater depths and still hits _TooDeep above.
             marker = (id(item), depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 # JSON objects have string keys; json.dumps would silently
@@ -355,7 +367,7 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
         elif isinstance(item, (list, tuple)):
             marker = (id(item), depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 children = list(item)
@@ -366,6 +378,8 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
             pass
         else:
             raise OverflowError("non-JSON value")
+
+    kernel.each_star(check_node, _popped(stack))
     return value
 
 
@@ -381,14 +395,14 @@ def _has_non_string_key(value: Any, depth: int = 0) -> bool:
     # JSON) instead of being silently pruned, mirroring Rust.
     stack: list[tuple[Any, int]] = [(value, depth)]
     seen: set[tuple[int, int]] = set()
-    while stack:
-        item, depth = stack.pop()
+
+    def is_faulty(item: Any, depth: int) -> bool | None:
         if depth > _MAX_DEPTH:
             return True
         if isinstance(item, Mapping):
             marker = (id(item), depth)
             if marker in seen:
-                continue
+                return None
             seen.add(marker)
             try:
                 if any(not isinstance(key, str) for key in item):
@@ -400,14 +414,16 @@ def _has_non_string_key(value: Any, depth: int = 0) -> bool:
         elif isinstance(item, (list, tuple)):
             marker = (id(item), depth)
             if marker in seen:
-                continue
+                return None
             seen.add(marker)
             try:
                 children = list(item)
             except Exception:
                 return True
             stack.extend((child, depth + 1) for child in children)
-    return False
+        return None
+
+    return kernel.first_star(is_faulty, _popped(stack)) is not None
 
 
 def _check_finite_at(value: Any, depth: int) -> None:
@@ -419,8 +435,8 @@ def _check_finite_at(value: Any, depth: int) -> None:
     """
     stack: list[tuple[Any, int]] = [(value, depth)]
     seen: set[tuple[int, int]] = set()
-    while stack:
-        item, item_depth = stack.pop()
+
+    def check_node(item: Any, item_depth: int) -> None:
         # A non-finite float is the distinct encode fault even past the
         # depth bound; classify it before the depth check (Rust likewise).
         if isinstance(item, float) and not math.isfinite(item):
@@ -442,7 +458,7 @@ def _check_finite_at(value: Any, depth: int) -> None:
             # walk only judges finiteness, depth, integers and keys.
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 if any(not isinstance(key, str) for key in item):
@@ -456,7 +472,7 @@ def _check_finite_at(value: Any, depth: int) -> None:
         elif isinstance(item, (list, tuple)):
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 children = list(item)
@@ -467,6 +483,8 @@ def _check_finite_at(value: Any, depth: int) -> None:
             pass
         else:
             raise OverflowError("non-JSON value")
+
+    kernel.each_star(check_node, _popped(stack))
 
 
 def _loads(
@@ -489,10 +507,13 @@ def _loads(
             # those in known fields, as the Rust parser + scoped checks do.
             return _RawObject(pairs)
         obj: dict[str, Any] = {}
-        for key, item in pairs:
+
+        def add_unique(key: str, item: Any) -> None:
             if key in obj:
                 raise ValueError(key)
             obj[key] = item
+
+        kernel.each_star(add_unique, pairs)
         return obj
 
     try:
@@ -542,24 +563,24 @@ def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
     """
     stack: list[tuple[Any, int]] = [(row, depth)]
     seen: set[tuple[int, int]] = set()
-    while stack:
-        item, item_depth = stack.pop()
+
+    def check_node(item: Any, item_depth: int) -> None:
         if item_depth > _MAX_DEPTH:
             raise _input("invalid JSON")
         if _is_int(item):
             if not (_I64_MIN <= item <= _I64_MAX):
                 raise _input("invalid JSON")
-            continue
+            return
         if isinstance(item, float):
             if not math.isfinite(item):
                 raise _input("invalid JSON")
-            continue
+            return
         if item is None or isinstance(item, (str, bool)):
-            continue
+            return
         if isinstance(item, dict):
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 if any(not isinstance(key, str) for key in item):
@@ -573,7 +594,7 @@ def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
         elif isinstance(item, (list, tuple)):
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return
             seen.add(marker)
             try:
                 children = list(item)
@@ -583,16 +604,18 @@ def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
         else:
             raise _input("invalid JSON")
 
+    kernel.each_star(check_node, _popped(stack))
+
 
 def _rows_of(items: Any, name: str, depth: int = 0) -> tuple[dict[str, Any], ...]:
-    rows: list[dict[str, Any]] = []
-    for item in items:
+    def checked_row(item: Any) -> dict[str, Any]:
         if not isinstance(item, Mapping) or any(not isinstance(k, str) for k in item):
             raise _bad_field(name)
         row = item if isinstance(item, dict) else dict(item)
         _check_row_values(row, depth)
-        rows.append(row)
-    return tuple(rows)
+        return row
+
+    return tuple(map(checked_row, items))
 
 
 def _now_wall_of(fields: Mapping[str, Any]) -> float | int:
@@ -612,12 +635,13 @@ def _event_walls_of(
         return ()
     if not isinstance(value, Mapping):
         raise _bad_field("event_walls")
-    walls: list[tuple[str, tuple[int | float, ...]]] = []
-    for lane, entries in value.items():
+
+    def lane_walls(lane: Any, entries: Any) -> tuple[str, tuple[int | float, ...]]:
         if not isinstance(entries, (list, tuple)) or not all(_is_number(item) for item in entries):
             raise _bad_field("event_walls")
-        walls.append((lane, tuple(entries)))
-    return tuple(walls)
+        return lane, tuple(entries)
+
+    return tuple(starmap(lane_walls, value.items()))
 
 
 def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
@@ -664,9 +688,9 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     now_wall = _now_wall_of(fields)
     event_walls = _event_walls_of(fields)
 
-    verdicts: list[VerdictEntry] = []
     seen: set[str] = set()
-    for entry in _list_of(fields, "verdicts"):
+
+    def verdict_entry(entry: Any) -> VerdictEntry:
         if not isinstance(entry, Mapping):
             raise _bad_field("verdicts")
         task_id = _str_of(entry, "task_id")
@@ -674,7 +698,9 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         if task_id in seen:
             raise _input("request field verdicts has a duplicate task entry")
         seen.add(task_id)
-        verdicts.append(VerdictEntry(task_id=task_id, rows=rows))
+        return VerdictEntry(task_id=task_id, rows=rows)
+
+    verdicts = tuple(map(verdict_entry, _list_of(fields, "verdicts")))
 
     if mode_text == "list":
         mode: OrchStatusMode = "list"
@@ -720,7 +746,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         swarm_dir=swarm_dir,
         events=events,
         tasks=tuple(tasks),
-        verdicts=tuple(verdicts),
+        verdicts=verdicts,
         history=history,
         now_wall=now_wall,
         event_walls=event_walls,
@@ -742,8 +768,8 @@ def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
     except Exception:
         return True
     seen: set[tuple[int, int]] = set()
-    while stack:
-        item, item_depth = stack.pop()
+
+    def is_faulty(item: Any, item_depth: int) -> bool | None:
         if item_depth > _MAX_DEPTH:
             return True
         if isinstance(item, Mapping):
@@ -751,7 +777,7 @@ def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
                 return True
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return None
             seen.add(marker)
             try:
                 stack.extend((child, item_depth + 1) for child in item.values())
@@ -760,13 +786,15 @@ def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
         elif isinstance(item, (list, tuple)):
             marker = (id(item), item_depth)
             if marker in seen:
-                continue
+                return None
             seen.add(marker)
             try:
                 stack.extend((child, item_depth + 1) for child in item)
             except Exception:
                 return True
-    return False
+        return None
+
+    return kernel.first_star(is_faulty, _popped(stack)) is not None
 
 
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
@@ -785,8 +813,8 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     def _rows(rows: Any, name: str, depth: int) -> tuple[dict[str, Any], ...]:
         if not isinstance(rows, (list, tuple)):
             raise _bad_field(name)
-        out: list[dict[str, Any]] = []
-        for row in rows:
+
+        def validated_row(row: Any) -> dict[str, Any]:
             if not isinstance(row, Mapping):
                 raise _bad_field(name)
             if _has_non_string_key(row, depth):
@@ -794,8 +822,9 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
             converted = row if isinstance(row, dict) else dict(row)
             if _has_nested_non_dict_mapping(converted, depth):
                 raise _input("invalid JSON")
-            out.append(converted)
-        return tuple(out)
+            return converted
+
+        return tuple(map(validated_row, rows))
 
     if not isinstance(request.mode, str):
         raise _bad_field("mode")
@@ -819,8 +848,8 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         raise _input("invalid JSON")
     if not isinstance(request.event_walls, (list, tuple)):
         raise _bad_field("event_walls")
-    event_walls_validated: list[tuple[str, tuple[int | float, ...]]] = []
-    for item in request.event_walls:
+
+    def validated_walls(item: tuple[str, tuple[int | float, ...]]) -> tuple[str, tuple[int | float, ...]]:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             raise _bad_field("event_walls")
         lane, walls = item[0], item[1]
@@ -832,13 +861,15 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
             raise _bad_field("event_walls")
         if any(_is_int(wall) and not (_I64_MIN <= wall <= _I64_MAX) for wall in walls):
             raise _input("invalid JSON")
-        event_walls_validated.append((lane, tuple(walls)))
+        return lane, tuple(walls)
+
+    event_walls_validated = list(map(validated_walls, request.event_walls))
 
     if not isinstance(request.verdicts, (list, tuple)):
         raise _bad_field("verdicts")
-    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
     seen_task_ids: set[str] = set()
-    for entry in request.verdicts:
+
+    def validated_verdict(entry: VerdictEntry) -> tuple[str, tuple[dict[str, Any], ...]]:
         if not isinstance(entry, VerdictEntry):
             raise _bad_field("verdicts")
         if not isinstance(entry.task_id, str):
@@ -847,7 +878,9 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         if entry.task_id in seen_task_ids:
             raise _input("request field verdicts has a duplicate task entry")
         seen_task_ids.add(entry.task_id)
-        verdicts_validated.append((entry.task_id, rows_value))
+        return entry.task_id, rows_value
+
+    verdicts_validated = list(map(validated_verdict, request.verdicts))
 
     if request.mode not in ("list", "history"):
         raise _input('request field mode must be "list" or "history"')
@@ -883,20 +916,22 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
             "task": task_row,
             "transitions": transitions_value,
         }
-    seen_lanes: set[str] = set()
-    for lane, _walls in event_walls_validated:
-        if lane in seen_lanes:
-            raise _input("invalid JSON")
-        seen_lanes.add(lane)
+    # A duplicate lane must never be silently dropped by the mapping.
+    event_walls_obj: dict[str, list[Any]] = {lane: list(walls) for lane, walls in event_walls_validated}
+    if len(event_walls_obj) != len(event_walls_validated):
+        raise _input("invalid JSON")
 
     def _nonfinite() -> OrchStatusCodecError:
         return _input("request contains a non-finite number")
 
     if isinstance(request.now_wall, float) and not math.isfinite(request.now_wall):
         raise _nonfinite()
-    for _lane, walls in event_walls_validated:
-        if any(isinstance(wall, float) and not math.isfinite(wall) for wall in walls):
-            raise _nonfinite()
+    if any(
+        isinstance(wall, float) and not math.isfinite(wall)
+        for _lane, walls in event_walls_validated
+        for wall in walls
+    ):
+        raise _nonfinite()
 
     def _finite_at(value: Any, depth: int) -> None:
         try:
@@ -906,27 +941,18 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         except (OverflowError, RecursionError, _TooDeep):
             raise _input("invalid JSON") from None
 
-    for row in tasks_value:
-        _finite_at(row, 2)
-    for _task_id, rows_value in verdicts_validated:
-        for row in rows_value:
-            _finite_at(row, 4)
+    kernel.each(lambda row: _finite_at(row, 2), tasks_value)
+    kernel.each(
+        lambda row: _finite_at(row, 4),
+        (row for _task_id, rows_value in verdicts_validated for row in rows_value),
+    )
     if history_task is not None:
         # Whole task object at wire depth 2 (values at 3), one walk
         # matching _has_non_string_key(task_row, 2) above, the Rust
         # task-at-2/values-at-3 checks, and the final _check_i64 walk
         # from the request root, so boundary-depth faults agree.
         _finite_at(history_task, 2)
-    for row in transitions_value:
-        _finite_at(row, 3)
-    # Build the lane map explicitly so a duplicate lane can never be
-    # silently dropped by a dict comprehension, even if the duplicate
-    # check above is bypassed or reordered later.
-    event_walls_obj: dict[str, list[Any]] = {}
-    for lane, walls in event_walls_validated:
-        if lane in event_walls_obj:
-            raise _input("invalid JSON")
-        event_walls_obj[lane] = list(walls)
+    kernel.each(lambda row: _finite_at(row, 3), transitions_value)
     return {
         "mode": request.mode,
         "agent": request.agent,
@@ -984,15 +1010,9 @@ def encode_request(request: OrchStatusRequest) -> bytes:
             hit = _str_costs.get(id(text))
             if hit is not None and hit[0] is text:
                 return hit[1]
-            cost = 2
-            for char in text:
-                code = ord(char)
-                if char in '"\\' or code < 0x20 or code > 0xFFFF:
-                    cost += 12 if code > 0xFFFF else 6
-                elif code < 0x7F:
-                    cost += 1
-                else:
-                    cost += 6
+            escaped = len(text) - len(_ESCAPED_CHARS.sub("", text))
+            # Six bytes per escaped or non-ASCII character, twelve past the BMP.
+            cost = 2 + len(text) + 5 * escaped + 6 * len(_ASTRAL_CHAR.findall(text))
             _str_costs[id(text)] = (text, cost)
             return cost
 
@@ -1021,8 +1041,8 @@ def encode_request(request: OrchStatusRequest) -> bytes:
             if key in _active:
                 raise OverflowError("expanded size")
             _active.add(key)
-            total = 2
-            for child in children:
+
+            def add_child(total: int, child: Any) -> int:
                 if isinstance(item, Mapping):
                     key_text, child_value = child
                     total += _str_bytes(key_text) if isinstance(key_text, str) else 8
@@ -1033,6 +1053,9 @@ def encode_request(request: OrchStatusRequest) -> bytes:
                 total += 2 * depth + 4
                 if total > 1_000_000:
                     raise OverflowError("expanded size")
+                return total
+
+            total = reduce(add_child, children, 2)
             _active.discard(key)
             _memo[key] = total
             return total

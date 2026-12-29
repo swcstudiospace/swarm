@@ -24,6 +24,7 @@ Uncited plans are the control group.
 from __future__ import annotations
 
 from typing import Any, Mapping
+from .continuum import kernel
 
 CITED = "cited"
 UNCITED = "uncited"
@@ -99,14 +100,11 @@ def task_first_pass(outcome: Mapping[str, Any]) -> bool | None:
 
 def plan_task_ids(plan: Mapping[str, Any]) -> list[str]:
     """Task ids listed on a plan record, in record order."""
-    tasks = plan.get("tasks") or []
-    ids: list[str] = []
-    for t in tasks:
-        if isinstance(t, Mapping):
-            tid = t.get("task_id")
-            if isinstance(tid, str) and tid:
-                ids.append(tid)
-    return ids
+    return [
+        tid
+        for t in plan.get("tasks") or []
+        if isinstance(t, Mapping) and isinstance(tid := t.get("task_id"), str) and tid
+    ]
 
 
 def plan_status(plan: Mapping[str, Any], outcomes_by_task: Mapping[str, Mapping[str, Any]]) -> str:
@@ -151,18 +149,24 @@ def summarize(
     A group with no outcomes gets ``None`` rates (no denominator), never 0.
     """
     groups: dict[str, dict[str, Any]] = {g: _blank_group() for g in GROUPS}
-    for plan in plans:
+
+    def count_plan(plan: Mapping[str, Any]) -> None:
         stats = groups[group_of(plan)]
         stats["plans"] += 1
         status = plan_status(plan, outcomes_by_task)
         stats[status] += 1
         if status != UNKNOWN:
             stats["with_outcomes"] += 1
-    for stats in groups.values():
+
+    kernel.each(count_plan, plans)
+
+    def set_rates(stats: dict[str, Any]) -> None:
         denominator = stats["with_outcomes"]
         if denominator:
             stats["first_pass_rate"] = stats["first_pass"] / denominator
             stats["rework_rate"] = stats["reworked"] / denominator
+
+    kernel.each(set_rates, groups.values())
     total = len(plans)
     with_outcomes = sum(s["with_outcomes"] for s in groups.values())
     first_pass = sum(s["first_pass"] for s in groups.values())
@@ -197,11 +201,11 @@ def collect_outcome(store: Any, task_id: str) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         loops = 0
     rework_transitions = sum(1 for t in history or [] if isinstance(t, Mapping) and t.get("to_state") == REWORK_TRANSITION)
-    verdicts = []
-    if isinstance(latest, Mapping):
-        for gate, verdict_row in latest.items():
-            if isinstance(verdict_row, Mapping) and isinstance(verdict_row.get("verdict"), str):
-                verdicts.append({"gate": gate, "verdict": verdict_row["verdict"]})
+    verdicts = [
+        {"gate": gate, "verdict": verdict_row["verdict"]}
+        for gate, verdict_row in (latest.items() if isinstance(latest, Mapping) else ())
+        if isinstance(verdict_row, Mapping) and isinstance(verdict_row.get("verdict"), str)
+    ]
     return {
         "task_id": task_id,
         "rework_loops": loops,
@@ -212,17 +216,18 @@ def collect_outcome(store: Any, task_id: str) -> dict[str, Any] | None:
 
 def collect_plan_outcomes(store: Any, plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Read-only outcome rows for every task of ``plan`` the store still holds."""
-    outcomes: dict[str, dict[str, Any]] = {}
-    for task_id in plan_task_ids(plan):
-        outcome = collect_outcome(store, task_id)
-        if outcome is not None:
-            outcomes[task_id] = outcome
-    return outcomes
+    return {
+        task_id: outcome
+        for task_id in plan_task_ids(plan)
+        if (outcome := collect_outcome(store, task_id)) is not None
+    }
 
 
 def summarize_store(store: Any, plans: list[Mapping[str, Any]]) -> dict[str, Any]:
     """Convenience: collect read-only outcomes for ``plans``, then :func:`summarize`."""
-    outcomes: dict[str, dict[str, Any]] = {}
-    for plan in plans:
-        outcomes.update(collect_plan_outcomes(store, plan))
+    outcomes = {
+        task_id: outcome
+        for plan in plans
+        for task_id, outcome in collect_plan_outcomes(store, plan).items()
+    }
     return summarize(plans, outcomes)

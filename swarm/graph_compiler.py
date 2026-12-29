@@ -69,7 +69,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +77,7 @@ from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
 from .gsd_bind import _HEADING_RE, _NUMBERED_HEADING_RE, _step_id_from_heading, parse_steps
 from .scheduler_ports import PhaseVerdict, WorkflowStage
+from .continuum import kernel
 
 __all__ = [
     "COMPILER_VERSION",
@@ -139,16 +140,15 @@ def _node_id(node: Any) -> str:
 
 
 def _node_deps(node: Mapping[str, Any]) -> list[str]:
-    for key in _DEP_KEYS:
-        deps = node.get(key)
-        if deps is None:
-            continue
-        if isinstance(deps, str):
-            return [d.strip() for d in re.split(r"[,\s]+", deps) if d.strip()]
-        if isinstance(deps, (list, tuple)):
-            return [str(d) for d in deps]
-        raise _bad_shape(f"node {_node_id(node)}: {key} is not a list: {deps!r}")
-    return []
+    found = next(((key, deps) for key in _DEP_KEYS if (deps := node.get(key)) is not None), None)
+    if found is None:
+        return []
+    key, deps = found
+    if isinstance(deps, str):
+        return [d.strip() for d in re.split(r"[,\s]+", deps) if d.strip()]
+    if isinstance(deps, (list, tuple)):
+        return [str(d) for d in deps]
+    raise _bad_shape(f"node {_node_id(node)}: {key} is not a list: {deps!r}")
 
 
 def _materialise_tasks(nodes: Any, *, allow_lazy: bool = False) -> list[dict[str, Any]]:
@@ -169,23 +169,19 @@ def _materialise_tasks(nodes: Any, *, allow_lazy: bool = False) -> list[dict[str
         raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
     if not isinstance(nodes, (list, tuple)) and not (allow_lazy and isinstance(nodes, Iterator)):
         raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
-    out: list[dict[str, Any]] = []
-    for node in nodes:
+
+    def as_task(node: Any) -> dict[str, Any]:
         if not isinstance(node, Mapping):
             raise _bad_shape(f"node is not a mapping: {node!r}")
-        out.append(dict(node))
-    return out
+        return dict(node)
+
+    return [as_task(node) for node in nodes]
 
 
 def _normalise_document_nodes(nodes: Any) -> list[dict[str, Any]]:
     """Normalise a *document's* node list to native task dicts."""
-    out: list[dict[str, Any]] = []
-    for node in _materialise_tasks(nodes):
-        normalised = dict(node)
-        normalised["id"] = _node_id(node)
-        normalised["depends_on"] = _node_deps(node)
-        out.append(normalised)
-    return out
+    return [{**node, "id": _node_id(node), "depends_on": _node_deps(node)}
+            for node in _materialise_tasks(nodes)]
 
 
 def _native_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -250,22 +246,27 @@ def _digest(
     per scheduled id.
     """
     phases_by_id: dict[str, dict[str, Any]] = {}
-    for phase in phases:
+
+    def index_phase(phase: dict[str, Any]) -> None:
         pid = str(phase["id"])
         if pid in phases_by_id:
             raise _bad_shape(f"duplicate phase id: {pid}")
         phases_by_id[pid] = phase
-    nodes: list[dict[str, Any]] = []
-    for task in view:
+
+    kernel.each(index_phase, phases)
+
+    def digest_node(task: dict[str, Any]) -> dict[str, Any]:
         phase_row = phases_by_id.get(str(task["id"]))
         if phase_row is None:
             raise _bad_shape(f"view node {task['id']!r} has no phase")
-        nodes.append({
+        return {
             "id": str(task["id"]),
             "depends_on": sorted(str(d) for d in task["depends_on"]),
             "kind": phase_row["kind"],
             "phase_kind": phase_row["phase_kind"],
-        })
+        }
+
+    nodes = [digest_node(task) for task in view]
     body = {
         "graph_id": graph_id,
         "origin": origin,
@@ -309,7 +310,8 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
     it as ``graph-duplicate-id``).
     """
     kinds: dict[str, str | None] = {}
-    for task in tasks:
+
+    def record_kind(task: dict[str, Any]) -> None:
         if not isinstance(task, Mapping):
             raise _bad_shape(f"node is not a mapping: {task!r}")
         raw_id = task.get("id") or task.get("node_id") or task.get("step_id")
@@ -331,6 +333,8 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
         if wave_id in kinds:
             raise _bad_shape(f"duplicate scheduled id: {wave_id} (node {node_id})")
         kinds[wave_id] = kind
+
+    kernel.each(record_kind, tasks)
     return kinds
 
 
@@ -352,24 +356,24 @@ def _phase_graph(
     deps_by_id = {
         str(task["id"]): sorted({str(d) for d in task["depends_on"]}) for task in view
     }
-    phases: list[dict[str, Any]] = []
-    for wave in waves:
-        for node_id in wave:
-            # ``kinds`` is keyed by ``str(task.get("id"))`` and wave ids
-            # by graph_intake's identical ``str()`` coercion, so this
-            # lookup cannot miss on int/duplicate-coerced ids (duplicates
-            # already refused by validate_graph). Default kindless
-            # rather than refuse if the two ever diverge.
-            kind = kinds.get(str(node_id))
-            phases.append({
-                "id": node_id,
-                "kind": kind,
-                "phase_kind": NODE_KIND_TO_PHASE_KIND[kind] if kind else _KINDLESS_PHASE_KIND,
-                "depends_on": deps_by_id.get(node_id, []),
-                "verdict": PhaseVerdict.UNVERIFIED.value,
-                "allowed_verdicts": list(_ALLOWED_VERDICTS),
-            })
-    return phases
+
+    def phase(node_id: str) -> dict[str, Any]:
+        # ``kinds`` is keyed by ``str(task.get("id"))`` and wave ids
+        # by graph_intake's identical ``str()`` coercion, so this
+        # lookup cannot miss on int/duplicate-coerced ids (duplicates
+        # already refused by validate_graph). Default kindless
+        # rather than refuse if the two ever diverge.
+        kind = kinds.get(str(node_id))
+        return {
+            "id": node_id,
+            "kind": kind,
+            "phase_kind": NODE_KIND_TO_PHASE_KIND[kind] if kind else _KINDLESS_PHASE_KIND,
+            "depends_on": deps_by_id.get(node_id, []),
+            "verdict": PhaseVerdict.UNVERIFIED.value,
+            "allowed_verdicts": list(_ALLOWED_VERDICTS),
+        }
+
+    return [phase(node_id) for wave in waves for node_id in wave]
 
 
 _STATED_DEP_RE = re.compile(
@@ -395,43 +399,37 @@ _GATE_TOKEN_RE = re.compile(r"\b(A08|A09|A10|A12|QA|REV|SEC|REL)\b", re.IGNORECA
 def _step_sections(plan_text: str, steps: list[str]) -> list[tuple[str, list[str]]]:
     """Body lines per step: text after the step's heading up to the next step heading."""
     lines = plan_text.splitlines()
-    bounds: list[tuple[int, str]] = []
-    claimed: set[str] = set()
-    for i, line in enumerate(lines):
-        match = _HEADING_RE.match(line)
-        if match is None:
-            continue
-        sid = _step_id_from_heading(match.group(1))
-        if sid is not None and sid in steps and sid not in claimed:
-            claimed.add(sid)
-            bounds.append((i, sid))
-    if not bounds:
-        for i, line in enumerate(lines):
-            match = _NUMBERED_HEADING_RE.match(line)
-            if match is not None and match.group(1) in steps and match.group(1) not in claimed:
-                claimed.add(match.group(1))
-                bounds.append((i, match.group(1)))
-    bounds.sort(key=lambda bound: bound[0])
-    bodies: dict[str, list[str]] = {}
-    for k, (idx, sid) in enumerate(bounds):
-        end = bounds[k + 1][0] if k + 1 < len(bounds) else len(lines)
-        bodies[sid] = lines[idx + 1 : end]
+
+    def first_heading_lines(headings: Iterable[tuple[int, str | None]]) -> dict[str, int]:
+        claimed: dict[str, int] = {}
+
+        def claim(index: int, sid: str | None) -> None:
+            if sid is not None and sid in steps:
+                claimed.setdefault(sid, index)
+
+        kernel.each_star(claim, headings)
+        return claimed
+
+    claimed = first_heading_lines(
+        (i, _step_id_from_heading(match.group(1)))
+        for i, line in enumerate(lines)
+        if (match := _HEADING_RE.match(line))
+    ) or first_heading_lines(
+        (i, match.group(1)) for i, line in enumerate(lines) if (match := _NUMBERED_HEADING_RE.match(line))
+    )
+    bounds = sorted((index, sid) for sid, index in claimed.items())
+    ends = [index for index, _ in bounds[1:]] + [len(lines)]
+    bodies = {sid: lines[index + 1 : end] for (index, sid), end in zip(bounds, ends)}
     return [(step, bodies.get(step, [])) for step in steps]
 
 
 def _split_refs(refs_text: str) -> list[str]:
     """Candidate step ids from a marker remainder: comma/semicolon/space split."""
-    out: list[str] = []
-    for chunk in re.split(r"[;,]", refs_text):
-        for tok in chunk.split():
-            cand = tok.strip("\"'`.,:;()[]")
-            if not cand:
-                continue
-            lowered = cand.lower()
-            if lowered in _CONNECTORS or lowered in _ROLE_WORDS:
-                continue
-            out.append(cand)
-    return out
+    tokens = (tok.strip("\"'`.,:;()[]") for chunk in re.split(r"[;,]", refs_text) for tok in chunk.split())
+    return [
+        cand for cand in tokens
+        if cand and (lowered := cand.lower()) not in _CONNECTORS and lowered not in _ROLE_WORDS
+    ]
 
 
 def parse_stated_dependencies(
@@ -447,26 +445,19 @@ def parse_stated_dependencies(
     known = list(steps) if steps is not None else parse_steps(plan_text)
     stated: dict[str, list[str]] = {}
     ambiguities: list[dict[str, str]] = []
-    for sid, body in _step_sections(plan_text, known):
-        deps: list[str] = []
-        for raw in body:
-            rest = _PREFIX_STRIP_RE.sub("", raw).strip()
-            if not rest:
-                continue
-            match = _STATED_DEP_RE.match(rest)
-            if match is None:
-                continue
-            refs_text = match.group("refs").strip()
-            if not refs_text:
-                continue
-            for cand in _split_refs(refs_text):
-                if cand in known:
-                    if cand not in deps:
-                        deps.append(cand)
-                else:
-                    ambiguities.append({"step": sid, "ref": cand, "line": raw.strip()})
-        if deps:
+
+    def resolve_step(sid: str, body: list[str]) -> None:
+        refs = [
+            (cand, raw.strip())
+            for raw in body
+            if (match := _STATED_DEP_RE.match(_PREFIX_STRIP_RE.sub("", raw).strip()))
+            for cand in _split_refs(match.group("refs").strip())
+        ]
+        if deps := list(dict.fromkeys(cand for cand, _ in refs if cand in known)):
             stated[sid] = deps
+        ambiguities.extend({"step": sid, "ref": cand, "line": line} for cand, line in refs if cand not in known)
+
+    kernel.each_star(resolve_step, _step_sections(plan_text, known))
     return stated, ambiguities
 
 
@@ -485,27 +476,25 @@ def parse_step_criteria(
 ) -> dict[str, dict[str, Any]]:
     """Per-step acceptance text plus gate refs (every known step present)."""
     known = list(steps) if steps is not None else parse_steps(plan_text)
-    out: dict[str, dict[str, Any]] = {}
-    for sid, body in _step_sections(plan_text, known):
-        criteria: list[str] = []
-        for raw in body:
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if _TASK_BOX_RE.match(stripped):
-                criteria.append(re.sub(r"^(?:[-*+]\s*)?\[[ xX]\]\s*", "", stripped))
-                continue
-            plain = _PREFIX_STRIP_RE.sub("", raw).strip()
-            if plain and _CRITERION_RE.match(plain):
-                criteria.append(plain)
-        gates: set[str] = set()
-        for raw in body:
-            for found in _GATE_NAME_RE.finditer(raw):
-                gates.add(found.group("name"))
-            for found in _GATE_TOKEN_RE.finditer(raw):
-                gates.add(found.group(1).upper())
-        out[sid] = {"text": "\n".join(criteria), "gates": sorted(gates)}
-    return out
+
+    def criterion(raw: str) -> str | None:
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if _TASK_BOX_RE.match(stripped):
+            return re.sub(r"^(?:[-*+]\s*)?\[[ xX]\]\s*", "", stripped)
+        plain = _PREFIX_STRIP_RE.sub("", raw).strip()
+        return plain if plain and _CRITERION_RE.match(plain) else None
+
+    def section_criteria(body: list[str]) -> dict[str, Any]:
+        gates = {found.group("name") for raw in body for found in _GATE_NAME_RE.finditer(raw)}
+        gates.update(found.group(1).upper() for raw in body for found in _GATE_TOKEN_RE.finditer(raw))
+        return {
+            "text": "\n".join(text for raw in body if (text := criterion(raw)) is not None),
+            "gates": sorted(gates),
+        }
+
+    return {sid: section_criteria(body) for sid, body in _step_sections(plan_text, known)}
 
 
 def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
@@ -576,13 +565,10 @@ def compile_plan_md(plan: str | Path, *, origin: str = "gsd") -> dict[str, Any]:
     stated, ambiguities = parse_stated_dependencies(text, steps)
     if ambiguities:
         raise SwarmError(ErrorCode.E_INPUT, _ambiguity_message(ambiguities))
-    tasks = []
-    for i, step in enumerate(steps):
-        if step in stated:
-            deps = list(stated[step])
-        else:
-            deps = [steps[i - 1]] if i > 0 else []
-        tasks.append({"id": step, "depends_on": deps})
+    tasks = [
+        {"id": step, "depends_on": list(stated[step]) if step in stated else [steps[i - 1]] if i > 0 else []}
+        for i, step in enumerate(steps)
+    ]
     record = compile_graph(tasks, origin=origin)
     record["graph_id"] = record["graph_id"] or f"plan:{record['digest'][:12]}"
     record["stated_deps"] = stated

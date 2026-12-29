@@ -114,11 +114,12 @@ def check_decomposition(
         ("fanout", fanout),
         ("total_subtasks", total_subtasks),
     ]
-    for name, value in values:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise SwarmError(
-                ErrorCode.E_INPUT, f"{name} must be a non-negative integer", field=name
-            )
+    invalid = next(
+        (name for name, value in values if isinstance(value, bool) or not isinstance(value, int) or value < 0),
+        None,
+    )
+    if invalid is not None:
+        raise SwarmError(ErrorCode.E_INPUT, f"{invalid} must be a non-negative integer", field=invalid)
     if (
         parent_task_id is not None
         and child_task_id is not None

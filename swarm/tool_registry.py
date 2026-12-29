@@ -13,11 +13,13 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from itertools import chain
 from pathlib import Path
 from typing import Any, TypeGuard
 
 from swarm.tools.support import Busy, StillRunning, Waiting, caller_scope, invoke_bounded
+from swarm.continuum import kernel
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENTS_FILE = Path(os.environ.get("SWARM_AGENTS_FILE", ROOT / "agents.json"))
@@ -94,17 +96,19 @@ def load_document(path: Path | None = None) -> dict[str, Any]:
 
 def iter_entries(data: dict[str, Any]) -> Iterator[tuple[str, object]]:
     """Yield (container, tool) for lane tools then shared tools. container is an agent id or 'shared'."""
-    for agent in data.get("agents") or []:
+
+    def lane_entries(agent: Any) -> Iterable[tuple[str, object]]:
         if not isinstance(agent, dict):
-            continue
+            return ()
         tools = agent.get("registered_tools") or []
-        if isinstance(tools, list):
-            for tool in tools:
-                yield str(agent.get("id")), tool
+        if not isinstance(tools, list):
+            return ()
+        return ((str(agent.get("id")), tool) for tool in tools)
+
+    yield from chain.from_iterable(lane_entries(agent) for agent in data.get("agents") or [])
     shared = data.get("shared_tools") or []
     if isinstance(shared, list):
-        for tool in shared:
-            yield "shared", tool
+        yield from (("shared", tool) for tool in shared)
 
 
 def validate_registry(path: Path | None = None, *, root: Path | None = None) -> list[str]:
@@ -124,29 +128,32 @@ def validate_registry(path: Path | None = None, *, root: Path | None = None) -> 
     if not isinstance(agents, list):
         return errors + ["agents.json: agents must be a list"]
     agent_ids = {a.get("id") for a in agents if isinstance(a, dict)}
-    for agent in agents:
-        if isinstance(agent, dict) and "registered_tools" in agent and not isinstance(agent["registered_tools"], list):
-            errors.append(f"agent {agent.get('id')}: registered_tools must be a list")
+    errors.extend(
+        f"agent {agent.get('id')}: registered_tools must be a list"
+        for agent in agents
+        if isinstance(agent, dict) and "registered_tools" in agent and not isinstance(agent["registered_tools"], list)
+    )
 
     seen: dict[str, str] = {}
-    ready: list[tuple[str, dict[str, Any]]] = []
-    for container, tool in iter_entries(data):
+    ready: list[dict[str, Any]] = []
+
+    def register(container: str, tool: object) -> None:
         if not isinstance(tool, dict):
             errors.append(f"{container}: tool entry must be an object")
-            continue
+            return
         problems, ok = _check_tool(tool, container, agent_ids, root)
         errors.extend(problems)
         if not ok:
-            continue
+            return
         name = tool["name"]
         if name in seen:
             errors.append(f"tool {name}: name collides with the entry owned by {seen[name]}")
-            continue
+            return
         seen[name] = tool["owner"]
-        ready.append((container, tool))
+        ready.append(tool)
 
-    for _container, tool in ready:
-        errors.extend(_check_handler(tool, root))
+    kernel.each_star(register, iter_entries(data))
+    errors.extend(chain.from_iterable(_check_handler(tool, root) for tool in ready))
     errors.extend(_policy_errors(data, agents))
     errors.extend(_baseline_errors(data, agents))
     return errors
@@ -470,14 +477,17 @@ def main(argv: list[str] | None = None) -> int:
 
         tools = [tool for _container, tool in iter_entries(load_document()) if isinstance(tool, dict)]
         prompts_dir = Path(args.prompts_dir) if args.prompts_dir else ROOT / "prompts"
+
+        def prompt_text(prompt_file: Path) -> str:
+            try:
+                return prompt_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return ""
+
         prompt_texts: dict[str, str] = {}
         if prompts_dir.is_dir():
-            for prompt_file in sorted(prompts_dir.glob("*.md")):
-                key = prompt_file.name  # full filename keeps generated copies distinct; never collapse to stem/prefix
-                try:
-                    prompt_texts[key] = prompt_file.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    prompt_texts[key] = ""
+            # full filename keeps generated copies distinct; never collapse to stem/prefix
+            prompt_texts = {f.name: prompt_text(f) for f in sorted(prompts_dir.glob("*.md"))}
         report = conformance_report(tools, prompt_texts)
         print(json.dumps(report, indent=2, sort_keys=True) if args.format == "json" else render_conformance_report(report))
         return 0
@@ -512,10 +522,7 @@ def find_tool(data: dict[str, Any], name: str) -> dict[str, Any] | None:
 
 
 def _find(data: dict[str, Any], name: str) -> dict[str, Any] | None:
-    for _container, tool in iter_entries(data):
-        if isinstance(tool, dict) and tool.get("name") == name:
-            return tool
-    return None
+    return next((tool for _container, tool in iter_entries(data) if isinstance(tool, dict) and tool.get("name") == name), None)
 
 
 def _check_tool(tool: dict[str, Any], container: str, agent_ids: set[object], root: Path) -> tuple[list[str], bool]:
@@ -589,11 +596,11 @@ def _policy_errors(data: dict[str, Any], agents: list[object]) -> list[str]:
     policy = data.get("capability_policy")
     if not isinstance(policy, dict):
         return ["agents.json: capability_policy must be an object with tools and skills min/max"]
-    errors: list[str] = []
-    for kind in ("tools", "skills"):
-        problem = _range_error(f"capability_policy.{kind}", policy.get(kind))
-        if problem:
-            errors.append(problem)
+    errors: list[str] = [
+        problem
+        for kind in ("tools", "skills")
+        if (problem := _range_error(f"capability_policy.{kind}", policy.get(kind)))
+    ]
     if "combined" in policy:
         problem = _range_error("capability_policy.combined", policy["combined"])
         if problem:
@@ -607,15 +614,18 @@ def _policy_errors(data: dict[str, Any], agents: list[object]) -> list[str]:
         return errors
     high, low = tools_policy["max"], tools_policy["min"]
     enforce = tools_policy.get("enforce", True)
-    for agent in agents:
+
+    def count_problem(agent: object) -> str | None:
         if not isinstance(agent, dict) or not isinstance(agent.get("registered_tools"), list):
-            continue
+            return None
         count = len(agent["registered_tools"])
         if count > high:
-            errors.append(f"agent {agent.get('id')}: {count} registered tools exceed capability_policy.tools.max {high}")
-        elif enforce and count < low:
-            errors.append(f"agent {agent.get('id')}: {count} registered tools are below capability_policy.tools.min {low}")
-    return errors
+            return f"agent {agent.get('id')}: {count} registered tools exceed capability_policy.tools.max {high}"
+        if enforce and count < low:
+            return f"agent {agent.get('id')}: {count} registered tools are below capability_policy.tools.min {low}"
+        return None
+
+    return [problem for agent in agents if (problem := count_problem(agent))]
 
 
 def _baseline_errors(data: dict[str, Any], agents: list[object]) -> list[str]:
@@ -623,28 +633,33 @@ def _baseline_errors(data: dict[str, Any], agents: list[object]) -> list[str]:
     baseline = data.get("shared_baseline")
     if not isinstance(baseline, dict):
         return ["agents.json: shared_baseline must be an object with tools and skills lists"]
-    errors: list[str] = []
-    for kind in ("tools", "skills"):
+
+    def list_problem(kind: str) -> str | None:
         names = baseline.get(kind)
         if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
-            errors.append(f"agents.json: shared_baseline.{kind} must be a list of names")
-        elif len(names) != len(set(names)):
-            errors.append(f"agents.json: shared_baseline.{kind} contains a duplicate")
+            return f"agents.json: shared_baseline.{kind} must be a list of names"
+        if len(names) != len(set(names)):
+            return f"agents.json: shared_baseline.{kind} contains a duplicate"
+        return None
+
+    errors: list[str] = [problem for kind in ("tools", "skills") if (problem := list_problem(kind))]
     if errors:
         return errors
     shared = {t.get("name"): t for t in data.get("shared_tools") or [] if isinstance(t, dict)}
     agent_ids = sorted(str(a.get("id")) for a in agents if isinstance(a, dict))
-    for name in baseline["tools"]:
+
+    def tool_problem(name: Any) -> str | None:
         tool = shared.get(name)
         if tool is None:
-            errors.append(f"agents.json: shared_baseline tool {name!r} is not a shared tool")
-            continue
+            return f"agents.json: shared_baseline tool {name!r} is not a shared tool"
         callers = tool.get("permitted_callers")
         callers = set(callers) if isinstance(callers, list) else set()
         missing = [a for a in agent_ids if a not in callers]
         if missing:
-            errors.append(f"agents.json: shared_baseline tool {name!r} must permit every agent; missing {', '.join(missing)}")
-    return errors
+            return f"agents.json: shared_baseline tool {name!r} must permit every agent; missing {', '.join(missing)}"
+        return None
+
+    return [problem for name in baseline["tools"] if (problem := tool_problem(name))]
 
 
 def _conventional_name(name: str) -> bool:
@@ -664,19 +679,20 @@ _SCHEMA_BY_TYPE = {
 
 
 def _check_schemas(where: str, tool: dict[str, Any]) -> list[str]:
-    errors = []
-    for key in ("input_schema", "output_schema"):
-        schema = tool.get(key)
+    def schema_errors(key: str) -> list[str]:
         if key not in tool:
-            continue
+            return []
+        schema = tool[key]
         if not isinstance(schema, dict) or schema.get("type") != "object":
-            errors.append(f"{where}: {key} must be a JSON schema object with type 'object'")
-            continue
-        errors.extend(_schema_keyword_errors(f"{where}: {key}", schema))
-    return errors
+            return [f"{where}: {key} must be a JSON schema object with type 'object'"]
+        return _schema_keyword_errors(f"{where}: {key}", schema)
+
+    return [*schema_errors("input_schema"), *schema_errors("output_schema")]
 
 
-def _schema_keyword_errors(where: str, schema: dict[str, Any]) -> list[str]:
+def _schema_keyword_errors(where: str, schema: object) -> list[str]:
+    if not isinstance(schema, dict):
+        return [f"{where}: schema must be an object"]
     expected = schema.get("type")
     # A list or other non-string is unhashable; never use it as a dict key.
     supported = isinstance(expected, str) and expected in _SCHEMA_BY_TYPE
@@ -693,11 +709,10 @@ def _schema_keyword_errors(where: str, schema: dict[str, Any]) -> list[str]:
     errors.extend(_keyword_value_errors(where, schema))
     props = schema.get("properties")
     if isinstance(props, dict):
-        for name, child in props.items():
-            if isinstance(child, dict):
-                errors.extend(_schema_keyword_errors(f"{where}.{name}", child))
-            else:
-                errors.append(f"{where}.{name}: schema must be an object")
+        # map() calls straight back into this function: one Python frame per schema level.
+        errors.extend(chain.from_iterable(
+            map(_schema_keyword_errors, (f"{where}.{name}" for name in props), props.values())
+        ))
     elif "properties" in schema:
         errors.append(f"{where}: properties must be an object")
     items = schema.get("items")
@@ -709,13 +724,16 @@ def _schema_keyword_errors(where: str, schema: dict[str, Any]) -> list[str]:
 
 
 def _keyword_value_errors(where: str, schema: dict[str, Any]) -> list[str]:
-    errors = []
-    for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
-        if key in schema and not _is_number(schema[key]):
-            errors.append(f"{where}: {key} must be a number")
-    for key in ("minLength", "maxLength", "minItems", "maxItems"):
-        if key in schema and not _is_count(schema[key]):
-            errors.append(f"{where}: {key} must be a non-negative integer")
+    errors = [
+        f"{where}: {key} must be a number"
+        for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+        if key in schema and not _is_number(schema[key])
+    ]
+    errors.extend(
+        f"{where}: {key} must be a non-negative integer"
+        for key in ("minLength", "maxLength", "minItems", "maxItems")
+        if key in schema and not _is_count(schema[key])
+    )
     required = schema.get("required")
     if "required" in schema and (not isinstance(required, list) or not all(isinstance(item, str) for item in required)):
         errors.append(f"{where}: required must be a list of strings")
@@ -805,10 +823,12 @@ def _check_examples(where: str, tool: dict[str, Any], agent_ids: set[object]) ->
         errors.append(f"{where}: examples must contain exactly {', '.join(EXAMPLE_KEYS)}")
         return errors
     schema = tool["input_schema"]
-    for key in ("success", "dependency", "timeout", "partial"):
-        payload = examples[key]
-        if not isinstance(payload, dict) or _payload_errors(schema, payload):
-            errors.append(f"{where}: examples.{key} must satisfy input_schema")
+
+    errors.extend(
+        f"{where}: examples.{key} must satisfy input_schema"
+        for key in ("success", "dependency", "timeout", "partial")
+        if not isinstance(examples[key], dict) or _payload_errors(schema, examples[key])
+    )
     invalid = examples["invalid_input"]
     if not isinstance(invalid, dict) or not _payload_errors(schema, invalid):
         errors.append(f"{where}: examples.invalid_input must be an object that fails input_schema")
@@ -830,19 +850,14 @@ def _payload_errors(schema: dict[str, Any], payload: dict[str, Any]) -> list[tup
         return [("payload", "input_schema properties must be an object")]
     errors: list[tuple[str, str]] = []
     required = schema.get("required") or []
-    for key in required:
-        if key not in payload:
-            errors.append((str(key), f"missing required field {key}"))
+    errors.extend((str(key), f"missing required field {key}") for key in required if key not in payload)
     if schema.get("additionalProperties") is False:
-        for key in payload:
-            if key not in props:
-                errors.append((str(key), f"unexpected field {key}"))
-    for key, value in payload.items():
-        if key not in props or not isinstance(props[key], dict):
-            continue
-        message = _value_error(props[key], value)
-        if message:
-            errors.append((str(key), message))
+        errors.extend((str(key), f"unexpected field {key}") for key in payload if key not in props)
+    errors.extend(
+        (str(key), message)
+        for key, value in payload.items()
+        if key in props and isinstance(props[key], dict) and (message := _value_error(props[key], value))
+    )
     return errors
 
 
@@ -926,10 +941,8 @@ def _array_error(spec: dict[str, Any], value: object) -> str | None:
         return f"more than {max_items} items"
     item_spec = spec.get("items")
     if isinstance(item_spec, dict):
-        for index, item in enumerate(value):
-            message = _value_error(item_spec, item)
-            if message:
-                return f"[{index}] {message}"
+        item_errors = ((index, _value_error(item_spec, item)) for index, item in enumerate(value))
+        return next((f"[{index}] {message}" for index, message in item_errors if message), None)
     return None
 
 

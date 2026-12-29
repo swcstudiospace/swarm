@@ -161,17 +161,13 @@ def trace_for_node(
         "realm": realm,
         "pstack": pstack,
     }
-    present: list[dict[str, Any]] = []
-    absent: list[dict[str, Any]] = []
+    records = {layer: _records_for(layer, supplied[layer]) for layer in LAYERS}
     order = {layer: i for i, layer in enumerate(LAYERS)}
-    for layer in LAYERS:
-        recs = _records_for(layer, supplied[layer])
-        if not recs:
-            absent.append({"layer": layer, "absent": True, "reason": _ABSENT_REASONS[layer]})
-            continue
-        for i, rec in enumerate(recs):
-            present.append(_entry(layer, rec, i))
-    present.sort(key=lambda e: (e["seq"], order[e["layer"]]))
+    present = sorted(
+        (_entry(layer, rec, i) for layer, recs in records.items() for i, rec in enumerate(recs)),
+        key=lambda e: (e["seq"], order[e["layer"]]),
+    )
+    absent = [{"layer": layer, "absent": True, "reason": _ABSENT_REASONS[layer]} for layer, recs in records.items() if not recs]
     return present + absent
 
 
@@ -188,6 +184,39 @@ def _f1_event(rec: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if isinstance(payload, Mapping) and (payload.get("table") is not None or payload.get("kind") == "transition"):
         return payload
     return None
+
+
+def _pool_span(order: int, rec: Mapping[str, Any], pool_id: str | None) -> dict[str, Any] | None:
+    """The span of one record at input position `order`; None when it is not a (wanted) workpool transition."""
+    ev = _f1_event(rec)
+    if ev is None or ev.get("table") != WORKPOOL_TABLE:
+        return None
+    entity = ev.get("entity")
+    if not isinstance(entity, Mapping) or entity.get("kind") != "workpool":
+        return None
+    pid = entity.get("id")
+    if not isinstance(pid, str) or not pid:
+        return None
+    if pool_id is not None and pid != pool_id:
+        return None
+    seq = ev.get("seq")
+    ledger_backed = isinstance(seq, int) and not isinstance(seq, bool)
+    span: dict[str, Any] = {
+        "span_id": f"{pid}@{seq if ledger_backed else order}",
+        "pool_id": pid,
+        "layer": "swarm",
+        "origin": WORKPOOL_TABLE,
+        "event": ev.get("event"),
+        "from": ev.get("from"),
+        "state": ev.get("to"),
+        "at": rec.get("ts") if rec is not ev else ev.get("at"),
+        "seq": seq if ledger_backed else order,
+        "correlation_id": ev.get("correlation_id"),
+        "graph_id": ev.get("graph_id"),
+    }
+    if not ledger_backed:
+        span["seq_proxy"] = True
+    return span
 
 
 def pool_spans(events: Any, *, pool_id: str | None = None) -> list[dict[str, Any]]:
@@ -220,37 +249,9 @@ def pool_spans(events: Any, *, pool_id: str | None = None) -> list[dict[str, Any
         raw = [r for r in events if isinstance(r, Mapping)]
     else:
         raise SwarmError(ErrorCode.E_INPUT, "pool_spans: events must be a mapping or a list of mappings")
-    spans: list[dict[str, Any]] = []
-    for order, rec in enumerate(raw):
-        ev = _f1_event(rec)
-        if ev is None or ev.get("table") != WORKPOOL_TABLE:
-            continue
-        entity = ev.get("entity")
-        if not isinstance(entity, Mapping) or entity.get("kind") != "workpool":
-            continue
-        pid = entity.get("id")
-        if not isinstance(pid, str) or not pid:
-            continue
-        if pool_id is not None and pid != pool_id:
-            continue
-        seq = ev.get("seq")
-        ledger_backed = isinstance(seq, int) and not isinstance(seq, bool)
-        span: dict[str, Any] = {
-            "span_id": f"{pid}@{seq if ledger_backed else order}",
-            "pool_id": pid,
-            "layer": "swarm",
-            "origin": WORKPOOL_TABLE,
-            "event": ev.get("event"),
-            "from": ev.get("from"),
-            "state": ev.get("to"),
-            "at": rec.get("ts") if rec is not ev else ev.get("at"),
-            "seq": seq if ledger_backed else order,
-            "correlation_id": ev.get("correlation_id"),
-            "graph_id": ev.get("graph_id"),
-        }
-        if not ledger_backed:
-            span["seq_proxy"] = True
-        spans.append(span)
+    spans = [
+        span for order, rec in enumerate(raw) if (span := _pool_span(order, rec, pool_id)) is not None
+    ]
     spans.sort(key=lambda s: s["seq"])
     return spans
 

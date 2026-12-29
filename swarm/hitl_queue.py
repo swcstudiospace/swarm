@@ -95,15 +95,16 @@ class HitlQueue:
                 ErrorCode.E_INTERNAL,
                 f"corrupt HITL queue {self._path}: unsupported version {raw.get('version')!r}",
             )
-        steps: dict[str, ParkedStep] = {}
-        for key, value in raw["steps"].items():
+
+        def load_step(key: Any, value: Any) -> ParkedStep:
             if not isinstance(key, str) or not isinstance(value, dict):
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt HITL queue {self._path}: bad step {key!r}")
             step = ParkedStep.from_dict(value)
             if step.step_id != key:
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt HITL queue {self._path}: key mismatch {key!r}")
-            steps[key] = step
-        self._steps = steps
+            return step
+
+        self._steps = {key: load_step(key, value) for key, value in raw["steps"].items()}
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
