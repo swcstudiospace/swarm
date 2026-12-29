@@ -48,6 +48,7 @@ from swarm import atomic_file, substrate_client, substrate_tee  # noqa: E402
 from swarm.blast_radius import lane_notes, load_slices, parallel_rows  # noqa: E402
 from swarm.graph_compiler import compile_graph  # noqa: E402
 from swarm.graph_intake import validate_graph  # noqa: E402
+from swarm.dataplane.priorgraph import planning_priors  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope, verify_envelope, real_key_configured, signing_config_error  # noqa: E402
 
 _LOG = logging.getLogger("swarm.orch_plan")
@@ -1127,6 +1128,8 @@ def run(args, ctx) -> dict:
     docs_record = _docs_context(brief)
     plan["docs_context"] = docs_record
     citation = _template_citation(plans, corr, plan["tasks"])
+    if (priors := planning_priors(brief, ctx.root)) is not None:
+        plan["prior_graphs"] = priors
     if citation is not None:
         plan["template"] = citation
     # X5: cost policy + drift flags + predicted makespan land in the same

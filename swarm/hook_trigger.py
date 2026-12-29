@@ -58,7 +58,10 @@ def _follow_on_env() -> dict[str, str]:
 
     The session runs with the controller identity (SWARM_AGENT=a01-orchestrator), so the swarm guard applies to it.
     """
-    env = {k: v for k, v in os.environ.items() if k not in SIGNING_ENV_STRIPPED and k not in CONTROL_SECRET_ENV}
+    from .dataplane.config import controller_secret
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in SIGNING_ENV_STRIPPED and k not in CONTROL_SECRET_ENV and not controller_secret(k)}
     env["SWARM_AGENT"] = "a01-orchestrator"
     env["SWARM_CHILD"] = "0"
     env["AIO_SWARM_AFTER_ORCH"] = "1"
