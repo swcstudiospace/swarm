@@ -276,7 +276,8 @@ def _comment_at(s: str, p: int) -> bool:
     return p < 2 or s[p - 2] != "\\" or (p - 1 - _run_start(s, p - 1, "\\")) % 2 == 0
 
 
-# a blank that no backslash escapes, and (`_WORD_BREAK_RE`) a `;` or `&`
+# a blank that no backslash escapes, and (`_WORD_BREAK_RE`) a `;` or `&`. The lookbehind runs after the character is matched, so
+# it rejects only `\` + blank: the `s[k - 1] != "\\"` test `_word_break` made before, for any number of backslashes.
 _WORD_BREAK_RE = re.compile(r"[ \t;&](?<!\\[ \t])")
 _BLANK_RE = re.compile(r"[ \t](?<!\\[ \t])")
 
