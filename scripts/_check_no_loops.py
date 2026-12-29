@@ -282,9 +282,9 @@ def report(found: dict[str, list[Loop]], baseline: dict[str, int]) -> int:
     counts = {name: len(loops) for name, loops in found.items()}
     raised = sorted(name for name, n in counts.items() if n > baseline.get(name, 0))
     lowered = sorted(name for name, n in baseline.items() if counts.get(name, 0) < n)
-    print("".join(f"{name}:{line}: {kind} loop statement\n" for name in raised for line, kind in found[name]), end="")
-    print("".join(f"{name}: {counts[name]} loop statements, baseline {baseline.get(name, 0)}\n" for name in raised), end="")
-    print("".join(f"{name}: baseline {baseline[name]} is stale, now {counts.get(name, 0)}\n" for name in lowered), end="")
+    sys.stdout.write("".join(f"{name}:{line}: {kind} loop statement\n" for name in raised for line, kind in found[name]))
+    sys.stdout.write("".join(f"{name}: {counts[name]} loop statements, baseline {baseline.get(name, 0)}\n" for name in raised))
+    sys.stdout.write("".join(f"{name}: baseline {baseline[name]} is stale, now {counts.get(name, 0)}\n" for name in lowered))
     total = sum(counts.values())
     if raised:
         print(f"loop gate: FAIL, {len(raised)} file(s) gained loop statements ({total} in source)", file=sys.stderr)
