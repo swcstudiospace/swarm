@@ -331,6 +331,9 @@ class RunnerPlane:
                 # failed (racing -> single) rather than recorded as the winner that blocks merging.
                 if self.plane().store.get(task_id)["state"] == "IN_PROGRESS":
                     hedge.superseded(self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent))
+                    # The stopped primary will never ack its own cancel (this thread applies the win for
+                    # it): ack here or the record stays settled with a pending cancel forever.
+                    hedge.acknowledge_cancel(self.plane(), task_id, hedge.PRIMARY, actor=Actor(flight.agent))
                 else:
                     hedge.failed(self.plane(), task_id, win.attempt_id, actor=Actor(flight.agent))
 

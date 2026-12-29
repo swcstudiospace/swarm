@@ -84,15 +84,27 @@ _GATE_ENV = frozenset({"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP
 
 
 def command_gate(repo: Path, argv: Sequence[str], *, timeout_s: float = 3600) -> Gate:
-    """A gate that runs `argv` in a throwaway checkout of the combined commit. The code it runs was written by agents,
-    so it gets no key and no token."""
+    """A gate that runs `argv` in a throwaway checkout of the combined commit, sandboxed: the code it runs was
+    written by agents, so filtering its environment is not enough on its own."""
     def run(sha: str) -> bool:
         # Allowlist, not denylist: agent-written gate code gets only the variables a
-        # command needs to run, so a credential under any unenumerated name cannot leak.
+        # command needs to run, so a credential under any unenumerated name cannot leak through the env.
         env = {k: v for k, v in os.environ.items() if k in _GATE_ENV or k.startswith("LC_")}
         with _checkout(repo, sha) as tree:
+            # Sandbox, not just env filtering: a user+mount+network namespace with no network, the
+            # controller's HOME hidden behind a tmpfs (credential files there stay unreadable), and
+            # HOME pointed at a scratch dir inside the checkout. No unshare: fail closed, never run
+            # agent code as the controller user.
+            home = env.get("HOME", "")
+            hide = home if home and home != "/" and not str(tree).startswith(home.rstrip("/") + "/") else ""
+            scratch = tree / ".swarm-gate-home"
+            scratch.mkdir(exist_ok=True)
+            env["HOME"] = str(scratch)
+            sandboxed = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--fork", "--kill-child",
+                         "sh", "-c", 'if [ -n "$1" ]; then mount -t tmpfs tmpfs "$1" || exit 127; fi; shift; exec "$@"',
+                         "gate-home", hide, *argv]
             try:
-                return subprocess.run(list(argv), cwd=tree, env=env, timeout=timeout_s, check=False).returncode == 0
+                return subprocess.run(sandboxed, cwd=tree, env=env, timeout=timeout_s, check=False).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 return False
     return run

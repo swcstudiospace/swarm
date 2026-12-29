@@ -398,3 +398,71 @@ def test_the_native_engine_refuses_a_run_the_data_plane_governs(tmp_path, monkey
     with pytest.raises(SwarmError, match="data plane"):
         mod.run(SimpleNamespace(repo=str(tmp_path), swarm_timeout=0), ctx)
     assert plane.store.get("work")["state"] == S.PLANNED.value
+
+
+# -- round-1 review regressions
+
+def test_a_declined_lane_offer_can_be_offered_again_at_the_same_epoch(tmp_path):
+    clock = FakeClock()
+    plane = open_plane(tmp_path, clock)
+    each(lambda n: add_task(plane.store, f"t{n}", *PLANNED, agent_id="A05"), range(3))
+    lanes.report_lane(plane, "run-1", actor=Actor("A05"), capabilities=["code.patch"])
+    lanes.report_lane(plane, "run-1", actor=Actor("A06"), capabilities=["code.patch"])
+    [made] = lanes.offer(plane, "run-1", ttl_s=10)
+    clock.advance(11)
+    lanes.sweep(plane)
+    assert plane.require("CF-SWARM-07", made.key).state == "declined"
+    [again] = lanes.offer(plane, "run-1", ttl_s=10)
+    assert (again.key, again.state, again.target) == (made.key, "offered", "A06")
+    lanes.accept(plane, again.key, actor=Actor("A06"))
+    assert lanes.commit(plane, again.key, actor=Actor("A06")).state == "migrated"
+
+
+@pytest.mark.parametrize(("code", "expected"), [
+    ("dataplane.invalid-input", "region:refused"), ("dataplane.wrong-state", "region:refused"),
+    ("dataplane.unavailable", None)], ids=["invalid-input", "wrong-state", "down"])
+def test_a_refused_region_lease_defers_but_an_unreachable_store_does_not(tmp_path, code, expected):
+    remote = _remote(tmp_path, lambda tool, args: substrate_client.Outcome(
+        "ok", {"ok": False, "code": code, "error": "no"}))
+    regions = fleet.Regions(remote, "h1", "o/r")
+    task = {"task_id": "t", "notes_json": {"claims": ["swarm/api/*.py"]}}
+    assert regions.admit(task, "A05@h1:g", "A05") == expected
+
+
+def test_a_winning_hedge_acks_the_primary_cancel_and_the_task_can_be_hedged_again(tmp_path, monkeypatch):
+    from swarm.dataplane import hedge as hedge_mod
+
+    _repo(tmp_path)
+    plane = open_plane(tmp_path)
+    add_task(plane.store, "work", *RUNNING, priority="P0", notes={"isolate": "worktree", "branch": "swarm/p/work"})
+    plane.store.conn.execute("UPDATE transitions SET ts=ts-10000")
+    plane.store.conn.commit()
+    monkeypatch.setattr(substrate_tee, "lookup_graph_id", lambda *a, **k: None)
+    run = runner.RunnerPlane(config.Settings(frozenset(), frozenset({"hedge"}), "h1"), repo=tmp_path,
+                             store_path=plane.store.path, correlation_id="run-1", task_timeout_s=60, runtime="omp",
+                             env={}, run_session=lambda task, agent, tree, watch: ("out", {}, {"state": "IN_REVIEW"}),
+                             new_watch=Watched)
+    run.dispatched(plane.store.get("work"), "A05")
+    run.watching("work", Watched())
+    run.flights["work"].started -= 10000
+    run.tick()
+    run.flights["work"].hedge[3].join(30)
+    assert run.take_hedge("work") is not None
+    record = plane.require("CF-SWARM-16", "work")
+    assert record.state == "cancelled" and hedge_mod.cancels(plane, "work") == []
+    tree = tmp_path / "hedge-tree-2"
+    (tree / ".git").mkdir(parents=True)
+    restarted = hedge_mod.start(plane, "work", actor=A01, agent_id="A06", worktree=tree)
+    assert restarted is not None and restarted.state == "racing" and restarted.attempts[-1] == "hedge-2"
+
+
+def test_the_merge_gate_cannot_read_a_credential_file_in_the_controllers_home(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    home = tmp_path / "home"
+    home.mkdir()
+    secret = home / "secret.txt"
+    secret.write_text(KEY)
+    monkeypatch.setenv("HOME", str(home))
+    gate = merge_queue.command_gate(repo, [sys.executable, "-c",
+                                           f"import pathlib, sys; sys.exit(0 if pathlib.Path({str(secret)!r}).exists() else 1)"])
+    assert gate("HEAD") is False

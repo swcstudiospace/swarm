@@ -124,6 +124,9 @@ class Regions:
         reply = self.remote.create("CF-SWARM-20", {
             "taskId": request, "sessionId": session_id, "host": self.host, "repo": self.repo,
             "regions": [{"pathPrefix": p, "mode": "write"} for p in _widen(prefixes)], "ttlSeconds": REGION_TTL_S}, agent)
+        if reply.status == "refused":
+            # The server judged this request and said no: defer like FairShare, never write without the lease.
+            return "region:refused"
         if not reply.ok:
             return None
         current = self.remote.get("CF-SWARM-20", str(reply.record.get("key")), agent)

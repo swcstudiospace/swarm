@@ -101,11 +101,16 @@ def offer(plane: Plane, correlation_id: str, *, skew: int = 3, ttl_s: float = 60
             donors = sorted((s for s in loads.values() if s.queued >= skew), key=lambda s: -s.queued)
             candidates = ((f"offer:{task_id}:{_epoch(plane, task_id)}", task_id, donor.lane, capability)
                           for donor in donors for task_id, capability in queued_on(donor.lane))
-            picked = next((c for c in candidates if c[1] not in taken and c[3] in idle.data["capabilities"]
-                           and plane.get(FEATURE, c[0]) is None), None)
+            picked = next((c for c in candidates if c[1] not in taken and c[3] in idle.data["capabilities"]), None)
             if picked is None:
                 return
             key, task_id, source, _capability = picked
+            # A declined/expired offer at this epoch must not block a fresh one: `taken` above already
+            # excludes tasks with a still-open offer, so any record left at this key is closed; drop it
+            # (its transitions stay in dp_transitions) so create starts a new offered record.
+            existing = plane.get(FEATURE, key)
+            if existing is not None and existing.state == "declined":
+                plane.store.conn.execute("DELETE FROM dp_records WHERE feature=? AND key=?", (FEATURE, key))
             record = plane.create(FEATURE, key, {
                 "kind": "offer", "task_id": task_id, "source": source, "target": target, "epoch": _epoch(plane, task_id),
                 "expires": now + ttl_s, "correlation_id": correlation_id})

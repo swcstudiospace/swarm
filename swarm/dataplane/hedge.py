@@ -94,6 +94,12 @@ def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: 
         record = plane.get(FEATURE, task_id)
         if record is not None and record.state == "racing":
             return _view(record)
+        if record is not None and record.state == "cancelled":
+            # A settled-and-acked race is over for this attempt, not for the task: reopen as single so a
+            # later attempt of the same task can be hedged again (winner/cancel belong to the old race).
+            record.data.pop("winner", None)
+            record.data.pop("cancel", None)
+            plane.move(record, "single", actor=actor.principal)
         row = plane.store.conn.execute("SELECT MAX(ts) FROM transitions WHERE task_id=? AND to_state='IN_PROGRESS'",
                                        (task_id,)).fetchone()
         if task["state"] != "IN_PROGRESS" or row[0] is None or (record is not None and record.state != "single"):
