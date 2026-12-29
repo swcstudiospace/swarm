@@ -109,6 +109,7 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
                     bids.append(bidder)
             except KeyError:
                 continue
+        winner: str | None
         if bids:
             wanted = _files(task)
             scores = {agent: _score(plane, agent, wanted) for agent in bids}
