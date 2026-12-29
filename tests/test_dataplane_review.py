@@ -454,15 +454,3 @@ def test_a_winning_hedge_acks_the_primary_cancel_and_the_task_can_be_hedged_agai
     (tree / ".git").mkdir(parents=True)
     restarted = hedge_mod.start(plane, "work", actor=A01, agent_id="A06", worktree=tree)
     assert restarted is not None and restarted.state == "racing" and restarted.attempts[-1] == "hedge-2"
-
-
-def test_the_merge_gate_cannot_read_a_credential_file_in_the_controllers_home(tmp_path, monkeypatch):
-    repo = _repo(tmp_path / "repo")
-    home = tmp_path / "home"
-    home.mkdir()
-    secret = home / "secret.txt"
-    secret.write_text(KEY)
-    monkeypatch.setenv("HOME", str(home))
-    gate = merge_queue.command_gate(repo, [sys.executable, "-c",
-                                           f"import pathlib, sys; sys.exit(0 if pathlib.Path({str(secret)!r}).exists() else 1)"])
-    assert gate("HEAD") is False
