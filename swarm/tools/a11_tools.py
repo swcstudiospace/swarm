@@ -27,6 +27,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 _PRODUCTION_WORDS = frozenset({"prod", "production", "prd"})
 _STAGING_WORDS = frozenset({"staging", "stg", "stage", "preprod"})
@@ -84,11 +85,14 @@ def change_gate(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _state_map(pairs: list[dict[str, Any]]) -> dict[str, str] | None:
     state: dict[str, str] = {}
-    for pair in pairs:
+
+    def repeated(pair: dict[str, Any]) -> bool | None:
         if pair["key"] in state:
-            return None
+            return True  # nothing after the first repeated key is read
         state[pair["key"]] = pair["value"]
-    return state
+        return None
+
+    return None if kernel.first(repeated, pairs) else state
 
 
 def drift_count(payload: dict[str, Any]) -> dict[str, Any]:
@@ -189,6 +193,15 @@ def _instant(text: str) -> datetime | None:
     return moment if moment.utcoffset() is not None else None
 
 
+def _span(window: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """(start, end) of a freeze window, or None unless both are offset timestamps with end after start."""
+    start = _instant(window["start"])
+    end = _instant(window["end"])
+    if start is None or end is None or end <= start:
+        return None
+    return start, end
+
+
 def freeze_window(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         now = _instant(payload["now"])
@@ -198,21 +211,18 @@ def freeze_window(payload: dict[str, Any]) -> dict[str, Any]:
                 "field": "now",
                 "message": "needs an ISO 8601 timestamp with a UTC offset or Z",
             }
-        index = -1
-        remaining = 0
-        for position, window in enumerate(payload["windows"]):
-            start = _instant(window["start"])
-            end = _instant(window["end"])
-            if start is None or end is None or end <= start:
-                return {
-                    "state": "INVALID_INPUT",
-                    "field": "windows",
-                    "message": f"window {position} needs offset timestamps with end after start",
-                }
-            # Start is inclusive and end is exclusive; the first matching window wins.
-            if index == -1 and start <= now < end:
-                index = position
-                remaining = int((end - now).total_seconds())
+        windows = payload["windows"]
+        # Parsing stops at the first unusable window (the None sentinel).
+        spans = list(iter(map(_span, windows).__next__, None))
+        if len(spans) != len(windows):
+            return {
+                "state": "INVALID_INPUT",
+                "field": "windows",
+                "message": f"window {len(spans)} needs offset timestamps with end after start",
+            }
+        # Start is inclusive and end is exclusive; the first matching window wins.
+        index = next((position for position, (start, end) in enumerate(spans) if start <= now < end), -1)
+        remaining = 0 if index == -1 else int((spans[index][1] - now).total_seconds())
         return {"state": "SUCCESS", "frozen": index != -1, "window_index": index, "remaining_s": remaining}
 
     return cast(dict[str, Any], respond(payload, work))  # respond() is untyped in support.py; work() returns a result dict
@@ -305,18 +315,23 @@ def deploy_gate(payload: dict[str, Any]) -> dict[str, Any]:
 def rollback_target(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         seen: set[str] = set()
-        best: tuple[datetime, str] | None = None
-        for position, snapshot in enumerate(payload["snapshots"]):
+        good: list[tuple[datetime, str]] = []
+
+        def record_snapshot(position: int, snapshot: dict[str, Any]) -> dict[str, Any] | None:
             moment = _instant(snapshot["at"])
             if moment is None:
                 return _invalid("snapshots", f"snapshot {position} needs an ISO 8601 timestamp with a UTC offset or Z")
             if snapshot["id"] in seen:
                 return _invalid("snapshots", f"snapshot id {snapshot['id']!r} appears twice")
             seen.add(snapshot["id"])
-            # Latest good snapshot wins; equal instants fall to the greater id so the answer ignores list order.
-            if snapshot["applied_ok"] and (best is None or (moment, snapshot["id"]) > best):
-                best = (moment, snapshot["id"])
-        target = best[1] if best else ""
+            if snapshot["applied_ok"]:
+                good.append((moment, snapshot["id"]))
+            return None
+
+        if (error := kernel.first_star(record_snapshot, enumerate(payload["snapshots"]))) is not None:
+            return error
+        # Latest good snapshot wins; equal instants fall to the greater id so the answer ignores list order.
+        target = max(good)[1] if good else ""
         if payload["attempts"] <= 1:
             action = "retry"
         elif target:
@@ -350,7 +365,8 @@ def tf_blast_radius(payload: dict[str, Any]) -> dict[str, Any]:
         counts = {"create": 0, "update": 0, "delete": 0, "replace": 0}
         types: set[str] = set()
         destructive: list[str] = []
-        for position, change in enumerate(payload["resource_changes"]):
+
+        def tally_change(position: int, change: dict[str, Any]) -> dict[str, Any] | None:
             actions = change["actions"]
             kind = _TF_SHAPES.get(frozenset(actions)) if len(actions) == len(set(actions)) else None
             if kind is None:
@@ -359,11 +375,15 @@ def tf_blast_radius(payload: dict[str, Any]) -> dict[str, Any]:
                     f"change {position} ({change['address']}) has an unsupported action combination {actions!r}",
                 )
             if kind == "noop":
-                continue
+                return None
             counts[kind] += 1
             types.add(change["type"])
             if kind in ("delete", "replace"):
                 destructive.append(f"{change['address']} ({kind})")
+            return None
+
+        if (error := kernel.first_star(tally_change, enumerate(payload["resource_changes"]))) is not None:
+            return error
         destructive.sort()
         total = sum(counts.values())
         if total == 0:

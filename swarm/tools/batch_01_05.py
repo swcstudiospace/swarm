@@ -11,6 +11,15 @@ from swarm.runlog import emit as log_emit
 from swarm.tools.support import respond, script, target_root
 from swarm.taskstore import TaskStore, GATES_BY_RISK  # prior unit for orchestrate DAG/gates
 from swarm.results import reconcile as do_reconcile  # prior unit: reassign on failure + aggregate
+from swarm.continuum import kernel
+
+
+def _node_problem(node: object) -> str | None:
+    if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not isinstance(node.get("depends_on"), list):
+        return "each node needs a string id and a depends_on list"
+    if not all(isinstance(item, str) for item in node["depends_on"]):
+        return "depends_on entries must be strings"
+    return None
 
 
 def dag_order(payload: dict[str, Any]) -> dict[str, Any]:
@@ -18,13 +27,9 @@ def dag_order(payload: dict[str, Any]) -> dict[str, Any]:
         nodes = payload["nodes"]
         if not isinstance(nodes, list) or not nodes:
             return {"state": "INVALID_INPUT", "field": "nodes", "message": "nodes must be a non-empty list"}
-        normalized = []
-        for node in nodes:
-            if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not isinstance(node.get("depends_on"), list):
-                return {"state": "INVALID_INPUT", "field": "nodes", "message": "each node needs a string id and a depends_on list"}
-            if not all(isinstance(item, str) for item in node["depends_on"]):
-                return {"state": "INVALID_INPUT", "field": "nodes", "message": "depends_on entries must be strings"}
-            normalized.append({"id": node["id"], "depends_on": list(node["depends_on"])})
+        if (problem := kernel.first(_node_problem, nodes)) is not None:
+            return {"state": "INVALID_INPUT", "field": "nodes", "message": problem}
+        normalized = [{"id": node["id"], "depends_on": list(node["depends_on"])} for node in nodes]
         graph = script("orch_from_graph")
         try:
             ordered = graph._topo(normalized, graph._dependencies(normalized))
@@ -51,11 +56,10 @@ def budget_class(payload: dict[str, Any]) -> dict[str, Any]:
 def gwt_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         blocks = script("req_lint")._blocks_from_markdown(payload["text"])
-        missing = 0
-        for block in blocks:
-            lowered = block["text"].lower()
-            if not all(re.search(rf"\b{word}\b", lowered) for word in ("given", "when", "then")):
-                missing += 1
+        missing = sum(
+            not all(re.search(rf"\b{word}\b", lowered) for word in ("given", "when", "then"))
+            for lowered in (block["text"].lower() for block in blocks)
+        )
         return {"state": "SUCCESS", "criteria": len(blocks), "missing_gwt": missing}
 
     return respond(payload, work)
@@ -81,11 +85,16 @@ def contract_ops(payload: dict[str, Any]) -> dict[str, Any]:
 def contrast(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         tokens = script("ux_tokens")
-        for field in ("fg", "bg"):
+
+        def color_error(field: str) -> dict[str, Any] | None:
             try:
                 tokens.hex_to_rgb(payload[field])
             except ValueError as exc:
                 return {"state": "INVALID_INPUT", "field": field, "message": str(exc)}
+            return None
+
+        if (error := kernel.first(color_error, ("fg", "bg"))) is not None:
+            return error
         return {"state": "SUCCESS", "ratio": tokens.contrast(payload["fg"], payload["bg"])}
 
     return respond(payload, work)

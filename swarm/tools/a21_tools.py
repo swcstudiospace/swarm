@@ -36,11 +36,13 @@ pod overhead, pod-level resources, LimitRange Pod and PersistentVolumeClaim item
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, cast
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 SEVERITY_RANK = {"info": 0, "minor": 1, "major": 2, "blocker": 3}
@@ -213,10 +215,13 @@ def _skew_older_limit(minor: int) -> int:
 
 def _unique(items: list[JsonObject], key: str, field: str, what: str) -> None:
     seen: set[str] = set()
-    for item in items:
+
+    def claim(item: JsonObject) -> None:
         if item[key] in seen:
             raise _Bad(field, f"duplicate {what} {item[key]!r}")
         seen.add(item[key])
+
+    kernel.each(claim, items)
 
 
 # --- k8s_version_skew -----------------------------------------------------------------------------------------------
@@ -233,7 +238,8 @@ def _version_skew(payload: JsonObject) -> JsonObject:
     kubelet_minor_by_node: dict[str, int] = {}
     kubelets: list[int] = []
     node_bound: list[tuple[str, str, int]] = []
-    for comp in payload["components"]:
+
+    def check_current_skew(comp: Any) -> None:
         minor = _minor(comp["version"], "components")
         kind, name, node = comp["kind"], comp["name"], comp.get("node", "")
         ident = f"{kind}/{name}"
@@ -279,25 +285,29 @@ def _version_skew(payload: JsonObject) -> JsonObject:
                 findings.append(_finding(
                     f"{ident}/one-behind", "info",
                     f"{kind} {name} is one minor behind kube-apiserver {_label(newest)}: allowed while a live upgrade completes"))
-    for name, node, proxy_minor in node_bound:
+
+    kernel.each(check_current_skew, payload["components"])
+
+    def check_proxy_skew(name: str, node: str, proxy_minor: int) -> None:
         if node in kubelet_minor_by_node:
             gap, limit = abs(proxy_minor - kubelet_minor_by_node[node]), _skew_older_limit(proxy_minor)
             if gap > limit:
                 findings.append(_finding(
                     f"kube-proxy/{name}/kubelet-skew", "major",
                     f"kube-proxy {name} on node {node} differs from its kubelet by {gap} minors; at most {limit} are supported"))
+
+    kernel.each_star(check_proxy_skew, node_bound)
     next_newest, next_oldest = newest + 1, oldest + 1
     # The hop moves every kube-apiserver one minor up; each component is checked against the same rule the policy applies at that position.
     # A kubelet/kube-proxy breach always carries a current-state finding that names it: too-old or at-skew-limit for lag, newer-than-apiserver for a minor above the oldest kube-apiserver.
     upgrade_safe = newest - oldest <= 1
     upgrade_findings: list[Finding] = []
-    for comp in payload["components"]:
+
+    def breaks_upgrade(comp: Any) -> bool:
         minor = _minor(comp["version"], "components")
         kind, name = comp["kind"], comp["name"]
         if kind in ("kubelet", "kube-proxy"):
-            if minor > next_oldest or next_newest - minor > _skew_older_limit(minor):
-                upgrade_safe = False
-            continue
+            return minor > next_oldest or next_newest - minor > _skew_older_limit(minor)
         after_span = _label(next_oldest) if next_oldest == next_newest else f"{_label(next_oldest)}..{_label(next_newest)}"
         if kind == "kubectl":
             breached = minor < next_newest - 1 or minor > next_oldest + 1
@@ -306,8 +316,12 @@ def _version_skew(payload: JsonObject) -> JsonObject:
             breached = minor > next_oldest or next_newest - minor > 1
             message = f"{kind} {name} is {_label(minor)}; after the upgrade the kube-apiserver is {after_span}, so it must be at most one minor older than the newest and not newer than the oldest"
         if breached:
-            upgrade_safe = False
             upgrade_findings.append(_finding(f"{kind}/{name}/upgrade-breach", "minor", message))
+        return breached
+
+    # every component is checked (no short circuit): each breach adds its own finding
+    breaches = [breaks_upgrade(comp) for comp in payload["components"]]
+    upgrade_safe = upgrade_safe and not any(breaches)
     findings.extend(upgrade_findings)
     return {
         "state": "SUCCESS",
@@ -341,20 +355,22 @@ def _deprecated_api_scan(payload: JsonObject) -> JsonObject:
     target = _minor(payload["target_version"], "target_version")
     horizon = payload.get("horizon_minors", 1)
     findings: list[Finding] = []
-    removed = upcoming = 0
-    for resource in payload["resources"]:
+
+    def check_resource(resource: Any) -> None:
         entry = REMOVED_APIS.get((resource["api_version"], resource["kind"])) or REMOVED_APIS.get((resource["api_version"], "*"))
         if entry is None:
-            continue
+            return
         removed_in, replacement = entry
         ident = f"api/{resource['api_version']}/{resource['kind']}/{resource['name']}"
         subject = f"{resource['kind']} {resource['name']} uses {resource['api_version']}"
         if removed_in <= target:
-            removed += 1
             findings.append(_finding(ident, "blocker", f"{subject}, removed in {_label(removed_in)}; migrate to {replacement} before upgrading to {_label(target)}"))
         elif removed_in <= target + horizon:
-            upcoming += 1
             findings.append(_finding(ident, "minor", f"{subject}, removed in {_label(removed_in)}; migrate to {replacement} before the upgrade after {_label(target)}"))
+
+    kernel.each(check_resource, payload["resources"])
+    removed = sum(finding["severity"] == "blocker" for finding in findings)
+    upcoming = len(findings) - removed
     return {
         "state": "SUCCESS",
         "target_version": _label(target),
@@ -397,7 +413,8 @@ def _nodepool_capacity(payload: JsonObject) -> JsonObject:
     requested = {name: [0, 0] for name in by_name}
     findings: list[Finding] = []
     unschedulable: set[str] = set()
-    for workload in payload["workloads"]:
+
+    def add_requests(workload: Any) -> None:
         pool = by_name.get(workload["pool"])
         if pool is None:
             raise _Bad("workloads", f"workload {workload['name']!r} targets unknown pool {workload['pool']!r}")
@@ -410,8 +427,11 @@ def _nodepool_capacity(payload: JsonObject) -> JsonObject:
             findings.append(_finding(
                 f"workload/{workload['name']}/exceeds-node", "blocker",
                 f"a pod of {workload['name']} requests more than one {pool['name']} node can offer after daemonsets; it can never be scheduled"))
+
+    kernel.each(add_requests, payload["workloads"])
     rows: list[JsonObject] = []
-    for pool in sorted(pools, key=lambda p: p["name"]):
+
+    def size_pool(pool: Any) -> None:
         usable_cpu = pool["allocatable_cpu_m"] - pool.get("daemonset_cpu_m", 0)
         usable_mem = pool["allocatable_memory_mib"] - pool.get("daemonset_memory_mib", 0)
         if usable_cpu <= 0 or usable_mem <= 0:
@@ -460,6 +480,8 @@ def _nodepool_capacity(payload: JsonObject) -> JsonObject:
             findings.append(_finding(
                 f"pool/{pool['name']}/max-nodes", "major",
                 f"pool {pool['name']} max_nodes {pool['max_nodes']} is below the recommended {recommended}"))
+
+    kernel.each(size_pool, sorted(pools, key=lambda p: p["name"]))
     verdict = ("at_risk" if any(r["status"] == "at_risk" for r in rows) or _worst(findings) >= SEVERITY_RANK["major"]
                else "tight" if any(r["status"] == "tight" for r in rows) else "ok")
     return {
@@ -504,7 +526,8 @@ def _upgrade_plan(payload: JsonObject) -> JsonObject:
     _unique(pools, "name", "node_pools", "pool name")
     state: dict[str, tuple[int, int]] = {}
     findings: list[Finding] = []
-    for pool in pools:
+
+    def check_pool(pool: Any) -> None:
         minor, patch, _ = _parse_version(pool["version"], "node_pools")
         if pool["max_surge"] + pool["max_unavailable"] == 0:
             raise _Bad("node_pools", f"pool {pool['name']!r}: max_surge and max_unavailable cannot both be 0")
@@ -517,6 +540,8 @@ def _upgrade_plan(payload: JsonObject) -> JsonObject:
             findings.append(_finding(f"pool/{pool['name']}/pdb-blocks-drain", "major", f"a PodDisruptionBudget on pool {pool['name']} allows 0 disruptions; node drains will stall (see k8s_drain_feasibility)"))
         if pool["max_unavailable"] >= pool["nodes"]:
             findings.append(_finding(f"pool/{pool['name']}/whole-pool-unavailable", "major", f"pool {pool['name']} may take all {pool['nodes']} node(s) out at once (max_unavailable {pool['max_unavailable']})"))
+
+    kernel.each(check_pool, pools)
     by_name = {pool["name"]: pool for pool in pools}
     batches_of = {p["name"]: _ceil_div(p["nodes"], p["max_surge"] + p["max_unavailable"]) for p in pools}
     steps: list[JsonObject] = []
@@ -524,24 +549,35 @@ def _upgrade_plan(payload: JsonObject) -> JsonObject:
     hops = list(range(cur_minor + 1, tgt_minor + 1))
     if not hops and tgt_patch > cur_patch:
         hops = [cur_minor]  # patch-only upgrade of the control plane
-    cp_hops = 0
-    for hop in hops:
+
+    def pool_order() -> list[str]:
+        return sorted(state, key=lambda n: (by_name[n]["nodes"], n))
+
+    def plan_hop(hop: int) -> None:
         hop_label = target_label if hop == tgt_minor else _label(hop)
-        for name in sorted(state, key=lambda n: (by_name[n]["nodes"], n)):
+
+        def lift_lagging_pool(name: str) -> None:
             minor = state[name][0]
             if hop > cur_minor and minor < hop - 1 and hop - minor > _skew_older_limit(minor):
                 _step(steps, "node_pool", f"upgrade pool {name} to {_label(hop - 1)} before the control plane moves to {_label(hop)} (kubelet skew)", _label(hop - 1), batches_of[name])
                 state[name] = (hop - 1, 0)
+
+        kernel.each(lift_lagging_pool, pool_order())
         _step(steps, "control_plane", f"upgrade the control plane to {hop_label}", hop_label)
-        cp_hops += 1
         _step(steps, "verify", f"verify API server, controllers and system pods healthy on {hop_label}", hop_label)
+
+    kernel.each(plan_hop, hops)
+    cp_hops = len(hops)
     if cp_hops > 1:
         findings.append(_finding("plan/multi-hop", "info", f"{cp_hops} control-plane hops: the control plane cannot skip minor versions"))
     _step(steps, "addons", f"upgrade CNI, CSI, ingress, DNS and kube-proxy to versions supporting {target_label} (see k8s_addon_compatibility)", target_label)
-    for name in sorted(state, key=lambda n: (by_name[n]["nodes"], n)):
+
+    def finish_pool(name: str) -> None:
         if state[name] < (tgt_minor, tgt_patch):
             pool = by_name[name]
             _step(steps, "node_pool", f"upgrade pool {name} to {target_label} with max_surge {pool['max_surge']} and max_unavailable {pool['max_unavailable']} ({batches_of[name]} batch(es))", target_label, batches_of[name])
+
+    kernel.each(finish_pool, pool_order())
     _step(steps, "verify", f"verify every node Ready on {target_label} and run workload smoke checks", target_label)
     worst = _worst(findings)
     return {
@@ -592,7 +628,8 @@ def _drain_feasibility(payload: JsonObject) -> JsonObject:
     seen: set[tuple[str, str]] = set()
     findings: list[Finding] = []
     rows: list[JsonObject] = []
-    for pdb in sorted(pdbs, key=lambda p: (p["namespace"], p["name"])):
+
+    def check_pdb(pdb: Any) -> None:
         key = (pdb["namespace"], pdb["name"])
         if key in seen:
             raise _Bad("pdbs", f"duplicate PodDisruptionBudget {pdb['namespace']}/{pdb['name']}")
@@ -621,6 +658,8 @@ def _drain_feasibility(payload: JsonObject) -> JsonObject:
             findings.append(_finding(f"{ident}/unsatisfiable", "major", f"{pdb['namespace']}/{pdb['name']} minAvailable {pdb['min_available']} exceeds its {pdb['expected_pods']} expected pods"))
         rows.append({"name": pdb["name"], "namespace": pdb["namespace"], "desired_healthy": desired, "disruptions_allowed": allowed,
                      "pods_on_drained_nodes": pods, "status": status, "waves": waves})
+
+    kernel.each(check_pdb, sorted(pdbs, key=lambda p: (p["namespace"], p["name"])))
     blocked = sum(1 for r in rows if r["status"] == "blocked")
     throttled = sum(1 for r in rows if r["status"] == "throttled")
     return {
@@ -693,18 +732,22 @@ def _etcd_health(payload: JsonObject) -> JsonObject:
     healthy = [m for m in voters if m["healthy"]]
     quorum = len(voters) // 2 + 1
     tolerable = max(0, len(healthy) - quorum)
-    for member in sorted(payload["members"], key=lambda m: m["name"]):
-        if not member["healthy"] and member.get("learner", False):
-            findings.append(_finding(f"etcd/member/{member['name']}/learner-unhealthy", "info", f"learner {member['name']} is unhealthy; it does not count toward quorum"))
+    findings.extend(
+        _finding(f"etcd/member/{member['name']}/learner-unhealthy", "info", f"learner {member['name']} is unhealthy; it does not count toward quorum")
+        for member in sorted(payload["members"], key=lambda m: m["name"])
+        if not member["healthy"] and member.get("learner", False)
+    )
     if not voters:
         raise _Bad("members", "at least one member must be a voting member (not a learner)")
     if len(healthy) < quorum:
         findings.append(_finding("etcd/no-quorum", "blocker", f"{len(healthy)} of {len(voters)} voting members are healthy; quorum needs {quorum}"))
     elif len(voters) > 1 and tolerable == 0:
         findings.append(_finding("etcd/no-failure-tolerance", "major", f"{len(healthy)} of {len(voters)} voting members healthy (quorum {quorum}) leaves no failure tolerance: one more failure or restart loses quorum"))
-    for member in sorted(voters, key=lambda m: m["name"]):
-        if not member["healthy"]:
-            findings.append(_finding(f"etcd/member/{member['name']}/unhealthy", "minor", f"voting member {member['name']} is unhealthy"))
+    findings.extend(
+        _finding(f"etcd/member/{member['name']}/unhealthy", "minor", f"voting member {member['name']} is unhealthy")
+        for member in sorted(voters, key=lambda m: m["name"])
+        if not member["healthy"]
+    )
     if len(voters) == 1:
         findings.append(_finding("etcd/single-member", "minor", "a single voting member has no fault tolerance"))
     elif len(voters) % 2 == 0:
@@ -748,7 +791,8 @@ def _autoscaler_sanity(payload: JsonObject) -> JsonObject:
     by_pool = {pool["name"]: pool for pool in pools}
     findings: list[Finding] = []
     demand: dict[str, list[int]] = {name: [0, 0] for name in by_pool}
-    for hpa in sorted(hpas, key=lambda h: h["name"]):
+
+    def check_hpa(hpa: Any) -> None:
         name = hpa["name"]
         if hpa["min_replicas"] > hpa["max_replicas"]:
             raise _Bad("hpas", f"HPA {name!r}: min_replicas exceeds max_replicas")
@@ -774,8 +818,11 @@ def _autoscaler_sanity(payload: JsonObject) -> JsonObject:
         if "pool" in hpa:
             demand[hpa["pool"]][0] += hpa["max_replicas"] * hpa["cpu_request_m"]
             demand[hpa["pool"]][1] += hpa["max_replicas"] * hpa["memory_request_mib"]
+
+    kernel.each(check_hpa, sorted(hpas, key=lambda h: h["name"]))
     managers: set[str] = set()
-    for pool in sorted(pools, key=lambda p: p["name"]):
+
+    def check_node_pool(pool: Any) -> None:
         name = pool["name"]
         if pool["min_nodes"] > pool["max_nodes"]:
             raise _Bad("pools", f"pool {name!r}: min_nodes exceeds max_nodes")
@@ -790,6 +837,8 @@ def _autoscaler_sanity(payload: JsonObject) -> JsonObject:
         cpu_demand, mem_demand = demand[name]
         if cpu_demand > ceiling * pool["allocatable_cpu_m"] or mem_demand > ceiling * pool["allocatable_memory_mib"]:
             findings.append(_finding(f"pool/{name}/hpa-demand-exceeds-ceiling", "major", f"HPAs on pool {name} can request {cpu_demand} mCPU and {mem_demand} MiB at max replicas, more than its {ceiling}-node ceiling offers before daemonsets"))
+
+    kernel.each(check_node_pool, sorted(pools, key=lambda p: p["name"]))
     if len(managers) > 1:
         findings.append(_finding("cluster/two-node-autoscalers", "minor", "Cluster Autoscaler and Karpenter both manage pools: make sure they own disjoint node sets"))
     worst = _worst(findings)
@@ -826,7 +875,9 @@ def _cert_expiry(payload: JsonObject) -> JsonObject:
     counts = {"expired": 0, "critical": 0, "warning": 0, "notice": 0, "ok": 0}
     findings: list[Finding] = []
     not_yet_valid = 0
-    for cert in payload["certs"]:
+
+    def check_cert(cert: Any) -> None:
+        nonlocal not_yet_valid
         not_after = _timestamp(cert["not_after"], "certs")
         if "not_before" in cert:
             not_before = _timestamp(cert["not_before"], "certs")
@@ -861,6 +912,8 @@ def _cert_expiry(payload: JsonObject) -> JsonObject:
         elif bucket == "notice":
             findings.append(_finding(f"cert/{cert['name']}/notice", "info", f"{kind} {cert['name']} expires in {days} day(s)"))
         rows.append((not_after, {"name": cert["name"], "bucket": bucket, "days_remaining": days, "is_ca": is_ca}))
+
+    kernel.each(check_cert, payload["certs"])
     rows.sort(key=lambda item: (item[0], item[1]["name"]))
     return {
         "state": "SUCCESS",
@@ -898,9 +951,11 @@ def _quota_fit(payload: JsonObject) -> JsonObject:
     hard, used, rng = payload.get("quota_hard", {}), payload.get("quota_used", {}), payload.get("limit_range", {})
     findings: list[Finding] = []
     per_replica = {"requests_cpu_m": 0, "requests_memory_mib": 0, "limits_cpu_m": 0, "limits_memory_mib": 0}
-    for container in payload["containers"]:
+
+    def add_container(container: Any) -> None:
         cname = container["name"]
-        for resource, unit, req_key, lim_key in _RESOURCES:
+
+        def add_resource(resource: str, unit: str, req_key: str, lim_key: str) -> None:
             request, limit = container[req_key], container[lim_key]
             if limit > 0 and request > limit:
                 raise _Bad("containers", f"container {cname!r}: {resource} request exceeds its limit")
@@ -938,23 +993,31 @@ def _quota_fit(payload: JsonObject) -> JsonObject:
                 findings.append(_finding(f"container/{cname}/{resource}-limit-required", "blocker", f"container {cname}: the namespace quota tracks limits.{resource}, so every container must specify a limit (or inherit one from a LimitRange)"))
             per_replica[f"requests_{unit}"] += request
             per_replica[f"limits_{unit}"] += limit
+
+        kernel.each_star(add_resource, _RESOURCES)
+
+    kernel.each(add_container, payload["containers"])
     rejected = bool(findings)
-    exceeded = False
     max_fit: list[int] = []
     dimensions = (("pods", "pods", 1),) + tuple((f"{kind}.{resource}", f"{kind}_{unit}", per_replica[f"{kind}_{unit}"])
                                                  for resource, unit, _, _ in _RESOURCES for kind in ("requests", "limits"))
-    for label, key, each in dimensions:
+
+    def exceeds(label: str, key: str, each: int) -> bool:
         if key not in hard:
-            continue
+            return False
         free = hard[key] - used.get(key, 0)
         if each > 0:
             max_fit.append(max(0, free // each))
         if replicas * each > free:
-            exceeded = True
             if free >= 0:
                 findings.append(_finding(f"quota/{label}/exceeded", "major", f"{replicas} replica(s) need {replicas * each} of {label} but only {free} of the quota's {hard[key]} remain"))
             else:
                 findings.append(_finding(f"quota/{label}/exceeded", "major", f"{replicas} replica(s) need {replicas * each} of {label}, but {used.get(key, 0)} is already used against the quota's {hard[key]}, over by {-free}"))
+            return True
+        return False
+
+    # every dimension is checked (no short circuit): each adds to max_fit and findings
+    exceeded = any([exceeds(*dimension) for dimension in dimensions])
     return {
         "state": "SUCCESS",
         "verdict": "rejected" if rejected else "over_quota" if exceeded else "fits",
@@ -992,7 +1055,8 @@ def _addon_compatibility(payload: JsonObject) -> JsonObject:
     path = list(range(cur, tgt + 1))
     rows: list[JsonObject] = []
     findings: list[Finding] = []
-    for addon in sorted(payload["addons"], key=lambda a: a["name"]):
+
+    def check_addon(addon: Any) -> None:
         name = addon["name"]
         lo, hi = _minor(addon["min_k8s"], "addons"), _minor(addon["max_k8s"], "addons")
         if lo > hi:
@@ -1013,20 +1077,20 @@ def _addon_compatibility(payload: JsonObject) -> JsonObject:
             status = "blocked"
             if cand is not None:
                 shared_on_path = any(lo <= m <= hi and cand[0] <= m <= cand[1] for m in path)
-                for switch in path:
-                    installed_ok = all(lo <= m <= hi for m in path if m < switch)
-                    candidate_ok = all(cand[0] <= m <= cand[1] for m in path if m >= switch)
-                    if installed_ok and candidate_ok:
-                        # A live incompatibility can only be swapped at the current minor; that is allowed only when some
-                        # minor on the path supports both versions. Otherwise the swap needs an out-of-band migration.
-                        swap_ok = shared_on_path if live else lo <= switch <= hi and cand[0] <= switch <= cand[1]
-                        if not swap_ok:
-                            # The split covers both sides but no control-plane minor supports both versions, so the swap
-                            # cannot run while either is installed: the add-on needs an out-of-band migration, not an in-place upgrade.
-                            needs_migration = True
-                            break
+
+                switch = next((s for s in path
+                               if all(lo <= m <= hi for m in path if m < s)
+                               and all(cand[0] <= m <= cand[1] for m in path if m >= s)), None)
+                if switch is not None:
+                    # A live incompatibility can only be swapped at the current minor; that is allowed only when some
+                    # minor on the path supports both versions. Otherwise the swap needs an out-of-band migration.
+                    swap_ok = shared_on_path if live else lo <= switch <= hi and cand[0] <= switch <= cand[1]
+                    if not swap_ok:
+                        # The split covers both sides but no control-plane minor supports both versions, so the swap
+                        # cannot run while either is installed: the add-on needs an out-of-band migration, not an in-place upgrade.
+                        needs_migration = True
+                    else:
                         status, upgrade_at = "upgrade_required", _label(switch)
-                        break
         first_break = _label(broken[0]) if broken else ""
         if status == "blocked":
             if cand is None:
@@ -1042,6 +1106,8 @@ def _addon_compatibility(payload: JsonObject) -> JsonObject:
                 when = f"now, while the control plane already runs at {upgrade_at}"
             findings.append(_finding(f"addon/{name}/upgrade", "major" if live else "minor", f"upgrade {addon['kind']} add-on {name} to {addon['candidate_version']} {when}; {addon['version']} fails at {first_break}"))
         rows.append({"name": name, "kind": addon["kind"], "status": status, "upgrade_at": upgrade_at, "first_incompatible": first_break})
+
+    kernel.each(check_addon, sorted(payload["addons"], key=lambda a: a["name"]))
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("compatible", "upgrade_required", "blocked")}
     return {
         "state": "SUCCESS",
@@ -1076,13 +1142,15 @@ def _fleet_drift(payload: JsonObject) -> JsonObject:
     allowed_lag = payload.get("max_minor_lag", 1)
     clusters = payload["clusters"]
     _unique(clusters, "name", "clusters", "cluster name")
-    for cluster in clusters:
-        if cluster["environment"] not in _ENV_RANK:
-            raise _Bad("clusters", f"cluster {cluster['name']!r}: environment must be one of {', '.join(_ENV_RANK)}")
+
+    unknown = next((c for c in clusters if c["environment"] not in _ENV_RANK), None)
+    if unknown is not None:
+        raise _Bad("clusters", f"cluster {unknown['name']!r}: environment must be one of {', '.join(_ENV_RANK)}")
     parsed = [(c, _minor(c["version"], "clusters")) for c in sorted(clusters, key=lambda c: c["name"])]
     findings: list[Finding] = []
     rows: list[JsonObject] = []
-    for cluster, minor in parsed:
+
+    def classify(cluster: Any, minor: int) -> None:
         lag = latest - minor
         name = cluster["name"]
         if lag < 0:
@@ -1099,14 +1167,17 @@ def _fleet_drift(payload: JsonObject) -> JsonObject:
         if lag >= UPSTREAM_SUPPORTED_MINORS:
             findings.append(_finding(f"cluster/{name}/unsupported-upstream", "blocker", f"cluster {name} ({_label(minor)}) is {lag} minors behind {_label(latest)}: upstream patches only the latest {UPSTREAM_SUPPORTED_MINORS} minors"))
         rows.append({"name": name, "environment": cluster["environment"], "minor": _label(minor), "minor_lag": lag, "status": status})
-    for cluster, minor in parsed:
+
+    kernel.each_star(classify, parsed)
+
+    def check_rehearsal(cluster: Any, minor: int) -> None:
         lower = [(m, c["name"]) for c, m in parsed if _ENV_RANK[c["environment"]] < _ENV_RANK[cluster["environment"]] and m < minor]
         if lower:
             behind_minor, behind_name = min(lower)
             findings.append(_finding(f"cluster/{cluster['name']}/ahead-of-lower-env", "minor", f"{cluster['environment']} cluster {cluster['name']} ({_label(minor)}) is newer than lower-environment cluster {behind_name} ({_label(behind_minor)}): the upgrade was not rehearsed first"))
-    spread: dict[int, int] = {}
-    for _, minor in parsed:
-        spread[minor] = spread.get(minor, 0) + 1
+
+    kernel.each_star(check_rehearsal, parsed)
+    spread = Counter(minor for _, minor in parsed)
     out = sum(1 for r in rows if r["status"] == "out_of_policy")
     return {
         "state": "SUCCESS",
@@ -1149,11 +1220,11 @@ def _occurrences(window: JsonObject, around: datetime, days: int) -> Iterator[tu
     start_min = _clock_minutes(window["start"], "windows")
     length = (_clock_minutes(window["end"], "windows") - start_min) % 1440
     first = around.astimezone(zone).date() - timedelta(days=1)
-    for offset in range(days + 3):
-        day = first + timedelta(days=offset)
-        if _WEEKDAYS[day.weekday()] in window["weekdays"]:
-            begin = datetime(day.year, day.month, day.day, tzinfo=zone) + timedelta(minutes=start_min)
-            yield window["name"], begin, begin + timedelta(minutes=length)
+
+    on_weekdays = (day for day in (first + timedelta(days=offset) for offset in range(days + 3))
+                   if _WEEKDAYS[day.weekday()] in window["weekdays"])
+    begins = (datetime(day.year, day.month, day.day, tzinfo=zone) + timedelta(minutes=start_min) for day in on_weekdays)
+    yield from ((window["name"], begin, begin + timedelta(minutes=length)) for begin in begins)
 
 
 def _maintenance_window(payload: JsonObject) -> JsonObject:
@@ -1164,33 +1235,44 @@ def _maintenance_window(payload: JsonObject) -> JsonObject:
     end = start + duration
     windows = payload["windows"]
     _unique(windows, "name", "windows", "window name")
-    for window in windows:
+
+    def check_window(window: Any) -> None:
         if _clock_minutes(window["start"], "windows") == _clock_minutes(window["end"], "windows"):
             raise _Bad("windows", f"window {window['name']!r}: start and end must differ")
-    blackouts = []
-    for blackout in payload.get("blackouts", []):
+
+    kernel.each(check_window, windows)
+
+    def parse_blackout(blackout: Any) -> tuple[str, datetime, datetime]:
         b_start, b_end = _timestamp(blackout["start"], "blackouts"), _timestamp(blackout["end"], "blackouts")
         if b_end <= b_start:
             raise _Bad("blackouts", f"blackout {blackout['name']!r}: end must be after start")
-        blackouts.append((blackout["name"], b_start, b_end))
+        return blackout["name"], b_start, b_end
+
+    blackouts = [parse_blackout(blackout) for blackout in payload.get("blackouts", [])]
 
     def clashes(begin: datetime, finish: datetime) -> list[tuple[str, datetime, datetime]]:
         return [b for b in blackouts if b[1] < finish and begin < b[2]]
 
     containing = sorted(name for window in windows for name, ws, we in _occurrences(window, start, 1) if ws <= start and end <= we)
     conflicting = sorted(name for name, _, _ in clashes(start, end))
-    earliest: datetime | None = None
     horizon = start + timedelta(days=SEARCH_DAYS)
-    for window in windows:
-        for _, ws, we in _occurrences(window, start, SEARCH_DAYS):
-            candidate = max(ws, start)
-            while candidate <= horizon and candidate + duration <= we:
-                hit = clashes(candidate, candidate + duration)
-                if not hit:
-                    if earliest is None or candidate < earliest:
-                        earliest = candidate
-                    break
-                candidate = max(b[2] for b in hit)
+
+    def free_slot(candidate: datetime, we: datetime) -> datetime | None:
+        """The first clash-free start from `candidate` on that still fits the occurrence and the search horizon."""
+
+        def settle(at: datetime) -> datetime | kernel.Land[datetime | None]:
+            if not (at <= horizon and at + duration <= we):
+                return kernel.Land(None)
+            hit = clashes(at, at + duration)
+            if hit:
+                return max(b[2] for b in hit)
+            return kernel.Land(at)
+
+        return kernel.drive(settle, candidate)
+
+    slots = (free_slot(max(ws, start), we)
+             for window in windows for _, ws, we in _occurrences(window, start, SEARCH_DAYS))
+    earliest = min((slot for slot in slots if slot is not None), default=None)
     findings: list[Finding] = []
     if containing and not conflicting:
         verdict = "allowed"

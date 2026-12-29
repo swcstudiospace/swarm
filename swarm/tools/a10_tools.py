@@ -13,6 +13,7 @@ from typing import Any
 
 from swarm.errors import ErrorCode, SwarmError
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 # Heuristic detectors. The sec_gate scan remains the authority; these only report rule hits.
 # Every detector is linear in the line length: each regex either has a bounded repetition or starts at a
@@ -142,16 +143,12 @@ def _tls_key(text: str) -> str:
 def tls_min_version(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         floor = _TLS_RANK[_tls_key(payload["minimum_version"])]
-        below: set[str] = set()
-        unrecognized: set[str] = set()
-        for raw in payload["protocols"]:
-            if not raw.strip():
-                return {"state": "INVALID_INPUT", "field": "protocols", "message": "protocol names must not be blank"}
-            key = _tls_key(raw)
-            if key not in _TLS_RANK:
-                unrecognized.add(raw.strip())
-            elif _TLS_RANK[key] < floor:
-                below.add(key)
+        protocols = payload["protocols"]
+        if any(not raw.strip() for raw in protocols):
+            return {"state": "INVALID_INPUT", "field": "protocols", "message": "protocol names must not be blank"}
+        keyed = [(raw, _tls_key(raw)) for raw in protocols]
+        unrecognized = {raw.strip() for raw, key in keyed if key not in _TLS_RANK}
+        below = {key for _, key in keyed if key in _TLS_RANK and _TLS_RANK[key] < floor}
         return {
             "state": "SUCCESS",
             "compliant": not below and not unrecognized,
@@ -205,22 +202,20 @@ def kev_match_count(payload: dict[str, Any]) -> dict[str, Any]:
 
 def sbom_summary(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        unpinned_names: set[str] = set()
-        unpinned_count = 0
-        for component in payload["components"]:
-            name = component["name"].strip()
-            if not name:
-                return {"state": "INVALID_INPUT", "field": "components", "message": "component names must not be blank"}
-            version = component.get("version")
-            if not (isinstance(version, str) and _PINNED_VERSION.fullmatch(version.strip())):
-                unpinned_count += 1
-                unpinned_names.add(name)
+        components = payload["components"]
+        if any(not component["name"].strip() for component in components):
+            return {"state": "INVALID_INPUT", "field": "components", "message": "component names must not be blank"}
+        unpinned = [
+            component["name"].strip()
+            for component in components
+            if not (isinstance(version := component.get("version"), str) and _PINNED_VERSION.fullmatch(version.strip()))
+        ]
         return {
             "state": "SUCCESS",
-            "component_count": len(payload["components"]),
-            "unpinned_count": unpinned_count,
-            "unpinned": sorted(unpinned_names),
-            "all_pinned": unpinned_count == 0,
+            "component_count": len(components),
+            "unpinned_count": len(unpinned),
+            "unpinned": sorted(set(unpinned)),
+            "all_pinned": not unpinned,
         }
 
     return respond(payload, work)
@@ -256,7 +251,8 @@ def finding_dedup(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("group_by", "group_by must be cwe_location or rule")
         seen_ids: set[str] = set()
         groups: dict[str, dict[str, Any]] = {}
-        for index, finding in enumerate(payload["findings"]):
+
+        def merge(index: int, finding: dict[str, Any]) -> dict[str, Any] | None:
             fid = finding["id"].strip()
             if not fid or not finding["tool"].strip() or not finding["rule"].strip():
                 return _invalid("findings", f"findings[{index}]: id, tool and rule must not be blank")
@@ -270,25 +266,29 @@ def finding_dedup(payload: dict[str, Any]) -> dict[str, Any]:
             tool = finding["tool"].strip()
             rank = _GATE_SEVERITIES.index(finding["severity"])
             group["by_tool"][tool] = max(group["by_tool"].get(tool, rank), rank)
-        out_groups: list[dict[str, Any]] = []
-        conflicts: list[dict[str, Any]] = []
-        for key, group in groups.items():
-            ranks = group["by_tool"].values()
-            severity = _GATE_SEVERITIES[max(ranks)]
-            out_groups.append({
+            return None
+
+        if (problem := kernel.first_star(merge, enumerate(payload["findings"]))) is not None:
+            return problem
+        out_groups = [
+            {
                 "key": key,
-                "severity": severity,
+                "severity": _GATE_SEVERITIES[max(group["by_tool"].values())],
                 "tools": sorted(group["by_tool"]),
                 "ids": sorted(group["ids"]),
-            })
-            if len(set(ranks)) > 1:
-                conflicts.append({
-                    "key": key,
-                    "severity": severity,
-                    "by_tool": [{"tool": t, "severity": _GATE_SEVERITIES[r]} for t, r in sorted(group["by_tool"].items())],
-                })
+            }
+            for key, group in groups.items()
+        ]
         out_groups.sort(key=lambda g: (-_GATE_SEVERITIES.index(g["severity"]), g["key"]))
-        conflicts.sort(key=lambda c: c["key"])
+        conflicts = [
+            {
+                "key": key,
+                "severity": _GATE_SEVERITIES[max(group["by_tool"].values())],
+                "by_tool": [{"tool": t, "severity": _GATE_SEVERITIES[r]} for t, r in sorted(group["by_tool"].items())],
+            }
+            for key, group in sorted(groups.items())
+            if len(set(group["by_tool"].values())) > 1
+        ]
         return {
             "state": "SUCCESS",
             "group_by": group_by,
@@ -313,7 +313,8 @@ def allowlist_check(payload: dict[str, Any]) -> dict[str, Any]:
         expired: list[str] = []
         unjustified: list[str] = []
         no_expiry: list[str] = []
-        for index, entry in enumerate(payload["entries"]):
+
+        def sort_entry(index: int, entry: dict[str, Any]) -> dict[str, Any] | None:
             entry_id = entry["id"].strip()
             if not entry_id:
                 return _invalid("entries", f"entries[{index}]: id must not be blank")
@@ -322,17 +323,21 @@ def allowlist_check(payload: dict[str, Any]) -> dict[str, Any]:
             seen.add(entry_id)
             if not str(entry.get("justification", "")).strip():
                 unjustified.append(entry_id)
-                continue
+                return None
             expires = str(entry.get("expires", "")).strip()
             if not expires:
                 active.append(entry_id)
                 no_expiry.append(entry_id)
-                continue
+                return None
             expiry_day = _day(expires)
             if expiry_day is None:
                 return _invalid("entries", f"entries[{index}]: expires must be an ISO date YYYY-MM-DD")
             # sec_gate compares the expiry at 00:00 with the current time: the entry stops applying on its expiry day.
             (expired if expiry_day <= as_of else active).append(entry_id)
+            return None
+
+        if (problem := kernel.first_star(sort_entry, enumerate(payload["entries"]))) is not None:
+            return problem
         findings = {fid.strip() for fid in payload["finding_ids"]}
         suppressed = sorted(set(active) & findings)
         return {
@@ -354,13 +359,18 @@ def allowlist_check(payload: dict[str, Any]) -> dict[str, Any]:
 def _component_map(components: list[dict[str, Any]], field: str) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     """name -> stripped version ("" when absent). A blank or repeated name is an error naming `field`."""
     mapping: dict[str, str] = {}
-    for index, component in enumerate(components):
+
+    def add_component(index: int, component: dict[str, Any]) -> dict[str, Any] | None:
         name = component["name"].strip()
         if not name:
-            return None, _invalid(field, f"{field}[{index}]: component names must not be blank")
+            return _invalid(field, f"{field}[{index}]: component names must not be blank")
         if name in mapping:
-            return None, _invalid(field, f"{field}[{index}]: duplicate component name {name}")
+            return _invalid(field, f"{field}[{index}]: duplicate component name {name}")
         mapping[name] = str(component.get("version") or "").strip()
+        return None
+
+    if (problem := kernel.first_star(add_component, enumerate(components))) is not None:
+        return None, problem
     return mapping, None
 
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import Any, TypeVar
+from ..continuum import kernel
 
 _Arg = TypeVar("_Arg")
 _Result = TypeVar("_Result")
@@ -83,11 +84,16 @@ def invoke_bounded(fn: Callable[[_Arg], _Result], arg: _Arg, timeout_s: float) -
     key = id(fn)
     deadline = time.monotonic() + float(timeout_s)
     with _lane:
-        while key in _running:
+        def await_slot(wakeups: int) -> int | kernel.Land[None]:
+            if key not in _running:
+                return kernel.Land(None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Waiting(getattr(fn, "__name__", "handler"))
             _lane.wait(remaining)
+            return wakeups + 1
+
+        kernel.drive(await_slot, 0)
         # The slot can free as the wait expires. Recheck before starting the handler.
         if time.monotonic() >= deadline:
             raise Waiting(getattr(fn, "__name__", "handler"))

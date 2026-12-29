@@ -11,9 +11,12 @@ from __future__ import annotations
 import math
 import re
 from bisect import bisect_right
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate, chain, combinations, takewhile
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 _WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
@@ -46,14 +49,11 @@ _WSJF_MIN_STORIES = 20  # WSJF policy applies above this many stories; MoSCoW ot
 
 
 def _tokens(text: str) -> frozenset[str]:
-    kept = set()
-    for word in _WORD.findall(text.lower()):
-        if word in _STOP:
-            continue
-        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-            word = word[:-1]
-        kept.add(word)
-    return frozenset(kept)
+    return frozenset(
+        word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+        for word in _WORD.findall(text.lower())
+        if word not in _STOP
+    )
 
 
 def invest_score(payload: dict[str, Any]) -> dict[str, Any]:
@@ -83,13 +83,9 @@ def ambiguity_scan(payload: dict[str, Any]) -> dict[str, Any]:
         if not _WORD.search(lowered):
             return {"state": "INVALID_INPUT", "field": "text", "message": "text must contain words"}
         sentences = [part for part in _SENTENCE_END.split(lowered) if _WORD.search(part)]
-        terms: set[str] = set()
-        flagged = 0
-        for sentence in sentences:
-            hits = [word for word in _WORD.findall(sentence) if word in _AMBIGUOUS]
-            if hits:
-                flagged += 1
-                terms.update(hits)
+        hits = [[word for word in _WORD.findall(sentence) if word in _AMBIGUOUS] for sentence in sentences]
+        terms = set(chain.from_iterable(hits))
+        flagged = sum(map(bool, hits))
         ratio = flagged / len(sentences)
         return {
             "state": "SUCCESS",
@@ -115,18 +111,22 @@ def story_duplicates(payload: dict[str, Any]) -> dict[str, Any]:
             (story["id"], _tokens(story["text"]), tuple(_WORD.findall(story["text"].lower())))
             for story in stories
         ]
-        pairs = []
-        for index, (left_id, left, left_words) in enumerate(sets):
-            for right_id, right, right_words in sets[index + 1 :]:
-                if left_words and left_words == right_words:
-                    similarity = 1.0
-                else:
-                    union = left | right
-                    if not union:
-                        continue
-                    similarity = len(left & right) / len(union)
-                if similarity >= threshold:
-                    pairs.append({"left": left_id, "right": right_id, "similarity": round(similarity, 4)})
+        pairs: list[dict[str, Any]] = []
+
+        def compare(left_story: tuple[Any, frozenset[str], tuple[str, ...]],
+                    right_story: tuple[Any, frozenset[str], tuple[str, ...]]) -> None:
+            (left_id, left, left_words), (right_id, right, right_words) = left_story, right_story
+            if left_words and left_words == right_words:
+                similarity = 1.0
+            else:
+                union = left | right
+                if not union:
+                    return
+                similarity = len(left & right) / len(union)
+            if similarity >= threshold:
+                pairs.append({"left": left_id, "right": right_id, "similarity": round(similarity, 4)})
+
+        kernel.each_star(compare, combinations(sets, 2))
         pairs.sort(key=lambda pair: (-pair["similarity"], pair["left"], pair["right"]))
         return {"state": "SUCCESS", "pair_count": len(pairs), "pairs": pairs}
 
@@ -285,29 +285,21 @@ def _card_spans(text: str, run_start: int, run_end: int) -> list[tuple[int, int]
     digits = [int(ch) for ch in text[run_start:run_end] if ch.isdigit()]
     doubled = [d * 2 - 9 if d > 4 else d * 2 for d in digits]
     # plain[p][k] / dbl[p][k]: sum over the first k digits whose index has parity p.
-    plain = ([0], [0])
-    dbl = ([0], [0])
-    for index, (digit, twice) in enumerate(zip(digits, doubled)):
-        for parity in (0, 1):
-            hit = index % 2 == parity
-            plain[parity].append(plain[parity][-1] + (digit if hit else 0))
-            dbl[parity].append(dbl[parity][-1] + (twice if hit else 0))
-    offsets = [0]
-    for start, end in groups:
-        offsets.append(offsets[-1] + (end - start))
-    found: list[tuple[int, int, int]] = []
-    for first in range(len(groups)):
-        for last in range(first, len(groups)):
-            count = offsets[last + 1] - offsets[first]
-            if count > _CARD_MAX_DIGITS:
-                break
-            if count < _CARD_MIN_DIGITS:
-                continue
-            lo, hi = offsets[first], offsets[last + 1]
-            parity = (hi - 1) % 2  # digits at this parity sit at even distance from the check digit
-            total = (plain[parity][hi] - plain[parity][lo]) + (dbl[1 - parity][hi] - dbl[1 - parity][lo])
-            if total % 10 == 0:
-                found.append((count, groups[first][0], groups[last][1]))
+    plain = [list(accumulate((d if i % 2 == parity else 0 for i, d in enumerate(digits)), initial=0)) for parity in (0, 1)]
+    dbl = [list(accumulate((d if i % 2 == parity else 0 for i, d in enumerate(doubled)), initial=0)) for parity in (0, 1)]
+    offsets = list(accumulate((end - start for start, end in groups), initial=0))
+
+    def luhn_ok(lo: int, hi: int) -> bool:
+        parity = (hi - 1) % 2  # digits at this parity sit at even distance from the check digit
+        total = (plain[parity][hi] - plain[parity][lo]) + (dbl[1 - parity][hi] - dbl[1 - parity][lo])
+        return total % 10 == 0
+
+    found: list[tuple[int, int, int]] = [
+        (count, groups[first][0], groups[last][1])
+        for first in range(len(groups))
+        for last in takewhile(lambda last: offsets[last + 1] - offsets[first] <= _CARD_MAX_DIGITS, range(first, len(groups)))
+        if (count := offsets[last + 1] - offsets[first]) >= _CARD_MIN_DIGITS and luhn_ok(offsets[first], offsets[last + 1])
+    ]
     found.sort(key=lambda row: (-row[0], row[1]))
     return [(start, end) for _count, start, end in found]
 
@@ -340,26 +332,23 @@ def pii_scan(payload: dict[str, Any]) -> dict[str, Any]:
             return {"state": "INVALID_INPUT", "field": "text", "message": "text must contain non-whitespace characters"}
         kinds = set(payload.get("kinds", _PII_KINDS))
         claimed = _Claimed()
-        for kind in _PII_KINDS:
-            if kind not in kinds:
-                continue
-            for match in _PII_PATTERNS[kind].finditer(text):
-                if kind == "card":
-                    for start, end in _card_spans(text, match.start(), match.end()):
-                        if not claimed.overlaps(start, end):
-                            claimed.add(start, end, kind)
-                elif not claimed.overlaps(match.start(), match.end()):
-                    claimed.add(match.start(), match.end(), kind)
-        spans = list(zip(claimed.starts, claimed.ends, claimed.kinds))
-        pieces: list[str] = []
-        cursor = 0
-        counts = dict.fromkeys(_PII_KINDS, 0)
-        for start, end, kind in spans:
-            pieces.append(text[cursor:start])
-            pieces.append(f"[REDACTED:{kind.upper()}]")
-            cursor = end
-            counts[kind] += 1
-        pieces.append(text[cursor:])
+
+        def claim(start: int, end: int, kind: str) -> None:
+            if not claimed.overlaps(start, end):
+                claimed.add(start, end, kind)
+
+        # lazy on purpose: each candidate is tested against every span claimed before it
+        kernel.each_star(claim, (
+            (start, end, kind)
+            for kind in _PII_KINDS if kind in kinds
+            for match in _PII_PATTERNS[kind].finditer(text)
+            for start, end in (_card_spans(text, match.start(), match.end()) if kind == "card" else (match.span(),))
+        ))
+        cursors = [0, *claimed.ends]
+        pieces = [piece for cursor, start, kind in zip(cursors, claimed.starts, claimed.kinds)
+                  for piece in (text[cursor:start], f"[REDACTED:{kind.upper()}]")]
+        pieces.append(text[cursors[-1]:])
+        counts = Counter(claimed.kinds)
         found = [{"kind": kind, "count": counts[kind]} for kind in _PII_KINDS if counts[kind]]
         regimes = set()
         if counts["card"]:
@@ -406,21 +395,27 @@ def clarification_window(payload: dict[str, Any]) -> dict[str, Any]:
         ids = [entry["id"] for entry in rounds]
         if len(set(ids)) != len(ids):
             return {"state": "INVALID_INPUT", "field": "rounds", "message": "round ids must be unique"}
-        parsed = []
-        for index, entry in enumerate(rounds):
+        parsed: list[tuple[datetime, Any, datetime | None]] = []
+
+        def parse_round(index: int, entry: Any) -> str | None:
+            """Append the round to `parsed`, or answer why it is invalid."""
             sent = _parse_timestamp(entry["sent_at"])
             if sent is None:
-                return {"state": "INVALID_INPUT", "field": "rounds", "message": f"rounds[{index}].sent_at is not an ISO 8601 timestamp"}
+                return f"rounds[{index}].sent_at is not an ISO 8601 timestamp"
             if sent > now:
-                return {"state": "INVALID_INPUT", "field": "rounds", "message": f"rounds[{index}].sent_at is after now"}
+                return f"rounds[{index}].sent_at is after now"
             answered = None
             if "answered_at" in entry:
                 answered = _parse_timestamp(entry["answered_at"])
                 if answered is None:
-                    return {"state": "INVALID_INPUT", "field": "rounds", "message": f"rounds[{index}].answered_at is not an ISO 8601 timestamp"}
+                    return f"rounds[{index}].answered_at is not an ISO 8601 timestamp"
                 if answered < sent or answered > now:
-                    return {"state": "INVALID_INPUT", "field": "rounds", "message": f"rounds[{index}].answered_at must lie between sent_at and now"}
+                    return f"rounds[{index}].answered_at must lie between sent_at and now"
             parsed.append((sent, entry["id"], answered))
+            return None
+
+        if (problem := kernel.first_star(parse_round, enumerate(rounds))) is not None:
+            return {"state": "INVALID_INPUT", "field": "rounds", "message": problem}
         parsed.sort(key=lambda row: (row[0], row[1]))
         overdue = [rid for sent, rid, answered in parsed if answered is None and now - sent >= window]
         open_count = sum(1 for _, _, answered in parsed if answered is None)
@@ -499,39 +494,43 @@ def conflict_matrix(payload: dict[str, Any]) -> dict[str, Any]:
         ids = [entry["id"] for entry in entries]
         if len(set(ids)) != len(ids):
             return {"state": "INVALID_INPUT", "field": "requirements", "message": "requirement ids must be unique"}
-        rows = []
-        for index, entry in enumerate(entries):
+        rows: list[dict[str, Any]] = []
+
+        def add_row(index: int, entry: Any) -> str | None:
+            """Append the parsed row, or answer why the entry is invalid."""
             number = _finite_number(entry["value"])
             if entry["op"] in _BOUND_UPPER | _BOUND_LOWER and number is None:
-                return {
-                    "state": "INVALID_INPUT",
-                    "field": "requirements",
-                    "message": f"requirements[{index}].value must be a finite number for op {entry['op']}",
-                }
+                return f"requirements[{index}].value must be a finite number for op {entry['op']}"
             rows.append({**entry, "num": number, "index": index})
+            return None
+
+        if (problem := kernel.first_star(add_row, enumerate(entries))) is not None:
+            return {"state": "INVALID_INPUT", "field": "requirements", "message": problem}
         conflicts: list[dict[str, Any]] = []
         blocked: set[str] = set()
         equal_rank: list[dict[str, Any]] = []
-        for position, left in enumerate(rows):
-            for right in rows[position + 1 :]:
-                if (left["subject"].strip().casefold(), left["attribute"].strip().casefold()) != (
-                    right["subject"].strip().casefold(),
-                    right["attribute"].strip().casefold(),
-                ):
-                    continue
-                kind = _clash(left, right)
-                if kind is None:
-                    continue
-                conflicts.append(
-                    {"left": left["id"], "right": right["id"], "subject": left["subject"], "attribute": left["attribute"], "kind": kind}
-                )
-                lp, rp = left.get("priority"), right.get("priority")
-                if lp is not None and rp is not None and lp != rp:
-                    blocked.add(left["id"] if lp > rp else right["id"])  # lower stakeholder rank (higher number) yields
-                else:
-                    blocked.update((left["id"], right["id"]))
-                    if lp is not None and lp == rp:
-                        equal_rank.append({"left": left["id"], "right": right["id"]})
+
+        def compare(left: dict[str, Any], right: dict[str, Any]) -> None:
+            if (left["subject"].strip().casefold(), left["attribute"].strip().casefold()) != (
+                right["subject"].strip().casefold(),
+                right["attribute"].strip().casefold(),
+            ):
+                return
+            kind = _clash(left, right)
+            if kind is None:
+                return
+            conflicts.append(
+                {"left": left["id"], "right": right["id"], "subject": left["subject"], "attribute": left["attribute"], "kind": kind}
+            )
+            lp, rp = left.get("priority"), right.get("priority")
+            if lp is not None and rp is not None and lp != rp:
+                blocked.add(left["id"] if lp > rp else right["id"])  # lower stakeholder rank (higher number) yields
+            else:
+                blocked.update((left["id"], right["id"]))
+                if lp is not None and lp == rp:
+                    equal_rank.append({"left": left["id"], "right": right["id"]})
+
+        kernel.each_star(compare, combinations(rows, 2))
         return {
             "state": "SUCCESS",
             "conflict_count": len(conflicts),

@@ -42,8 +42,11 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import lru_cache, reduce
+from itertools import chain, pairwise, product, starmap
 from typing import Any, TypeGuard, TypedDict
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 SEVERITIES = ("blocker", "major", "minor", "info")
@@ -113,11 +116,7 @@ def _report(findings: list[dict[str, str]]) -> dict[str, Any]:
 
 
 def _dig(value: object, *keys: str) -> Any:
-    for key in keys:
-        if not isinstance(value, dict):
-            return None
-        value = value.get(key)
-    return value
+    return reduce(lambda node, key: node.get(key) if isinstance(node, dict) else None, keys, value)
 
 
 def _str(value: object) -> str:
@@ -142,21 +141,26 @@ def _dict_or_none(value: object) -> dict[str, Any] | None:
 def _tree_problem(*values: object) -> str | None:
     """Reason a free-form input is too large or deep to analyse (bounded work), else None."""
     stack = [(value, 1) for value in values]
-    nodes = 0
-    while stack:
+
+    def pop_node() -> tuple[tuple[object, int]]:
         item, depth = stack.pop()
-        nodes += 1
-        if nodes > MAX_JSON_NODES:
-            return f"more than {MAX_JSON_NODES} JSON nodes"
-        if depth > MAX_JSON_DEPTH:
-            return f"nested deeper than {MAX_JSON_DEPTH} levels"
         if isinstance(item, dict):
             stack.extend((child, depth + 1) for child in item.values())
         elif isinstance(item, list):
             stack.extend((child, depth + 1) for child in item)
-        elif isinstance(item, str) and len(item) > MAX_JSON_STRING:
+        return ((item, depth),)
+
+    def problem_of(count: int, item: object, depth: int) -> str | None:
+        if count > MAX_JSON_NODES:
+            return f"more than {MAX_JSON_NODES} JSON nodes"
+        if depth > MAX_JSON_DEPTH:
+            return f"nested deeper than {MAX_JSON_DEPTH} levels"
+        if isinstance(item, str) and len(item) > MAX_JSON_STRING:
             return f"contains a string longer than {MAX_JSON_STRING} characters"
-    return None
+        return None
+
+    visited = enumerate(kernel.emit_while(lambda: stack, pop_node), 1)
+    return next((problem for count, (item, depth) in visited if (problem := problem_of(count, item, depth))), None)
 
 
 def _bounded(field: str, *values: object) -> dict[str, str] | None:
@@ -168,20 +172,18 @@ def _name_of(manifest: object) -> str:
     """The object's name: metadata.name, or metadata.generateName when only that is set (the API server creates the name on apply); "" when neither."""
     metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
     if isinstance(metadata, dict):
-        for key in ("name", "generateName"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value:
-                return value
+        return next((value for key in ("name", "generateName") if isinstance(value := metadata.get(key), str) and value), "")
     return ""
 
 
 def _manifest_problem(items: list[Any], field: str) -> dict[str, str] | None:
     """INVALID_INPUT unless every item is a Kubernetes object with string apiVersion, kind and metadata.name or generateName."""
-    for index, item in enumerate(items):
+    return next((
+        _invalid(field, f"{field}[{index}] must be an object with string apiVersion, kind and metadata.name or generateName")
+        for index, item in enumerate(items)
         if not (isinstance(item, dict) and isinstance(item.get("apiVersion"), str) and item["apiVersion"]
-                and isinstance(item.get("kind"), str) and item["kind"] and isinstance(item.get("metadata"), dict) and _name_of(item)):
-            return _invalid(field, f"{field}[{index}] must be an object with string apiVersion, kind and metadata.name or generateName")
-    return None
+                and isinstance(item.get("kind"), str) and item["kind"] and isinstance(item.get("metadata"), dict) and _name_of(item))
+    ), None)
 
 
 def _group(api_version: str) -> str:
@@ -226,14 +228,10 @@ def _duration_seconds(text: str) -> Decimal | None:
     """Seconds of a Go duration such as 30s, 5m, 1h30m or 1.5h (what Flux intervals and Rollout pauses use); None if malformed."""
     if not text or len(text) > 64:
         return None
-    position, total = 0, Decimal(0)
-    while position < len(text):
-        match = _GO_DURATION_PART.match(text, position)
-        if not match:
-            return None
-        total += Decimal(match.group(1)) * _GO_DURATION_UNITS[match.group(2)]
-        position = match.end()
-    return total
+    parts = _GO_DURATION_PART.findall(text)
+    if sum(len(number) + len(unit) for number, unit in parts) != len(text):  # something between or after the parts
+        return None
+    return sum((Decimal(number) * _GO_DURATION_UNITS[unit] for number, unit in parts), Decimal(0))
 
 
 def _templated(value: object) -> bool:
@@ -250,46 +248,30 @@ _DEPRECATED_KUSTOMIZE_FIELDS = {
     "patchesJson6902": "patches", "patchesStrategicMerge": "patches", "vars": "replacements",
 }
 _REGEX_META = frozenset("[](){}|?\\^$*+")
+_NAME_TOKEN = re.compile(r"\.[*+]?|.", re.DOTALL)
+_WILDCARD_KINDS = {".*": "star", ".+": "plus", ".": "any"}
 
 
 def _name_tokens(pattern: str) -> list[tuple[str, str]] | None:
     """Tokens of the literal / `.` / `.*` / `.+` subset of a Kustomize target regex; None for any other construct."""
     body = pattern[1:] if pattern.startswith("^") else pattern
     body = body[:-1] if body.endswith("$") else body
-    tokens: list[tuple[str, str]] = []
-    index = 0
-    while index < len(body):
-        char = body[index]
-        if char in _REGEX_META:
-            return None
-        if char == ".":
-            following = body[index + 1] if index + 1 < len(body) else ""
-            if following in ("*", "+"):
-                tokens.append(("star" if following == "*" else "plus", ""))
-                index += 2
-                continue
-            tokens.append(("any", ""))
-        else:
-            tokens.append(("lit", char))
-        index += 1
-    return tokens
+    tokens = _NAME_TOKEN.findall(body)
+    if any(token in _REGEX_META for token in tokens):
+        return None
+    return [(_WILDCARD_KINDS[token], "") if token in _WILDCARD_KINDS else ("lit", token) for token in tokens]
 
 
 def _tokens_match(tokens: list[tuple[str, str]], text: str) -> bool:
-    states = {0}
-    for kind, char in tokens:
-        following: set[int] = set()
-        if kind in ("star", "plus"):
-            start = min(states) + (1 if kind == "plus" else 0)
-            following.update(range(start, len(text) + 1))
-        else:
-            for state in states:
-                if state < len(text) and (kind == "any" or text[state] == char):
-                    following.add(state + 1)
-        states = following
+    def consume(states: set[int], token: tuple[str, str]) -> set[int]:
+        kind, char = token
         if not states:
-            return False
-    return len(text) in states
+            return states
+        if kind in ("star", "plus"):
+            return set(range(min(states) + (1 if kind == "plus" else 0), len(text) + 1))
+        return {state + 1 for state in states if state < len(text) and (kind == "any" or text[state] == char)}
+
+    return len(text) in reduce(consume, tokens, {0})
 
 
 def _selector_matches(pattern: object, value: str) -> bool | None:
@@ -312,62 +294,58 @@ def _target_hit(target: dict[str, Any], literal: bool, manifest: dict[str, Any])
     api = manifest["apiVersion"]
     fields = (("group", _group(api)), ("version", _version(api)), ("kind", manifest["kind"]),
               ("name", manifest["metadata"].get("name", "")), ("namespace", _namespace(manifest)))
-    undecided = False
-    for key, value in fields:
-        wanted = target.get(key)
-        if literal:
-            if (wanted or "") != value:
-                return False
-            continue
-        outcome = _selector_matches(wanted, value)
-        if outcome is None:
-            undecided = True
-        elif not outcome:
-            return False
-    return None if undecided else True
+    if literal:
+        return all((target.get(key) or "") == value for key, value in fields)
+    outcomes = (_selector_matches(target.get(key), value) for key, value in fields)
+    pending = next((outcome for outcome in outcomes if outcome is not True), True)
+    if pending is None:  # undecided, unless a later field rules the manifest out
+        return False if False in outcomes else None
+    return pending
 
 
 def _kustomize_patches(kust: dict[str, Any], findings: list[dict[str, str]]) -> list[dict[str, Any]]:
     """Every patch of a kustomization as {label, target, literal, unresolved}; structural problems become findings."""
-    patches: list[dict[str, Any]] = []
     sources = (("patches", kust.get("patches")), ("patchesStrategicMerge", kust.get("patchesStrategicMerge")),
                ("patchesJson6902", kust.get("patchesJson6902")))
-    for field, entries in sources:
-        for index, entry in enumerate(entries if isinstance(entries, list) else []):
-            label = f"{field}[{index}]"
-            target = entry.get("target") if isinstance(entry, dict) and field != "patchesStrategicMerge" else None
-            content = entry.get("patch") if isinstance(entry, dict) and field != "patchesStrategicMerge" else entry
-            if field == "patchesJson6902" and isinstance(entry, dict):
-                content = entry.get("patch", entry.get("path"))
-            if isinstance(content, str) and content.lstrip()[:1] in ("{", "["):
-                try:
-                    content = json.loads(content)
-                except ValueError:
-                    pass
-            literal, unresolved = False, False
-            if isinstance(content, list):
-                for op_index, op in enumerate(content):
-                    problem = _json_patch_op_problem(op)
-                    if problem:
-                        findings.append(_finding(f"patch-op-invalid:{label}[{op_index}]", "major", f"{label} operation {op_index}: {problem}"))
-                if not isinstance(target, dict):
-                    findings.append(_finding(f"patch-target-missing:{label}", "blocker",
-                                             f"{label} is a JSON 6902 patch without a target; Kustomize cannot tell what to patch"))
-                    continue
-            elif isinstance(content, dict) and not isinstance(target, dict):
-                name = _dig(content, "metadata", "name")
-                if not (isinstance(content.get("kind"), str) and isinstance(name, str)):
-                    findings.append(_finding(f"patch-target-missing:{label}", "blocker",
-                                             f"{label} has no target and no kind and metadata.name to derive one from"))
-                    continue
-                api = _str(content.get("apiVersion"))
-                target = {"group": _group(api) if api else "", "version": _version(api) if api else "", "kind": content["kind"],
-                          "name": name, "namespace": _str(_dig(content, "metadata", "namespace"))}
-                literal = True
-            elif not isinstance(target, dict):
-                unresolved = True
-            patches.append({"label": label, "target": target, "literal": literal, "unresolved": unresolved})
-    return patches
+
+    def read_patch(field: str, index: int, entry: Any) -> dict[str, Any] | None:
+        label = f"{field}[{index}]"
+        target = entry.get("target") if isinstance(entry, dict) and field != "patchesStrategicMerge" else None
+        content = entry.get("patch") if isinstance(entry, dict) and field != "patchesStrategicMerge" else entry
+        if field == "patchesJson6902" and isinstance(entry, dict):
+            content = entry.get("patch", entry.get("path"))
+        if isinstance(content, str) and content.lstrip()[:1] in ("{", "["):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                pass
+        literal, unresolved = False, False
+        if isinstance(content, list):
+            findings.extend(
+                _finding(f"patch-op-invalid:{label}[{op_index}]", "major", f"{label} operation {op_index}: {problem}")
+                for op_index, op in enumerate(content)
+                if (problem := _json_patch_op_problem(op))
+            )
+            if not isinstance(target, dict):
+                findings.append(_finding(f"patch-target-missing:{label}", "blocker",
+                                         f"{label} is a JSON 6902 patch without a target; Kustomize cannot tell what to patch"))
+                return None
+        elif isinstance(content, dict) and not isinstance(target, dict):
+            name = _dig(content, "metadata", "name")
+            if not (isinstance(content.get("kind"), str) and isinstance(name, str)):
+                findings.append(_finding(f"patch-target-missing:{label}", "blocker",
+                                         f"{label} has no target and no kind and metadata.name to derive one from"))
+                return None
+            api = _str(content.get("apiVersion"))
+            target = {"group": _group(api) if api else "", "version": _version(api) if api else "", "kind": content["kind"],
+                      "name": name, "namespace": _str(_dig(content, "metadata", "namespace"))}
+            literal = True
+        elif not isinstance(target, dict):
+            unresolved = True
+        return {"label": label, "target": target, "literal": literal, "unresolved": unresolved}
+
+    numbered = ((field, index, entry) for field, entries in sources for index, entry in enumerate(entries if isinstance(entries, list) else []))
+    return [patch for patch in starmap(read_patch, numbered) if patch is not None]
 
 
 def _json_patch_op_problem(op: object) -> str | None:
@@ -411,7 +389,8 @@ def kustomize_check(payload: dict[str, Any]) -> dict[str, Any]:
         after_plain: Counter[str] = Counter()
         moved: dict[tuple[str, str], int] = {}
         renamed: list[str] = []
-        for manifest in resources:
+
+        def register(manifest: dict[str, Any]) -> None:
             cluster = manifest["kind"] in scoped
             name, version = _name_of(manifest), _version(manifest["apiVersion"])
             original = "" if cluster else _namespace(manifest)
@@ -426,64 +405,80 @@ def kustomize_check(payload: dict[str, Any]) -> dict[str, Any]:
             after_plain[new_id] += 1
             if override and not cluster and original and original != override:
                 moved[(original, override)] = moved.get((original, override), 0) + 1
+
+        kernel.each(register, resources)
         exact = {ident for (_, ident), count in before_full.items() if count > 1}
-        for ident in sorted(exact):
-            findings.append(_finding(f"duplicate-resource:{ident}", "blocker",
-                                     f"{ident} is rendered {before_plain[ident]} times; Kustomize refuses to add a resource with an already registered id"))
-        for ident, count in sorted(before_plain.items()):
-            if count > 1 and ident not in exact:
-                findings.append(_finding(f"duplicate-object-versions:{ident}", "major",
-                                         f"{ident} is rendered in {count} API versions; Kustomize builds it, but the cluster has one object, so the versions fight over it"))
+        findings.extend(
+            _finding(f"duplicate-resource:{ident}", "blocker",
+                     f"{ident} is rendered {before_plain[ident]} times; Kustomize refuses to add a resource with an already registered id")
+            for ident in sorted(exact)
+        )
+        findings.extend(
+            _finding(f"duplicate-object-versions:{ident}", "major",
+                     f"{ident} is rendered in {count} API versions; Kustomize builds it, but the cluster has one object, so the versions fight over it")
+            for ident, count in sorted(before_plain.items())
+            if count > 1 and ident not in exact
+        )
         exact_after = {ident for (_, ident), count in after_full.items() if count > 1 and before_plain.get(ident, 0) < count}
-        for ident in sorted(exact_after):
-            findings.append(_finding(f"namespace-collision:{ident}", "blocker", f"namespace: {_redact(override)} folds {after_plain[ident]} distinct resources into {ident}"))
-        for ident, count in sorted(after_plain.items()):
-            if count > 1 and before_plain.get(ident, 0) < count and ident not in exact_after:
-                findings.append(_finding(f"duplicate-object-versions:{ident}", "major",
-                                         f"namespace: {_redact(override)} folds {count} API versions of one object into {ident}; the cluster has one object, so the versions fight over it"))
-        for (original, target_ns), count in sorted(moved.items()):
-            findings.append(_finding(f"namespace-overridden:{original}", "minor",
-                                     f"{count} resource(s) declared in namespace {original} are moved to {target_ns} by the kustomization namespace"))
-        for name in sorted(set(renamed)):
-            findings.append(_finding(f"namespace-renamed:{name}", "info",
-                                     f"the kustomization namespace renames Namespace {name} to {_redact(override)}"))
+        findings.extend(
+            _finding(f"namespace-collision:{ident}", "blocker", f"namespace: {_redact(override)} folds {after_plain[ident]} distinct resources into {ident}")
+            for ident in sorted(exact_after)
+        )
+        findings.extend(
+            _finding(f"duplicate-object-versions:{ident}", "major",
+                     f"namespace: {_redact(override)} folds {count} API versions of one object into {ident}; the cluster has one object, so the versions fight over it")
+            for ident, count in sorted(after_plain.items())
+            if count > 1 and before_plain.get(ident, 0) < count and ident not in exact_after
+        )
+        findings.extend(
+            _finding(f"namespace-overridden:{original}", "minor",
+                     f"{count} resource(s) declared in namespace {original} are moved to {target_ns} by the kustomization namespace")
+            for (original, target_ns), count in sorted(moved.items())
+        )
+        findings.extend(
+            _finding(f"namespace-renamed:{name}", "info", f"the kustomization namespace renames Namespace {name} to {_redact(override)}")
+            for name in sorted(set(renamed))
+        )
 
         listed = [posixpath.normpath(entry) for entry in _list(kust.get("resources")) if isinstance(entry, str)]
-        for entry in sorted(name for name, count in Counter(listed).items() if count > 1):
-            findings.append(_finding(f"duplicate-resource-entry:{entry}", "major",
-                                     f"resources lists {entry} more than once; Kustomize fails with an already registered id"))
-        for old, new in sorted(_DEPRECATED_KUSTOMIZE_FIELDS.items()):
-            if old in kust:
-                how = ("`kustomize edit fix` only migrates it experimentally, so convert it by hand and check the build" if old == "vars"
-                       else "`kustomize edit fix` migrates it")
-                findings.append(_finding(f"deprecated-field:{old}", "minor", f"{old} is deprecated in favour of {new}; {how}"))
+        findings.extend(
+            _finding(f"duplicate-resource-entry:{entry}", "major", f"resources lists {entry} more than once; Kustomize fails with an already registered id")
+            for entry in sorted(name for name, count in Counter(listed).items() if count > 1)
+        )
+
+        def deprecation(old: str, new: str) -> dict[str, str]:
+            how = ("`kustomize edit fix` only migrates it experimentally, so convert it by hand and check the build" if old == "vars"
+                   else "`kustomize edit fix` migrates it")
+            return _finding(f"deprecated-field:{old}", "minor", f"{old} is deprecated in favour of {new}; {how}")
+
+        findings.extend(deprecation(old, new) for old, new in sorted(_DEPRECATED_KUSTOMIZE_FIELDS.items()) if old in kust)
 
         patches = _kustomize_patches(kust, findings)
         if len(patches) * len(resources) > MAX_PATCH_RESOURCE_PAIRS:
             return _invalid("kustomization", f"{len(patches)} patches x {len(resources)} resources is more than {MAX_PATCH_RESOURCE_PAIRS} combinations to check")
-        for patch in patches:
+
+        def target_finding(patch: dict[str, Any]) -> dict[str, str] | None:
             target = patch["target"]
             if patch["unresolved"]:
-                findings.append(_finding(f"patch-unresolved:{patch['label']}", "info",
-                                         f"{patch['label']} has no inline content or target, so its target cannot be checked"))
-                continue
+                return _finding(f"patch-unresolved:{patch['label']}", "info",
+                                f"{patch['label']} has no inline content or target, so its target cannot be checked")
             if not isinstance(target, dict):
-                continue
+                return None
             if target.get("labelSelector") or target.get("annotationSelector"):
-                findings.append(_finding(f"patch-selector-unverified:{patch['label']}", "info",
-                                         f"{patch['label']} selects by label or annotation; the resources carry no labels here, so it is assumed to match"))
-                continue
+                return _finding(f"patch-selector-unverified:{patch['label']}", "info",
+                                f"{patch['label']} selects by label or annotation; the resources carry no labels here, so it is assumed to match")
             outcomes = [_target_hit(target, patch["literal"], manifest) for manifest in resources]
             if True in outcomes:
-                continue
+                return None
             if None in outcomes:
-                findings.append(_finding(f"patch-regex-unverified:{patch['label']}", "info",
-                                         f"{patch['label']} uses a regular expression beyond literals, . and .*; it is assumed to match"))
-            else:
-                described = "/".join(str(target.get(k)) for k in ("group", "kind", "namespace", "name") if target.get(k))
-                findings.append(_finding(f"patch-target-not-found:{patch['label']}", "major",
-                                         f"{patch['label']} targets {described or 'an empty selector'} but no rendered resource matches; "
-                                         "Kustomize fails for derived targets and silently skips explicit selectors"))
+                return _finding(f"patch-regex-unverified:{patch['label']}", "info",
+                                f"{patch['label']} uses a regular expression beyond literals, . and .*; it is assumed to match")
+            described = "/".join(str(target.get(k)) for k in ("group", "kind", "namespace", "name") if target.get(k))
+            return _finding(f"patch-target-not-found:{patch['label']}", "major",
+                            f"{patch['label']} targets {described or 'an empty selector'} but no rendered resource matches; "
+                            "Kustomize fails for derived targets and silently skips explicit selectors")
+
+        findings.extend(filter(None, map(target_finding, patches)))
         return {
             "state": "SUCCESS", "resource_count": len(resources), "patch_count": len(patches),
             "unresolved_patch_count": sum(1 for p in patches if p["unresolved"]), **_report(findings),
@@ -510,17 +505,16 @@ def _segment(key: str) -> str:
 def _flatten(values: object) -> dict[str, object]:
     """Dotted-path leaves of a values tree; scalars, lists and empty maps are leaves. Keys are escaped by _segment, so every leaf
     has its own path and no leaf is dropped."""
-    flat: dict[str, object] = {}
     stack: list[tuple[str | None, object]] = [(None, values)]
-    while stack:
+
+    def pop_leaf() -> tuple[tuple[str, object], ...]:
         prefix, node = stack.pop()
         if isinstance(node, dict) and node:
-            for key, child in node.items():
-                segment = _segment(key)
-                stack.append((segment if prefix is None else f"{prefix}.{segment}", child))
-        elif prefix is not None:
-            flat[prefix] = node
-    return flat
+            stack.extend((_segment(key) if prefix is None else f"{prefix}.{_segment(key)}", child) for key, child in node.items())
+            return ()
+        return () if prefix is None else ((prefix, node),)
+
+    return dict(kernel.emit_while(lambda: stack, pop_leaf))
 
 
 def _value_type(value: object) -> str:
@@ -566,12 +560,13 @@ def helm_values_drift(payload: dict[str, Any]) -> dict[str, Any]:
         names = [env["name"] for env in envs]
         if len(set(names)) != len(names):
             return _invalid("environments", "environment names must be unique")
-        for env in envs:
-            if not isinstance(env["values"], dict):
-                return _invalid("environments", f"environment {env['name']}: values must be an object")
-        for field, keys in (("required_keys", required), ("invariant_keys", invariant)):
-            if any(_key_problem(key) for key in keys):
-                return _invalid(field, f"{field} must be dotted paths without empty segments")
+        unshaped = next((env for env in envs if not isinstance(env["values"], dict)), None)
+        if unshaped is not None:
+            return _invalid("environments", f"environment {unshaped['name']}: values must be an object")
+        key_lists = (("required_keys", required), ("invariant_keys", invariant))
+        malformed = next((field for field, keys in key_lists if any(_key_problem(key) for key in keys)), None)
+        if malformed is not None:
+            return _invalid(malformed, f"{malformed} must be dotted paths without empty segments")
         reference = payload.get("reference", names[0])
         if reference not in names:
             return _invalid("reference", f"reference {reference!r} is not one of the environments")
@@ -582,40 +577,47 @@ def helm_values_drift(payload: dict[str, Any]) -> dict[str, Any]:
         def covered(env: str, key: str) -> list[str]:
             return sorted(k for k in flat[env] if k == key or k.startswith(key + "."))
 
-        for env in names:
-            for key in sorted(set(required)):
-                leaves = covered(env, key)
-                if not leaves:
-                    findings.append(_finding(f"required-key-missing:{env}:{key}", "major", f"{env} does not set required key {key}"))
-                elif all(flat[env][leaf] is None or flat[env][leaf] == "" for leaf in leaves):
-                    findings.append(_finding(f"required-key-empty:{env}:{key}", "major", f"{env} sets required key {key} to null or an empty string"))
+        def required_finding(env: str, key: str) -> dict[str, str] | None:
+            leaves = covered(env, key)
+            if not leaves:
+                return _finding(f"required-key-missing:{env}:{key}", "major", f"{env} does not set required key {key}")
+            if all(flat[env][leaf] is None or flat[env][leaf] == "" for leaf in leaves):
+                return _finding(f"required-key-empty:{env}:{key}", "major", f"{env} sets required key {key} to null or an empty string")
+            return None
+
+        findings.extend(filter(None, starmap(required_finding, product(names, sorted(set(required))))))
         missing = object()
-        for key in sorted(set(invariant)):
-            leaves = sorted({leaf for env in names for leaf in covered(env, key)})
-            for leaf in leaves:
-                groups: list[tuple[object, list[str]]] = []  # (value, environments holding it), in order of first appearance
-                for env in names:
-                    value = flat[env].get(leaf, missing)
-                    for entry in groups:
-                        other = entry[0]
-                        if (value is missing and other is missing) or (value is not missing and other is not missing and _same_value(value, other)):
-                            entry[1].append(env)
-                            break
-                    else:
-                        groups.append((value, [env]))
-                if len(groups) > 1:
-                    # Values are never echoed, whatever the key name: each distinct value is named by its type and group, and a missing one as <unset>.
-                    parts = []
-                    for position, (value, holders) in enumerate(groups, 1):
-                        shown = "<unset>" if value is missing else f"<{_value_type(value)} #{position}>"
-                        parts.append(f"{', '.join(holders)}: {shown}")
-                    findings.append(_finding(f"invariant-key-differs:{_redact(leaf)}", "major",
-                                             f"{_redact(leaf)} must be identical in every environment but differs: {'; '.join(parts)}"))
-        diverging = 0
+
+        def described(position: int, value: object, holders: list[str]) -> str:
+            # Values are never echoed, whatever the key name: each distinct value is named by its type and group, and a missing one as <unset>.
+            shown = "<unset>" if value is missing else f"<{_value_type(value)} #{position}>"
+            return f"{', '.join(holders)}: {shown}"
+
+        def invariant_finding(leaf: str) -> dict[str, str] | None:
+            groups: list[tuple[object, list[str]]] = []  # (value, environments holding it), in order of first appearance
+
+            def place(env: str) -> None:
+                value = flat[env].get(leaf, missing)
+                same = next((holders for other, holders in groups
+                             if (value is missing and other is missing) or (value is not missing and other is not missing and _same_value(value, other))), None)
+                if same is None:
+                    groups.append((value, [env]))
+                else:
+                    same.append(env)
+
+            kernel.each(place, names)
+            if len(groups) <= 1:
+                return None
+            parts = "; ".join(described(position, value, holders) for position, (value, holders) in enumerate(groups, 1))
+            return _finding(f"invariant-key-differs:{_redact(leaf)}", "major",
+                            f"{_redact(leaf)} must be identical in every environment but differs: {parts}")
+
+        compared = (leaf for key in sorted(set(invariant)) for leaf in sorted({leaf for env in names for leaf in covered(env, key)}))
+        findings.extend(filter(None, map(invariant_finding, compared)))
         ref = flat[reference]
-        for env in names:
-            if env == reference:
-                continue
+
+        def compare_with_reference(env: str) -> int:
+            """Append the drift findings for one environment; return how many same-typed values differ."""
             current = flat[env]
             lacking = sorted(k for k in ref if k not in current)
             extra = sorted(k for k in current if k not in ref)
@@ -624,10 +626,13 @@ def helm_values_drift(payload: dict[str, Any]) -> dict[str, Any]:
             if extra:
                 findings.append(_finding(f"key-only-in-env:{env}", "info", f"{env} sets {len(extra)} key(s) absent from {reference}: {_preview(extra)}"))
             retyped = sorted(k for k in ref if k in current and _value_type(ref[k]) != _value_type(current[k]))
-            for key in retyped:
-                findings.append(_finding(f"type-mismatch:{env}:{key}", "major",
-                                         f"{key} is {_value_type(ref[key])} in {reference} but {_value_type(current[key])} in {env}"))
-            diverging += sum(1 for k in ref if k in current and _value_type(ref[k]) == _value_type(current[k]) and not _same_value(ref[k], current[k]))
+            findings.extend(
+                _finding(f"type-mismatch:{env}:{key}", "major", f"{key} is {_value_type(ref[key])} in {reference} but {_value_type(current[key])} in {env}")
+                for key in retyped
+            )
+            return sum(1 for k in ref if k in current and _value_type(ref[k]) == _value_type(current[k]) and not _same_value(ref[k], current[k]))
+
+        diverging = sum(compare_with_reference(env) for env in names if env != reference)
         return {
             "state": "SUCCESS", "environment_count": len(envs), "compared_key_count": len({k for env in names for k in flat[env]}),
             "reference": reference, "diverging_value_count": diverging, **_report(findings),
@@ -689,11 +694,12 @@ def _argo_app_findings(spec: dict[str, Any], metadata: dict[str, Any], prod: boo
         [spec["source"]] if isinstance(spec.get("source"), dict) else [])
     if not sources:
         add("no-source", "blocker", "spec has neither source nor sources")
-    first_class = "unknown"
-    for index, source in enumerate(sources):
+
+    def check_source(index: int, source: object) -> str | None:
+        """Report on one source; return its revision class, None when it is not an object."""
         if not isinstance(source, dict):
             add(f"source-invalid:{index}", "blocker", f"source {index} is not an object")
-            continue
+            return None
         if not _str(source.get("repoURL")).strip():
             add(f"no-repo-url:{index}", "blocker", f"source {index} has no repoURL")
         chart, path, ref = bool(source.get("chart")), bool(source.get("path")), bool(source.get("ref"))
@@ -702,9 +708,11 @@ def _argo_app_findings(spec: dict[str, Any], metadata: dict[str, Any], prod: boo
         if not (chart or path or ref):
             add(f"no-path-or-chart:{index}", "blocker", f"source {index} has no path, chart or ref")
         klass = _revision_class(source.get("targetRevision"), chart)
-        if index == 0:
-            first_class = klass
         _revision_findings(add, f"source {index} targetRevision {_echo(source.get('targetRevision'))}", klass, prod)
+        return klass
+
+    classes = [check_source(index, source) for index, source in enumerate(sources)]
+    first_class = next(iter(classes), None) or "unknown"
     destination = spec.get("destination")
     if not isinstance(destination, dict) or not (destination.get("server") or destination.get("name")):
         add("no-destination", "blocker", "destination needs a server or a name")
@@ -733,10 +741,11 @@ def _argo_app_findings(spec: dict[str, Any], metadata: dict[str, Any], prod: boo
         if not isinstance(policy.get("retry"), dict):
             add("no-retry", "minor", "automated sync without a retry policy stops after the first failed attempt")
     options = _list(policy.get("syncOptions"))
-    for option in options:
+
+    def check_option(option: object) -> None:
         if not isinstance(option, str) or "=" not in option:
             add(f"sync-option-malformed:{_redact(str(option))}", "minor", f"sync option {_echo(option)} is not Key=value")
-            continue
+            return
         key, value = option.split("=", 1)
         if key in _ARGO_ENUM_SYNC_OPTIONS:
             if value not in _ARGO_ENUM_SYNC_OPTIONS[key]:
@@ -753,12 +762,17 @@ def _argo_app_findings(spec: dict[str, Any], metadata: dict[str, Any], prod: boo
                 add("sync-option:Validate", "minor", "Validate=false skips kubectl schema validation")
         else:
             add(f"sync-option-unknown:{_redact(key)}", "info", f"sync option {_redact(key)} is not one of the documented options")
+
+    kernel.each(check_option, options)
     ignores = _list(spec.get("ignoreDifferences"))
-    for index, entry in enumerate(ignores):
+
+    def check_ignore(index: int, entry: object) -> None:
         pointers = _list(entry.get("jsonPointers")) if isinstance(entry, dict) else []
         queries = _list(entry.get("jqPathExpressions")) if isinstance(entry, dict) else []
         if any(p in ("", "/") for p in pointers) or any(q.strip() == "." for q in queries if isinstance(q, str)):
             add(f"ignore-everything:{index}", "minor", f"ignoreDifferences[{index}] ignores the whole object, so drift can never be seen")
+
+    kernel.each_star(check_ignore, enumerate(ignores))
     finalizers = _list(metadata.get("finalizers"))
     if any(isinstance(f, str) and f.startswith(RESOURCES_FINALIZER) for f in finalizers):
         add("cascade-delete", "info", "the resources finalizer makes deleting the application delete its workloads")
@@ -872,16 +886,8 @@ _GENERATOR_TYPES = ("list", "clusters", "git", "scmProvider", "clusterDecisionRe
 
 def _go_actions(text: str) -> Iterator[str]:
     """The text of every {{ ... }} action in a Go template string (linear; a regex with a lazy `.*?` rescans on every unclosed `{{`)."""
-    position = 0
-    while True:
-        start = text.find("{{", position)
-        if start < 0:
-            return
-        end = text.find("}}", start + 2)
-        if end < 0:
-            return
-        yield text[start + 2:end]
-        position = end + 2
+    closed = (chunk.partition("{{") for chunk in text.split("}}")[:-1])  # every chunk but the last was ended by }}
+    return (action for _, opened, action in closed if opened)
 
 
 _GO_FIELD = re.compile(r"(?<![\w.$])\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
@@ -893,35 +899,27 @@ _MAX_ELEMENT_DEPTH = 6
 
 def _nested_keys(element: dict[str, Any], prefix: str = "", depth: int = 1) -> set[str]:
     """Parameter names a list element offers: its keys and, for a nested object, the dotted keys inside it (`{{ .cluster.name }}`)."""
-    keys: set[str] = set()
-    for key, value in element.items():
-        name = f"{prefix}.{key}" if prefix else key
-        keys.add(name)
-        if isinstance(value, dict) and depth < _MAX_ELEMENT_DEPTH:
-            keys |= _nested_keys(value, name, depth + 1)
-    return keys
+    named = [(f"{prefix}.{key}" if prefix else key, value) for key, value in element.items()]
+    nested = (_nested_keys(value, name, depth + 1) for name, value in named if isinstance(value, dict) and depth < _MAX_ELEMENT_DEPTH)
+    return {name for name, _ in named}.union(*nested)
 
 
 def _selector_hit(selector: dict[str, Any], labels: dict[str, Any]) -> bool:
     """Kubernetes label-selector semantics: matchLabels all equal, every matchExpression satisfied."""
-    for key, value in (selector.get("matchLabels") or {}).items():
-        if labels.get(key) != value:
-            return False
-    for expression in selector.get("matchExpressions") or []:
+    def satisfied(expression: Any) -> bool:
         key, operator, values = expression.get("key"), expression.get("operator"), expression.get("values") or []
         if operator == "In":
-            ok = key in labels and labels[key] in values
-        elif operator == "NotIn":
-            ok = key not in labels or labels[key] not in values
-        elif operator == "Exists":
-            ok = key in labels
-        elif operator == "DoesNotExist":
-            ok = key not in labels
-        else:
-            raise ValueError(f"unknown matchExpressions operator {_echo(operator)}; use In, NotIn, Exists or DoesNotExist")
-        if not ok:
-            return False
-    return True
+            return key in labels and labels[key] in values
+        if operator == "NotIn":
+            return key not in labels or labels[key] not in values
+        if operator == "Exists":
+            return key in labels
+        if operator == "DoesNotExist":
+            return key not in labels
+        raise ValueError(f"unknown matchExpressions operator {_echo(operator)}; use In, NotIn, Exists or DoesNotExist")
+
+    return (all(labels.get(key) == value for key, value in (selector.get("matchLabels") or {}).items())
+            and all(map(satisfied, selector.get("matchExpressions") or [])))
 
 
 def _appset_generator(gen: object, ctx: dict[str, Any], path: str, depth: int) -> tuple[set[str], bool, int | None]:
@@ -977,8 +975,7 @@ def _appset_generator(gen: object, ctx: dict[str, Any], path: str, depth: int) -
             return keys, True, None
         ctx["matched"].update(c["name"] for c in matched)
         ctx["matched_labels"].extend(c["labels"] for c in matched)
-        for cluster in matched:
-            keys |= {f"metadata.labels.{k}" for k in cluster["labels"]}
+        keys.update(f"metadata.labels.{k}" for cluster in matched for k in cluster["labels"])
         if match_all:
             findings.append(_finding(f"all-clusters-selected:{path}", "major",
                                      f"{path} has no selector: it selects every cluster registered in Argo CD ({len(matched)})"))
@@ -1020,9 +1017,11 @@ def _appset_generator(gen: object, ctx: dict[str, Any], path: str, depth: int) -
         if not isinstance(merge_keys, list) or not merge_keys or not all(isinstance(k, str) for k in merge_keys):
             findings.append(_finding(f"merge-keys:{path}", "blocker", f"{path}.mergeKeys must list at least one key"))
         elif results and not results[0][1]:
-            for key in merge_keys:
-                if key not in results[0][0]:
-                    findings.append(_finding(f"merge-key-missing:{path}:{key}", "major", f"mergeKey {key} is not produced by the base generator"))
+            findings.extend(
+                _finding(f"merge-key-missing:{path}:{key}", "major", f"mergeKey {key} is not produced by the base generator")
+                for key in merge_keys
+                if key not in results[0][0]
+            )
         if len(children) < 2:
             findings.append(_finding(f"merge-single:{path}", "minor", f"{path} merges fewer than 2 generators"))
         return keys, open_, results[0][2] if results else 0
@@ -1030,21 +1029,22 @@ def _appset_generator(gen: object, ctx: dict[str, Any], path: str, depth: int) -
 
 
 def _template_refs(template: object, go: bool) -> list[str]:
-    refs: set[str] = set()
     stack = [template]
-    while stack:
+
+    def pop_templated() -> tuple[str, ...]:
         node = stack.pop()
         if isinstance(node, dict):
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, str) and "{{" in node:
-            if go:
-                for action in _go_actions(node):
-                    refs.update(_GO_FIELD.findall(action))
-            else:
-                refs.update(_FAST_FIELD.findall(node))
-    return sorted(refs)
+            return (node,)
+        return ()
+
+    templated = kernel.emit_while(lambda: stack, pop_templated)
+    if go:
+        return sorted({ref for text in templated for action in _go_actions(text) for ref in _GO_FIELD.findall(action)})
+    return sorted({ref for text in templated for ref in _FAST_FIELD.findall(text)})
 
 
 def _known_ref(ref: str, keys: set[str], prefixes: set[str], open_: bool, go: bool) -> bool:
@@ -1071,10 +1071,10 @@ def appset_check(payload: dict[str, Any]) -> dict[str, Any]:
         names = [c["name"] for c in clusters]
         if len(set(names)) != len(names):
             return _invalid("clusters", "cluster names must be unique")
-        for cluster in clusters:
-            labels = cluster.get("labels", {})
-            if not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()):
-                return _invalid("clusters", f"cluster {cluster['name']}: labels must be an object of strings")
+        mislabelled = next((c for c in clusters
+                            if not isinstance(labels := c.get("labels", {}), dict) or not all(isinstance(v, str) for v in labels.values())), None)
+        if mislabelled is not None:
+            return _invalid("clusters", f"cluster {mislabelled['name']}: labels must be an object of strings")
         spec = appset["spec"]
         go = spec.get("goTemplate") is True
         findings: list[dict[str, str]] = []
@@ -1084,14 +1084,11 @@ def appset_check(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(generators, list) or not generators:
             findings.append(_finding("no-generators", "blocker", "spec.generators must list at least one generator"))
             generators = []
-        keys: set[str] = set()
-        open_: bool = False
-        bound: int | None = 0
-        for index, gen in enumerate(generators):
-            gen_keys, gen_open, gen_bound = _appset_generator(gen, ctx, f"generators[{index}]", 1)
-            keys |= gen_keys
-            open_ = open_ or gen_open
-            bound = None if bound is None or gen_bound is None else bound + gen_bound
+        generated = [_appset_generator(gen, ctx, f"generators[{index}]", 1) for index, gen in enumerate(generators)]
+        keys = set[str]().union(*(gen_keys for gen_keys, _, _ in generated))
+        open_ = any(gen_open for _, gen_open, _ in generated)
+        bounds = [gen_bound for _, _, gen_bound in generated]
+        bound = None if None in bounds else sum(gen_bound for gen_bound in bounds if gen_bound is not None)
         many = bound is None or bound > 1
         matched_count = -1 if not ctx["cluster_generators"] or ctx["cluster_unknown"] else len(ctx["matched"])
         any_cluster_generator = ctx["cluster_generators"] > 0
@@ -1118,16 +1115,19 @@ def appset_check(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_finding("destination-static", "major",
                                          f"{matched_count} clusters are selected but the destination is not templated: every Application targets the same cluster"))
             prefixes = {".".join(parts[:i]) for parts in (k.split(".") for k in keys) for i in range(1, len(parts))}
-            for ref in _template_refs(template, go):
+
+            def ref_finding(ref: str) -> dict[str, str] | None:
                 if not _known_ref(ref, keys, prefixes, open_, go):
-                    findings.append(_finding(f"unknown-template-key:{ref}", "major",
-                                             f"template references {ref}, which no generator produces"))
-                elif ref.startswith("metadata.labels.") and ctx["matched_labels"]:
+                    return _finding(f"unknown-template-key:{ref}", "major", f"template references {ref}, which no generator produces")
+                if ref.startswith("metadata.labels.") and ctx["matched_labels"]:
                     label = ref[len("metadata.labels."):]
                     lacking = sum(1 for labels in ctx["matched_labels"] if label not in labels)
                     if lacking:
-                        findings.append(_finding(f"label-missing-on-cluster:{label}", "major",
-                                                 f"{lacking} selected cluster(s) lack label {label} used by the template"))
+                        return _finding(f"label-missing-on-cluster:{label}", "major",
+                                        f"{lacking} selected cluster(s) lack label {label} used by the template")
+                return None
+
+            findings.extend(filter(None, map(ref_finding, _template_refs(template, go))))
             strategy = spec.get("strategy")
             kind = strategy.get("type") if isinstance(strategy, dict) else None
             sync_policy = _dict(app_spec.get("syncPolicy"))
@@ -1146,12 +1146,14 @@ def appset_check(payload: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(steps, list) or not steps:
                     findings.append(_finding("rolling-sync-empty", "blocker", "RollingSync needs rollingSync.steps"))
                 else:
-                    for index, step in enumerate(steps):
-                        for expression in _list(step.get("matchExpressions")) if isinstance(step, dict) else []:
-                            key = expression.get("key") if isinstance(expression, dict) else None
-                            if isinstance(key, str) and not _templated(key) and key not in labels_in_template:
-                                findings.append(_finding(f"rolling-sync-label-missing:{index}:{key}", "major",
-                                                         f"rollingSync step {index} matches label {key}, which the template does not set; Applications cannot be grouped into steps"))
+                    findings.extend(
+                        _finding(f"rolling-sync-label-missing:{index}:{key}", "major",
+                                 f"rollingSync step {index} matches label {key}, which the template does not set; Applications cannot be grouped into steps")
+                        for index, step in enumerate(steps)
+                        for expression in (_list(step.get("matchExpressions")) if isinstance(step, dict) else [])
+                        if isinstance(expression, dict) and isinstance(key := expression.get("key"), str)
+                        and not _templated(key) and key not in labels_in_template
+                    )
             elif prod and many and (matched_count != 1):
                 findings.append(_finding("no-progressive-sync", "minor",
                                          "a production ApplicationSet that can generate several Applications syncs them all at once; consider strategy RollingSync"))
@@ -1210,31 +1212,22 @@ def _pod_refs(pod: dict[str, Any]) -> set[tuple[str, str]]:
         if isinstance(holder, dict) and isinstance(holder.get(name_key), str) and holder[name_key] and holder.get("optional") is not True:
             refs.add((kind, holder[name_key]))
 
-    for volume in _list(pod.get("volumes")):
-        if not isinstance(volume, dict):
-            continue
-        add("ConfigMap", volume.get("configMap"))
-        add("Secret", volume.get("secret"), "secretName")
-        add("PersistentVolumeClaim", volume.get("persistentVolumeClaim"), "claimName")
-        for source in _list(_dig(volume, "projected", "sources")):
-            if isinstance(source, dict):
-                add("ConfigMap", source.get("configMap"))
-                add("Secret", source.get("secret"))
-    for section in ("containers", "initContainers"):
-        for container in _list(pod.get(section)):
-            if not isinstance(container, dict):
-                continue
-            for env in _list(container.get("env")):
-                source = env.get("valueFrom") if isinstance(env, dict) else None
-                if isinstance(source, dict):
-                    add("ConfigMap", source.get("configMapKeyRef"))
-                    add("Secret", source.get("secretKeyRef"))
-            for env_from in _list(container.get("envFrom")):
-                if isinstance(env_from, dict):
-                    add("ConfigMap", env_from.get("configMapRef"))
-                    add("Secret", env_from.get("secretRef"))
-    for secret in _list(pod.get("imagePullSecrets")):
-        add("Secret", secret)
+    volumes = [v for v in _list(pod.get("volumes")) if isinstance(v, dict)]
+    projected = [s for v in volumes for s in _list(_dig(v, "projected", "sources")) if isinstance(s, dict)]
+    containers = [c for section in ("containers", "initContainers") for c in _list(pod.get(section)) if isinstance(c, dict)]
+    value_sources = [source for c in containers for env in _list(c.get("env"))
+                     if isinstance(env, dict) and isinstance(source := env.get("valueFrom"), dict)]
+    env_froms = [e for c in containers for e in _list(c.get("envFrom")) if isinstance(e, dict)]
+    volume_fields = (("ConfigMap", "configMap", "name"), ("Secret", "secret", "secretName"),
+                     ("PersistentVolumeClaim", "persistentVolumeClaim", "claimName"))
+    holders = chain(
+        ((kind, volume.get(field), name_key) for volume in volumes for kind, field, name_key in volume_fields),
+        ((kind, source.get(field), "name") for source in projected for kind, field in (("ConfigMap", "configMap"), ("Secret", "secret"))),
+        ((kind, source.get(field), "name") for source in value_sources for kind, field in (("ConfigMap", "configMapKeyRef"), ("Secret", "secretKeyRef"))),
+        ((kind, entry.get(field), "name") for entry in env_froms for kind, field in (("ConfigMap", "configMapRef"), ("Secret", "secretRef"))),
+        (("Secret", secret, "name") for secret in _list(pod.get("imagePullSecrets"))),
+    )
+    kernel.each_star(add, holders)
     account = pod.get("serviceAccountName") or pod.get("serviceAccount")
     if isinstance(account, str) and account:
         refs.add(("ServiceAccount", account))
@@ -1254,10 +1247,11 @@ def sync_wave_check(payload: dict[str, Any]) -> dict[str, Any]:
         if problem:
             return problem
         findings: list[dict[str, str]] = []
-        entries: list[dict[str, Any]] = []
         skipped_keys: set[tuple[str, str, str]] = set()  # objects with hook Skip: never applied, so nothing can depend on them
         skipped_namespaces: set[str] = set()
-        for manifest in manifests:
+
+        def plan_entry(manifest: dict[str, Any]) -> dict[str, Any] | None:
+            """One manifest's place in the sync, None when hook Skip keeps it out of it."""
             label, notes = _label(manifest), _annotations(manifest)
             wave = 0
             raw_notes = _dig(manifest, "metadata", "annotations")
@@ -1274,36 +1268,39 @@ def sync_wave_check(payload: dict[str, Any]) -> dict[str, Any]:
             if HOOK_ANNOTATION in notes:
                 tokens = [t.strip() for t in notes[HOOK_ANNOTATION].split(",") if t.strip()]
                 unknown = [t for t in tokens if t not in _HOOK_TYPES]
-                for token in unknown:
-                    findings.append(_finding(f"hook-unknown-type:{label}:{_redact(token)}", "major",
-                                             f"{label} has hook type {_echo(token)}; use PreSync, Sync, PostSync, SyncFail, PreDelete, PostDelete or Skip"))
+                findings.extend(
+                    _finding(f"hook-unknown-type:{label}:{_redact(token)}", "major",
+                             f"{label} has hook type {_echo(token)}; use PreSync, Sync, PostSync, SyncFail, PreDelete, PostDelete or Skip")
+                    for token in unknown
+                )
                 if "Skip" in tokens:
                     skipped_keys.add((manifest["kind"], _namespace(manifest), _name_of(manifest)))
                     if manifest["kind"] == "Namespace":
                         skipped_namespaces.add(_name_of(manifest))
-                    continue
+                    return None
                 valid = sorted({t for t in tokens if t in _PHASE_ORDER}, key=_PHASE_ORDER.__getitem__)
                 phases = valid or ["Sync"]
-            for policy in [p.strip() for p in notes.get(HOOK_DELETE_ANNOTATION, "").split(",") if p.strip()]:
-                if policy not in _HOOK_DELETE_POLICIES:
-                    findings.append(_finding(f"hook-delete-policy:{label}:{_redact(policy)}", "major",
-                                             f"{label} has hook-delete-policy {_echo(policy)}; use HookSucceeded, HookFailed or BeforeHookCreation"))
-            entries.append({"manifest": manifest, "label": label, "wave": wave, "phases": phases,
-                            "position": (_PHASE_ORDER[phases[0]], wave)})
+            findings.extend(
+                _finding(f"hook-delete-policy:{label}:{_redact(policy)}", "major",
+                         f"{label} has hook-delete-policy {_echo(policy)}; use HookSucceeded, HookFailed or BeforeHookCreation")
+                for policy in [p.strip() for p in notes.get(HOOK_DELETE_ANNOTATION, "").split(",") if p.strip()]
+                if policy not in _HOOK_DELETE_POLICIES
+            )
+            return {"manifest": manifest, "label": label, "wave": wave, "phases": phases, "position": (_PHASE_ORDER[phases[0]], wave)}
 
+        entries = [entry for entry in map(plan_entry, manifests) if entry is not None]
         namespaces = {_name_of(e["manifest"]): e for e in entries if e["manifest"]["kind"] == "Namespace"}
-        crds: dict[tuple[str, str], dict[str, Any]] = {}
-        for entry in entries:
-            spec = entry["manifest"].get("spec")
-            if entry["manifest"]["kind"] == "CustomResourceDefinition" and isinstance(spec, dict):
-                group, kind = spec.get("group"), _dig(spec, "names", "kind")
-                if isinstance(group, str) and isinstance(kind, str):
-                    crds[(group, kind)] = entry
+        crds: dict[tuple[str, str], dict[str, Any]] = {
+            (group, kind): entry for entry in entries
+            if entry["manifest"]["kind"] == "CustomResourceDefinition" and isinstance(spec := entry["manifest"].get("spec"), dict)
+            and isinstance(group := spec.get("group"), str) and isinstance(kind := _dig(spec, "names", "kind"), str)
+        }
         dependencies = {(e["manifest"]["kind"], _namespace(e["manifest"]), _name_of(e["manifest"])): e
                         for e in entries if e["manifest"]["kind"] in ("ConfigMap", "Secret", "ServiceAccount", "PersistentVolumeClaim")}
-        for entry in entries:
+
+        def check_ordering(entry: dict[str, Any]) -> None:
             if entry["phases"][0] in _DELETE_PHASES:
-                continue  # runs when the Application is deleted: no ordering against the sync
+                return  # runs when the Application is deleted: no ordering against the sync
             manifest, label, position = entry["manifest"], entry["label"], entry["position"]
             ns = _namespace(manifest)
             if manifest["kind"] != "Namespace" and manifest["kind"] not in CLUSTER_SCOPED_KINDS and ns in namespaces:
@@ -1323,19 +1320,28 @@ def sync_wave_check(payload: dict[str, Any]) -> dict[str, Any]:
                                              f"{label} syncs in the same wave as its CRD {crd['label']}; the API may not be established yet "
                                              "(put the CRD in an earlier wave or set SkipDryRunOnMissingResource=true)"))
             pod = _pod_spec(manifest)
-            for kind, name in sorted(_pod_refs(pod)) if pod else []:
+
+            def dependency_finding(kind: str, name: str) -> dict[str, str] | None:
                 target = dependencies.get((kind, ns, name))
                 if target is not None and position < target["position"]:
-                    findings.append(_finding(f"dependency-after-workload:{label}:{kind}/{name}", "blocker",
-                                             f"{label} syncs (phase/wave {position}) before the {kind} {name} it needs (phase/wave {target['position']}); "
-                                             "it cannot become healthy before that object exists, so the sync stalls or fails"))
-                elif target is None and (kind, ns, name) in skipped_keys:
-                    findings.append(_finding(f"dependency-skipped:{label}:{kind}/{name}", "major",
-                                             f"{label} needs the {kind} {name}, which carries hook Skip and is never applied by this sync; it must already exist in the cluster"))
+                    return _finding(f"dependency-after-workload:{label}:{kind}/{name}", "blocker",
+                                    f"{label} syncs (phase/wave {position}) before the {kind} {name} it needs (phase/wave {target['position']}); "
+                                    "it cannot become healthy before that object exists, so the sync stalls or fails")
+                if target is None and (kind, ns, name) in skipped_keys:
+                    return _finding(f"dependency-skipped:{label}:{kind}/{name}", "major",
+                                    f"{label} needs the {kind} {name}, which carries hook Skip and is never applied by this sync; it must already exist in the cluster")
+                return None
+
+            findings.extend(filter(None, starmap(dependency_finding, sorted(_pod_refs(pod)) if pod else [])))
+
+        kernel.each(check_ordering, entries)
         groups: dict[tuple[int, str, int], list[str]] = {}
-        for entry in entries:
-            for phase in entry["phases"]:
-                groups.setdefault((_PHASE_ORDER[phase], phase, entry["wave"]), []).append(entry["manifest"]["kind"])
+
+        def add_to_group(key: tuple[int, str, int], kind: str) -> None:
+            groups.setdefault(key, []).append(kind)
+
+        kernel.each_star(add_to_group, (((_PHASE_ORDER[phase], phase, entry["wave"]), entry["manifest"]["kind"])
+                                        for entry in entries for phase in entry["phases"]))
         plan = [{"phase": phase, "wave": wave, "resource_count": len(kinds), "kinds": sorted(set(kinds))}
                 for (_, phase, wave), kinds in sorted(groups.items())]
         return {"state": "SUCCESS", "resource_count": len(entries), "wave_count": len({(k[1], k[2]) for k in groups}),
@@ -1371,12 +1377,12 @@ def prune_risk(payload: dict[str, Any]) -> dict[str, Any]:
         if problem:
             return problem
         findings: list[dict[str, str]] = []
-        protected = 0
 
         def severity(production: str, other: str) -> str:
             return production if prod else other
 
-        for manifest in pruned:
+        def assess(manifest: dict[str, Any]) -> bool:
+            """Append the findings for one pruned object; True when an annotation protects it from the prune."""
             label, kind = _label(manifest), manifest["kind"]
             options = {t.strip() for t in _annotations(manifest).get(SYNC_OPTIONS_ANNOTATION, "").split(",")}
             flux_off = any(isinstance(raw, dict) and isinstance(raw.get(FLUX_PRUNE_KEY), str) and raw[FLUX_PRUNE_KEY].lower() == "disabled"
@@ -1384,11 +1390,10 @@ def prune_risk(payload: dict[str, Any]) -> dict[str, Any]:
             if flux_off:
                 options.add("Prune=false")
             if "Prune=false" in options or "Prune=confirm" in options:
-                protected += 1
                 findings.append(_finding(f"protected:{label}", "info",
                                          f"{label} is " + ("skipped by prune (Prune=false)" if "Prune=false" in options
                                                            else "pruned only after manual confirmation (Prune=confirm)")))
-                continue
+                return True
             group, spec = _group(manifest["apiVersion"]), _dict(manifest.get("spec"))
             if kind == "Namespace":
                 findings.append(_finding(f"prune-namespace:{label}", "blocker", f"pruning Namespace {label} deletes every object inside it"))
@@ -1431,6 +1436,9 @@ def prune_risk(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_finding(f"prune-managed-resource:{label}", severity("blocker", "major"),
                                              f"{label} is a Crossplane resource with deletionPolicy Delete: pruning deletes the external resource it manages" if crossplane
                                              else f"{label} has deletionPolicy Delete: pruning deletes the external resource it manages"))
+            return False
+
+        protected = sum(map(assess, pruned))
         unprotected = len(pruned) - protected
         desired = payload["desired_count"]
         if desired == 0 and unprotected:
@@ -1478,13 +1486,17 @@ def _analysis_names(block: object, label: str, known: set[str], findings: list[d
     if not isinstance(templates, list) or not templates:
         findings.append(_finding(f"analysis-no-templates:{label}", "blocker", f"{label} references no analysis templates"))
         return 0
-    for entry in templates:
+
+    def reference_finding(entry: object) -> dict[str, str] | None:
         name = entry.get("templateName") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not name:
-            findings.append(_finding(f"analysis-template-name:{label}", "blocker", f"{label} has a template reference without templateName"))
-        elif name not in known:
-            findings.append(_finding(f"analysis-template-missing:{name}", "blocker",
-                                     f"{label} references AnalysisTemplate {name}, which is not among the supplied templates"))
+            return _finding(f"analysis-template-name:{label}", "blocker", f"{label} has a template reference without templateName")
+        if name not in known:
+            return _finding(f"analysis-template-missing:{name}", "blocker",
+                            f"{label} references AnalysisTemplate {name}, which is not among the supplied templates")
+        return None
+
+    findings.extend(filter(None, map(reference_finding, templates)))
     return len(templates)
 
 
@@ -1594,25 +1606,27 @@ def rollout_check(payload: dict[str, Any]) -> dict[str, Any]:
             steps_count = len(steps)
             if not steps:
                 findings.append(_finding("no-steps", "major", "a canary without steps replaces every pod at once like a plain rolling update"))
-            previous = None
-            for index, step in enumerate(steps):
+            weights: list[int] = []  # every valid setWeight so far
+            tally: Counter[str] = Counter()
+
+            def check_step(index: int, step: Any) -> None:
                 actions = [k for k in _ROLLOUT_STEPS if isinstance(step, dict) and k in step]
                 unknown = sorted(k for k in step if k not in _ROLLOUT_STEPS) if isinstance(step, dict) else []
                 if len(actions) != 1 or unknown:
                     findings.append(_finding(f"step-invalid:{index}", "blocker",
                                              f"step {index} must contain exactly one of {', '.join(_ROLLOUT_STEPS)}" + (f" (unknown: {', '.join(unknown)})" if unknown else "")))
-                    continue
+                    return
                 action = actions[0]
                 if action == "setWeight":
                     weight = step["setWeight"]
                     if not _is_int(weight) or not 0 <= weight <= 100:
                         findings.append(_finding(f"weight-invalid:{index}", "blocker", f"step {index} setWeight {_echo(weight)} must be an integer from 0 to 100"))
-                        continue
-                    if previous is not None and weight < previous:
-                        findings.append(_finding(f"weight-decrease:{index}", "major", f"step {index} lowers the weight from {previous} to {weight}"))
-                    if previous is None and weight > max_first:
+                        return
+                    if weights and weight < weights[-1]:
+                        findings.append(_finding(f"weight-decrease:{index}", "major", f"step {index} lowers the weight from {weights[-1]} to {weight}"))
+                    if not weights and weight > max_first:
                         findings.append(_finding("large-first-step", "minor", f"the first canary step exposes {weight}% (policy limit {max_first}%)"))
-                    previous = weight
+                    weights.append(weight)
                     real = weight if routed else _basic_canary_weight(replicas, weight, surge_pods)
                     effective.append(real)
                     if abs(real - weight) >= WEIGHT_GRANULARITY_POINTS:
@@ -1623,21 +1637,24 @@ def rollout_check(payload: dict[str, Any]) -> dict[str, Any]:
                     pause = _dict(step["pause"])
                     duration = pause.get("duration")
                     if duration is None:
-                        gates += 1
+                        tally["gates"] += 1
                     elif _is_int(duration) and duration >= 0:
-                        pause_total += duration
+                        tally["pause"] += duration
                     elif isinstance(duration, str) and _DIGITS.fullmatch(duration):
-                        pause_total += int(duration)
+                        tally["pause"] += int(duration)
                     elif isinstance(duration, str) and (seconds := _duration_seconds(duration)) is not None:
-                        pause_total += int(seconds)
+                        tally["pause"] += int(seconds)
                     else:
                         findings.append(_finding(f"pause-invalid:{index}", "blocker", f"step {index} pause duration {_echo(duration)} is not seconds or a duration such as 30s, 5m, 1h"))
                 elif action == "analysis":
-                    analyses += _analysis_names(step["analysis"], f"step {index} analysis", known, findings)
+                    tally["analyses"] += _analysis_names(step["analysis"], f"step {index} analysis", known, findings)
                 elif action in ("setHeaderRoute", "setMirrorRoute") and not routed:
                     findings.append(_finding(f"step-needs-traffic-routing:{index}", "blocker", f"step {index} {action} requires canary.trafficRouting"))
                 elif action == "setCanaryScale" and not routed:
                     findings.append(_finding(f"step-needs-traffic-routing:{index}", "major", f"step {index} setCanaryScale only decouples scale from weight with canary.trafficRouting"))
+
+            kernel.each_star(check_step, enumerate(steps))
+            gates, pause_total, analyses = tally["gates"], tally["pause"], tally["analyses"]
             managed = routing.get("managedRoutes")
             if routed and any(isinstance(s, dict) and ("setHeaderRoute" in s or "setMirrorRoute" in s) for s in steps) and not managed:
                 findings.append(_finding("managed-routes-missing", "blocker", "setHeaderRoute and setMirrorRoute steps need trafficRouting.managedRoutes"))
@@ -1649,14 +1666,14 @@ def rollout_check(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_finding("background-never-starts", "minor", f"background analysis starts at step {start} but there are only {len(steps)} steps"))
             if not analyses:
                 findings.append(_finding("no-analysis", "major", "no analysis step or background analysis: nothing verifies the canary before it is promoted"))
-            surge, unavailable = canary.get("maxSurge"), canary.get("maxUnavailable")
-            parsed: dict[str, tuple[str, int] | None] = {}
-            for label, value in (("maxSurge", surge), ("maxUnavailable", unavailable)):
-                if value is None:
-                    continue
-                parsed[label] = _int_or_percent(value)
-                if parsed[label] is None:
-                    findings.append(_finding(f"{label}-invalid", "blocker", f"{label} {_echo(value)} must be a non-negative integer or a percentage such as 25%"))
+            parsed: dict[str, tuple[str, int] | None] = {
+                label: _int_or_percent(canary[label]) for label in ("maxSurge", "maxUnavailable") if canary.get(label) is not None
+            }
+            findings.extend(
+                _finding(f"{label}-invalid", "blocker", f"{label} {_echo(canary[label])} must be a non-negative integer or a percentage such as 25%")
+                for label, amount in parsed.items()
+                if amount is None
+            )
             unavailable_parsed = parsed.get("maxUnavailable")
             if unavailable_parsed and unavailable_parsed[0] == "pct" and unavailable_parsed[1] > 100:
                 findings.append(_finding("maxUnavailable-over-100", "major",
@@ -1736,13 +1753,19 @@ def canary_verdict(payload: dict[str, Any]) -> dict[str, Any]:
         names = [m["name"] for m in metrics]
         if len(set(names)) != len(names):
             return _invalid("metrics", "metric names must be unique")
-        for metric in metrics:
+
+        def all_finite(metric: dict[str, Any]) -> bool:
             numbers = [metric.get("threshold"), metric.get("max_regression_pct"), *metric["canary_samples"], *metric.get("baseline_samples", [])]
-            if not all(value is None or _is_number(value) for value in numbers):
-                return _invalid("metrics", f"metric {metric['name']}: thresholds, percentages and samples must be finite numbers")
+            return all(value is None or _is_number(value) for value in numbers)
+
+        unusable = next((metric for metric in metrics if not all_finite(metric)), None)
+        if unusable is not None:
+            return _invalid("metrics", f"metric {unusable['name']}: thresholds, percentages and samples must be finite numbers")
         results: list[dict[str, Any]] = []
         counts = {"Failed": 0, "Inconclusive": 0, "Successful": 0}
-        for metric in metrics:
+
+        def judge(metric: dict[str, Any]) -> dict[str, str] | None:
+            """Record the metric's result; an INVALID_INPUT report when it cannot be judged."""
             name = metric["name"]
             threshold, pct = metric.get("threshold"), metric.get("max_regression_pct")
             baseline = metric.get("baseline_samples", [])
@@ -1775,6 +1798,11 @@ def canary_verdict(payload: dict[str, Any]) -> dict[str, Any]:
             counts[status] += 1
             results.append({"name": name, "status": status, "samples": len(samples), "aggregate": _significant(aggregate),
                             "limit": _significant(limit), "sample_failures": failures})
+            return None
+
+        rejected = kernel.first(judge, metrics)
+        if rejected is not None:
+            return rejected
         verdict = "Failed" if counts["Failed"] else "Inconclusive" if counts["Inconclusive"] else "Successful"
         action = {"Failed": "abort", "Inconclusive": "pause", "Successful": "promote"}[verdict]
         return {"state": "SUCCESS", "verdict": verdict, "action": action, "failed_count": counts["Failed"],
@@ -1812,9 +1840,9 @@ def promotion_gate(payload: dict[str, Any]) -> dict[str, Any]:
         order, source, target = payload["env_order"], payload["source_env"], payload["target_env"]
         if len(set(order)) != len(order):
             return _invalid("env_order", "env_order must not repeat an environment")
-        for field in ("source_env", "target_env"):
-            if payload[field] not in order:
-                return _invalid(field, f"{field} {payload[field]!r} is not in env_order")
+        unknown = next((field for field in ("source_env", "target_env") if payload[field] not in order), None)
+        if unknown is not None:
+            return _invalid(unknown, f"{unknown} {payload[unknown]!r} is not in env_order")
         gap = order.index(target) - order.index(source)
         if gap <= 0:
             return _invalid("target_env", "target_env must come after source_env in env_order")
@@ -1832,42 +1860,57 @@ def promotion_gate(payload: dict[str, Any]) -> dict[str, Any]:
             if freeze[0] >= freeze[1]:
                 return _invalid("freeze_end", "freeze_end must be after freeze_start")
         latest: dict[str, tuple[tuple[datetime, int], Any]] = {}
-        for index, review in enumerate(payload["approvals"]):
+
+        def keep_latest(index: int, review: dict[str, Any]) -> dict[str, str] | None:
             try:
                 when = _timestamp(review["at"], f"approvals[{index}].at")
             except ValueError as exc:
                 return _invalid("approvals", str(exc))
             if review["state"] == "commented":
-                continue  # a comment neither approves nor withdraws an approval (GitHub reports the latest non-comment review)
+                return None  # a comment neither approves nor withdraws an approval (GitHub reports the latest non-comment review)
             user = review["user"].lower()
             if user not in latest or (when, index) >= latest[user][0]:
                 latest[user] = ((when, index), review)
+            return None
+
+        rejected = kernel.first_star(keep_latest, enumerate(payload["approvals"]))
+        if rejected is not None:
+            return rejected
 
         findings: list[dict[str, str]] = []
         if gap > 1:
             findings.append(_finding("stage-skipped", "blocker", f"{target} is not the next stage after {source}; {order[order.index(source) + 1]} comes first"))
         statuses: dict[str, int] = {}
-        for check in payload["checks"]:
+
+        def record_check(check: dict[str, Any]) -> None:
             statuses[check["name"]] = min(statuses.get(check["name"], 9), _CHECK_RANK[check["status"]])
+
+        kernel.each(record_check, payload["checks"])
         required = sorted(set(payload["required_checks"]))
-        for name in required:
+
+        def required_check_finding(name: str) -> dict[str, str] | None:
             if name not in statuses:
-                findings.append(_finding(f"required-check-missing:{name}", "major", f"required check {name} has not reported"))
-            elif statuses[name] == 0:
-                findings.append(_finding(f"required-check-failed:{name}", "blocker", f"required check {name} failed"))
-            elif statuses[name] == 1:
-                findings.append(_finding(f"required-check-pending:{name}", "major", f"required check {name} is still running"))
-        for name in sorted(set(statuses) - set(required)):
+                return _finding(f"required-check-missing:{name}", "major", f"required check {name} has not reported")
             if statuses[name] == 0:
-                findings.append(_finding(f"optional-check-failed:{name}", "minor", f"non-required check {name} failed"))
+                return _finding(f"required-check-failed:{name}", "blocker", f"required check {name} failed")
+            if statuses[name] == 1:
+                return _finding(f"required-check-pending:{name}", "major", f"required check {name} is still running")
+            return None
+
+        findings.extend(filter(None, map(required_check_finding, required)))
+        findings.extend(
+            _finding(f"optional-check-failed:{name}", "minor", f"non-required check {name} failed")
+            for name in sorted(set(statuses) - set(required))
+            if statuses[name] == 0
+        )
         elapsed, needed = now - deployed, timedelta(minutes=payload["min_soak_minutes"])
         remaining_minutes = 0
         if elapsed < needed:
             seconds = (needed - elapsed).days * 86400 + (needed - elapsed).seconds + (1 if (needed - elapsed).microseconds else 0)
             remaining_minutes = -(-seconds // 60)
             findings.append(_finding("soak-incomplete", "major", f"{source} has soaked {int(elapsed.total_seconds() // 60)} of {payload['min_soak_minutes']} minutes"))
-        valid = 0
-        for user, (_, review) in sorted(latest.items()):
+
+        def counts_as_approval(user: str, review: dict[str, Any]) -> bool:
             if review["state"] == "changes_requested":
                 findings.append(_finding(f"changes-requested:{user}", "blocker", f"{user} requested changes"))
             elif review["state"] == "approved":
@@ -1876,7 +1919,10 @@ def promotion_gate(payload: dict[str, Any]) -> dict[str, Any]:
                 elif not _same_commit(review["commit_sha"], payload["head_sha"]):
                     findings.append(_finding(f"stale-approval:{user}", "info", f"{user} approved {review['commit_sha'][:12]}, not the head commit"))
                 else:
-                    valid += 1
+                    return True
+            return False
+
+        valid = sum(counts_as_approval(user, review) for user, (_, review) in sorted(latest.items()))
         needed_approvals = payload["required_approvals"]
         if valid < needed_approvals:
             findings.append(_finding("approvals-missing", "major", f"{valid} valid approval(s), {needed_approvals} required"))
@@ -1923,9 +1969,7 @@ _REPLICA_OWNERS = frozenset({"Deployment", "ReplicaSet", "StatefulSet"})
 
 def _normal_path(path: str) -> str:
     text = path.strip()
-    for lead in ("$.", "."):
-        if text.startswith(lead):
-            text = text[len(lead):]
+    text = text.removeprefix("$.").removeprefix(".")
     return "" if text == "$" else _BRACKETS.sub("[*]", text)
 
 
@@ -1953,9 +1997,9 @@ def _classify_diff(diff: dict[str, Any], ignored: list[str]) -> tuple[str, str]:
         return "dangerous", "secret material changed outside Git"
     if kind == "Service" and path in ("spec.type", "spec.externalIPs", "spec.loadBalancerSourceRanges"):
         return "dangerous", "service exposure changed outside Git"
-    for fragment in _DANGEROUS_PATH_FRAGMENTS:
-        if fragment in path:
-            return "dangerous", f"security-relevant field {fragment} changed outside Git"
+    fragment = next((f for f in _DANGEROUS_PATH_FRAGMENTS if f in path), None)
+    if fragment is not None:
+        return "dangerous", f"security-relevant field {fragment} changed outside Git"
     if _IMAGE_PATH.search(path):
         return "dangerous", "the running image differs from the reviewed one"
     return "drift", "field differs from Git"
@@ -1971,14 +2015,15 @@ def drift_classify(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         diffs, ignored = payload["diffs"], [_normal_path(p) for p in payload["ignore_differences"]]
-        classified: list[dict[str, str]] = []
-        counts: dict[str, int] = {"benign": 0, "drift": 0, "dangerous": 0}
-        for diff in diffs:
+
+        def classified_row(diff: dict[str, Any]) -> dict[str, str]:
             klass, reason = _classify_diff(diff, ignored)
-            counts[klass] += 1
             namespace = diff.get("namespace", "")
-            classified.append({"resource": _scrub(f"{diff['kind']}/{namespace + '/' if namespace else ''}{diff['name']}"),
-                               "path": _scrub(diff["path"]), "class": klass, "reason": reason})
+            return {"resource": _scrub(f"{diff['kind']}/{namespace + '/' if namespace else ''}{diff['name']}"),
+                    "path": _scrub(diff["path"]), "class": klass, "reason": reason}
+
+        classified = [classified_row(diff) for diff in diffs]
+        counts = Counter(row["class"] for row in classified)
         verdict = "dangerous" if counts["dangerous"] else "drifted" if counts["drift"] else "clean"
         action = {"dangerous": "investigate", "drifted": "self-heal", "clean": "ignore"}[verdict]
         return {"state": "SUCCESS", "benign_count": counts["benign"], "drift_count": counts["drift"],
@@ -2194,12 +2239,14 @@ def _parse_constraint(text: str) -> Callable[[tuple[int, int, int, str]], bool]:
     segments = text.split("||")
     if len(segments) > _SEMVER_MAX_GROUPS:
         raise ValueError("too many constraint groups (max 32)")
-    groups: list[tuple[list[_Comparator], bool]] = []
-    for segment in segments:
+
+    def parse_group(segment: str) -> tuple[list[_Comparator], bool]:
         if not _VALID_GROUP.fullmatch(segment):
             raise ValueError("improper constraint")
         comparators = [_parse_comparator(found.group(0)) for found in _FIND_CONSTRAINT.finditer(segment)]
-        groups.append((comparators, any(c["con"][3] != "" for c in comparators)))
+        return comparators, any(c["con"][3] != "" for c in comparators)
+
+    groups = [parse_group(segment) for segment in segments]
     return lambda v: any(all(_check_comparator(c, v, include_pre) for c in comparators) for comparators, include_pre in groups)
 
 
@@ -2218,9 +2265,9 @@ def image_policy(payload: dict[str, Any]) -> dict[str, Any]:
         except ValueError as exc:
             return _invalid("image", str(exc))
         candidates, policy = payload["candidate_tags"], payload.get("policy")
-        for index, item in enumerate(candidates):
-            if not _TAG.fullmatch(item):
-                return _invalid("candidate_tags", f"candidate_tags[{index}] is not a valid OCI tag")
+        bad_index = next((index for index, item in enumerate(candidates) if not _TAG.fullmatch(item)), None)
+        if bad_index is not None:
+            return _invalid("candidate_tags", f"candidate_tags[{bad_index}] is not a valid OCI tag")
         findings: list[dict[str, str]] = []
         pinned = bool(digest)
         floating = not pinned and (not tag or tag in MUTABLE_TAGS)
@@ -2241,11 +2288,9 @@ def image_policy(payload: dict[str, Any]) -> dict[str, Any]:
                     allows = _parse_constraint(policy.get("range", "*"))
                 except ValueError as exc:
                     return _invalid("policy", f"policy.range: {exc}")
-                versions: dict[str, tuple[int, int, int, str]] = {}
-                for item in candidates:
-                    version = _release_version(item)
-                    if version is not None and allows(version):
-                        versions[item] = version
+                versions: dict[str, tuple[int, int, int, str]] = {
+                    item: version for item in candidates if (version := _release_version(item)) is not None and allows(version)
+                }
                 eligible = len(versions)
                 if versions:
                     selected = max(versions, key=lambda t: (_version_key(versions[t]), t))
@@ -2310,18 +2355,10 @@ _MAX_ECHO = 120
 
 def _userinfo_spans(text: str) -> Iterator[tuple[int, int]]:
     """(start, end) of the `user[:password]` part of every `scheme://user[:password]@host` in text (end is the index of the @)."""
-    position = 0
-    while True:
-        index = text.find("://", position)
-        if index < 0:
-            return
-        start = position = index + 3
-        if index == 0 or not (text[index - 1].isalnum() or text[index - 1] in "+.-"):
-            continue
-        match = _URL_USERINFO_AT.match(text, start)
-        if match:
-            yield start, match.end() - 1
-            position = match.end()
+    separators = (found.start() for found in re.finditer("://", text))
+    matches = (_URL_USERINFO_AT.match(text, index + 3) for index in separators
+               if index and (text[index - 1].isalnum() or text[index - 1] in "+.-"))
+    return ((match.start(), match.end() - 1) for match in matches if match)
 
 
 def _bare_token(userinfo: str) -> bool:
@@ -2331,13 +2368,13 @@ def _bare_token(userinfo: str) -> bool:
 
 def _url_passwords(text: str) -> Iterator[str]:
     """The password of every `scheme://user[:password]@host` in text, or the whole userinfo when it is a bare token."""
-    for start, end in _userinfo_spans(text):
-        userinfo = text[start:end]
+    def password_in(userinfo: str) -> str | None:
         match = _URL_PASSWORD_AT.fullmatch(userinfo)
         if match:
-            yield match.group(1)
-        elif _bare_token(userinfo):
-            yield userinfo
+            return match.group(1)
+        return userinfo if _bare_token(userinfo) else None
+
+    return filter(None, (password_in(text[start:end]) for start, end in _userinfo_spans(text)))
 
 
 def _blank_token_run(match: re.Match[str]) -> str:
@@ -2347,14 +2384,9 @@ def _blank_token_run(match: re.Match[str]) -> str:
 
 def _scrub(text: str) -> str:
     """text with every credential-shaped part replaced by <redacted> (no length cap)."""
-    pieces: list[str] = []
-    last = 0
-    for start, end in _userinfo_spans(text):
-        pieces += [text[last:start], _REDACTED]
-        last = end
-    out = "".join(pieces) + text[last:] if pieces else text
-    for _, pattern in _SECRET_PATTERNS:
-        out = pattern.sub(_REDACTED, out)
+    spans = [(0, 0), *_userinfo_spans(text), (len(text), len(text))]
+    out = _REDACTED.join(text[end:start] for (_, end), (start, _) in pairwise(spans))  # the text between the userinfos
+    out = reduce(lambda scrubbed, named: named[1].sub(_REDACTED, scrubbed), _SECRET_PATTERNS, out)
     out = _MNEMONIC.sub(_REDACTED, _LONG_HEX.sub(_REDACTED, out))
     return _TOKEN_RUN.sub(_blank_token_run, out)
 
@@ -2384,33 +2416,37 @@ def _secret_like_name(name: str) -> bool:
 
 
 _PLACEHOLDER_WORD = re.compile(r"^\s*(?:CHANGE_?ME|REPLACE_?ME|xxx+|dummy)\s*$", re.IGNORECASE)
-_TEMPLATE_TOKENS = (("${", "}"), ("$(", ")"), ("{{", "}}"))
+_TEMPLATE_CLOSERS = {"${": "}", "$(": ")", "{{": "}}"}
+_TEMPLATE_OPENER = re.compile(r"\$\{|\$\(|\{\{|<")
+_ANGLE_BRACKET = re.compile(r"[<>]")
 
 
 def _strip_templates(text: str) -> str:
-    """text without its ${...}, $(...), {{...}} and <...> tokens; linear (a closer that is not found is remembered as absent)."""
-    out: list[str] = []
-    index, size, absent = 0, len(text), set[str]()
-    while index < size:
-        for opener, closer in _TEMPLATE_TOKENS:
-            if closer not in absent and text.startswith(opener, index):
-                end = text.find(closer, index + len(opener))
-                if end < 0:
-                    absent.add(closer)
-                else:
-                    index = end + len(closer)
-                    break
-        else:
-            if text[index] == "<":
-                end = index + 1
-                while end < size and text[end] not in "<>":
-                    end += 1
-                if end < size and text[end] == ">":
-                    index = end + 1
-                    continue
-            out.append(text[index])
-            index += 1
-    return "".join(out)
+    """text without its ${...}, $(...), {{...}} and <...> tokens; linear (an opener past the last of its closer is not searched for)."""
+    last_closer = {opener: text.rfind(closer) for opener, closer in _TEMPLATE_CLOSERS.items()}
+    kept: list[str] = []
+
+    def token_end(start: int, opener: str) -> int | None:
+        """The end of the token `opener` starts at `start`, None when nothing closes it."""
+        if opener == "<":
+            bracket = _ANGLE_BRACKET.search(text, start + 1)
+            return bracket.end() if bracket and bracket.group() == ">" else None
+        closer, body = _TEMPLATE_CLOSERS[opener], start + len(opener)
+        return text.find(closer, body) + len(closer) if body <= last_closer[opener] else None
+
+    def strip_next(state: tuple[int, int]) -> tuple[int, int] | kernel.Land[str]:
+        copied, search = state  # text before `copied` is dealt with; the next opener is looked for from `search`
+        found = _TEMPLATE_OPENER.search(text, search)
+        if found is None:
+            kept.append(text[copied:])
+            return kernel.Land("".join(kept))
+        end = token_end(found.start(), found.group())
+        if end is None:
+            return copied, found.start() + 1
+        kept.append(text[copied:found.start()])
+        return end, end
+
+    return kernel.drive(strip_next, (0, 0))
 
 
 def _real_value(value: object) -> bool:
@@ -2424,27 +2460,33 @@ def _real_value(value: object) -> bool:
 def _leaves(node: object, path: str = "") -> Iterator[tuple[str, str]]:
     """(path, value) of every scalar string leaf, depth first with dict keys sorted."""
     stack = [(path, node)]
-    while stack:
+
+    def pop_leaf() -> tuple[tuple[str, str], ...]:
         current, item = stack.pop()
         if isinstance(item, dict):
             stack.extend((f"{current}.{key}" if current else key, item[key]) for key in sorted(item, reverse=True))
         elif isinstance(item, list):
             stack.extend((f"{current}[{index}]", item[index]) for index in range(len(item) - 1, -1, -1))
         elif isinstance(item, str):
-            yield current, item
+            return ((current, item),)
+        return ()
+
+    return kernel.emit_while(lambda: stack, pop_leaf)
 
 
 def _expand_lists(manifests: list[Any]) -> list[Any]:
     """The manifests with every `kind: List` (or *List) replaced by its items, nested lists included; kubectl get -o yaml emits those
     and their own metadata has no name."""
-    out, pending = [], list(reversed(manifests))
-    while pending:
+    pending = list(reversed(manifests))
+
+    def pop_item() -> tuple[Any, ...]:
         item = pending.pop()
         if isinstance(item, dict) and isinstance(item.get("kind"), str) and item["kind"].endswith("List") and isinstance(item.get("items"), list):
             pending.extend(reversed(item["items"]))
-        else:
-            out.append(item)
-    return out
+            return ()
+        return (item,)
+
+    return list(kernel.emit_while(lambda: pending, pop_item))
 
 
 def secret_scan(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2463,80 +2505,99 @@ def secret_scan(payload: dict[str, Any]) -> dict[str, Any]:
         if problem:
             return problem
         findings: list[dict[str, str]] = []
-        exposures = references = 0
-        for manifest in manifests:
+        tally: Counter[str] = Counter()
+
+        def scan(manifest: dict[str, Any]) -> None:
             label, kind, api = _label(manifest), manifest["kind"], manifest["apiVersion"]
             group = _group(api)
             skip_patterns = False
             if kind == "Secret" and api == "v1":
-                values: dict[str, object] = {}
-                for section in ("data", "stringData"):
-                    block = manifest.get(section)
-                    values.update({f"{section}.{k}": v for k, v in (block.items() if isinstance(block, dict) else [])})
+                values: dict[str, object] = {
+                    f"{section}.{k}": v for section in ("data", "stringData")
+                    if isinstance(block := manifest.get(section), dict) for k, v in block.items()
+                }
                 real = sorted(k for k, v in values.items() if _real_value(v))
                 if isinstance(manifest.get("sops"), dict) and values:
                     clear = sorted(k for k, v in values.items() if not (isinstance(v, str) and v.startswith("ENC[")))
                     if clear:
-                        exposures += 1
+                        tally["exposures"] += 1
                         findings.append(_finding(f"sops-partially-encrypted:{label}", "blocker", f"{label} has a sops block but {_preview([_redact(k) for k in clear])} are not ENC[...] values"))
                     else:
-                        references += 1
+                        tally["references"] += 1
                 elif real:
-                    exposures += 1
+                    tally["exposures"] += 1
                     findings.append(_finding(f"plaintext-secret:{label}", "blocker",
                                              f"{label} commits {len(real)} secret value(s) in clear (base64 is not encryption): {_preview([_redact(k) for k in real])}"))
                 skip_patterns = True
             elif kind == "SealedSecret" and group == "bitnami.com":
                 encrypted = _dig(manifest, "spec", "encryptedData")
                 if isinstance(encrypted, dict) and encrypted:
-                    references += 1
+                    tally["references"] += 1
                 else:
                     findings.append(_finding(f"empty-sealed-secret:{label}", "major", f"{label} has no spec.encryptedData"))
             elif kind == "ExternalSecret" and group in _EXTERNAL_SECRET_GROUPS:
-                references += 1
+                tally["references"] += 1
                 if not _dig(manifest, "spec", "secretStoreRef", "name"):
                     findings.append(_finding(f"external-secret-no-store:{label}", "major", f"{label} has no spec.secretStoreRef.name"))
                 if not _dig(manifest, "spec", "data") and not _dig(manifest, "spec", "dataFrom"):
                     findings.append(_finding(f"external-secret-empty:{label}", "minor", f"{label} maps no keys (spec.data and spec.dataFrom are empty)"))
             elif kind == "SecretProviderClass" and group == "secrets-store.csi.x-k8s.io":
-                references += 1
+                tally["references"] += 1
             elif kind == "ConfigMap":
                 data = manifest.get("data")
-                for key in sorted(data) if isinstance(data, dict) else []:
-                    value = data[key]
-                    if _secret_like_name(key) and _real_value(value) and len(value) >= 8:
-                        exposures += 1
-                        findings.append(_finding(f"secret-in-configmap:{label}:{_redact(key)}", "major",
-                                                 f"ConfigMap {label} key {_redact(key)} looks like a secret and holds a literal value; ConfigMaps are not encrypted"))
-            stack = [("", manifest)]
-            while stack:
+                entries = data if isinstance(data, dict) else {}
+                literal_keys = [key for key in sorted(entries)
+                                if _secret_like_name(key) and _real_value(value := entries[key]) and len(value) >= 8]
+                tally["exposures"] += len(literal_keys)
+                findings.extend(
+                    _finding(f"secret-in-configmap:{label}:{_redact(key)}", "major",
+                             f"ConfigMap {label} key {_redact(key)} looks like a secret and holds a literal value; ConfigMaps are not encrypted")
+                    for key in literal_keys
+                )
+            stack: list[tuple[str, Any]] = [("", manifest)]
+
+            def literal_entry(path: str, index: int, name: str) -> dict[str, str]:
+                if path.endswith("env"):
+                    return _finding(f"plaintext-env:{label}:{_redact(path)}[{index}]", "major",
+                                    f"{label} sets env {_redact(name)} to a literal value; use secretKeyRef or an external secret")
+                return _finding(f"plaintext-parameter:{label}:{_redact(path)}[{index}]", "major",
+                                f"{label} sets Helm parameter {_redact(name)} to a literal value; take it from a secret reference")
+
+            def pop_node() -> list[dict[str, str]]:
+                """Walk one node; the findings for literal secrets among its `env` or `parameters` entries."""
                 path, node = stack.pop()
                 if isinstance(node, dict):
                     stack.extend((f"{path}.{k}" if path else k, v) for k, v in node.items())
                 elif isinstance(node, list):
-                    for index, item in enumerate(node):
-                        stack.append((f"{path}[{index}]", item))
-                        if path.endswith(("env", "parameters")) and isinstance(item, dict) and isinstance(item.get("name"), str) \
-                                and "value" in item and "valueFrom" not in item and _secret_like_name(item["name"]) and _real_value(item["value"]):
-                            exposures += 1
-                            if path.endswith("env"):
-                                findings.append(_finding(f"plaintext-env:{label}:{_redact(path)}[{index}]", "major",
-                                                         f"{label} sets env {_redact(item['name'])} to a literal value; use secretKeyRef or an external secret"))
-                            else:
-                                findings.append(_finding(f"plaintext-parameter:{label}:{_redact(path)}[{index}]", "major",
-                                                         f"{label} sets Helm parameter {_redact(item['name'])} to a literal value; take it from a secret reference"))
-            for path, text in _leaves(manifest):
+                    stack.extend((f"{path}[{index}]", item) for index, item in enumerate(node))
+                    if path.endswith(("env", "parameters")):
+                        return [literal_entry(path, index, item["name"]) for index, item in enumerate(node)
+                                if isinstance(item, dict) and isinstance(item.get("name"), str) and "value" in item
+                                and "valueFrom" not in item and _secret_like_name(item["name"]) and _real_value(item["value"])]
+                return []
+
+            def leaf_findings(leaf: tuple[str, str]) -> Iterator[dict[str, str]]:
+                path, text = leaf
                 if skip_patterns and path.split(".", 1)[0] in ("data", "stringData"):
-                    continue  # base64 data is not literal text; the rest of a Secret (annotations, labels, type) is still scanned
-                for name, pattern in _SECRET_PATTERNS:
-                    if pattern.search(text):
-                        exposures += 1
-                        findings.append(_finding(f"secret-pattern:{name}:{label}:{_redact(path)}", "blocker", f"{label} {_redact(path)} contains a credential of type {name} (value not shown)"))
-                for password in _url_passwords(text):
-                    if _real_value(password):
-                        exposures += 1
-                        findings.append(_finding(f"credentials-in-url:{label}:{_redact(path)}", "blocker", f"{label} {_redact(path)} embeds user:password in a URL (value not shown)"))
-        return {"state": "SUCCESS", "manifest_count": len(manifests), "exposure_count": exposures, "reference_count": references, **_report(findings)}
+                    return  # base64 data is not literal text; the rest of a Secret (annotations, labels, type) is still scanned
+                yield from (
+                    _finding(f"secret-pattern:{name}:{label}:{_redact(path)}", "blocker", f"{label} {_redact(path)} contains a credential of type {name} (value not shown)")
+                    for name, pattern in _SECRET_PATTERNS
+                    if pattern.search(text)
+                )
+                yield from (
+                    _finding(f"credentials-in-url:{label}:{_redact(path)}", "blocker", f"{label} {_redact(path)} embeds user:password in a URL (value not shown)")
+                    for password in _url_passwords(text)
+                    if _real_value(password)
+                )
+
+            exposed = [*kernel.emit_while(lambda: stack, pop_node), *chain.from_iterable(map(leaf_findings, _leaves(manifest)))]
+            tally["exposures"] += len(exposed)
+            findings.extend(exposed)
+
+        kernel.each(scan, manifests)
+        return {"state": "SUCCESS", "manifest_count": len(manifests), "exposure_count": tally["exposures"],
+                "reference_count": tally["references"], **_report(findings)}
 
     result: dict[str, Any] = respond(payload, work)
     return result
@@ -2576,23 +2637,19 @@ def _codeowners_pattern(pattern: str) -> tuple[bool, tuple[str, ...], str] | Non
     return anchored or len(segments) > 1, tuple(segments), mode
 
 
+@lru_cache(maxsize=16_384)  # more than the distinct segments a 20,000-character CODEOWNERS can hold, so matching never recompiles
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    head, *rest = (re.escape(piece).replace(r"\?", ".") for piece in pattern.split("*"))
+    if rest:
+        *middle, tail = rest
+        # atomic groups: each piece between stars takes its leftmost place and is never retried
+        head += "".join(f"(?>.*?{piece})" for piece in middle) + ".*" + tail
+    return re.compile(head, re.DOTALL)
+
+
 def _glob(pattern: str, text: str) -> bool:
     """`*` (any characters) and `?` (one character) over one path segment; O(len(pattern) * len(text)), never exponential."""
-    p = t = mark = 0
-    star = -1
-    while t < len(text):
-        if p < len(pattern) and pattern[p] == "*":
-            star, mark, p = p, t, p + 1
-        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == text[t]):
-            p, t = p + 1, t + 1
-        elif star >= 0:
-            mark += 1
-            p, t = star + 1, mark
-        else:
-            return False
-    while p < len(pattern) and pattern[p] == "*":
-        p += 1
-    return p == len(pattern)
+    return _glob_regex(pattern).fullmatch(text) is not None
 
 
 def _pattern_matches(rule: tuple[bool, tuple[str, ...], str], path_segments: list[str]) -> bool:
@@ -2618,34 +2675,32 @@ def _pattern_matches(rule: tuple[bool, tuple[str, ...], str], path_segments: lis
 
 
 def _codeowners_rules(text: str, findings: list[dict[str, str]]) -> list[tuple[tuple[bool, tuple[str, ...], str], list[str]]]:
-    rules: list[tuple[tuple[bool, tuple[str, ...], str], list[str]]] = []
-    for number, raw in enumerate(text.splitlines(), 1):
+    def parse_line(number: int, raw: str) -> tuple[tuple[bool, tuple[str, ...], str], list[str]] | None:
         line = raw.split(" #", 1)[0].strip()
         if not line or line.startswith("#") or line.startswith(("[", "^[")):
-            continue
+            return None
         parts = line.split()
         rule = _codeowners_pattern(parts[0])
         if rule is None:
             findings.append(_finding(f"codeowners-pattern-unsupported:{number}", "minor",
                                      f"CODEOWNERS line {number}: pattern {_echo(parts[0])} is not supported (no negation, character classes or escapes; at most 2 **)"))
-            continue
+            return None
         owners = parts[1:]
         valid = [o for o in owners if len(o) <= _MAX_OWNER_LENGTH and _OWNER.match(o)]
-        for owner in owners:
-            if owner not in valid:
-                findings.append(_finding(f"invalid-owner:{number}:{_redact(owner)}", "minor",
-                                         f"CODEOWNERS line {number}: {_echo(owner)} is not @user, @org/team or an email"))
-        rules.append((rule, valid))
-    return rules
+        findings.extend(
+            _finding(f"invalid-owner:{number}:{_redact(owner)}", "minor", f"CODEOWNERS line {number}: {_echo(owner)} is not @user, @org/team or an email")
+            for owner in owners
+            if owner not in valid
+        )
+        return rule, valid
+
+    return [parsed for parsed in starmap(parse_line, enumerate(text.splitlines(), 1)) if parsed is not None]
 
 
 def _owners_of(rules: list[tuple[tuple[bool, tuple[str, ...], str], list[str]]], path: str) -> list[str]:
     """Owners of the last pattern that matches the path (the last matching pattern wins), none when no pattern matches."""
     segments = path.split("/")
-    for rule, rule_owners in reversed(rules):
-        if _pattern_matches(rule, segments):
-            return rule_owners
-    return []
+    return next((rule_owners for rule, rule_owners in reversed(rules) if _pattern_matches(rule, segments)), [])
 
 
 def repo_layout(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2659,9 +2714,10 @@ def repo_layout(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         paths = payload["paths"]
         expected, production = payload["expected_envs"], payload["production_envs"]
-        for index, path in enumerate(paths):
-            if path.startswith("/") or "\\" in path or any(part in ("", ".", "..") for part in path.split("/")):
-                return _invalid("paths", f"paths[{index}] must be a clean repo-relative POSIX path")
+        unclean = next((index for index, path in enumerate(paths)
+                        if path.startswith("/") or "\\" in path or any(part in ("", ".", "..") for part in path.split("/"))), None)
+        if unclean is not None:
+            return _invalid("paths", f"paths[{unclean}] must be a clean repo-relative POSIX path")
         if any(not env or "/" in env for env in expected + payload["clusters"]):
             return _invalid("expected_envs", "environment and cluster names must be non-empty and contain no /")
         if not set(production) <= set(expected):
@@ -2671,9 +2727,11 @@ def repo_layout(payload: dict[str, Any]) -> dict[str, Any]:
         env_paths: dict[str, list[str]] = {}
         overlay_dirs: dict[str, set[str]] = {}  # application prefix -> envs with an overlay dir
         overlay_roots: set[str] = set()
-        for path in sorted(files):
+
+        def place(path: str) -> None:
             parts = path.split("/")
-            for index, segment in enumerate(parts[:-2]):
+
+            def note_env_root(index: int, segment: str) -> None:
                 if segment in _ENV_ROOTS:
                     env = parts[index + 1]
                     env_paths.setdefault(env, []).append(path)
@@ -2681,47 +2739,69 @@ def repo_layout(payload: dict[str, Any]) -> dict[str, Any]:
                         prefix = "/".join(parts[:index])
                         overlay_dirs.setdefault(prefix, set()).add(env)
                         overlay_roots.add("/".join(parts[:index + 2]))
+
+            kernel.each_star(note_env_root, enumerate(parts[:-2]))
             match = re.fullmatch(r"values-(.+)\.ya?ml", parts[-1])
             if match:
                 env_paths.setdefault(match.group(1), []).append(path)
             elif len(parts) > 1 and parts[-2] == "values" and re.fullmatch(r".+\.ya?ml", parts[-1]):
                 env_paths.setdefault(parts[-1].rsplit(".", 1)[0], []).append(path)
+
+        kernel.each(place, sorted(files))
         found = sorted(env_paths)
         missing = [env for env in expected if env not in env_paths]
-        for env in missing:
-            findings.append(_finding(f"env-missing:{env}", "major", f"no overlay, environment directory or values file for {env}"))
-        for env in found:
-            if env not in expected:
-                findings.append(_finding(f"env-unexpected:{env}", "info", f"environment {env} is present but not in expected_envs"))
-        for directory in sorted(overlay_roots):
-            if not any(f"{directory}/{name}" in files for name in _KUSTOMIZATION_FILES):
-                findings.append(_finding(f"overlay-no-kustomization:{directory}", "minor", f"{directory} has no kustomization file"))
-        for prefix, envs in sorted(overlay_dirs.items()):
+        findings.extend(_finding(f"env-missing:{env}", "major", f"no overlay, environment directory or values file for {env}") for env in missing)
+        findings.extend(
+            _finding(f"env-unexpected:{env}", "info", f"environment {env} is present but not in expected_envs")
+            for env in found
+            if env not in expected
+        )
+        findings.extend(
+            _finding(f"overlay-no-kustomization:{directory}", "minor", f"{directory} has no kustomization file")
+            for directory in sorted(overlay_roots)
+            if not any(f"{directory}/{name}" in files for name in _KUSTOMIZATION_FILES)
+        )
+
+        def check_overlays(prefix: str, envs: set[str]) -> None:
             base = f"{prefix}/base/" if prefix else "base/"
             if not any(p.startswith(base) for p in files):
                 findings.append(_finding(f"overlay-without-base:{prefix or '.'}", "minor", f"{prefix or '.'} has overlays but no base/ directory"))
-            for env in expected:
-                if env not in envs:
-                    findings.append(_finding(f"app-env-gap:{prefix or '.'}:{env}", "minor", f"{prefix or '.'} has no overlay for {env}"))
+            findings.extend(
+                _finding(f"app-env-gap:{prefix or '.'}:{env}", "minor", f"{prefix or '.'} has no overlay for {env}")
+                for env in expected
+                if env not in envs
+            )
+
+        kernel.each_star(check_overlays, sorted(overlay_dirs.items()))
         cluster_dirs = sorted({p.split("/")[1] for p in files if p.startswith("clusters/") and p.count("/") >= 2})
-        for cluster in sorted(set(payload["clusters"])):
+
+        def cluster_findings(cluster: str) -> list[dict[str, str]]:
             if cluster not in cluster_dirs:
-                findings.append(_finding(f"cluster-dir-missing:{cluster}", "major", f"registered cluster {cluster} has no clusters/{cluster}/ directory"))
-            elif payload["engine"] == "flux":
-                for name in ("gotk-sync.yaml", "gotk-components.yaml"):
-                    if f"clusters/{cluster}/flux-system/{name}" not in files:
-                        findings.append(_finding(f"flux-not-bootstrapped:{cluster}:{name}", "major", f"clusters/{cluster}/flux-system/{name} is missing"))
-        for cluster in cluster_dirs:
-            if cluster not in payload["clusters"]:
-                findings.append(_finding(f"cluster-dir-unregistered:{cluster}", "minor", f"clusters/{cluster}/ exists but {cluster} is not a registered cluster"))
-        for path in sorted(files):
+                return [_finding(f"cluster-dir-missing:{cluster}", "major", f"registered cluster {cluster} has no clusters/{cluster}/ directory")]
+            if payload["engine"] != "flux":
+                return []
+            return [_finding(f"flux-not-bootstrapped:{cluster}:{name}", "major", f"clusters/{cluster}/flux-system/{name} is missing")
+                    for name in ("gotk-sync.yaml", "gotk-components.yaml")
+                    if f"clusters/{cluster}/flux-system/{name}" not in files]
+
+        findings.extend(chain.from_iterable(map(cluster_findings, sorted(set(payload["clusters"])))))
+        findings.extend(
+            _finding(f"cluster-dir-unregistered:{cluster}", "minor", f"clusters/{cluster}/ exists but {cluster} is not a registered cluster")
+            for cluster in cluster_dirs
+            if cluster not in payload["clusters"]
+        )
+
+        def private_file_finding(path: str) -> dict[str, str] | None:
             name = path.rsplit("/", 1)[-1]
             shown = _redact(path)
             stem = name.split(".", 1)[0]
             if name in _PRIVATE_FILE_NAMES or name.endswith(_PRIVATE_FILE_SUFFIXES) or (stem in _PRIVATE_FILE_STEMS and not name.endswith(".pub")):
-                findings.append(_finding(f"secret-like-file:{shown}", "major", f"{shown} looks like a private key or credential file"))
-            elif name.endswith(".pem"):
-                findings.append(_finding(f"pem-file:{shown}", "minor", f"{shown} is a PEM file; make sure it holds no private key"))
+                return _finding(f"secret-like-file:{shown}", "major", f"{shown} looks like a private key or credential file")
+            if name.endswith(".pem"):
+                return _finding(f"pem-file:{shown}", "minor", f"{shown} is a PEM file; make sure it holds no private key")
+            return None
+
+        findings.extend(filter(None, map(private_file_finding, sorted(files))))
         file_present = [p for p in _CODEOWNERS_LOCATIONS if p in files]
         text = payload.get("codeowners")
         if not file_present and text is None:
@@ -2729,13 +2809,17 @@ def repo_layout(payload: dict[str, Any]) -> dict[str, Any]:
         evaluated = text is not None
         if text is not None:
             rules = _codeowners_rules(text, findings)
-            for env in production:
+
+            def unowned_env_finding(env: str) -> dict[str, str] | None:
                 env_files = sorted(set(env_paths.get(env, [])))
                 unowned = [p for p in env_files if not _owners_of(rules, p)]
-                if unowned:
-                    findings.append(_finding(f"prod-env-unowned:{env}", "major",
-                                             f"CODEOWNERS assigns no owner to {len(unowned)} of {len(env_files)} path(s) of production environment {env}, for example "
-                                             f"{_redact(unowned[0])}, so those changes need no review from owners"))
+                if not unowned:
+                    return None
+                return _finding(f"prod-env-unowned:{env}", "major",
+                                f"CODEOWNERS assigns no owner to {len(unowned)} of {len(env_files)} path(s) of production environment {env}, for example "
+                                f"{_redact(unowned[0])}, so those changes need no review from owners")
+
+            findings.extend(filter(None, map(unowned_env_finding, production)))
             cluster_files = sorted(p for p in files if p.startswith("clusters/"))
             unowned = [p for p in cluster_files if not _owners_of(rules, p)]
             if unowned:

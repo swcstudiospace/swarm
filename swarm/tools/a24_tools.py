@@ -26,13 +26,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from collections.abc import Callable, Container
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import accumulate, chain, islice, product, starmap, takewhile
 from typing import Any
 
 from swarm.redact import REDACTED, redact_spans, redact_text
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 SEVERITY_RANK = {"info": 0, "minor": 1, "major": 2, "blocker": 3}
 MAX_FINDINGS = 500  # findings returned; `finding_count` always reports the true total
@@ -82,16 +85,10 @@ def _public(text: str) -> str:
     false`); under any other key a boolean-looking value is still a credential (`password=false` is masked)."""
     if redact_text(text) == text:
         return text
-    masked_text = []
-    last = 0
-    for start, end in redact_spans(text):
-        if _is_boolean_setting(text, start, end):
-            continue
-        masked_text.append(text[last:start])
-        masked_text.append(REDACTED)
-        last = end
-    masked_text.append(text[last:])
-    return "".join(masked_text)
+    spans = [(start, end) for start, end in redact_spans(text) if not _is_boolean_setting(text, start, end)]
+    ends = [0, *(end for _, end in spans)]
+    masked = chain.from_iterable((text[last:start], REDACTED) for last, (start, _) in zip(ends, spans))
+    return "".join(masked) + text[ends[-1]:]
 
 
 _BOOLEAN_SETTINGS = frozenset({"automountserviceaccounttoken"})  # keys whose false, true or null value is a setting, not a secret
@@ -103,17 +100,14 @@ _MAX_KEY = 128  # a longer key is not a known boolean setting
 def _key_before_value(text: str, start: int) -> str:
     """The key of the `key: value` or `key=value` pair whose value starts at `start`, lower-cased; "" when there is none or the
     key is longer than _MAX_KEY. One backward pass, so the cost is bounded by the prefix length (no regex rescans it)."""
-    i = start
-    while i > 0 and text[i - 1] in " \t\"'":
-        i -= 1
+    i = next((k + 1 for k in range(start - 1, -1, -1) if text[k] not in " \t\"'"), 0)
     if i == 0 or text[i - 1] not in ":=":
         return ""
     i -= 1
-    while i > 0 and text[i - 1] in " \t\"'":
-        i -= 1
+    i = next((k + 1 for k in range(i - 1, -1, -1) if text[k] not in " \t\"'"), 0)
     end = i
-    while i > 0 and end - i < _MAX_KEY and text[i - 1] in _KEY_CHARS:
-        i -= 1
+    lowest = max(0, end - _MAX_KEY)
+    i = next((k + 1 for k in range(i - 1, lowest - 1, -1) if text[k] not in _KEY_CHARS), lowest)
     if i == end or (end - i == _MAX_KEY and i > 0 and text[i - 1] in _KEY_CHARS):
         return ""
     return text[i:end].lower()
@@ -142,28 +136,18 @@ def _verdict(findings: list[dict[str, Any]]) -> str:
 
 def _within_budget(items: list[dict[str, Any]], limit: int, budget: int = OUTPUT_BUDGET) -> list[dict[str, Any]]:
     """The leading items, at most `limit`, whose JSON stays under `budget` characters (the registry withholds results of 256 KiB)."""
-    kept: list[dict[str, Any]] = []
-    size = 0
-    for item in items[:limit]:
-        size += len(json.dumps(item)) + 2  # the item plus its ", " separator
-        if size > budget:
-            break
-        kept.append(item)
-    return kept
+    sizes = accumulate(len(json.dumps(item)) + 2 for item in items[:limit])  # each item plus its ", " separator
+    return items[: sum(1 for _ in takewhile(budget.__ge__, sizes))]
 
 
 def _capped_names(names: list[str], budget: int) -> list[str]:
     """Names whose JSON stays under `budget` characters; a list cut short ends with an entry that counts what is not listed
     (these output lists carry no total of their own, and a whole result over 256 KiB would be withheld by the registry)."""
-    kept: list[str] = []
-    size = 0
-    for index, name in enumerate(names):
-        size += len(json.dumps(name)) + 2
-        if size > budget:
-            kept.append(f"... {len(names) - index} more not listed (capped at {budget} characters)")
-            break
-        kept.append(name)
-    return kept
+    sizes = accumulate(len(json.dumps(name)) + 2 for name in names)
+    fitting = sum(1 for _ in takewhile(budget.__ge__, sizes))
+    if fitting == len(names):
+        return names[:]
+    return [*names[:fitting], f"... {len(names) - fitting} more not listed (capped at {budget} characters)"]
 
 
 def _report(findings: list[dict[str, Any]]) -> dict[str, Any]:
@@ -209,16 +193,18 @@ def _val(value: object, shown: re.Pattern[str] = _SHOWN) -> str:
 
 def _check_size(value: object, field: str) -> None:
     """Refuse absurdly large free-form inputs (iterative walk, so depth cannot overflow the stack)."""
-    stack, count = [value], 0
-    while stack:
-        node = stack.pop()
-        count += 1
-        if count > MAX_NODES:
-            raise _Bad(field, f"{field} exceeds {MAX_NODES} JSON nodes")
+    nodes = [value]
+
+    def add_children(node: object) -> None:
         if isinstance(node, dict):
-            stack.extend(node.values())
+            nodes.extend(node.values())
         elif isinstance(node, list):
-            stack.extend(node)
+            nodes.extend(node)
+
+    # the list grows while it is walked; the slice stops the walk one node past the limit
+    kernel.each(add_children, islice(nodes, MAX_NODES + 1))
+    if len(nodes) > MAX_NODES:
+        raise _Bad(field, f"{field} exceeds {MAX_NODES} JSON nodes")
 
 
 def _manifests(items: list[Any], field: str, depth: int = 0) -> list[dict[str, Any]]:
@@ -227,8 +213,8 @@ def _manifests(items: list[Any], field: str, depth: int = 0) -> list[dict[str, A
     Items of a typed list such as PodList carry no `kind` of their own in API responses; they inherit it.
     """
     _check_size(items, field)
-    out: list[dict[str, Any]] = []
-    for index, item in enumerate(items):
+
+    def flatten(index: int, item: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict) or not isinstance(item.get("kind"), str) or not item["kind"]:
             raise _Bad(field, f"{field}[{index}] must be an object with a non-empty string kind")
         kind = item["kind"]
@@ -240,10 +226,10 @@ def _manifests(items: list[Any], field: str, depth: int = 0) -> list[dict[str, A
                 {**child, "kind": inner} if inner and isinstance(child, dict) and "kind" not in child else child
                 for child in item["items"]
             ]
-            out.extend(_manifests(children, field, depth + 1))
-        else:
-            out.append(item)
-    return out
+            return _manifests(children, field, depth + 1)
+        return [item]
+
+    return list(chain.from_iterable(starmap(flatten, enumerate(items))))
 
 
 def _meta(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -271,8 +257,8 @@ def _workloads(items: list[Any], field: str) -> list[dict[str, Any]]:
     PodTemplate -> template.spec; CronJob -> spec.jobTemplate.spec.template.
     meta is the pod metadata (annotations live there).
     """
-    out = []
-    for manifest in _manifests(items, field):
+
+    def workload(manifest: dict[str, Any]) -> dict[str, Any] | None:
         kind = manifest["kind"]
         if kind == "Pod":
             spec, meta = manifest.get("spec"), _meta(manifest)
@@ -286,25 +272,26 @@ def _workloads(items: list[Any], field: str) -> list[dict[str, Any]]:
             template = _dict(_dict(_dict(_dict(manifest.get("spec")).get("jobTemplate")).get("spec")).get("template"))
             spec, meta = template.get("spec"), _dict(template.get("metadata"))
         else:
-            continue
+            return None
         if not isinstance(spec, dict):
             raise _Bad(field, f"{_loc(manifest)} has no pod spec at the path its kind defines")
-        out.append({"kind": kind, "loc": _loc(manifest), "spec": spec, "meta": meta, "manifest": manifest})
-    return out
+        return {"kind": kind, "loc": _loc(manifest), "spec": spec, "meta": meta, "manifest": manifest}
+
+    return [found for manifest in _manifests(items, field) if (found := workload(manifest)) is not None]
 
 
 def _containers(workload: dict[str, Any], field: str) -> list[tuple[str, str, dict[str, Any]]]:
     """(section, name, container) for containers, initContainers and ephemeralContainers."""
-    out = []
-    for section in ("containers", "initContainers", "ephemeralContainers"):
+
+    def section_containers(section: str) -> list[tuple[str, str, dict[str, Any]]]:
         entries = workload["spec"].get(section)
         if entries is None:
-            continue
+            return []
         if not isinstance(entries, list) or any(not isinstance(c, dict) for c in entries):
             raise _Bad(field, f"{workload['loc']} spec.{section} must be a list of objects")
-        for container in entries:
-            name = container.get("name") if isinstance(container.get("name"), str) and container.get("name") else "(unnamed)"
-            out.append((section, name, container))
+        return [(section, c["name"] if isinstance(c.get("name"), str) and c["name"] else "(unnamed)", c) for c in entries]
+
+    out = [found for section in ("containers", "initContainers", "ephemeralContainers") for found in section_containers(section)]
     if len(out) > MAX_CONTAINERS:
         raise _Bad(field, f"{workload['loc']} defines more than {MAX_CONTAINERS} containers")
     return out
@@ -357,6 +344,86 @@ def _is_zero(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
 
 
+def _baseline_container(where: str, container: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Baseline violations of one container."""
+    out: list[tuple[str, str, str]] = []
+
+    def add(control: str, message: str) -> None:
+        out.append(("baseline", control, message))
+
+    sc = _csc(container)
+    if _dict(sc.get("windowsOptions")).get("hostProcess") is True:
+        add("host-process", f"{where} windowsOptions.hostProcess is true")
+    if sc.get("privileged") is True:
+        add("privileged", f"{where} runs privileged")
+    out.extend(
+        ("baseline", "capabilities-add", f"{where} adds capability {_val(cap)}")
+        for cap in _list(_dict(sc.get("capabilities")).get("add"))
+        if not _in(cap, BASELINE_CAPABILITIES)
+    )
+    out.extend(
+        ("baseline", "host-port", f"{where} uses hostPort {_val(host_port)}")
+        for port in _list(container.get("ports"))
+        if (host_port := _dict(port).get("hostPort")) not in (None, 0)
+    )
+    out.extend(
+        ("baseline", "host-probe", f"{where} {probe_name}.{handler}.host is set")
+        for probe_name in _PROBE_NAMES
+        for handler in ("httpGet", "tcpSocket")
+        if _dict(_dict(container.get(probe_name)).get(handler)).get("host") not in (None, "")
+    )
+    lifecycle = _dict(container.get("lifecycle"))
+    out.extend(
+        ("baseline", "host-probe", f"{where} lifecycle.{hook_name}.{handler}.host is set")
+        for hook_name in _HOOK_NAMES
+        for handler in ("httpGet", "tcpSocket")
+        if _dict(_dict(lifecycle.get(hook_name)).get(handler)).get("host") not in (None, "")
+    )
+    se = _dict(sc.get("seLinuxOptions"))
+    if not _in(_nz(se.get("type")), SELINUX_TYPES):
+        add("selinux", f"{where} seLinuxOptions.type {_val(se.get('type'))} is not allowed")
+    out.extend(("baseline", "selinux", f"{where} seLinuxOptions.{key} must be unset") for key in ("user", "role") if _nz(se.get(key)) != "")
+    aa = _dict(sc.get("appArmorProfile"))
+    if aa.get("type") is not None and aa.get("type") not in APPARMOR_TYPES:
+        add("apparmor", f"{where} appArmorProfile.type {_val(aa.get('type'))} is not allowed")
+    if sc.get("procMount") not in (None, "Default"):
+        add("proc-mount", f"{where} procMount {_val(sc.get('procMount'))} must be Default")
+    seccomp = _dict(sc.get("seccompProfile"))
+    if seccomp.get("type") is not None and seccomp.get("type") not in SECCOMP_TYPES:
+        add("seccomp", f"{where} seccompProfile.type {_val(seccomp.get('type'))} is not allowed")
+    return out
+
+
+def _restricted_container(where: str, container: dict[str, Any], pod_sc: dict[str, Any], windows: bool) -> list[tuple[str, str, str]]:
+    """What the restricted level adds for one container."""
+    out: list[tuple[str, str, str]] = []
+
+    def add(control: str, message: str) -> None:
+        out.append(("restricted", control, message))
+
+    sc = _csc(container)
+    if not windows and sc.get("allowPrivilegeEscalation") is not False:
+        add("privilege-escalation", f"{where} must set allowPrivilegeEscalation: false")
+    non_root = sc.get("runAsNonRoot") if sc.get("runAsNonRoot") is not None else pod_sc.get("runAsNonRoot")
+    if non_root is not True:
+        add("run-as-non-root", f"{where} does not require runAsNonRoot: true")
+    if _is_zero(sc.get("runAsUser")):
+        add("run-as-user", f"{where} sets runAsUser 0")
+    if not windows:
+        effective = _dict(sc.get("seccompProfile")).get("type") or _dict(pod_sc.get("seccompProfile")).get("type")
+        if effective not in SECCOMP_TYPES:
+            add("seccomp", f"{where} has no seccompProfile of RuntimeDefault or Localhost")
+        caps = _dict(sc.get("capabilities"))
+        if "ALL" not in _list(caps.get("drop")):
+            add("capabilities-drop", f"{where} does not drop ALL capabilities")
+        out.extend(
+            ("restricted", "capabilities-add", f"{where} adds {_val(cap)}; only NET_BIND_SERVICE may be added back")
+            for cap in _list(caps.get("add"))
+            if cap != "NET_BIND_SERVICE"
+        )
+    return out
+
+
 def _pss_violations(workload: dict[str, Any], field: str) -> list[tuple[str, str, str]]:
     """(level, control, message) for one pod spec. Level is baseline or restricted."""
     spec, meta = workload["spec"], workload["meta"]
@@ -371,101 +438,50 @@ def _pss_violations(workload: dict[str, Any], field: str) -> list[tuple[str, str
     # --- baseline
     if _dict(pod_sc.get("windowsOptions")).get("hostProcess") is True:
         add("baseline", "host-process", "spec.securityContext.windowsOptions.hostProcess is true")
-    for key in ("hostNetwork", "hostPID", "hostIPC"):
-        if spec.get(key) is True:
-            add("baseline", "host-namespaces", f"spec.{key} is true")
-    for volume in _list(spec.get("volumes")):
-        if isinstance(volume, dict) and volume.get("hostPath") is not None:
-            add("baseline", "host-path", f"volume {volume.get('name', '(unnamed)')} mounts a hostPath")
+    out.extend(("baseline", "host-namespaces", f"spec.{key} is true") for key in ("hostNetwork", "hostPID", "hostIPC") if spec.get(key) is True)
+    out.extend(
+        ("baseline", "host-path", f"volume {volume.get('name', '(unnamed)')} mounts a hostPath")
+        for volume in _list(spec.get("volumes"))
+        if isinstance(volume, dict) and volume.get("hostPath") is not None
+    )
     sysctls = _list(pod_sc.get("sysctls"))
-    for sysctl in sysctls:
-        name = _dict(sysctl).get("name")
-        if not _in(name, SAFE_SYSCTLS):
-            add("baseline", "sysctls", f"sysctl {_val(name)} is not in the safe set")
+    out.extend(
+        ("baseline", "sysctls", f"sysctl {_val(name)} is not in the safe set")
+        for sysctl in sysctls
+        if not _in(name := _dict(sysctl).get("name"), SAFE_SYSCTLS)
+    )
     pod_se = _dict(pod_sc.get("seLinuxOptions"))
     pod_aa = _dict(pod_sc.get("appArmorProfile"))
     pod_seccomp = _dict(pod_sc.get("seccompProfile"))
     if not _in(_nz(pod_se.get("type")), SELINUX_TYPES):
         add("baseline", "selinux", f"seLinuxOptions.type {_val(pod_se.get('type'))} is not allowed")
-    for key in ("user", "role"):
-        if _nz(pod_se.get(key)) != "":
-            add("baseline", "selinux", f"seLinuxOptions.{key} must be unset")
+    out.extend(("baseline", "selinux", f"seLinuxOptions.{key} must be unset") for key in ("user", "role") if _nz(pod_se.get(key)) != "")
     if pod_aa.get("type") is not None and pod_aa.get("type") not in APPARMOR_TYPES:
         add("baseline", "apparmor", f"pod appArmorProfile.type {_val(pod_aa.get('type'))} is not allowed")
     if pod_seccomp.get("type") is not None and pod_seccomp.get("type") not in SECCOMP_TYPES:
         add("baseline", "seccomp", f"pod seccompProfile.type {_val(pod_seccomp.get('type'))} is not allowed")
     annotations = _dict(meta.get("annotations"))
     prefix = "container.apparmor.security.beta.kubernetes.io/"
-    for key, value in sorted(annotations.items()):
-        if key.startswith(prefix) and not (value == "runtime/default" or (isinstance(value, str) and value.startswith("localhost/"))):
-            add("baseline", "apparmor", f"annotation {key} must be runtime/default or localhost/* (value withheld)")
-
-    for section, name, container in containers:
-        sc = _csc(container)
-        where = _cname(section, name)
-        if _dict(sc.get("windowsOptions")).get("hostProcess") is True:
-            add("baseline", "host-process", f"{where} windowsOptions.hostProcess is true")
-        if sc.get("privileged") is True:
-            add("baseline", "privileged", f"{where} runs privileged")
-        caps = _dict(sc.get("capabilities"))
-        for cap in _list(caps.get("add")):
-            if not _in(cap, BASELINE_CAPABILITIES):
-                add("baseline", "capabilities-add", f"{where} adds capability {_val(cap)}")
-        for port in _list(container.get("ports")):
-            host_port = _dict(port).get("hostPort")
-            if host_port not in (None, 0):
-                add("baseline", "host-port", f"{where} uses hostPort {_val(host_port)}")
-        for probe_name in _PROBE_NAMES:
-            probe = _dict(container.get(probe_name))
-            for handler in ("httpGet", "tcpSocket"):
-                if _dict(probe.get(handler)).get("host") not in (None, ""):
-                    add("baseline", "host-probe", f"{where} {probe_name}.{handler}.host is set")
-        lifecycle = _dict(container.get("lifecycle"))
-        for hook_name in _HOOK_NAMES:
-            hook = _dict(lifecycle.get(hook_name))
-            for handler in ("httpGet", "tcpSocket"):
-                if _dict(hook.get(handler)).get("host") not in (None, ""):
-                    add("baseline", "host-probe", f"{where} lifecycle.{hook_name}.{handler}.host is set")
-        se = _dict(sc.get("seLinuxOptions"))
-        if not _in(_nz(se.get("type")), SELINUX_TYPES):
-            add("baseline", "selinux", f"{where} seLinuxOptions.type {_val(se.get('type'))} is not allowed")
-        for key in ("user", "role"):
-            if _nz(se.get(key)) != "":
-                add("baseline", "selinux", f"{where} seLinuxOptions.{key} must be unset")
-        aa = _dict(sc.get("appArmorProfile"))
-        if aa.get("type") is not None and aa.get("type") not in APPARMOR_TYPES:
-            add("baseline", "apparmor", f"{where} appArmorProfile.type {_val(aa.get('type'))} is not allowed")
-        if sc.get("procMount") not in (None, "Default"):
-            add("baseline", "proc-mount", f"{where} procMount {_val(sc.get('procMount'))} must be Default")
-        seccomp = _dict(sc.get("seccompProfile"))
-        if seccomp.get("type") is not None and seccomp.get("type") not in SECCOMP_TYPES:
-            add("baseline", "seccomp", f"{where} seccompProfile.type {_val(seccomp.get('type'))} is not allowed")
+    out.extend(
+        ("baseline", "apparmor", f"annotation {key} must be runtime/default or localhost/* (value withheld)")
+        for key, value in sorted(annotations.items())
+        if key.startswith(prefix) and not (value == "runtime/default" or (isinstance(value, str) and value.startswith("localhost/")))
+    )
+    out.extend(found for section, name, container in containers for found in _baseline_container(_cname(section, name), container))
 
     # --- restricted (adds to baseline)
-    for volume in _list(spec.get("volumes")):
-        if isinstance(volume, dict) and not any(volume.get(kind) is not None for kind in RESTRICTED_VOLUMES):
-            kinds = sorted(key for key in volume if key != "name" and volume[key] is not None) or ["none"]
-            add("restricted", "volume-types", f"volume {volume.get('name', '(unnamed)')} uses {', '.join(kinds)}")
-    for section, name, container in containers:
-        sc = _csc(container)
-        where = _cname(section, name)
-        if not windows and sc.get("allowPrivilegeEscalation") is not False:
-            add("restricted", "privilege-escalation", f"{where} must set allowPrivilegeEscalation: false")
-        non_root = sc.get("runAsNonRoot") if sc.get("runAsNonRoot") is not None else pod_sc.get("runAsNonRoot")
-        if non_root is not True:
-            add("restricted", "run-as-non-root", f"{where} does not require runAsNonRoot: true")
-        if _is_zero(sc.get("runAsUser")):
-            add("restricted", "run-as-user", f"{where} sets runAsUser 0")
-        if not windows:
-            effective = _dict(sc.get("seccompProfile")).get("type") or pod_seccomp.get("type")
-            if effective not in SECCOMP_TYPES:
-                add("restricted", "seccomp", f"{where} has no seccompProfile of RuntimeDefault or Localhost")
-            caps = _dict(sc.get("capabilities"))
-            if "ALL" not in _list(caps.get("drop")):
-                add("restricted", "capabilities-drop", f"{where} does not drop ALL capabilities")
-            for cap in _list(caps.get("add")):
-                if cap != "NET_BIND_SERVICE":
-                    add("restricted", "capabilities-add", f"{where} adds {_val(cap)}; only NET_BIND_SERVICE may be added back")
+    out.extend(
+        ("restricted", "volume-types",
+         f"volume {volume.get('name', '(unnamed)')} uses "
+         f"{', '.join(sorted(key for key in volume if key != 'name' and volume[key] is not None) or ['none'])}")
+        for volume in _list(spec.get("volumes"))
+        if isinstance(volume, dict) and not any(volume.get(kind) is not None for kind in RESTRICTED_VOLUMES)
+    )
+    out.extend(
+        found
+        for section, name, container in containers
+        for found in _restricted_container(_cname(section, name), container, pod_sc, windows)
+    )
     if _is_zero(pod_sc.get("runAsUser")):
         add("restricted", "run-as-user", "spec.securityContext.runAsUser is 0")
     return out
@@ -483,27 +499,30 @@ def pss_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         level = payload["level"]
         workloads = _workloads(payload["workloads"], "workloads")
-        findings: list[dict[str, Any]] = []
-        highest = "restricted"
-        for workload in workloads:
-            for control_level, control, message in _pss_violations(workload, "workloads"):
-                if control_level == "baseline":
-                    highest = "privileged"
-                elif highest == "restricted":
-                    highest = "baseline"
-                if control_level == "restricted" and level == "baseline":
-                    continue
-                severity = "blocker" if control in _PSS_BLOCKERS else "major"
-                findings.append(_finding(f"pss.{control}", severity, workload["loc"], f"{message} (violates {control_level})"))
+        violations = [(workload["loc"], *violation) for workload in workloads for violation in _pss_violations(workload, "workloads")]
+        broken = {control_level for _, control_level, _, _ in violations}
+        highest = "privileged" if "baseline" in broken else "baseline" if broken else "restricted"
+        findings = [
+            _finding(f"pss.{control}", "blocker" if control in _PSS_BLOCKERS else "major", location, f"{message} (violates {control_level})")
+            for location, control_level, control, message in violations
+            if not (control_level == "restricted" and level == "baseline")
+        ]
         supplied = _manifests(payload["workloads"], "workloads")
         names = {(m["kind"], _meta(m).get("namespace"), _meta(m).get("name")) for m in supplied}
-        for manifest in supplied:
+
+        def unchecked_reference(manifest: dict[str, Any]) -> bool:
             spec = _dict(manifest.get("spec"))
-            if manifest["kind"] == "Rollout" and "template" not in spec and "workloadRef" in spec:
-                ref = _dict(spec["workloadRef"])
-                if (ref.get("kind"), _meta(manifest).get("namespace"), ref.get("name")) not in names:
-                    findings.append(_finding("pss.workload-ref-unchecked", "info", _loc(manifest),
-                                             "the workload named by spec.workloadRef is not in this input, so its pod spec was not checked"))
+            if manifest["kind"] != "Rollout" or "template" in spec or "workloadRef" not in spec:
+                return False
+            ref = _dict(spec["workloadRef"])
+            return (ref.get("kind"), _meta(manifest).get("namespace"), ref.get("name")) not in names
+
+        findings.extend(
+            _finding("pss.workload-ref-unchecked", "info", _loc(manifest),
+                     "the workload named by spec.workloadRef is not in this input, so its pod spec was not checked")
+            for manifest in supplied
+            if unchecked_reference(manifest)
+        )
         result = {"state": "SUCCESS", "level": level, "workload_count": len(workloads), **_report(findings)}
         if workloads:  # with no pod spec checked there is no compliance level to claim, so the key is omitted rather than set
             result["highest_compliant_level"] = highest
@@ -527,36 +546,36 @@ def _rules_of(role: dict[str, Any], field: str) -> list[dict[str, Any]]:
         return []
     if not isinstance(rules, list) or any(not isinstance(r, dict) for r in rules):
         raise _Bad(field, f"{_loc(role)} rules must be a list of objects")
-    out: list[dict[str, Any]] = []
-    for rule in rules:
-        normalised: dict[str, list[str]] = {}
-        for key in ("apiGroups", "resources", "resourceNames", "verbs", "nonResourceURLs"):
-            value = rule.get(key)
-            if value is not None and not isinstance(value, list):
-                raise _Bad(field, f"{_loc(role)} rules {key} must be a list")
-            normalised[key] = _strings(value)
-        out.append(normalised)
-    return out
+
+    def strings_at(rule: dict[str, Any], key: str) -> list[str]:
+        value = rule.get(key)
+        if value is not None and not isinstance(value, list):
+            raise _Bad(field, f"{_loc(role)} rules {key} must be a list")
+        return _strings(value)
+
+    return [{key: strings_at(rule, key) for key in ("apiGroups", "resources", "resourceNames", "verbs", "nonResourceURLs")}
+            for rule in rules]
+
+
+def _expression_matches(expression: dict[str, Any], labels: dict[str, Any]) -> bool:
+    key, operator, values = expression.get("key"), expression.get("operator"), _strings(expression.get("values"))
+    present = isinstance(key, str) and key in labels
+    if operator == "In":
+        return present and labels[str(key)] in values
+    if operator == "NotIn":
+        return not (present and labels[str(key)] in values)
+    if operator == "Exists":
+        return present
+    if operator == "DoesNotExist":
+        return not present
+    return True
 
 
 def _selector_matches(selector: dict[str, Any], labels: dict[str, Any]) -> bool:
     """Kubernetes LabelSelector semantics; an empty selector matches everything."""
-    for match_key, value in _dict(selector.get("matchLabels")).items():
-        if labels.get(match_key) != value:
-            return False
-    for expression in _list(selector.get("matchExpressions")):
-        expression = _dict(expression)
-        key, operator, values = expression.get("key"), expression.get("operator"), _strings(expression.get("values"))
-        present = isinstance(key, str) and key in labels
-        if operator == "In" and not (present and labels[str(key)] in values):
-            return False
-        if operator == "NotIn" and present and labels[str(key)] in values:
-            return False
-        if operator == "Exists" and not present:
-            return False
-        if operator == "DoesNotExist" and present:
-            return False
-    return True
+    return all(labels.get(key) == value for key, value in _dict(selector.get("matchLabels")).items()) and all(
+        _expression_matches(_dict(expression), labels) for expression in _list(selector.get("matchExpressions"))
+    )
 
 
 AGGREGATION_BUDGET = 1_000_000  # selector matches and walk steps per call; a call that needs more is refused rather than expanded
@@ -567,25 +586,17 @@ def _aggregated_children(role: dict[str, Any], cluster_roles: list[dict[str, Any
     aggregation = role.get("aggregationRule")
     name = _meta(role).get("name")
     selectors = [s for s in _list(_dict(aggregation).get("clusterRoleSelectors")) if isinstance(s, dict)]
-    out = []
-    for child in cluster_roles:
-        if _meta(child).get("name") == name:
-            continue
-        if any(_selector_matches(selector, _dict(_meta(child).get("labels"))) for selector in selectors):
-            out.append(child)
-    return out
+    return [
+        child
+        for child in cluster_roles
+        if _meta(child).get("name") != name
+        and any(_selector_matches(selector, _dict(_meta(child).get("labels"))) for selector in selectors)
+    ]
 
 
 def _distinct(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The rules without repeats, first occurrence kept: aggregated roles that select the same role contribute the same rules."""
-    seen: set[str] = set()
-    out: list[dict[str, Any]] = []
-    for rule in rules:
-        key = json.dumps(rule, sort_keys=True)
-        if key not in seen:
-            seen.add(key)
-            out.append(rule)
-    return out
+    return list({json.dumps(rule, sort_keys=True): rule for rule in rules}.values())
 
 
 class _Aggregation:
@@ -634,11 +645,14 @@ class _Aggregation:
         visited = {str(_meta(role).get("name"))}
         stack = list(reversed(self.children(role)))
         found: list[dict[str, Any]] = []
-        while stack:
+
+        def walk_next() -> bool | None:
+            if not stack:
+                return True
             node = stack.pop()
             name = str(_meta(node).get("name"))
             if name in visited:
-                continue
+                return None
             visited.add(name)
             if self.uses_own_rules(node):
                 found.extend(_rules_of(node, self.field))
@@ -646,6 +660,9 @@ class _Aggregation:
                 kids = self.children(node)
                 self._spend(len(kids))
                 stack.extend(reversed(kids))
+            return None
+
+        kernel.unfold(walk_next)
         return _distinct(found)
 
 
@@ -656,12 +673,12 @@ def _role_label(kind: str, namespace: str, name: str) -> str:
 def _split_rbac(roles: list[Any], bindings: list[Any], roles_field: str, bindings_field: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     role_list = _manifests(roles, roles_field)
     binding_list = _manifests(bindings, bindings_field)
-    for index, role in enumerate(role_list):
-        if role["kind"] not in ("Role", "ClusterRole"):
-            raise _Bad(roles_field, f"{roles_field}[{index}] kind {role['kind']} is not Role or ClusterRole")
-    for index, binding in enumerate(binding_list):
-        if binding["kind"] not in ("RoleBinding", "ClusterRoleBinding"):
-            raise _Bad(bindings_field, f"{bindings_field}[{index}] kind {binding['kind']} is not RoleBinding or ClusterRoleBinding")
+    bad_role = next(((i, r["kind"]) for i, r in enumerate(role_list) if r["kind"] not in ("Role", "ClusterRole")), None)
+    if bad_role is not None:
+        raise _Bad(roles_field, f"{roles_field}[{bad_role[0]}] kind {bad_role[1]} is not Role or ClusterRole")
+    bad_binding = next(((i, b["kind"]) for i, b in enumerate(binding_list) if b["kind"] not in ("RoleBinding", "ClusterRoleBinding")), None)
+    if bad_binding is not None:
+        raise _Bad(bindings_field, f"{bindings_field}[{bad_binding[0]}] kind {bad_binding[1]} is not RoleBinding or ClusterRoleBinding")
     return role_list, binding_list
 
 
@@ -720,18 +737,20 @@ def _rule_risks(rule: dict[str, Any]) -> list[tuple[str, str, str]]:
     if "*" in groups and not star_resource:
         out.append(("rbac.wildcard-apigroup", "minor", f"API group * for resources {shown}"))
     restricted_by_name = bool(names)
-    for verb in ("escalate", "bind", "impersonate"):
-        if verb not in verbs:
-            continue
+
+    def escalates(verb: str) -> bool:
         if verb == "impersonate":
             core_target = bool(resources & _IMPERSONATE_CORE) and ("" in groups or "*" in groups)
             authn_target = (("uids" in resources) or any(r.startswith("userextras") for r in resources)) and (_AUTHN_GROUP in groups or "*" in groups)
-            relevant = star_resource or core_target or authn_target
-        else:
-            relevant = star_resource or (bool(resources & {"roles", "clusterroles"}) and (_RBAC_GROUP in groups or "*" in groups))
-        if relevant:
-            out.append((f"rbac.{verb}", "minor" if restricted_by_name else "major",
-                        f"verb {verb} on {shown}" + (" limited by resourceNames" if restricted_by_name else "")))
+            return star_resource or core_target or authn_target
+        return star_resource or (bool(resources & {"roles", "clusterroles"}) and (_RBAC_GROUP in groups or "*" in groups))
+
+    out.extend(
+        (f"rbac.{verb}", "minor" if restricted_by_name else "major",
+         f"verb {verb} on {shown}" + (" limited by resourceNames" if restricted_by_name else ""))
+        for verb in ("escalate", "bind", "impersonate")
+        if verb in verbs and escalates(verb)
+    )
     core = "" in groups or "*" in groups
     if ("secrets" in resources or star_resource) and core and not restricted_by_name:
         # a bare `*` resource includes secrets, so a read-only wildcard is still a secret read
@@ -753,6 +772,24 @@ def _rule_risks(rule: dict[str, Any]) -> list[tuple[str, str, str]]:
 
 def _worst(severities: list[str]) -> str:
     return max(severities, key=lambda s: SEVERITY_RANK[s]) if severities else "info"
+
+
+def _subject_findings(subject: dict[str, Any], ref_name: str, cluster_wide: bool, location: str) -> list[dict[str, Any]]:
+    """Risks of granting role `ref_name` to one subject of the binding at `location`."""
+    kind, name = subject.get("kind"), subject.get("name")
+    findings: list[dict[str, Any]] = []
+    if kind == "Group" and name == "system:masters":
+        findings.append(_finding("rbac.system-masters", "blocker", location, "binds the system:masters group, whose members get unrestricted access and bypass authorization, so no RBAC rule can narrow it"))
+    if (kind == "User" and name == "system:anonymous") or (kind == "Group" and name == "system:unauthenticated"):
+        findings.append(_finding("rbac.anonymous-binding", "blocker", location, f"grants {ref_name} to unauthenticated requests ({kind} {name})"))
+    if kind == "Group" and name == "system:authenticated":
+        findings.append(_finding("rbac.authenticated-binding", "major", location, f"grants {ref_name} to every authenticated identity"))
+    if kind == "Group" and name == "system:serviceaccounts":
+        findings.append(_finding("rbac.all-serviceaccounts-binding", "major", location, f"grants {ref_name} to every service account in the cluster"))
+    if kind == "ServiceAccount" and name == "default":
+        findings.append(_finding("rbac.default-sa-binding", "major" if cluster_wide else "minor", location,
+                                 f"grants {ref_name} to the default service account of {subject.get('namespace', '?')}, which every pod without serviceAccountName uses"))
+    return findings
 
 
 def rbac_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
@@ -779,7 +816,8 @@ def rbac_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
         aggregation = _Aggregation(cluster_roles, "roles")
         findings: list[dict[str, Any]] = []
         risk: dict[str, str] = {}
-        for role in roles:
+
+        def scan_role(role: dict[str, Any]) -> None:
             if role.get("apiVersion") == _REMOVED_RBAC_API:
                 findings.append(_finding("rbac.api-removed", "blocker", _loc(role), f"{_REMOVED_RBAC_API} is removed since Kubernetes 1.22; use rbac.authorization.k8s.io/v1"))
             meta = _meta(role)
@@ -788,10 +826,12 @@ def rbac_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
             found = [(index, rule_id, severity, text) for index, rule in enumerate(rules) for rule_id, severity, text in _rule_risks(rule)]
             risk[label] = _worst([severity for _, _, severity, _ in found])
             if not aggregation.uses_own_rules(role):
-                continue  # judged through the roles it aggregates; findings are reported on those roles
-            for index, rule_id, severity, text in found:
-                findings.append(_finding(rule_id, severity, _loc(role), f"rules[{index}]: {text}"))
-        for binding in bindings:
+                return  # judged through the roles it aggregates; findings are reported on those roles
+            findings.extend(_finding(rule_id, severity, _loc(role), f"rules[{index}]: {text}") for index, rule_id, severity, text in found)
+
+        kernel.each(scan_role, roles)
+
+        def scan_binding(binding: dict[str, Any]) -> None:
             location = _loc(binding)
             if binding.get("apiVersion") == _REMOVED_RBAC_API:
                 findings.append(_finding("rbac.api-removed", "blocker", location, f"{_REMOVED_RBAC_API} is removed since Kubernetes 1.22; use rbac.authorization.k8s.io/v1"))
@@ -805,25 +845,15 @@ def rbac_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
             if cluster_wide and ref_kind == "ClusterRole" and ref_name in ("admin", "edit"):
                 findings.append(_finding("rbac.broad-default-role-binding", "major", location,
                                          f"binds the default {ref_name} role cluster-wide: it can read Secrets and run pods as any service account in every namespace"))
-            for subject in subjects:
-                kind, name = subject.get("kind"), subject.get("name")
-                if kind == "Group" and name == "system:masters":
-                    findings.append(_finding("rbac.system-masters", "blocker", location, "binds the system:masters group, whose members get unrestricted access and bypass authorization, so no RBAC rule can narrow it"))
-                if (kind == "User" and name == "system:anonymous") or (kind == "Group" and name == "system:unauthenticated"):
-                    findings.append(_finding("rbac.anonymous-binding", "blocker", location, f"grants {ref_name} to unauthenticated requests ({kind} {name})"))
-                if kind == "Group" and name == "system:authenticated":
-                    findings.append(_finding("rbac.authenticated-binding", "major", location, f"grants {ref_name} to every authenticated identity"))
-                if kind == "Group" and name == "system:serviceaccounts":
-                    findings.append(_finding("rbac.all-serviceaccounts-binding", "major", location, f"grants {ref_name} to every service account in the cluster"))
-                if kind == "ServiceAccount" and name == "default":
-                    findings.append(_finding("rbac.default-sa-binding", "major" if cluster_wide else "minor", location,
-                                             f"grants {ref_name} to the default service account of {subject.get('namespace', '?')}, which every pod without serviceAccountName uses"))
+            findings.extend(f for subject in subjects for f in _subject_findings(subject, ref_name, cluster_wide, location))
             target = _role_label(ref_kind, namespace, ref_name)
             risky = risk.get(target, "info")
             if SEVERITY_RANK[risky] >= SEVERITY_RANK["major"]:
                 severity = risky if cluster_wide else "major"
                 who = ", ".join(f"{s.get('kind')}:{s.get('name')}" for s in subjects[:5]) or "(no subjects)"
                 findings.append(_finding("rbac.binding-to-risky-role", severity, location, f"{who} gets {target}, which carries {risky} rules"))
+
+        kernel.each(scan_binding, bindings)
         return {"state": "SUCCESS", "role_count": len(roles), "binding_count": len(bindings), **_report(findings)}
 
     return respond(payload, _guarded(work))
@@ -864,13 +894,8 @@ def _subject_matches(entry: dict[str, Any], identity: dict[str, Any], binding_na
 
 def _resource_matches(rule_resources: list[str], resource: str, subresource: str) -> bool:
     """RBAC ResourceMatches: `*` matches everything including subresources, `*/sub` matches a subresource of any resource."""
-    combined = f"{resource}/{subresource}" if subresource else resource
-    for entry in rule_resources:
-        if entry == "*" or entry == combined:
-            return True
-        if subresource and entry == f"*/{subresource}":
-            return True
-    return False
+    wanted = {"*", f"{resource}/{subresource}", f"*/{subresource}"} if subresource else {"*", resource}
+    return not wanted.isdisjoint(rule_resources)
 
 
 def _rule_allows(rule: dict[str, Any], verb: str, group: str, resource: str, subresource: str, name: str) -> bool:
@@ -916,18 +941,14 @@ def rbac_effective_access(payload: dict[str, Any]) -> dict[str, Any]:
         identity = _identity(subject, _strings(payload.get("groups")))
         cluster_roles = [r for r in roles if r["kind"] == "ClusterRole"]
         aggregation = _Aggregation(cluster_roles, "roles")
-        index: dict[str, dict[str, Any]] = {}
-        for supplied in roles:
-            meta = _meta(supplied)
-            index[_role_label(supplied["kind"], str(meta.get("namespace", "")), str(meta.get("name", "")))] = supplied
-        grants: list[dict[str, Any]] = []
+        index = {_role_label(r["kind"], str(_meta(r).get("namespace", "")), str(_meta(r).get("name", ""))): r for r in roles}
         roles_used: set[str] = set()
         unresolved: set[str] = set()
-        matched = 0
-        for binding in bindings:
+
+        def binding_grants(binding: dict[str, Any]) -> list[dict[str, Any]] | None:
+            """The grants a binding gives the subject, or None when it does not name the subject."""
             if not any(_subject_matches(entry, identity, _meta(binding).get("namespace", "")) for entry in _subjects(binding, "bindings")):
-                continue
-            matched += 1
+                return None
             ref_kind, ref_name = _role_ref(binding, "bindings")
             namespace = _binding_namespace(binding, "bindings")
             label = _role_label(ref_kind, namespace, ref_name)
@@ -936,11 +957,13 @@ def rbac_effective_access(payload: dict[str, Any]) -> dict[str, Any]:
                 role = _BOOTSTRAP_CLUSTER_ADMIN  # the API server's own definition (RBAC docs: super-user access to any action on any resource)
             if role is None:
                 unresolved.add(label)
-                continue
+                return []
             roles_used.add(label)
             scope = "cluster" if binding["kind"] == "ClusterRoleBinding" else f"namespace:{namespace}"
-            for rule in aggregation.effective(role):
-                grants.append({"scope": scope, "role": label, "rule": rule})
+            return [{"scope": scope, "role": label, "rule": rule} for rule in aggregation.effective(role)]
+
+        matched = [found for binding in bindings if (found := binding_grants(binding)) is not None]
+        grants = list(chain.from_iterable(matched))
         if "system:masters" in identity["groups"]:
             # the API server authorizes this group before RBAC runs (Kubernetes authorization docs: it bypasses authorization)
             grants.append({"scope": "cluster", "role": "Group/system:masters", "rule": _wildcard_rule()})
@@ -953,27 +976,31 @@ def rbac_effective_access(payload: dict[str, Any]) -> dict[str, Any]:
             level = "namespaced"
         else:
             level = "none"
-        checks = []
-        for check in _list(payload.get("checks")):
+        ordered_grants = sorted(grants, key=lambda g: (g["scope"], g["role"]))
+
+        def evaluate(check: Any) -> dict[str, Any]:
             verb, group = check["verb"], check.get("api_group", "")
             resource, subresource = check["resource"], check.get("subresource", "")
             namespace, name = check.get("namespace", ""), check.get("resource_name", "")
-            granted_by = ""
-            for grant in sorted(grants, key=lambda g: (g["scope"], g["role"])):
-                in_scope = grant["scope"] == "cluster" or (namespace != "" and grant["scope"] == f"namespace:{namespace}")
-                if in_scope and _rule_allows(grant["rule"], verb, group, resource, subresource, name):
-                    granted_by = f"{grant['role']} via {grant['scope']}"
-                    break
+            granted_by = next(
+                (f"{grant['role']} via {grant['scope']}"
+                 for grant in ordered_grants
+                 if (grant["scope"] == "cluster" or (namespace != "" and grant["scope"] == f"namespace:{namespace}"))
+                 and _rule_allows(grant["rule"], verb, group, resource, subresource, name)),
+                "",
+            )
             shown = f"{resource}/{subresource}" if subresource else resource
-            checks.append({"verb": verb, "resource": shown, "api_group": group, "namespace": namespace, "resource_name": name,
-                           "allowed": granted_by != "", "granted_by": granted_by})
+            return {"verb": verb, "resource": shown, "api_group": group, "namespace": namespace, "resource_name": name,
+                    "allowed": granted_by != "", "granted_by": granted_by}
+
+        checks = [evaluate(check) for check in _list(payload.get("checks"))]
         listed = sorted(
             ({"scope": g["scope"], "role": g["role"], "api_groups": sorted(set(g["rule"]["apiGroups"])),
               "resources": sorted(set(g["rule"]["resources"])), "verbs": sorted(set(g["rule"]["verbs"])),
               "resource_names": sorted(set(g["rule"]["resourceNames"]))} for g in grants),
             key=lambda p: (p["scope"], p["role"], p["resources"], p["verbs"], p["api_groups"], p["resource_names"]),
         )
-        return {"state": "SUCCESS", "access_level": level, "binding_count": matched, "permission_count": len(listed),
+        return {"state": "SUCCESS", "access_level": level, "binding_count": len(matched), "permission_count": len(listed),
                 "roles": _capped_names(sorted(roles_used), 30_000), "unresolved_roles": _capped_names(sorted(unresolved), 30_000),
                 "permissions": _within_budget(listed, MAX_PERMISSIONS, 60_000),
                 "checks": checks}
@@ -996,13 +1023,12 @@ def _group(manifest: dict[str, Any]) -> str:
 
 def _exclusions(selector: object) -> list[str]:
     """matchExpressions of a label selector that remove objects from scope (NotIn, DoesNotExist)."""
-    out = []
-    for expression in _list(_dict(selector).get("matchExpressions")):
-        expression = _dict(expression)
-        if expression.get("operator") in ("NotIn", "DoesNotExist"):
-            values = ",".join(_strings(expression.get("values")))
-            out.append(f"{expression.get('key')} {expression.get('operator')}" + (f" [{values}]" if values else ""))
-    return sorted(out)
+    return sorted(
+        f"{expression.get('key')} {expression.get('operator')}"
+        + (f" [{values}]" if (values := ",".join(_strings(expression.get("values")))) else "")
+        for expression in map(_dict, _list(_dict(selector).get("matchExpressions")))
+        if expression.get("operator") in ("NotIn", "DoesNotExist")
+    )
 
 
 def _lint_webhooks(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> None:
@@ -1010,7 +1036,8 @@ def _lint_webhooks(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> 
     if manifest.get("apiVersion") == _REMOVED_ADMISSION_API:
         findings.append(_finding("admission.api-removed", "blocker", location, f"{_REMOVED_ADMISSION_API} is removed since Kubernetes 1.22; use admissionregistration.k8s.io/v1"))
         return
-    for index, webhook in enumerate(_list(manifest.get("webhooks"))):
+
+    def lint_webhook(index: int, webhook: Any) -> None:
         webhook = _dict(webhook)
         name = webhook.get("name") if isinstance(webhook.get("name"), str) and webhook.get("name") else f"webhooks[{index}]"
         where = f"{location}#{name}"
@@ -1039,6 +1066,8 @@ def _lint_webhooks(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> 
         if object_exclusions:
             findings.append(_finding("admission.object-selector-exclusion", "minor", where, "objectSelector lets objects opt out by label: " + "; ".join(object_exclusions)))
 
+    kernel.each_star(lint_webhook, enumerate(_list(manifest.get("webhooks"))))
+
 
 def _lint_vap(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> None:
     location, spec = _loc(manifest), _dict(manifest.get("spec"))
@@ -1056,14 +1085,8 @@ def _identity_exclusions(rule: dict[str, Any]) -> tuple[list[str], bool]:
     """(identity-based exclusion kinds, excludes every namespace) over a Kyverno rule's exclude blocks."""
     exclude = _dict(rule.get("exclude"))
     blocks = [exclude] + [_dict(b) for key in ("any", "all") for b in _list(exclude.get(key))]
-    kinds: set[str] = set()
-    all_namespaces = False
-    for block in blocks:
-        for key in ("subjects", "roles", "clusterRoles"):
-            if block.get(key):
-                kinds.add(key)
-        if "*" in _strings(_dict(block.get("resources")).get("namespaces")):
-            all_namespaces = True
+    kinds = {key for block in blocks for key in ("subjects", "roles", "clusterRoles") if block.get(key)}
+    all_namespaces = any("*" in _strings(_dict(block.get("resources")).get("namespaces")) for block in blocks)
     return sorted(kinds), all_namespaces
 
 
@@ -1075,8 +1098,9 @@ def _lint_kyverno(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> t
     default_action = spec.get("validationFailureAction")
     if default_action is None:
         default_action = "Audit"  # Kyverno's default; an explicit null is unset (CRD structural defaulting prunes a null)
-    enforcing = audit = False
-    for index, rule in enumerate(_list(spec.get("rules"))):
+
+    def lint_rule(index: int, rule: Any) -> str:
+        """Append the rule's findings and return the mode of its validate block ("" when it has none)."""
         rule = _dict(rule)
         name = rule.get("name") if isinstance(rule.get("name"), str) else f"rules[{index}]"
         identity, all_namespaces = _identity_exclusions(rule)
@@ -1086,24 +1110,24 @@ def _lint_kyverno(manifest: dict[str, Any], findings: list[dict[str, Any]]) -> t
             findings.append(_finding("admission.namespace-exclusion", "major", f"{location}#{name}", "exclude.resources.namespaces contains *: the rule never applies"))
         validate = rule.get("validate")
         if not isinstance(validate, dict):
-            continue
+            return ""
         action = validate.get("failureAction")
         if action is None:
             action = default_action  # rule level overrides the policy default (Kyverno 1.13+); a null rule field is unset
         mode = action.lower() if isinstance(action, str) else ""
         if mode == "enforce":
-            enforcing = True
             overrides = _list(spec.get("validationFailureActionOverrides")) + _list(validate.get("failureActionOverrides"))
-            for override in overrides:
-                if isinstance(override, dict) and str(override.get("action", "")).lower() == "audit":
-                    findings.append(_finding("admission.enforce-overridden", "minor", f"{location}#{name}", "failureActionOverrides switches some namespaces to Audit"))
-                    break
+            if any(isinstance(o, dict) and str(o.get("action", "")).lower() == "audit" for o in overrides):
+                findings.append(_finding("admission.enforce-overridden", "minor", f"{location}#{name}", "failureActionOverrides switches some namespaces to Audit"))
         elif mode == "audit":
-            audit = True
             findings.append(_finding("admission.audit-only", "minor", f"{location}#{name}", "validate rule is in Audit mode: violations are reported, not blocked"))
         else:
             findings.append(_finding("admission.invalid-action", "major", f"{location}#{name}", f"failureAction {_val(action)} must be Audit or Enforce"))
-    return enforcing, audit and not enforcing
+        return mode
+
+    modes = {lint_rule(index, rule) for index, rule in enumerate(_list(spec.get("rules")))}
+    enforcing = "enforce" in modes
+    return enforcing, "audit" in modes and not enforcing
 
 
 def _admission_point(entry: dict[str, Any]) -> bool:
@@ -1153,7 +1177,9 @@ def admission_policy_lint(payload: dict[str, Any]) -> dict[str, Any]:
         counted = enforcing = audit_only = 0
         vap_names: dict[str, str] = {}
         binding_refs: list[tuple[str, str]] = []
-        for manifest in manifests:
+
+        def lint_manifest(manifest: dict[str, Any]) -> None:
+            nonlocal audit_only, counted, enforcing
             kind, group = manifest["kind"], _group(manifest)
             if group == "admissionregistration.k8s.io" and kind in _WEBHOOK_KINDS:
                 counted += 1
@@ -1194,13 +1220,19 @@ def admission_policy_lint(payload: dict[str, Any]) -> dict[str, Any]:
                 mode = _lint_gatekeeper(manifest, findings)
                 enforcing += 1 if mode == "enforce" else 0
                 audit_only += 1 if mode == "audit" else 0
+
+        kernel.each(lint_manifest, manifests)
         referenced = {name for name, _ in binding_refs}
-        for name, location in sorted(vap_names.items()):
-            if name not in referenced:
-                findings.append(_finding("admission.policy-unbound", "minor", location, "no supplied ValidatingAdmissionPolicyBinding references this policy, so it is inert"))
-        for name, location in binding_refs:
-            if name not in vap_names:
-                findings.append(_finding("admission.binding-orphan", "minor", location, f"policyName {name!r} is not among the supplied ValidatingAdmissionPolicy objects"))
+        findings.extend(
+            _finding("admission.policy-unbound", "minor", location, "no supplied ValidatingAdmissionPolicyBinding references this policy, so it is inert")
+            for name, location in sorted(vap_names.items())
+            if name not in referenced
+        )
+        findings.extend(
+            _finding("admission.binding-orphan", "minor", location, f"policyName {name!r} is not among the supplied ValidatingAdmissionPolicy objects")
+            for name, location in binding_refs
+            if name not in vap_names
+        )
         return {"state": "SUCCESS", "policy_count": counted, "enforcing": enforcing, "audit_only": audit_only, **_report(findings)}
 
     return respond(payload, _guarded(work))
@@ -1240,9 +1272,9 @@ def cis_score(payload: dict[str, Any]) -> dict[str, Any]:
         seen: set[str] = set()
         counts = {"PASS": 0, "FAIL": 0, "WARN": 0}
         sections: dict[str, dict[str, int]] = {}
-        manual = 0
         findings: list[dict[str, Any]] = []
-        for index, item in enumerate(results):
+
+        def score_item(index: int, item: Any) -> None:
             rec = item["id"]
             if not _CIS_ID.fullmatch(rec):
                 raise _Bad("results", f"results[{index}].id {_val(rec)} must be dotted numbers such as 1.2.3")
@@ -1251,12 +1283,11 @@ def cis_score(payload: dict[str, Any]) -> dict[str, Any]:
             seen.add(rec)
             status, scored, level = item["status"], item["scored"], item["level"]
             if not scored:
-                manual += 1
                 if status == "FAIL":
                     findings.append(_finding("cis.manual-fail", "info", rec, f"unscored (manual) recommendation failed (level {level})"))
-                continue
+                return
             if status == "INFO":
-                continue
+                return
             counts[status] += 1
             section = sections.setdefault(".".join(rec.split(".")[:2]), {"PASS": 0, "FAIL": 0, "WARN": 0})
             section[status] += 1
@@ -1264,17 +1295,20 @@ def cis_score(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_finding("cis.fail", "major" if level == 1 else "minor", rec, f"scored Level {level} recommendation failed"))
             elif status == "WARN":
                 findings.append(_finding("cis.warn", "minor", rec, f"scored Level {level} recommendation could not be determined"))
+
+        kernel.each_star(score_item, enumerate(results))
+        manual = sum(not item["scored"] for item in results)
         denominator = sum(counts.values())
         if denominator == 0:
             raise _Bad("results", "results need at least one scored PASS, FAIL or WARN recommendation")
         score = Decimal(counts["PASS"]) * 100 / Decimal(denominator)
         if score < threshold:
             findings.append(_finding("cis.score-below-threshold", "major", "", f"score {_exact(score)}% is below the required {payload['min_score_pct']}%"))
-        listed = []
-        for name in sorted(sections, key=lambda s: tuple(int(p) for p in s.split("."))):
-            c = sections[name]
-            listed.append({"section": name, "passed": c["PASS"], "failed": c["FAIL"], "warned": c["WARN"],
-                           "score_pct": _pct(Decimal(c["PASS"]) * 100 / Decimal(sum(c.values())))})
+        listed = [
+            {"section": name, "passed": c["PASS"], "failed": c["FAIL"], "warned": c["WARN"],
+             "score_pct": _pct(Decimal(c["PASS"]) * 100 / Decimal(sum(c.values())))}
+            for name, c in sorted(sections.items(), key=lambda section: tuple(int(p) for p in section[0].split(".")))
+        ]
         return {"state": "SUCCESS", "total": len(results), "scored_count": denominator, "manual_count": manual,
                 "passed": counts["PASS"], "failed": counts["FAIL"], "warned": counts["WARN"],
                 "score_pct": _pct(score), "sections": listed, **_report(findings)}
@@ -1289,26 +1323,62 @@ ENCRYPTION_PROVIDERS = ("identity", "aescbc", "aesgcm", "secretbox", "kms")
 # aesgcm must be rotated every 200,000 writes, secretbox strong, kms v1 deprecated since 1.28, kms v2 strongest.
 
 
+def _secret_volume(volume: Any) -> tuple[str, tuple[str, object, list[Any]]] | None:
+    volume = _dict(volume)
+    name = volume.get("name")
+    if not isinstance(name, str):
+        return None
+    secret = volume.get("secret")
+    if isinstance(secret, dict):
+        modes = [_dict(i).get("mode") for i in _list(secret.get("items"))]
+        return name, ("secret", secret.get("defaultMode"), modes)
+    projected = _dict(volume.get("projected"))
+    sources = [_dict(s) for s in _list(projected.get("sources"))]
+    secret_sources = [_dict(s.get("secret")) for s in sources if isinstance(s.get("secret"), dict)]
+    if secret_sources:
+        modes = [_dict(i).get("mode") for s in secret_sources for i in _list(s.get("items"))]
+        return name, ("projected", projected.get("defaultMode"), modes)
+    return None
+
+
 def _secret_volumes(spec: dict[str, Any]) -> dict[str, tuple[str, object, list[Any]]]:
     """volume name -> (kind, defaultMode, per-item modes) for secret and secret-projecting volumes."""
-    out: dict[str, tuple[str, object, list[Any]]] = {}
-    for volume in _list(spec.get("volumes")):
-        volume = _dict(volume)
-        name = volume.get("name")
-        if not isinstance(name, str):
-            continue
-        secret = volume.get("secret")
-        if isinstance(secret, dict):
-            modes = [_dict(i).get("mode") for i in _list(secret.get("items"))]
-            out[name] = ("secret", secret.get("defaultMode"), modes)
-            continue
-        projected = _dict(volume.get("projected"))
-        sources = [_dict(s) for s in _list(projected.get("sources"))]
-        secret_sources = [_dict(s.get("secret")) for s in sources if isinstance(s.get("secret"), dict)]
-        if secret_sources:
-            modes = [_dict(i).get("mode") for s in secret_sources for i in _list(s.get("items"))]
-            out[name] = ("projected", projected.get("defaultMode"), modes)
-    return out
+    return dict(filter(None, map(_secret_volume, _list(spec.get("volumes")))))
+
+
+def _file_mode_findings(location: str, kind: str, default_mode: object, item_modes: list[Any]) -> list[dict[str, Any]]:
+    """Findings on the file modes of one secret volume."""
+    findings: list[dict[str, Any]] = []
+    if default_mode is None:
+        findings.append(_finding("secret.default-mode-unset", "info", location, f"{kind} volume uses the default file mode 0644"))
+    modes = [mode for mode in (default_mode, *item_modes) if isinstance(mode, int) and not isinstance(mode, bool)]
+    findings.extend(_finding("secret.world-readable", "major", location, f"file mode {mode & 0o777:04o} lets other users read the secret")
+                    for mode in modes if mode & 0o004)
+    findings.extend(_finding("secret.world-writable", "major", location, f"file mode {mode & 0o777:04o} lets other users write the secret")
+                    for mode in modes if mode & 0o002)
+    return findings
+
+
+def _secret_use_findings(location: str, container: dict[str, Any], volumes: dict[str, tuple[str, object, list[Any]]]) -> list[dict[str, Any]]:
+    """Findings on how one container consumes secrets."""
+    findings: list[dict[str, Any]] = []
+    refs = [(str(_dict(var).get("name", "")), str(ref.get("name", "")))
+            for var in _list(container.get("env"))
+            if (ref := _dict(_dict(_dict(var).get("valueFrom")).get("secretKeyRef")))]
+    if refs:
+        env_names = ",".join(sorted(env_name for env_name, _ in refs))
+        secret_names = ",".join(sorted({secret_name for _, secret_name in refs}))
+        findings.append(_finding("secret.env-secretkeyref", "minor", location,
+                                 f"env {env_names} read from secret {secret_names}; mount a volume instead"))
+    from_secrets = sorted({str(_dict(_dict(e).get("secretRef")).get("name", "")) for e in _list(container.get("envFrom")) if _dict(_dict(e).get("secretRef"))})
+    if from_secrets:
+        findings.append(_finding("secret.env-from-secret", "minor", location, f"envFrom imports every key of secret {','.join(from_secrets)} as environment variables"))
+    findings.extend(
+        _finding("secret.subpath-no-rotation", "minor", location, f"subPath mount of secret volume {mount.get('name')} never receives secret updates")
+        for mount in map(_dict, _list(container.get("volumeMounts")))
+        if isinstance(mount.get("name"), str) and mount["name"] in volumes and (mount.get("subPath") or mount.get("subPathExpr"))
+    )
+    return findings
 
 
 def _encryption_findings(config: dict[str, Any], findings: list[dict[str, Any]]) -> str:
@@ -1325,12 +1395,14 @@ def _encryption_findings(config: dict[str, Any], findings: list[dict[str, Any]])
     providers = chosen.get("providers")
     if not isinstance(providers, list) or not providers or any(not isinstance(p, dict) or len(p) != 1 for p in providers):
         raise _Bad("encryption_config", "each resources entry needs providers: a non-empty list of single-key objects")
-    names = []
-    for provider in providers:
-        name = next(iter(provider))
+
+    def provider_name(provider: dict[str, Any]) -> str:
+        name: str = next(iter(provider))
         if name not in ENCRYPTION_PROVIDERS:
             raise _Bad("encryption_config", f"provider {_val(name)} must be one of {', '.join(ENCRYPTION_PROVIDERS)}")
-        names.append(name)
+        return name
+
+    names = [provider_name(provider) for provider in providers]
     first = names[0]
     status = "strong"
     if first == "identity":
@@ -1368,36 +1440,21 @@ def secret_exposure_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         workloads = _workloads(payload["workloads"], "workloads")
         findings: list[dict[str, Any]] = []
-        for workload in workloads:
+
+        def check_workload(workload: dict[str, Any]) -> None:
             volumes = _secret_volumes(workload["spec"])
-            for volume_name, (kind, default_mode, item_modes) in sorted(volumes.items()):
-                location = f"{workload['loc']}#volume/{volume_name}"
-                if default_mode is None:
-                    findings.append(_finding("secret.default-mode-unset", "info", location, f"{kind} volume uses the default file mode 0644"))
-                for mode in [default_mode, *item_modes]:
-                    if isinstance(mode, int) and not isinstance(mode, bool):
-                        if mode & 0o004:
-                            findings.append(_finding("secret.world-readable", "major", location, f"file mode {mode & 0o777:04o} lets other users read the secret"))
-                        if mode & 0o002:
-                            findings.append(_finding("secret.world-writable", "major", location, f"file mode {mode & 0o777:04o} lets other users write the secret"))
-            for section, name, container in _containers(workload, "workloads"):
-                location = f"{workload['loc']}#{_cname(section, name)}"
-                env_names, secret_names = [], set()
-                for var in _list(container.get("env")):
-                    ref = _dict(_dict(_dict(var).get("valueFrom")).get("secretKeyRef"))
-                    if ref:
-                        env_names.append(str(_dict(var).get("name", "")))
-                        secret_names.add(str(ref.get("name", "")))
-                if env_names:
-                    findings.append(_finding("secret.env-secretkeyref", "minor", location,
-                                             f"env {','.join(sorted(env_names))} read from secret {','.join(sorted(secret_names))}; mount a volume instead"))
-                from_secrets = sorted({str(_dict(_dict(e).get("secretRef")).get("name", "")) for e in _list(container.get("envFrom")) if _dict(_dict(e).get("secretRef"))})
-                if from_secrets:
-                    findings.append(_finding("secret.env-from-secret", "minor", location, f"envFrom imports every key of secret {','.join(from_secrets)} as environment variables"))
-                for mount in _list(container.get("volumeMounts")):
-                    mount = _dict(mount)
-                    if isinstance(mount.get("name"), str) and mount["name"] in volumes and (mount.get("subPath") or mount.get("subPathExpr")):
-                        findings.append(_finding("secret.subpath-no-rotation", "minor", location, f"subPath mount of secret volume {mount.get('name')} never receives secret updates"))
+            findings.extend(
+                found
+                for volume_name, (kind, default_mode, item_modes) in sorted(volumes.items())
+                for found in _file_mode_findings(f"{workload['loc']}#volume/{volume_name}", kind, default_mode, item_modes)
+            )
+            findings.extend(
+                found
+                for section, name, container in _containers(workload, "workloads")
+                for found in _secret_use_findings(f"{workload['loc']}#{_cname(section, name)}", container, volumes)
+            )
+
+        kernel.each(check_workload, workloads)
         status = "not-provided"
         if payload.get("encryption_config") is not None:
             _check_size(payload["encryption_config"], "encryption_config")
@@ -1412,6 +1469,27 @@ def secret_exposure_check(payload: dict[str, Any]) -> dict[str, Any]:
 TOKEN_MIN_SECONDS = 600  # ServiceAccountTokenProjection.expirationSeconds minimum (10 minutes); API maximum is 2^32
 TOKEN_MAX_SECONDS = 2**32
 TOKEN_LONG_LIVED_SECONDS = 86400
+
+
+def _token_expiry_findings(location: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Findings on the lifetimes of the projected service-account tokens of one pod spec."""
+    tokens = (
+        (f"{location}#volume/{_dict(volume).get('name', '(unnamed)')}", _dict(_dict(source).get("serviceAccountToken")))
+        for volume in _list(spec.get("volumes"))
+        for source in _list(_dict(_dict(volume).get("projected")).get("sources"))
+    )
+    findings: list[dict[str, Any]] = []
+
+    def check(where: str, token: dict[str, Any]) -> None:
+        seconds = token.get("expirationSeconds")
+        if token and isinstance(seconds, int) and not isinstance(seconds, bool):
+            if seconds < TOKEN_MIN_SECONDS or seconds > TOKEN_MAX_SECONDS:
+                findings.append(_finding("sa.token-expiry-invalid", "blocker", where, f"expirationSeconds {seconds} is outside {TOKEN_MIN_SECONDS}..{TOKEN_MAX_SECONDS}"))
+            elif seconds > TOKEN_LONG_LIVED_SECONDS:
+                findings.append(_finding("sa.token-long-lived", "minor", where, f"expirationSeconds {seconds} exceeds {TOKEN_LONG_LIVED_SECONDS} (one day)"))
+
+    kernel.each_star(check, tokens)
+    return findings
 
 
 def sa_token_audit(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1429,17 +1507,16 @@ def sa_token_audit(payload: dict[str, Any]) -> dict[str, Any]:
         workloads = _workloads(payload["workloads"], "workloads")
         accounts = _manifests(payload.get("service_accounts", []), "service_accounts")
         required = set(_strings(payload.get("token_required")))
-        findings: list[dict[str, Any]] = []
-        known: dict[tuple[str, str], object] = {}
-        account_count = 0
-        for account in accounts:
-            meta = _meta(account)
-            if account["kind"] == "ServiceAccount":
-                account_count += 1
-                known[(str(meta.get("namespace", "default")), str(meta.get("name", "")))] = account.get("automountServiceAccountToken")
-            elif account["kind"] == "Secret" and account.get("type") == "kubernetes.io/service-account-token":
-                findings.append(_finding("sa.legacy-token-secret", "major", _loc(account), "long-lived service-account token Secret never expires; use TokenRequest or projected tokens"))
-        for workload in workloads:
+        service_accounts = [a for a in accounts if a["kind"] == "ServiceAccount"]
+        known = {(str(_meta(a).get("namespace", "default")), str(_meta(a).get("name", ""))): a.get("automountServiceAccountToken")
+                 for a in service_accounts}
+        findings = [
+            _finding("sa.legacy-token-secret", "major", _loc(a), "long-lived service-account token Secret never expires; use TokenRequest or projected tokens")
+            for a in accounts
+            if a["kind"] == "Secret" and a.get("type") == "kubernetes.io/service-account-token"
+        ]
+
+        def audit_workload(workload: dict[str, Any]) -> None:
             spec, meta = workload["spec"], _meta(workload["manifest"])
             namespace = str(meta.get("namespace", "default"))
             name = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
@@ -1456,17 +1533,10 @@ def sa_token_audit(payload: dict[str, Any]) -> dict[str, Any]:
             if automount and not needs_api:
                 findings.append(_finding("sa.automount-enabled", "major" if default else "minor", workload["loc"],
                                          f"mounts a token for {name} without needing API access; set automountServiceAccountToken: false"))
-            for volume in _list(spec.get("volumes")):
-                for source in _list(_dict(_dict(volume).get("projected")).get("sources")):
-                    token = _dict(_dict(source).get("serviceAccountToken"))
-                    seconds = token.get("expirationSeconds")
-                    if token and isinstance(seconds, int) and not isinstance(seconds, bool):
-                        where = f"{workload['loc']}#volume/{_dict(volume).get('name', '(unnamed)')}"
-                        if seconds < TOKEN_MIN_SECONDS or seconds > TOKEN_MAX_SECONDS:
-                            findings.append(_finding("sa.token-expiry-invalid", "blocker", where, f"expirationSeconds {seconds} is outside {TOKEN_MIN_SECONDS}..{TOKEN_MAX_SECONDS}"))
-                        elif seconds > TOKEN_LONG_LIVED_SECONDS:
-                            findings.append(_finding("sa.token-long-lived", "minor", where, f"expirationSeconds {seconds} exceeds {TOKEN_LONG_LIVED_SECONDS} (one day)"))
-        return {"state": "SUCCESS", "workload_count": len(workloads), "service_account_count": account_count, **_report(findings)}
+            findings.extend(_token_expiry_findings(workload["loc"], spec))
+
+        kernel.each(audit_workload, workloads)
+        return {"state": "SUCCESS", "workload_count": len(workloads), "service_account_count": len(service_accounts), **_report(findings)}
 
     return respond(payload, _guarded(work))
 
@@ -1547,24 +1617,30 @@ def image_admission_check(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         workloads = _workloads(payload["workloads"], "workloads")
-        allowed = []
-        for index, entry in enumerate(payload["allowed_registries"]):
+
+        def registry_prefix(index: int, entry: Any) -> str:
             text = entry.strip().rstrip("/")
             if not text or any(ch.isspace() for ch in entry) or "*" in entry or "@" in entry or "://" in entry:
                 raise _Bad("allowed_registries", f"allowed_registries[{index}] must be a registry host or host/path prefix without spaces, *, @ or a scheme")
             host, _, path = text.partition("/")
-            allowed.append(_registry_host(host) + (f"/{path.lower()}" if path else ""))
-        verified = set()
-        for index, raw_digest in enumerate(_strings(payload.get("verified_digests"))):
+            return _registry_host(host) + (f"/{path.lower()}" if path else "")
+
+        allowed = [registry_prefix(index, entry) for index, entry in enumerate(payload["allowed_registries"])]
+
+        def verified_digest(index: int, raw_digest: str) -> str:
             digest = raw_digest.lower()  # hex is case-insensitive; a runtime only pulls by the lowercase form
             if not _valid_digest(digest):
                 raise _Bad("verified_digests", f"verified_digests[{index}] must be sha256:<64 hex> (or sha384/sha512 of the exact length)")
-            verified.add(digest)
+            return digest
+
+        verified = {verified_digest(index, raw) for index, raw in enumerate(_strings(payload.get("verified_digests")))}
         require_digest, require_signature = payload["require_digest"], payload["require_signature"]
         findings: list[dict[str, Any]] = []
         distinct: set[str] = set()
-        for workload in workloads:
-            for section, name, container in _containers(workload, "workloads"):
+
+        def check_workload(workload: dict[str, Any]) -> None:
+
+            def check_image(section: str, name: str, container: dict[str, Any]) -> None:
                 ref = container.get("image")
                 if not isinstance(ref, str):
                     raise _Bad("workloads", f"{workload['loc']} {_cname(section, name)} has no image string")
@@ -1583,6 +1659,10 @@ def image_admission_check(payload: dict[str, Any]) -> dict[str, Any]:
                 if require_signature and image["digest"] not in verified:
                     reason = "a tag-only reference cannot carry signature evidence" if not image["digest"] else "its digest is not in verified_digests"
                     findings.append(_finding("image.unsigned", "major", location, f"{ref} has no verified signature: {reason}"))
+
+            kernel.each_star(check_image, _containers(workload, "workloads"))
+
+        kernel.each(check_workload, workloads)
         return {"state": "SUCCESS", "workload_count": len(workloads), "image_count": len(distinct), **_report(findings)}
 
     return respond(payload, _guarded(work))
@@ -1625,31 +1705,46 @@ def _expand_condition(condition: str, macros: dict[str, str], seen: frozenset[st
     text = _VALUE_OPERAND.sub(" ", _LIST_OPERAND.sub(" ", _QUOTED.sub('""', condition)))
     fields: set[str] = set()
     unresolved = cut = False
-    for token in _TOKEN.findall(text):
+
+    def absorb(inner: set[str], inner_unresolved: bool) -> None:
+        nonlocal unresolved
+        fields.update(inner)
+        unresolved = unresolved or inner_unresolved
+
+    def needs_expansion(token: str) -> bool:
+        """Settle a token that needs no recursion; True when it names a macro that must be expanded now."""
+        nonlocal cut, unresolved
         if "." in token:
             fields.add(token.split("[")[0])
         elif token.lower() in _FALCO_WORDS:
-            continue
-        elif token in macros:
-            if token in seen:
-                cut = True
-            elif token in done:
-                inner, inner_unresolved = done[token]
-                fields |= inner
-                unresolved = unresolved or inner_unresolved
-            else:
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise _Bad("rules", f"macro expansion exceeds {MAX_MACRO_EXPANSIONS} steps: the macros are cyclic or too many")
-                inner, inner_unresolved, inner_cut = _expand_condition(macros[token], macros, seen | {token}, done, budget)
-                fields |= inner
-                unresolved = unresolved or inner_unresolved
-                cut = cut or inner_cut
-                if not inner_cut:
-                    done[token] = (inner, inner_unresolved)
-        else:
+            pass
+        elif token not in macros:
             unresolved = True
-    return fields, unresolved, cut
+        elif token in seen:
+            cut = True
+        elif token in done:
+            absorb(*done[token])
+        else:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _Bad("rules", f"macro expansion exceeds {MAX_MACRO_EXPANSIONS} steps: the macros are cyclic or too many")
+            return True
+        return False
+
+    def keep(token: str, inner: set[str], inner_unresolved: bool, inner_cut: bool) -> bool:
+        absorb(inner, inner_unresolved)
+        if not inner_cut:
+            done[token] = (inner, inner_unresolved)
+        return inner_cut
+
+    # a list comprehension (inlined in this frame) so that one macro level costs one stack frame: a helper or a generator
+    # in between would lower the longest chain that can be analysed
+    cut_below = [
+        keep(token, *_expand_condition(macros[token], macros, seen | {token}, done, budget))
+        for token in _TOKEN.findall(text)
+        if needs_expansion(token)
+    ]
+    return fields, unresolved, cut or any(cut_below)
 
 
 def _lint_exceptions(rule: dict[str, Any], name: str, append: bool, findings: list[dict[str, Any]]) -> None:
@@ -1660,7 +1755,8 @@ def _lint_exceptions(rule: dict[str, Any], name: str, append: bool, findings: li
         findings.append(_finding("falco.exception-shape", "blocker", name, "exceptions must be a list"))
         return
     names: set[str] = set()
-    for index, exception in enumerate(exceptions):
+
+    def lint_exception(index: int, exception: Any) -> None:
         exception = _dict(exception)
         label = f"exceptions[{index}]"
         ename = exception.get("name")
@@ -1674,14 +1770,14 @@ def _lint_exceptions(rule: dict[str, Any], name: str, append: bool, findings: li
         if fields is None:
             if not append:
                 findings.append(_finding("falco.exception-shape", "blocker", name, f"{label} needs fields"))
-            continue
+            return
         if isinstance(fields, list) and isinstance(comps, list) and len(fields) != len(comps):
             findings.append(_finding("falco.exception-shape", "blocker", name, f"{label} has {len(fields)} fields but {len(comps)} comps"))
         if isinstance(fields, list) and len(fields) > 1 and isinstance(values, list):
-            for value in values:
-                if not isinstance(value, list) or len(value) != len(fields):
-                    findings.append(_finding("falco.exception-shape", "blocker", name, f"{label} values must be lists of {len(fields)} entries, one per field"))
-                    break
+            if any(not isinstance(value, list) or len(value) != len(fields) for value in values):
+                findings.append(_finding("falco.exception-shape", "blocker", name, f"{label} values must be lists of {len(fields)} entries, one per field"))
+
+    kernel.each_star(lint_exception, enumerate(exceptions))
 
 
 def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1701,7 +1797,8 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
         _check_size(items, "rules")
         macros: dict[str, str] = {}
         rules: list[dict[str, Any]] = []
-        for index, item in enumerate(items):
+
+        def collect_item(index: int, item: Any) -> None:
             if not isinstance(item, dict):
                 raise _Bad("rules", f"rules[{index}] must be an object")
             if "rule" in item:
@@ -1715,16 +1812,21 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
                 macros[item["macro"]] = joined
             elif not ({"list", "required_engine_version", "required_plugin_versions"} & set(item)):
                 raise _Bad("rules", f"rules[{index}] is neither a rule, a macro, a list nor a version requirement")
+
+        kernel.each_star(collect_item, enumerate(items))
         findings: list[dict[str, Any]] = []
         seen: dict[str, int] = {}
-        for rule in rules:
+
+        def lint_rule(rule: dict[str, Any]) -> None:
             name = rule["rule"]
             append = rule.get("append") is True or isinstance(rule.get("override"), dict)
             if not append:
                 seen[name] = seen.get(name, 0) + 1
-                for key in ("desc", "condition", "output", "priority"):
-                    if not isinstance(rule.get(key), str) or not rule[key].strip():
-                        findings.append(_finding("falco.missing-field", "blocker", name, f"{key} is required"))
+                findings.extend(
+                    _finding("falco.missing-field", "blocker", name, f"{key} is required")
+                    for key in ("desc", "condition", "output", "priority")
+                    if not isinstance(rule.get(key), str) or not rule[key].strip()
+                )
             priority = rule.get("priority")
             if priority is not None and not (isinstance(priority, str) and priority.lower() in FALCO_PRIORITIES):
                 findings.append(_finding("falco.invalid-priority", "blocker", name, f"priority {_val(priority)} must be one of {', '.join(FALCO_PRIORITIES[:8])}"))
@@ -1736,9 +1838,13 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
                 fields, unresolved = _condition_fields(condition, macros)
                 if not unresolved and not ({"evt.type", "syscall.type"} & fields):
                     findings.append(_finding("falco.no-evt-type", "minor", name, "condition never mentions evt.type, so every syscall event is evaluated against the rule"))
-        for name, count in sorted(seen.items()):
-            if count > 1:
-                findings.append(_finding("falco.duplicate-rule", "minor", name, f"rule name defined {count} times without append or override"))
+
+        deque(map(lint_rule, rules), maxlen=0)  # map(): keeps the stack shallow under the recursive macro expansion
+        findings.extend(
+            _finding("falco.duplicate-rule", "minor", name, f"rule name defined {count} times without append or override")
+            for name, count in sorted(seen.items())
+            if count > 1
+        )
         noisy: list[str] = []
         counts = payload.get("alert_counts")
         if counts is not None:
@@ -1749,7 +1855,8 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
             window, limit = _dec(payload["window_hours"]), _dec(payload["max_alerts_per_hour"])
             rule_names = {r["rule"] for r in rules}
             counted: set[str] = set()
-            for index, entry in enumerate(counts):
+
+            def rate_alerts(index: int, entry: Any) -> None:
                 if entry["rule"] not in rule_names:
                     raise _Bad("alert_counts", f"alert_counts[{index}].rule {entry['rule']!r} is not among the rules")
                 if entry["rule"] in counted:
@@ -1763,6 +1870,8 @@ def runtime_rule_lint(payload: dict[str, Any]) -> dict[str, Any]:
                     if Decimal(shown) <= limit:  # two places would print a rate that does not look above the limit
                         shown = _exact(rate)
                     findings.append(_finding("falco.noisy", severity, entry["rule"], f"{shown} alerts/hour exceeds {payload['max_alerts_per_hour']}"))
+
+            kernel.each_star(rate_alerts, enumerate(counts))
         return {"state": "SUCCESS", "rule_count": len(rules), "macro_count": len(macros), "noisy_rules": _capped_names(sorted(noisy), 60_000), **_report(findings)}
 
     return respond(payload, _guarded(work))
@@ -1823,15 +1932,18 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
             return [m for m in manifests if m["kind"] == kind and str(_meta(m).get("namespace", "default")) == namespace]
 
         tenant_labels: dict[str, dict[str, Any]] = {tenant: {} for tenant in tenants}
-        for manifest in manifests:
+
+        def merge_labels(manifest: dict[str, Any]) -> None:
             name = _meta(manifest).get("name")
             if manifest["kind"] == "Namespace" and isinstance(name, str) and name in tenant_labels:
                 tenant_labels[name].update(_dict(_meta(manifest).get("labels")))
-        declared_tenants = {str(_meta(m).get("name")) for m in manifests if m["kind"] == "Namespace"}
-        for tenant, labels in tenant_labels.items():
-            labels[NAME_LABEL] = tenant  # set by the API server on every namespace
 
-        for namespace in tenants:
+        kernel.each(merge_labels, manifests)
+        declared_tenants = {str(_meta(m).get("name")) for m in manifests if m["kind"] == "Namespace"}
+        # the API server sets the name label on every namespace
+        tenant_labels = {tenant: {**labels, NAME_LABEL: tenant} for tenant, labels in tenant_labels.items()}
+
+        def check_namespace(namespace: str) -> None:
             home = f"Namespace/{namespace}"
             declared = [m for m in manifests if m["kind"] == "Namespace" and _meta(m).get("name") == namespace]
             if not declared:
@@ -1850,10 +1962,8 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
                         add(namespace, "tenant.psa-version-unpinned", "info", home, "enforce-version is unset or latest: the standard moves with the cluster version")
                 if PSA_LABEL + "warn" not in labels or PSA_LABEL + "audit" not in labels:
                     add(namespace, "tenant.psa-warn-audit-missing", "info", home, "warn and audit labels are not both set, so violations of a stricter level go unnoticed")
-            hard: set[str] = set()
             quotas = in_namespace("ResourceQuota", namespace)
-            for quota in quotas:
-                hard |= set(_dict(_dict(quota.get("spec")).get("hard")))
+            hard = {key for quota in quotas for key in _dict(_dict(quota.get("spec")).get("hard"))}
             if not quotas:
                 add(namespace, "tenant.quota-missing", "major", home, "no ResourceQuota: one tenant can exhaust node capacity")
             else:
@@ -1865,7 +1975,9 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
             if not in_namespace("LimitRange", namespace):
                 add(namespace, "tenant.limitrange-missing", "minor", home, "no LimitRange: pods without requests are rejected under a compute quota and nothing sets defaults")
             ingress_deny = egress_deny = allow_all_ingress = allow_all_egress = False
-            for policy in in_namespace("NetworkPolicy", namespace):
+
+            def check_policy(policy: dict[str, Any]) -> None:
+                nonlocal allow_all_egress, allow_all_ingress, egress_deny, ingress_deny
                 spec, location = _dict(policy.get("spec")), _loc(policy)
                 types, empty = _policy_types(spec), _empty_selector(spec.get("podSelector"))
                 ingress, egress = _list(spec.get("ingress")), _list(spec.get("egress"))
@@ -1879,35 +1991,44 @@ def tenant_isolation_check(payload: dict[str, Any]) -> dict[str, Any]:
                 if empty and "Egress" in types and any(_matches_all_peers(r, "to") for r in egress):
                     allow_all_egress = True
                 if "Ingress" in types:
-                    for rule in ingress:
-                        for peer in _list(_dict(rule).get("from")):
-                            peer = _dict(peer)
-                            if "namespaceSelector" in peer and _empty_selector(peer["namespaceSelector"]):
-                                add(namespace, "tenant.netpol-all-namespaces", "major", location, "an ingress peer with namespaceSelector {} admits pods from every namespace")
-                            elif "namespaceSelector" in peer:
-                                selector = _dict(peer["namespaceSelector"])
-                                # Without a Namespace manifest a tenant's labels are unknown: only name-label requirements can rule it out.
-                                by_name = {
-                                    "matchLabels": {k: v for k, v in _dict(selector.get("matchLabels")).items() if k == NAME_LABEL},
-                                    "matchExpressions": [e for e in _list(selector.get("matchExpressions")) if _dict(e).get("key") == NAME_LABEL],
-                                }
-                                admitted = [other for other in tenants if other != namespace
-                                            and _selector_matches(selector if other in declared_tenants else by_name, tenant_labels[other])]
-                                if admitted:
-                                    add(namespace, "tenant.netpol-cross-tenant-ingress", "major", location, f"an ingress peer namespaceSelector admits, or may admit (no Namespace manifest), pods of tenant namespace {', '.join(admitted)}")
-                            if _dict(peer.get("ipBlock")).get("cidr") in ("0.0.0.0/0", "::/0"):
-                                add(namespace, "tenant.netpol-all-addresses", "major", location, "an ingress peer ipBlock covers every address, which can include other tenants' pods")
+                    def check_peer(peer: Any) -> None:
+                        peer = _dict(peer)
+                        if "namespaceSelector" in peer and _empty_selector(peer["namespaceSelector"]):
+                            add(namespace, "tenant.netpol-all-namespaces", "major", location, "an ingress peer with namespaceSelector {} admits pods from every namespace")
+                        elif "namespaceSelector" in peer:
+                            selector = _dict(peer["namespaceSelector"])
+                            # Without a Namespace manifest a tenant's labels are unknown: only name-label requirements can rule it out.
+                            by_name = {
+                                "matchLabels": {k: v for k, v in _dict(selector.get("matchLabels")).items() if k == NAME_LABEL},
+                                "matchExpressions": [e for e in _list(selector.get("matchExpressions")) if _dict(e).get("key") == NAME_LABEL],
+                            }
+                            admitted = [other for other in tenants if other != namespace
+                                        and _selector_matches(selector if other in declared_tenants else by_name, tenant_labels[other])]
+                            if admitted:
+                                add(namespace, "tenant.netpol-cross-tenant-ingress", "major", location, f"an ingress peer namespaceSelector admits, or may admit (no Namespace manifest), pods of tenant namespace {', '.join(admitted)}")
+                        if _dict(peer.get("ipBlock")).get("cidr") in ("0.0.0.0/0", "::/0"):
+                            add(namespace, "tenant.netpol-all-addresses", "major", location, "an ingress peer ipBlock covers every address, which can include other tenants' pods")
+
+                    kernel.each(check_peer, (peer for rule in ingress for peer in _list(_dict(rule).get("from"))))
+
+            kernel.each(check_policy, in_namespace("NetworkPolicy", namespace))
             if not ingress_deny or allow_all_ingress:
                 add(namespace, "tenant.ingress-default-deny-missing", "major", home, "no effective default-deny ingress NetworkPolicy (empty podSelector, no ingress rules)")
             if not egress_deny or allow_all_egress:
                 add(namespace, "tenant.egress-default-deny-missing", "minor", home, "no effective default-deny egress NetworkPolicy")
-            for binding in in_namespace("RoleBinding", namespace):
-                for subject in _subjects(binding, "manifests"):
-                    kind, name, sub_ns = subject.get("kind"), subject.get("name"), subject.get("namespace")
-                    cross = (kind == "ServiceAccount" and sub_ns in tenants and sub_ns != namespace) or \
-                            (kind == "Group" and isinstance(name, str) and name.startswith("system:serviceaccounts:") and name.split(":", 2)[2] in tenants and name.split(":", 2)[2] != namespace)
-                    if cross or (kind == "Group" and name == "system:serviceaccounts"):
-                        add(namespace, "tenant.cross-tenant-binding", "major", _loc(binding), f"grants access to {kind} {name}" + (f" of namespace {sub_ns}" if sub_ns else "") + " outside this tenant")
+
+            def check_subject(binding: dict[str, Any], subject: dict[str, Any]) -> None:
+                kind, name, sub_ns = subject.get("kind"), subject.get("name"), subject.get("namespace")
+                cross = (kind == "ServiceAccount" and sub_ns in tenants and sub_ns != namespace) or \
+                        (kind == "Group" and isinstance(name, str) and name.startswith("system:serviceaccounts:") and name.split(":", 2)[2] in tenants and name.split(":", 2)[2] != namespace)
+                if cross or (kind == "Group" and name == "system:serviceaccounts"):
+                    add(namespace, "tenant.cross-tenant-binding", "major", _loc(binding), f"grants access to {kind} {name}" + (f" of namespace {sub_ns}" if sub_ns else "") + " outside this tenant")
+
+            kernel.each_star(check_subject, ((binding, subject)
+                                             for binding in in_namespace("RoleBinding", namespace)
+                                             for subject in _subjects(binding, "manifests")))
+
+        kernel.each(check_namespace, tenants)
         return {"state": "SUCCESS", "tenant_count": len(tenants), "isolated_count": len(tenants) - len(failed), **_report(findings)}
 
     return respond(payload, _guarded(work))
@@ -1959,12 +2080,14 @@ def _audit_rule(rule: object, index: int) -> dict[str, Any]:
     raw_resources = rule.get("resources")
     if raw_resources is not None and not isinstance(raw_resources, list):
         raise _Bad("policy", f"policy.rules[{index}].resources must be a list")
-    resources = []
-    for entry in raw_resources or []:
+
+    def resource_entry(entry: object) -> dict[str, Any]:
         if not isinstance(entry, dict) or not isinstance(entry.get("group", ""), str):
             raise _Bad("policy", f"policy.rules[{index}].resources entries must be objects with a string group")
-        resources.append({"group": entry.get("group", ""), "resources": _audit_list(entry, "resources", index),
-                          "names": _audit_list(entry, "resourceNames", index)})
+        return {"group": entry.get("group", ""), "resources": _audit_list(entry, "resources", index),
+                "names": _audit_list(entry, "resourceNames", index)}
+
+    resources = [resource_entry(entry) for entry in raw_resources or []]
     stages = _audit_list(rule, "omitStages", index)
     if any(s not in AUDIT_STAGES for s in stages):
         raise _Bad("policy", f"policy.rules[{index}].omitStages entries must be one of {', '.join(AUDIT_STAGES)}")
@@ -1987,29 +2110,26 @@ def _audit_matches(rule: dict[str, Any], verb: str, group: str, resource: str, s
         if not rule["resources"]:
             return True
         combined = f"{resource}/{subresource}" if subresource else resource
-        for entry in rule["resources"]:
-            if entry["group"] not in (group, "*"):
-                continue
-            if entry["names"]:
-                continue  # the probes name no object, so a resourceNames restriction never matches them
-            if not entry["resources"]:
-                return True
-            for name in entry["resources"]:
-                if name in ("*", combined):
-                    return True
-                if subresource and name == f"*/{subresource}":
-                    return True
-                if name.endswith("/*") and name[:-2] == resource:
-                    return True
-        return False
+
+        def names_target(name: str) -> bool:
+            return (name in ("*", combined)
+                    or bool(subresource and name == f"*/{subresource}")
+                    or (name.endswith("/*") and name[:-2] == resource))
+
+        # the probes name no object, so a resourceNames restriction never matches them
+        return any(
+            entry["group"] in (group, "*") and not entry["names"]
+            and (not entry["resources"] or any(map(names_target, entry["resources"])))
+            for entry in rule["resources"]
+        )
     return not rule["urls"]  # a non-resource rule never matches a resource request
 
 
 def _audit_level(rules: list[dict[str, Any]], verb: str, group: str, resource: str, subresource: str, namespace: str) -> tuple[str, int]:
-    for index, rule in enumerate(rules):
-        if _audit_matches(rule, verb, group, resource, subresource, namespace):
-            return rule["level"], index
-    return "None", -1  # the API server default when no rule matches
+    return next(
+        ((rule["level"], index) for index, rule in enumerate(rules) if _audit_matches(rule, verb, group, resource, subresource, namespace)),
+        ("None", -1),  # the API server default when no rule matches
+    )
 
 
 def audit_policy_check(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2040,23 +2160,32 @@ def audit_policy_check(payload: dict[str, Any]) -> dict[str, Any]:
             raise _Bad("policy", f"policy.omitStages entries must be one of {', '.join(AUDIT_STAGES)}")
         findings: list[dict[str, Any]] = []
         failed: set[str] = set()
-        for probe, group, targets, verbs, minimum, maximum, under, over, why in AUDIT_PROBES:
+
+        def check_probe(probe: str, group: str, targets: list[tuple[str, str, str]], verbs: Any, minimum: str, maximum: str, under: str, over: str, why: str) -> None:
             low: list[str] = []
             high: list[str] = []
-            for resource, subresource, namespace in targets:
-                for verb in verbs:
-                    level, index = _audit_level(rules, verb, group, resource, subresource, namespace)
-                    shown = f"{verb} {resource}/{subresource}" if subresource else f"{verb} {resource}"
-                    via = f"rules[{index}]" if index >= 0 else "no rule"
-                    if AUDIT_LEVELS[level] < AUDIT_LEVELS[minimum]:
-                        low.append(f"{shown} -> {level} ({via})")
-                    elif AUDIT_LEVELS[level] > AUDIT_LEVELS[_AUDIT_VERB_MAX.get((probe, verb), maximum)]:
-                        high.append(f"{shown} -> {level} ({via})")
-            for group_name, items, severity, bound in (("under-audited", low, under, f"at least {minimum}"), ("over-audited", high, over, f"at most {maximum}")):
+
+            def grade(target: tuple[str, str, str], verb: str) -> None:
+                resource, subresource, namespace = target
+                level, index = _audit_level(rules, verb, group, resource, subresource, namespace)
+                shown = f"{verb} {resource}/{subresource}" if subresource else f"{verb} {resource}"
+                via = f"rules[{index}]" if index >= 0 else "no rule"
+                if AUDIT_LEVELS[level] < AUDIT_LEVELS[minimum]:
+                    low.append(f"{shown} -> {level} ({via})")
+                elif AUDIT_LEVELS[level] > AUDIT_LEVELS[_AUDIT_VERB_MAX.get((probe, verb), maximum)]:
+                    high.append(f"{shown} -> {level} ({via})")
+
+            kernel.each_star(grade, product(targets, verbs))
+
+            def report(group_name: str, items: list[str], severity: str, bound: str) -> None:
                 if items:
                     failed.add(probe)
                     extra = f" and {len(items) - 4} more" if len(items) > 4 else ""
                     findings.append(_finding(f"audit.{probe}.{group_name}", severity, "", f"needs {bound}: {'; '.join(items[:4])}{extra}. {why}"))
+
+            kernel.each_star(report, (("under-audited", low, under, f"at least {minimum}"), ("over-audited", high, over, f"at most {maximum}")))
+
+        kernel.each_star(check_probe, AUDIT_PROBES)
         selectorless = [i for i, r in enumerate(rules) if not (r["users"] or r["groups"] or r["verbs"] or r["namespaces"] or r["urls"] or r["resources"])]
         if all(r["level"] == "None" for r in rules):
             findings.append(_finding("audit.nothing-logged", "blocker", "", "every rule has level None: no request is audited"))
@@ -2115,7 +2244,9 @@ def exception_register_check(payload: dict[str, Any]) -> dict[str, Any]:
         expired = soon = unbounded = 0
         earliest: datetime | None = None
         entries = payload["exceptions"]
-        for index, entry in enumerate(entries):
+
+        def check_exception(index: int, entry: Any) -> None:
+            nonlocal earliest, expired, soon, unbounded
             ident = entry["id"]
             if ident in seen:
                 raise _Bad("exceptions", f"exceptions[{index}].id {ident!r} is duplicated")
@@ -2152,6 +2283,8 @@ def exception_register_check(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_finding("exception.self-approved", "major", where, "approved by its own owner"))
             if granted > now:
                 findings.append(_finding("exception.future-grant", "minor", where, f"granted_at {granted.isoformat()} is in the future"))
+
+        kernel.each_star(check_exception, enumerate(entries))
         stamp = earliest.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if earliest else ""
         return {"state": "SUCCESS", "exception_count": len(entries), "active_count": len(entries) - expired, "expired_count": expired,
                 "expiring_soon_count": soon, "no_expiry_count": unbounded, "earliest_expiry": stamp, **_report(findings)}

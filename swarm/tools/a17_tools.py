@@ -41,12 +41,15 @@ grammar is still an identifier: do not put credentials in names.
 from __future__ import annotations
 
 import re
+from collections import Counter, deque
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import Any, TypedDict
+from itertools import accumulate, repeat, takewhile
+from typing import Any, Literal, NamedTuple, TypedDict
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 Report = dict[str, Any]  # a tool result: JSON-shaped, its values are validated where they are read
@@ -208,15 +211,10 @@ def _finding(rule: str, subject: str, severity: str, summary: str) -> Finding:
 
 def _cut(ordered: list[Finding]) -> list[Finding]:
     """The leading findings of an already ordered list that fit MAX_FINDINGS and MAX_FINDINGS_BYTES (always at least one)."""
-    kept: list[Finding] = []
-    budget = MAX_FINDINGS_BYTES
-    for finding in ordered[:MAX_FINDINGS]:
-        size = sum(len(v) for v in finding.values() if isinstance(v, str)) + 48
-        if kept and size > budget:
-            break
-        budget -= size
-        kept.append(finding)
-    return kept
+    head = ordered[:MAX_FINDINGS]
+    totals = accumulate(sum(len(v) for v in finding.values() if isinstance(v, str)) + 48 for finding in head)
+    fitting = sum(1 for _ in takewhile(lambda total: total <= MAX_FINDINGS_BYTES, totals))
+    return head[: max(fitting, 1)]
 
 
 def _finish(found: list[Finding]) -> tuple[list[Finding], int]:
@@ -278,7 +276,7 @@ def _lint_entries(entries: list[dict[str, Any]], allowed_tiers: tuple[str, ...])
     """Every catalog rule over a batch of flattened entities: [(entry index, finding)]. Shared with scripts/plat_catalog_lint.py."""
     found: list[tuple[int, Finding]] = []
     seen: dict[tuple[str, str, str], int] = {}
-    for index, entry in enumerate(entries):
+    def lint_entry(index: int, entry: dict[str, Any]) -> None:
         raw_kind, name = entry.get("kind") or "", entry.get("name") or ""  # never stripped: " a" and "a\n" are not valid names
         raw_namespace = entry.get("namespace") or ""
         namespace = raw_namespace or "default"
@@ -287,7 +285,7 @@ def _lint_entries(entries: list[dict[str, Any]], allowed_tiers: tuple[str, ...])
         subject = f"{kind}:{lowered}/{name.lower()}" if _kind_ok(raw_kind) and _ns_ok(lowered) and _name_ok(name) else f"entry#{index}"
         scope = lowered if _ns_ok(lowered) else "default"  # namespace that relative references resolve in
 
-        def emit(rule: str, severity: str, summary: str, index: int = index, subject: str = subject) -> None:
+        def emit(rule: str, severity: str, summary: str) -> None:
             found.append((index, _finding(rule, subject, severity, summary)))
 
         if not _kind_ok(raw_kind):
@@ -353,7 +351,8 @@ def _lint_entries(entries: list[dict[str, Any]], allowed_tiers: tuple[str, ...])
             emit("description-missing", "info", "metadata.description is empty")
         own = (kind, scope, name.lower())
         seen_deps: set[tuple[str, str, str]] = set()
-        for position, dep in enumerate(entry.get("depends_on", [])):
+
+        def lint_dependency(position: int, dep: object) -> None:
             parsed = _parse_ref(_s(dep), "component", scope)  # Backstage: dependsOn defaults to kind Component in the entity's own namespace
             if parsed is None:
                 emit("dependson-invalid", "major", f"dependsOn[{position}] is not a valid entity reference")
@@ -363,6 +362,10 @@ def _lint_entries(entries: list[dict[str, Any]], allowed_tiers: tuple[str, ...])
                 emit("dependson-duplicate", "minor", f"dependsOn lists {_ref_text(parsed)} more than once")
             else:
                 seen_deps.add(parsed)
+
+        kernel.each_star(lint_dependency, enumerate(entry.get("depends_on", [])))
+
+    kernel.each_star(lint_entry, enumerate(entries))
     return found
 
 
@@ -399,14 +402,22 @@ def catalog_lint(payload: dict[str, Any]) -> Report:
 
 def _by_name(items: list[dict[str, Any]], field: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for item in items:
+
+    def add(item: dict[str, Any]) -> None:
         name = _s(item["name"])
         if not name:
             raise _Bad(field, f"{field}: a name is blank")
         if name in out:
             raise _Bad(field, f"{field}: duplicate name {_ident(name)}")
         out[name] = item
+
+    kernel.each(add, items)
     return out
+
+
+def _type_mismatch(want: dict[str, Any], have: dict[str, Any]) -> bool:
+    """A template type that cannot carry the golden-path type (an integer parameter satisfies a number input)."""
+    return bool(have["type"] != want["type"] and not (want["type"] == "number" and have["type"] == "integer"))
 
 
 def template_params_check(payload: dict[str, Any]) -> Report:
@@ -416,19 +427,17 @@ def template_params_check(payload: dict[str, Any]) -> Report:
         template = _by_name(payload["template_parameters"], "template_parameters")
         golden = _by_name(payload["golden_inputs"], "golden_inputs")
         found: list[Finding] = []
-        missing = mismatched = 0
-        for name in sorted(golden):
+
+        def check_input(name: str) -> None:
             want = golden[name]
             have = template.get(name)
             if have is None:
                 if want["required"]:
-                    missing += 1
                     found.append(_finding("input-missing", name, "blocker", "required golden-path input is not a template parameter"))
                 else:
                     found.append(_finding("optional-input-absent", name, "info", "optional golden-path input is not exposed by the template"))
-                continue
-            if have["type"] != want["type"] and not (want["type"] == "number" and have["type"] == "integer"):
-                mismatched += 1
+                return
+            if _type_mismatch(want, have):
                 found.append(_finding("type-mismatch", name, "major", f"template type {have['type']} but the golden path expects {want['type']}"))
             if want["required"] and not have["required"] and "default" not in have:
                 found.append(_finding("required-not-enforced", name, "major", "golden path requires it but the template makes it optional without a default"))
@@ -445,9 +454,12 @@ def template_params_check(payload: dict[str, Any]) -> Report:
                     found.append(_finding("default-not-allowed", name, "major", "template default is outside the allowed values"))
             if "default" in want and "default" in have and want["default"] != have["default"]:
                 found.append(_finding("default-differs", name, "minor", "template default differs from the golden-path default"))
+
+        kernel.each(check_input, sorted(golden))
+        missing = sum(1 for name, want in golden.items() if name not in template and want["required"])
+        mismatched = sum(1 for name, want in golden.items() if name in template and _type_mismatch(want, template[name]))
         extras = sorted(set(template) - set(golden))
-        for name in extras:
-            found.append(_finding("extra-parameter", name, "info", "template parameter is not part of the golden-path contract"))
+        found.extend(_finding("extra-parameter", name, "info", "template parameter is not part of the golden-path contract") for name in extras)
         findings, total = _finish(found)
         return {
             "state": "SUCCESS",
@@ -471,20 +483,23 @@ def template_params_check(payload: dict[str, Any]) -> Report:
 
 def _schema_fields(items: list[dict[str, Any]], field: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for item in items:
+
+    def add(item: dict[str, Any]) -> None:
         path = item["path"]
         if not path or any((not seg) or seg != seg.strip() for seg in path.split(".")):
             raise _Bad(field, f"{field}: path {_ident(path, 200)} must be dot-separated non-blank segments")
         if path in out:
             raise _Bad(field, f"{field}: duplicate path {_ident(path, 200)}")
-        for key in ("minimum", "maximum", "min_length", "max_length"):
-            if key in item and not _is_finite_number(item[key]):
-                raise _Bad(field, f"{field}: {_ident(path, 200)} {key} is not a finite number")
+        not_finite = next((key for key in ("minimum", "maximum", "min_length", "max_length") if key in item and not _is_finite_number(item[key])), None)
+        if not_finite is not None:
+            raise _Bad(field, f"{field}: {_ident(path, 200)} {not_finite} is not a finite number")
         if "minimum" in item and "maximum" in item and _frac(item["minimum"], "minimum") > _frac(item["maximum"], "maximum"):
             raise _Bad(field, f"{field}: {_ident(path, 200)} minimum exceeds maximum")
         if "min_length" in item and "max_length" in item and item["min_length"] > item["max_length"]:
             raise _Bad(field, f"{field}: {_ident(path, 200)} min_length exceeds max_length")
         out[path] = item
+
+    kernel.each(add, items)
     return out
 
 
@@ -511,6 +526,12 @@ def _limit_change(found: list[Finding], stem: str, path: str, old: object, new: 
         )
 
 
+def _ancestors(path: str) -> list[str]:
+    """Every proper dotted prefix of `path`, shallowest first."""
+    parts = path.split(".")
+    return [".".join(parts[:depth]) for depth in range(1, len(parts))]
+
+
 def _optional_new_parent(path: str, old: dict[str, dict[str, Any]], new: dict[str, dict[str, Any]]) -> str | None:
     """The shallowest ancestor of `path` that existing claims cannot set and that is new and optional, else None.
 
@@ -519,18 +540,14 @@ def _optional_new_parent(path: str, old: dict[str, dict[str, Any]], new: dict[st
     makes `a` and `a.b` present. A required child whose ancestors are all settable, or that has no ancestor, is breaking (None). An
     unsettable new optional ancestor means the child never binds for an existing claim.
     """
-    parts = path.split(".")
-    ancestors = [".".join(parts[:depth]) for depth in range(1, len(parts))]
+    ancestors = _ancestors(path)
 
     def settable(parent: str) -> bool:
         return any(listed == parent or listed.startswith(parent + ".") for listed in old)
 
     if all(settable(parent) for parent in ancestors):
         return None
-    for parent in ancestors:
-        if not settable(parent) and parent in new and not new[parent]["required"]:
-            return parent
-    return None
+    return next((parent for parent in ancestors if not settable(parent) and parent in new and not new[parent]["required"]), None)
 
 
 def composition_diff(payload: dict[str, Any]) -> Report:
@@ -541,7 +558,8 @@ def composition_diff(payload: dict[str, Any]) -> Report:
         new = _schema_fields(payload["new_fields"], "new_fields")
         same_version = _s(payload["old_version"]) == _s(payload["new_version"])
         found: list[Finding] = []
-        for path in sorted(set(old) | set(new)):
+
+        def diff_field(path: str) -> None:
             before, after = old.get(path), new.get(path)
             if before is None:
                 if after is not None and after["required"]:
@@ -552,16 +570,16 @@ def composition_diff(payload: dict[str, Any]) -> Report:
                         found.append(_finding("field-added-required", path, "major", "new required field: existing claims no longer validate"))
                 else:
                     found.append(_finding("field-added", path, "info", "new optional field"))
-                continue
+                return
             if after is None:
                 found.append(_finding("field-removed", path, "major", "field removed: claims that set it lose the value"))
-                continue
+                return
             if before["type"] != after["type"]:
                 if before["type"] == "integer" and after["type"] == "number":
                     found.append(_finding("type-widened", path, "info", "integer widened to number"))
                 else:
                     found.append(_finding("type-changed", path, "major", f"type {before['type']} -> {after['type']}"))
-                    continue
+                    return
             if not before["required"] and after["required"]:
                 found.append(_finding("required-added", path, "major", "optional field became required"))
             elif before["required"] and not after["required"]:
@@ -581,6 +599,8 @@ def composition_diff(payload: dict[str, Any]) -> Report:
             _limit_change(found, "maximum", path, before.get("maximum"), after.get("maximum"), upper=True)
             _limit_change(found, "min-length", path, before.get("min_length"), after.get("min_length"), upper=False)
             _limit_change(found, "max-length", path, before.get("max_length"), after.get("max_length"), upper=True)
+
+        kernel.each(diff_field, sorted(set(old) | set(new)))
         breaking = _count(found, "major")
         additive = _count(found, "info")
         if breaking and same_version:
@@ -640,11 +660,8 @@ def _claim_number(item: dict[str, Any], index: int) -> Decimal | None:
 def _enum_hit(value: str, number: Decimal | None, allowed: list[str]) -> bool:
     if number is None:
         return value in allowed
-    for candidate in allowed:
-        # a candidate beyond the Decimal range can never equal a supported claim number (those are bounded), so it never matches
-        if _NUMERIC_TEXT.fullmatch(candidate) and _decimal(candidate) == number:
-            return True
-    return False
+    # a candidate beyond the Decimal range can never equal a supported claim number (those are bounded), so it never matches
+    return any(_NUMERIC_TEXT.fullmatch(candidate) and _decimal(candidate) == number for candidate in allowed)
 
 
 def claim_validate(payload: dict[str, Any]) -> Report:
@@ -654,28 +671,29 @@ def claim_validate(payload: dict[str, Any]) -> Report:
         schema = _schema_fields(payload["schema"], "schema")
         claim: dict[str, dict[str, Any]] = {}
         numbers: dict[str, Decimal | None] = {}
-        for index, item in enumerate(payload["claim"]):
+
+        def add_claim(index: int, item: dict[str, Any]) -> None:
             path = item["path"]
             if path in claim:
                 raise _Bad("claim", f"claim: duplicate path {_ident(path, 200)}")
             numbers[path] = _claim_number(item, index)
             claim[path] = item
-        present: set[str] = set()
-        for path in claim:
-            parts = path.split(".")
-            present.update(".".join(parts[: i + 1]) for i in range(len(parts)))
+
+        kernel.each_star(add_claim, enumerate(payload["claim"]))
+        present = {prefix for path in claim for prefix in (*_ancestors(path), path)}
         found: list[Finding] = []
-        for path in sorted(claim):
+
+        def check_field(path: str) -> None:
             item, spec = claim[path], schema.get(path)
             if spec is None:
                 found.append(_finding("unknown-field", path, "major", "field is not in the composition schema and would be pruned"))
-                continue
+                return
             number, value = numbers[path], item["value"]
             if item["type"] != spec["type"]:
                 whole = number is not None and number == number.to_integral_value()
                 if not (item["type"] == "integer" and spec["type"] == "number") and not (item["type"] == "number" and spec["type"] == "integer" and whole):
                     found.append(_finding("type-mismatch", path, "blocker", f"claim gives {item['type']} but the schema declares {spec['type']}"))
-                    continue
+                    return
             allowed = spec.get("enum_values") or []
             if allowed and not _enum_hit(value, number, allowed):
                 found.append(_finding("enum-violation", path, "blocker", f"value is not one of the {len(allowed)} allowed values"))
@@ -689,13 +707,14 @@ def claim_validate(payload: dict[str, Any]) -> Report:
                     found.append(_finding("too-short", path, "blocker", f"length {len(value)} is below min_length {spec['min_length']}"))
                 if "max_length" in spec and len(value) > spec["max_length"]:
                     found.append(_finding("too-long", path, "blocker", f"length {len(value)} is above max_length {spec['max_length']}"))
-        for path in sorted(schema):
-            if not schema[path]["required"] or path in present:
-                continue
-            parts = path.split(".")
-            ancestors = [".".join(parts[:i]) for i in range(1, len(parts))]
-            if all(a in present for a in ancestors):  # JSON Schema: `required` binds only when the parent object exists
-                found.append(_finding("required-missing", path, "blocker", "required field is absent from the claim"))
+
+        kernel.each(check_field, sorted(claim))
+        found.extend(
+            _finding("required-missing", path, "blocker", "required field is absent from the claim")
+            for path in sorted(schema)
+            # JSON Schema: `required` binds only when the parent object exists
+            if schema[path]["required"] and path not in present and all(parent in present for parent in _ancestors(path))
+        )
         findings, total = _finish(found)
         violations = _count(found, "blocker", "major")
         return {
@@ -725,10 +744,9 @@ def maturity_scorecard(payload: dict[str, Any]) -> Report:
         if override is not None:
             required = {"tier-0": override["tier_0"], "tier-1": override["tier_1"], "tier-2": override["tier_2"], "tier-3": override["tier_3"]}
         seen: set[str] = set()
-        rows: list[dict[str, Any]] = []
         found: list[Finding] = []
-        counts = [0, 0, 0, 0]
-        for position, service in enumerate(payload["services"]):
+
+        def score(position: int, service: dict[str, Any]) -> dict[str, Any]:
             name = _s(service["name"])
             if not name or name in seen:
                 raise _Bad("services", f"services: name {_ident(name)} is blank or duplicated")
@@ -740,24 +758,18 @@ def maturity_scorecard(payload: dict[str, Any]) -> Report:
                 (("slo", service["has_slo"]), ("on-call", service["has_on_call"]), ("test-coverage", coverage_ok)),
                 (("sast", service["sast"]), ("dependency-scan", service["dependency_scan"]), ("secret-scan", service["secret_scan"])),
             )
-            level, climbing = 0, True
-            gaps: list[str] = []
-            passed = 0
-            for criteria in tiers:
-                met = [ok for _, ok in criteria]
-                passed += sum(met)
-                gaps.extend(label for label, ok in criteria if not ok)
-                if climbing and all(met):
-                    level += 1
-                else:
-                    climbing = False
-            counts[level] += 1
+            level = sum(1 for _ in takewhile(lambda criteria: all(ok for _, ok in criteria), tiers))  # cumulative: stops at the first unmet tier
+            passed = sum(ok for criteria in tiers for _, ok in criteria)
+            gaps = [label for criteria in tiers for label, ok in criteria if not ok]
             need = required[service["tier"]]
             meets = level >= need
             if not meets:
                 severity = "major" if service["tier"] in CRITICAL_TIERS else "minor"
                 found.append(_finding("below-required-level", name, severity, f"{service['tier']} requires {LEVEL_NAMES[need]}, service is {LEVEL_NAMES[level]}; gaps: {', '.join(gaps)}"))
-            rows.append({"name": name, "level": level, "level_name": LEVEL_NAMES[level], "passed": passed, "total": 8, "gaps": gaps, "meets_required": meets})
+            return {"name": name, "level": level, "level_name": LEVEL_NAMES[level], "passed": passed, "total": 8, "gaps": gaps, "meets_required": meets}
+
+        rows = [score(position, service) for position, service in enumerate(payload["services"])]
+        counts = [sum(row["level"] == level for row in rows) for level in range(4)]
         rows.sort(key=lambda r: r["name"])
         findings, total = _finish(found)
         return {
@@ -788,10 +800,8 @@ def _median(values: list[int]) -> Fraction:
 
 def _band_ascending(value: Fraction, limits: tuple[Fraction, Fraction, Fraction], inclusive: bool = False) -> str:
     """Smaller is better (lead time, failure rate, recovery). `inclusive` makes the limit itself belong to the better band."""
-    for band, limit in zip(("elite", "high", "medium"), limits):
-        if value < limit or (inclusive and value == limit):
-            return band
-    return "low"
+    bands = zip(("elite", "high", "medium"), limits)
+    return next((band for band, limit in bands if value < limit or (inclusive and value == limit)), "low")
 
 
 def dora_bands(payload: dict[str, Any]) -> Report:
@@ -805,7 +815,8 @@ def dora_bands(payload: dict[str, Any]) -> Report:
             raise _Bad("window_end", "window_end must be after window_start")
         window_days = Fraction(window_us, DAY_US)
         deploys: dict[str, tuple[datetime, datetime]] = {}
-        for index, item in enumerate(payload["deployments"]):
+
+        def add_deployment(index: int, item: dict[str, Any]) -> None:
             did = _s(item["id"])
             if not did or did in deploys:
                 raise _Bad("deployments", f"deployments[{index}]: id {_ident(did)} is blank or duplicated")
@@ -814,22 +825,27 @@ def dora_bands(payload: dict[str, Any]) -> Report:
             if committed > deployed:
                 raise _Bad("deployments", f"deployments[{index}]: committed_at is after deployed_at")
             deploys[did] = (committed, deployed)
+
+        kernel.each_star(add_deployment, enumerate(payload["deployments"]))
         in_window = {k: v for k, v in deploys.items() if start <= v[1] < end}
         failed: dict[str, list[tuple[datetime, datetime | None]]] = {}
-        for index, item in enumerate(payload["incidents"]):
+
+        def add_incident(index: int, item: dict[str, Any]) -> None:
             started = _ts(item["started_at"], "incidents", f"incidents[{index}].started_at")
             resolved = _ts(item["resolved_at"], "incidents", f"incidents[{index}].resolved_at") if _s(item.get("resolved_at")) else None
             if resolved is not None and resolved < started:
                 raise _Bad("incidents", f"incidents[{index}]: resolved_at is before started_at")
             dep = _s(item.get("deployment_id"))
             if not dep:
-                continue  # not change-caused: outside the change failure rate
+                return  # not change-caused: outside the change failure rate
             if dep not in deploys:
                 raise _Bad("incidents", f"incidents[{index}]: deployment_id {_ident(dep)} is not in deployments")
             if started < deploys[dep][1]:
                 raise _Bad("incidents", f"incidents[{index}]: started before its deployment")
             if dep in in_window:
                 failed.setdefault(dep, []).append((started, resolved))
+
+        kernel.each_star(add_incident, enumerate(payload["incidents"]))
         count = len(in_window)
         found: list[Finding] = []
         if count == 0:
@@ -847,16 +863,13 @@ def dora_bands(payload: dict[str, Any]) -> Report:
         lead_band = _band_ascending(lead_hours, DORA_LEAD_TIME_HOURS)
         failure_rate = Fraction(len(failed), count)
         failure_band = _band_ascending(failure_rate, DORA_FAILURE_RATE, inclusive=True)
-        recoveries: list[int] = []
-        unresolved = 0
-        for dep, incidents in failed.items():
-            if any(done is None for _, done in incidents):
-                unresolved += 1
-            else:
-                resolved_incidents = [(started, done) for started, done in incidents if done is not None]
-                _, resolved = max(resolved_incidents, key=lambda pair: pair[1])  # latest resolution wins
-                # contract (dora-baseline step 4): recovery runs from deployed_at to the latest resolved_at, not from the incident start
-                recoveries.append(_micro(deploys[dep][1], resolved))
+        # contract (dora-baseline step 4): recovery runs from deployed_at to the latest resolved_at, not from the incident start
+        recoveries = [
+            _micro(deploys[dep][1], max(done for _, done in incidents if done is not None))
+            for dep, incidents in failed.items()
+            if all(done is not None for _, done in incidents)
+        ]
+        unresolved = len(failed) - len(recoveries)
         recovery_hours = _median(recoveries) / HOUR_US if recoveries else None
         if not failed:
             recovery_band = "none"
@@ -866,11 +879,12 @@ def dora_bands(payload: dict[str, Any]) -> Report:
             recovery_band = _band_ascending(recovery_hours, DORA_RECOVERY_HOURS)
         bands = [frequency, lead_band, failure_band] + ([recovery_band] if recovery_band != "none" else [])
         overall = min(bands, key=BAND_ORDER.index)
-        for label, band in (("deployment-frequency", frequency), ("lead-time", lead_band), ("change-failure-rate", failure_band), ("recovery-time", recovery_band)):
-            if band == "low":
-                found.append(_finding(f"{label}-low", "", "major", f"{label} is in the low band"))
-            elif band == "medium":
-                found.append(_finding(f"{label}-medium", "", "minor", f"{label} is in the medium band"))
+        keys = (("deployment-frequency", frequency), ("lead-time", lead_band), ("change-failure-rate", failure_band), ("recovery-time", recovery_band))
+        found.extend(
+            _finding(f"{label}-{band}", "", "major" if band == "low" else "minor", f"{label} is in the {band} band")
+            for label, band in keys
+            if band in ("low", "medium")
+        )
         if unresolved:
             found.append(_finding("unresolved-failures", "", "major", f"{unresolved} failed deployment(s) have an unresolved incident"))
         findings, total = _finish(found)
@@ -903,58 +917,49 @@ def dora_bands(payload: dict[str, Any]) -> Report:
 def _tarjan(nodes: list[str], adjacency: dict[str, list[str]]) -> list[list[str]]:
     """Strongly connected components, dependencies before dependants (reverse topological order)."""
     index: dict[str, int] = {}
-    low: dict[str, int] = {}
     stack: list[str] = []
     on_stack: set[str] = set()
     components: list[list[str]] = []
 
-    def visit(node: str) -> None:
-        index[node] = low[node] = len(index)
+    def visit(node: str) -> int:
+        """Depth-first walk from `node`; returns its low-link. One frame per level: the comprehension is inlined."""
+        own = index[node] = len(index)
+        base = len(stack)
         stack.append(node)
         on_stack.add(node)
-        for nxt in adjacency[node]:
-            if nxt not in index:
-                visit(nxt)
-                low[node] = min(low[node], low[nxt])
-            elif nxt in on_stack:
-                low[node] = min(low[node], index[nxt])
-        if low[node] == index[node]:
-            members = []
-            while True:
-                top = stack.pop()
-                on_stack.discard(top)
-                members.append(top)
-                if top == node:
-                    break
+        reached = [visit(nxt) if nxt not in index else index[nxt] for nxt in adjacency[node] if nxt not in index or nxt in on_stack]
+        low = min(own, *reached) if reached else own
+        if low == own:
+            members = stack[base:]
+            del stack[base:]
+            on_stack.difference_update(members)
             components.append(sorted(members))
+        return low
 
-    for node in nodes:
-        if node not in index:
-            visit(node)
+    deque(map(visit, (node for node in nodes if node not in index)), maxlen=0)  # map(): no stack frame below the walk
     return components
 
 
 def _loop(cycle: list[str], adjacency: dict[str, list[str]]) -> list[str]:
     """The shortest dependency loop through the first member of a strongly connected set: [a, b, ..., a] (deterministic)."""
     start, members = cycle[0], set(cycle)
-    parent: dict[str, str | None] = {start: None}
+    parent = {start: ""}  # "" ends the walk back: a reference is never empty
     queue = [start]
-    for node in queue:
-        for nxt in adjacency[node]:
-            if nxt not in members:
-                continue
-            if nxt == start:
-                path = [node]
-                while True:
-                    prev = parent[path[-1]]
-                    if prev is None:
-                        break
-                    path.append(prev)
-                return [*reversed(path), start]
-            if nxt not in parent:
-                parent[nxt] = node
-                queue.append(nxt)
-    return [start, start]
+
+    def closing_node(node: str, nxt: str) -> str | None:
+        if nxt == start:
+            return node
+        if nxt not in parent:
+            parent[nxt] = node
+            queue.append(nxt)
+        return None
+
+    # breadth first: `queue` grows while the generator walks it
+    last = kernel.first_star(closing_node, ((node, nxt) for node in queue for nxt in adjacency[node] if nxt in members))
+    if last is None:
+        return [start, start]
+    path = list(takewhile(bool, accumulate(repeat(""), lambda node, _: parent[node], initial=last)))
+    return [*reversed(path), start]
 
 
 def catalog_graph(payload: dict[str, Any]) -> Report:
@@ -964,8 +969,8 @@ def catalog_graph(payload: dict[str, Any]) -> Report:
         lifecycle: dict[str, str] = {}
         owner: dict[str, str] = {}
         edges: dict[str, list[str]] = {}
-        dangling: list[tuple[str, str]] = []
-        for index, entry in enumerate(payload["entries"]):
+
+        def add_entry(index: int, entry: dict[str, Any]) -> None:
             parsed = _parse_ref(_s(entry["ref"]), "component")
             if parsed is None:
                 raise _Bad("entries", f"entries[{index}]: ref {_ident(entry['ref'])} is not a valid entity reference")
@@ -973,74 +978,76 @@ def catalog_graph(payload: dict[str, Any]) -> Report:
             if ref in edges:
                 raise _Bad("entries", f"entries[{index}]: {ref} is listed twice")
             lifecycle[ref], owner[ref] = _s(entry.get("lifecycle")).lower(), _s(entry.get("owner"))
-            targets: set[str] = set()
-            for position, dep in enumerate(entry.get("depends_on", [])):
-                dependency = _parse_ref(_s(dep), "component", parsed[1])  # Backstage: a relative dependsOn resolves in the entity's own namespace
+
+            namespace = parsed[1]
+
+            def target_of(position: int, dep: object) -> str:
+                dependency = _parse_ref(_s(dep), "component", namespace)  # Backstage: a relative dependsOn resolves in the entity's own namespace
                 if dependency is None:
                     raise _Bad("entries", f"entries[{index}]: dependsOn[{position}] is not a valid entity reference")
-                targets.add(_ref_text(dependency))
-            edges[ref] = sorted(targets)
+                return _ref_text(dependency)
+
+            edges[ref] = sorted({target_of(position, dep) for position, dep in enumerate(entry.get("depends_on", []))})
+
+        kernel.each_star(add_entry, enumerate(payload["entries"]))
         nodes = sorted(edges)
         adjacency = {n: [t for t in edges[n] if t in edges] for n in nodes}
         found: list[Finding] = []
-        for node in nodes:
-            for target in edges[node]:
-                if target not in edges:
-                    dangling.append((node, target))
-                    found.append(_finding("dangling-dependency", node, "minor", f"depends on {target}, which is not in the catalog"))
-        incoming = {n: 0 for n in nodes}
-        for node in nodes:
-            for target in adjacency[node]:
-                incoming[target] += 1
+        dangling = [(node, target) for node in nodes for target in edges[node] if target not in edges]
+        found.extend(_finding("dangling-dependency", node, "minor", f"depends on {target}, which is not in the catalog") for node, target in dangling)
+        links = [(node, target) for node in nodes for target in adjacency[node]]
+        incoming = Counter(target for _, target in links)
         cycles = [c for c in _tarjan(nodes, adjacency) if len(c) > 1 or c[0] in adjacency[c[0]]]
         cycles.sort(key=lambda c: c[0])
-        for cycle in cycles:
+
+        def cycle_finding(cycle: list[str]) -> Finding:
             if len(cycle) == 1:
-                found.append(_finding("self-dependency", cycle[0], "blocker", "entity depends on itself"))
-                continue
+                return _finding("self-dependency", cycle[0], "blocker", "entity depends on itself")
             loop = _loop(cycle, adjacency)
             shown = " -> ".join(loop[:7]) + (" -> ..." if len(loop) > 7 else "")
-            found.append(_finding("dependency-cycle", cycle[0], "blocker", f"{len(cycle)} entities depend on each other in a cycle; shortest loop through the first: {shown} ({len(loop) - 1} hops)"))
+            return _finding("dependency-cycle", cycle[0], "blocker", f"{len(cycle)} entities depend on each other in a cycle; shortest loop through the first: {shown} ({len(loop) - 1} hops)")
+
+        found.extend(map(cycle_finding, cycles))
         orphans = [n for n in nodes if n.split(":", 1)[0] in ("component", "resource") and not edges[n] and incoming[n] == 0]
-        for node in orphans:
-            found.append(_finding("orphan", node, "minor", "no dependency edges in either direction"))
+        found.extend(_finding("orphan", node, "minor", "no dependency edges in either direction") for node in orphans)
         unowned = [n for n in nodes if not owner[n] and n.split(":", 1)[0] in OWNER_REQUIRED_KINDS]
-        for node in unowned:
-            found.append(_finding("unowned", node, "major", "entity has no owner"))
-        for node in nodes:
-            for target in adjacency[node]:
-                if node == target:
-                    continue
-                if lifecycle[target] == "deprecated" and lifecycle[node] != "deprecated":
-                    found.append(_finding("deprecated-dependency", node, "major" if lifecycle[node] == "production" else "minor", f"depends on deprecated {target}"))
-                if lifecycle[node] == "production" and lifecycle[target] == "experimental":
-                    found.append(_finding("experimental-dependency", node, "major", f"production entity depends on experimental {target}"))
-        components = _tarjan(nodes, adjacency)
+        found.extend(_finding("unowned", node, "major", "entity has no owner") for node in unowned)
+
+        def check_lifecycle(node: str, target: str) -> None:
+            if node == target:
+                return
+            if lifecycle[target] == "deprecated" and lifecycle[node] != "deprecated":
+                found.append(_finding("deprecated-dependency", node, "major" if lifecycle[node] == "production" else "minor", f"depends on deprecated {target}"))
+            if lifecycle[node] == "production" and lifecycle[target] == "experimental":
+                found.append(_finding("experimental-dependency", node, "major", f"production entity depends on experimental {target}"))
+
+        kernel.each_star(check_lifecycle, links)
         depth_of: dict[str, int] = {}
-        max_depth = 0
-        for component in components:
+
+        def assign_depth(component: list[str]) -> None:
             members = set(component)
             below = [depth_of[t] for n in component for t in adjacency[n] if t not in members]
-            depth = 1 + max(below) if below else 0
-            for n in component:
-                depth_of[n] = depth
-            max_depth = max(max_depth, depth)
+            depth_of.update(dict.fromkeys(component, 1 + max(below) if below else 0))
+
+        kernel.each(assign_depth, _tarjan(nodes, adjacency))
+        max_depth = max(depth_of.values(), default=0)
         reverse: dict[str, list[str]] = {n: [] for n in nodes}
-        for node in nodes:
-            for target in adjacency[node]:
-                reverse[target].append(node)
-        impact: list[_Impact] = []
-        for node in nodes:
-            reached: set[str] = set()
-            frontier = list(reverse[node])
-            while frontier:
-                current = frontier.pop()
-                if current in reached:
-                    continue
-                reached.add(current)
-                frontier.extend(reverse[current])
+        kernel.each_star(lambda node, target: reverse[target].append(node), links)
+
+        def impact_of(node: str) -> _Impact:
+            reached = set(reverse[node])
+            queue = list(reached)
+
+            def expand(current: str) -> None:
+                fresh = [dependent for dependent in reverse[current] if dependent not in reached]
+                reached.update(fresh)
+                queue.extend(fresh)
+
+            kernel.each(expand, queue)  # `queue` grows while it is walked
             reached.discard(node)
-            impact.append({"ref": node, "direct_dependents": len(set(reverse[node]) - {node}), "transitive_dependents": len(reached)})
+            return {"ref": node, "direct_dependents": len(set(reverse[node]) - {node}), "transitive_dependents": len(reached)}
+
+        impact = [impact_of(node) for node in nodes]
         impact.sort(key=lambda r: (-r["transitive_dependents"], r["ref"]))
         findings, total = _finish(found)
         return {
@@ -1067,6 +1074,14 @@ def catalog_graph(payload: dict[str, Any]) -> Report:
 # =============================================================================================================
 
 
+class _EnvUsage(NamedTuple):
+    accrued: Fraction
+    projected: Fraction
+    expired: bool
+    idle: bool
+    over: bool
+
+
 def ephemeral_env_policy(payload: dict[str, Any]) -> Report:
     """Check ephemeral environments against TTL, idle and cost policy at a given instant; names what to reclaim (never reclaims)."""
 
@@ -1078,9 +1093,8 @@ def ephemeral_env_policy(payload: dict[str, Any]) -> Report:
         found: list[Finding] = []
         reclaim: set[str] = set()
         seen: set[str] = set()
-        expired = idle = over = 0
-        accrued_total = projected_total = Fraction(0)
-        for index, env in enumerate(payload["environments"]):
+
+        def assess(index: int, env: dict[str, Any]) -> _EnvUsage:
             name = _s(env["name"])
             if not name or name in seen:
                 raise _Bad("environments", f"environments[{index}]: name {_ident(name)} is blank or duplicated")
@@ -1102,27 +1116,29 @@ def ephemeral_env_policy(payload: dict[str, Any]) -> Report:
             effective = min(ttl, max_ttl) if ttl > 0 else max_ttl
             hourly = _frac(env["hourly_cost_usd"], "hourly_cost_usd")
             accrued, projected = hourly * age_h, hourly * effective
-            accrued_total += accrued
-            projected_total += projected
             if ttl == 0:
                 found.append(_finding("ttl-missing", name, "blocker", f"no TTL: the policy maximum of {payload['max_ttl_hours']} h is applied"))
             elif ttl > max_ttl:
                 found.append(_finding("ttl-above-policy", name, "major", f"ttl {env['ttl_hours']} h exceeds the policy maximum {payload['max_ttl_hours']} h; {payload['max_ttl_hours']} h is applied"))
-            if age_h >= effective:
-                expired += 1
+            expired = age_h >= effective
+            if expired:
                 reclaim.add(name)
                 found.append(_finding("expired", name, "major", f"age {_r(age_h, 2)} h has reached the effective TTL {_r(effective, 2)} h"))
-            if Fraction(idle_us, HOUR_US) >= idle_limit:
-                idle += 1
+            idle = Fraction(idle_us, HOUR_US) >= idle_limit
+            if idle:
                 reclaim.add(name)
                 found.append(_finding("idle", name, "minor", f"idle for {_r(Fraction(idle_us, HOUR_US), 2)} h (limit {payload['idle_after_hours']} h)"))
-            if accrued > max_cost:
-                over += 1
+            over = accrued > max_cost
+            if over:
                 found.append(_finding("cost-over-budget", name, "major", f"accrued {_r(accrued, 2)} USD exceeds the per-environment budget {payload['max_cost_usd']} USD"))
             elif projected > max_cost:
                 found.append(_finding("projected-cost-over-budget", name, "minor", f"cost over the full TTL ({_r(projected, 2)} USD) exceeds the budget {payload['max_cost_usd']} USD"))
             if not _s(env.get("owner")):
                 found.append(_finding("owner-missing", name, "minor", "no owner to notify before reclaim"))
+            return _EnvUsage(accrued, projected, expired, idle, over)
+
+        usage = [assess(index, env) for index, env in enumerate(payload["environments"])]
+        accrued_total = sum((u.accrued for u in usage), Fraction(0))
         total_budget = payload.get("total_budget_usd")
         if total_budget is not None and accrued_total > _frac(total_budget, "total_budget_usd"):
             found.append(_finding("total-budget-exceeded", "", "major", f"accrued {_r(accrued_total, 2)} USD exceeds the total budget {total_budget} USD"))
@@ -1130,11 +1146,11 @@ def ephemeral_env_policy(payload: dict[str, Any]) -> Report:
         return {
             "state": "SUCCESS",
             "environment_count": len(seen),
-            "expired_count": expired,
-            "idle_count": idle,
-            "over_budget_count": over,
+            "expired_count": sum(u.expired for u in usage),
+            "idle_count": sum(u.idle for u in usage),
+            "over_budget_count": sum(u.over for u in usage),
             "total_accrued_cost_usd": _r(accrued_total, 2),
-            "total_projected_cost_usd": _r(projected_total, 2),
+            "total_projected_cost_usd": _r(sum((u.projected for u in usage), Fraction(0)), 2),
             "reclaim": sorted(reclaim),
             "finding_count": total,
             "status": _status(found),
@@ -1157,52 +1173,61 @@ def quota_fit(payload: dict[str, Any]) -> Report:
         overcommit = _frac(payload.get("overcommit_ratio", 1), "overcommit_ratio")
         capacity: dict[str, Fraction] = {}
         labels: dict[str, str] = {}
-        for position, item in enumerate(payload["capacity"]):
+
+        def add_capacity(position: int, item: dict[str, Any]) -> None:
             resource = _s(item["resource"])
             if not resource or resource in capacity:
                 raise _Bad("capacity", f"capacity: resource {_ident(resource)} is blank or duplicated")
             capacity[resource] = _frac(item["total"], "total")
             labels[resource] = _label(resource, f"capacity[{position}]")
+
+        kernel.each_star(add_capacity, enumerate(payload["capacity"]))
         grants: dict[tuple[str, str], tuple[Fraction, Fraction]] = {}
-        for position, item in enumerate(payload["allocations"]):
+
+        def add_allocation(position: int, item: dict[str, Any]) -> None:
             team, resource = _s(item["team"]), _s(item["resource"])
             if not team or resource not in capacity:
                 raise _Bad("allocations", f"allocations[{position}]: team is blank or resource is blank or has no capacity entry")
             if (team, resource) in grants:
                 raise _Bad("allocations", f"allocations[{position}]: team and resource are listed twice")
             grants[(team, resource)] = (_frac(item["quota"], "quota"), _frac(item["used"], "used"))
+
+        kernel.each_star(add_allocation, enumerate(payload["allocations"]))
         found: list[Finding] = []
-        rows: list[dict[str, Any]] = []
-        oversubscribed = over_quota = 0
-        for resource in sorted(capacity):
+
+        def resource_row(resource: str) -> dict[str, Any]:
             total = capacity[resource]
             allocatable = total * (1 - reserve / 100) * overcommit
             quotas = sum((q for (_, r), (q, _) in grants.items() if r == resource), Fraction(0))
             used = sum((u for (_, r), (_, u) in grants.items() if r == resource), Fraction(0))
             fits = quotas <= allocatable
             if not fits:
-                oversubscribed += 1
                 found.append(_finding("oversubscribed", labels[resource], "major", f"quotas {_r(quotas, 2)} exceed allocatable {_r(allocatable, 2)} by {_r(quotas - allocatable, 2)}"))
-            rows.append({
+            return {
                 "resource": labels[resource], "capacity": _r(total, 2), "allocatable": _r(allocatable, 2), "allocated": _r(quotas, 2), "used": _r(used, 2),
                 "allocation_ratio": _r(quotas / allocatable), "usage_ratio": _r(used / total), "fits": fits,
                 "shortfall": _r(max(Fraction(0), quotas - allocatable), 2),
-            })
-        for (team, resource), (quota, used) in sorted(grants.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+            }
+
+        rows = [resource_row(resource) for resource in sorted(capacity)]
+
+        def check_grant(grant: tuple[str, str], amounts: tuple[Fraction, Fraction]) -> None:
+            (team, resource), (quota, used) = grant, amounts
             subject = f"{_label(team, 'team')}/{labels[resource]}"
             if used > quota:
-                over_quota += 1
                 found.append(_finding("over-quota", subject, "major", f"used {_r(used, 2)} exceeds quota {_r(quota, 2)}"))
             elif quota > 0 and used / quota >= QUOTA_HOT:
                 found.append(_finding("quota-hot", subject, "minor", f"used {_r(used / quota)} of quota (>= 0.9): raise the quota or reduce the load"))
             elif quota > 0 and used / quota < QUOTA_IDLE:
                 found.append(_finding("quota-idle", subject, "info", f"used {_r(used / quota)} of quota (< 0.2): {_r(quota - used, 2)} could be reclaimed"))
+
+        kernel.each_star(check_grant, sorted(grants.items(), key=lambda kv: (kv[0][1], kv[0][0])))
         findings, finding_total = _finish(found)
         return {
             "state": "SUCCESS",
             "resources": rows,
-            "oversubscribed_count": oversubscribed,
-            "over_quota_count": over_quota,
+            "oversubscribed_count": sum(not row["fits"] for row in rows),
+            "over_quota_count": sum(used > quota for quota, used in grants.values()),
             "finding_count": finding_total,
             "status": _status(found),
             "findings": findings,
@@ -1229,7 +1254,8 @@ def golden_path_coverage(payload: dict[str, Any]) -> Report:
     def work() -> Report:
         paths: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {}
         labels: dict[str, str] = {}
-        for position, item in enumerate(payload["golden_paths"]):
+
+        def add_path(position: int, item: dict[str, Any]) -> None:
             pid = _s(item["id"])
             if not pid or pid in paths:
                 raise _Bad("golden_paths", f"golden_paths[{position}]: id is blank or duplicated")
@@ -1239,11 +1265,13 @@ def golden_path_coverage(payload: dict[str, Any]) -> Report:
             if floor > latest:
                 raise _Bad("golden_paths", f"golden_paths: {labels[pid]} min_supported_version is above latest_version")
             paths[pid] = (latest, floor)
+
+        kernel.each_star(add_path, enumerate(payload["golden_paths"]))
         stats: dict[str, _PathStats] = {pid: _PathStats(id=labels[pid], services=0, current=0, outdated=0, unsupported=0) for pid in sorted(paths)}
         found: list[Finding] = []
         seen: set[str] = set()
-        current = outdated = unsupported = off_path = 0
-        for position, service in enumerate(payload["services"]):
+
+        def classify(position: int, service: dict[str, Any]) -> Literal["off_path", "unsupported", "outdated", "current"]:
             name = _s(service["name"])
             if not name or name in seen:
                 raise _Bad("services", f"services: name {_ident(name)} is blank or duplicated")
@@ -1252,31 +1280,30 @@ def golden_path_coverage(payload: dict[str, Any]) -> Report:
             critical = _s(service.get("tier")).lower() in CRITICAL_TIERS
             template = _s(service.get("template"))
             if template not in paths:
-                off_path += 1
                 rule = "custom-template" if template else "no-golden-path"
                 what = "uses a template that is not a golden path" if template else "is not on any golden path"
                 found.append(_finding(rule, name, "major" if critical else "minor", f"service {what}"))
-                continue
+                return "off_path"
             latest, floor = paths[template]
             row = stats[template]
             row["services"] += 1
             raw = _s(service.get("template_version"))
             version = _version(raw, "services", f"{name}.template_version") if _SEMVER.fullmatch(raw) else None
+            standing: Literal["unsupported", "outdated", "current"] = "current"
             if version is None:
-                unsupported += 1
-                row["unsupported"] += 1
+                standing = "unsupported"
                 found.append(_finding("version-unknown", name, "major", f"template {labels[template]} has no usable MAJOR.MINOR.PATCH version: currency cannot be proven"))
             elif version < floor:
-                unsupported += 1
-                row["unsupported"] += 1
+                standing = "unsupported"
                 found.append(_finding("golden-path-unsupported", name, "major", f"{labels[template]} {raw} is below the minimum supported version"))
             elif version < latest:
-                outdated += 1
-                row["outdated"] += 1
+                standing = "outdated"
                 found.append(_finding("golden-path-outdated", name, "minor", f"{labels[template]} {raw} is behind the latest version"))
-            else:
-                current += 1
-                row["current"] += 1
+            row[standing] += 1
+            return standing
+
+        tally = Counter(classify(position, service) for position, service in enumerate(payload["services"]))
+        current, outdated, unsupported, off_path = tally["current"], tally["outdated"], tally["unsupported"], tally["off_path"]
         count = len(seen)
         on_path = count - off_path
         coverage = Fraction(on_path, count)
@@ -1319,8 +1346,8 @@ def api_deprecation(payload: dict[str, Any]) -> Report:
         found: list[Finding] = []
         at_risk: set[str] = set()
         seen: set[str] = set()
-        deprecated = past = removable = 0
-        for index, api in sorted(enumerate(payload["apis"]), key=lambda p: (_s(p[1]["name"]), _s(p[1]["version"]))):
+
+        def review(index: int, api: dict[str, Any]) -> Literal["active", "pending", "past_sunset", "removable"]:
             name, version = _s(api["name"]), _s(api["version"])
             key = f"{name}/{version}"
             if not name or not version or key in seen:
@@ -1335,7 +1362,7 @@ def api_deprecation(payload: dict[str, Any]) -> Report:
             if announced is not None and sunset is not None and sunset <= announced:
                 raise _Bad("apis", f"apis[{index}]: sunset_at must be after deprecated_at")
 
-            def emit(rule: str, severity: str, summary: str, subject: str = subject, key: str = key) -> None:
+            def emit(rule: str, severity: str, summary: str) -> None:
                 found.append(_finding(rule, subject, severity, summary))
                 if severity in ("blocker", "major"):
                     at_risk.add(key)
@@ -1343,14 +1370,13 @@ def api_deprecation(payload: dict[str, Any]) -> Report:
             if api["state"] == "active":
                 if sunset is not None:
                     emit("sunset-on-active-api", "minor", "a sunset date is set but the state is still active: mark it deprecated")
-                continue
-            deprecated += 1
+                return "active"
             consumers = api["active_consumers"]
             if announced is None:
                 emit("deprecation-date-missing", "major", "deprecated without an announcement date: the notice window cannot be proven")
             if sunset is None:
                 emit("sunset-missing", "major", "deprecated without a sunset date: consumers cannot plan a migration")
-                continue
+                return "pending"
             if announced is not None:
                 window = Fraction(_micro(announced, sunset), DAY_US)
                 needed = Fraction(override) if override is not None else Fraction(DEPRECATION_WINDOW_DAYS[api["stability"]])
@@ -1363,25 +1389,28 @@ def api_deprecation(payload: dict[str, Any]) -> Report:
                         floor = f"{_r(needed, 2)} days for {api['stability']} APIs"
                     emit("window-too-short", "major", f"notice window {_r(window, 2)} days is below {floor}")
             if checked >= sunset:
-                past += 1
                 if consumers > 0:
                     emit("sunset-passed-with-consumers", "blocker", f"sunset passed but {consumers} consumer(s) still call it")
-                else:
-                    removable += 1
-                    emit("removable", "info", "sunset passed and no consumers remain: safe to remove")
+                    return "past_sunset"
+                emit("removable", "info", "sunset passed and no consumers remain: safe to remove")
+                return "removable"
             elif consumers > 0:
                 days_left = Fraction(_micro(checked, sunset), DAY_US)
                 if days_left <= warn_days:
                     emit("sunset-imminent", "major", f"{_r(days_left, 2)} days to sunset with {consumers} consumer(s) still active")
                 else:
                     emit("consumers-pending-migration", "minor", f"{consumers} consumer(s) must migrate within {_r(days_left, 2)} days")
+            return "pending"
+
+        ordered = sorted(enumerate(payload["apis"]), key=lambda p: (_s(p[1]["name"]), _s(p[1]["version"])))
+        tally = Counter(review(index, api) for index, api in ordered)
         findings, total = _finish(found)
         return {
             "state": "SUCCESS",
             "api_count": len(seen),
-            "deprecated_count": deprecated,
-            "past_sunset_count": past,
-            "removable_count": removable,
+            "deprecated_count": tally.total() - tally["active"],
+            "past_sunset_count": tally["past_sunset"] + tally["removable"],
+            "removable_count": tally["removable"],
             "at_risk_count": len(at_risk),
             "finding_count": total,
             "status": _status(found),
@@ -1414,9 +1443,9 @@ def request_guardrails(payload: dict[str, Any]) -> Report:
         caps = (("cpu_cores", "cpu-above-cap"), ("memory_gib", "memory-above-cap"), ("storage_gib", "storage-above-cap"))
         limits = {"cpu_cores": payload["max_cpu_cores"], "memory_gib": payload["max_memory_gib"], "storage_gib": payload["max_storage_gib"]}
         found: list[Finding] = []
-        decisions: list[dict[str, str]] = []
         seen: set[str] = set()
-        for position, request in enumerate(payload["requests"]):
+
+        def decide(position: int, request: dict[str, Any]) -> dict[str, str]:
             raw_id = _s(request["id"])
             if not raw_id or raw_id in seen:
                 raise _Bad("requests", f"requests[{position}]: id is blank or duplicated")
@@ -1435,13 +1464,17 @@ def request_guardrails(payload: dict[str, Any]) -> Report:
                 denied.append(_finding("size-above-max", rid, "major", f"size {_ident(size)} is above the maximum {_ident(ceiling)}"))
             elif order.index(size) > order.index(auto):
                 approval.append(_finding("size-needs-approval", rid, "minor", f"size {_ident(size)} is above the auto-approved size {_ident(auto)}"))
-            for key, rule in caps:
-                if _frac(request[key], key) > _frac(limits[key], key):
-                    denied.append(_finding(rule, rid, "major", f"{key} {request[key]} is above the cap {limits[key]}"))
+            denied.extend(
+                _finding(rule, rid, "major", f"{key} {request[key]} is above the cap {limits[key]}")
+                for key, rule in caps
+                if _frac(request[key], key) > _frac(limits[key], key)
+            )
             if request["environment"] == "prod" and request["replicas"] < payload["min_prod_replicas"]:
                 denied.append(_finding("replicas-below-prod-minimum", rid, "major", f"{request['replicas']} replica(s) in prod, minimum {payload['min_prod_replicas']}"))
             found.extend(denied + approval)
-            decisions.append({"id": rid, "decision": "deny" if denied else "needs_approval" if approval else "allow"})
+            return {"id": rid, "decision": "deny" if denied else "needs_approval" if approval else "allow"}
+
+        decisions = [decide(position, request) for position, request in enumerate(payload["requests"])]
         decisions.sort(key=lambda d: d["id"])
         findings, total = _finish(found)
         return {

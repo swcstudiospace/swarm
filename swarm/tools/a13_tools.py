@@ -11,9 +11,11 @@ from __future__ import annotations
 import math
 from datetime import datetime
 from decimal import Decimal
+from itertools import groupby
 from typing import Any
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 # Thresholds are decimal so that the documented boundaries (14.4x, 6x, 1x) are exact, not float-division accidents.
 PAGE_BURN_1H = Decimal("14.4")
@@ -109,7 +111,8 @@ def incident_timing(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         mttd: list[float] = []
         mttr: list[float] = []
-        for index, item in enumerate(payload["incidents"]):
+
+        def time_incident(index: int, item: dict[str, Any]) -> dict[str, Any] | None:
             try:
                 started = _ts(item["started"])
                 detected = _ts(item["detected"])
@@ -124,6 +127,10 @@ def incident_timing(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             mttd.append((detected - started).total_seconds())
             mttr.append((resolved - started).total_seconds())
+            return None
+
+        if (error := kernel.first_star(time_incident, enumerate(payload["incidents"]))) is not None:
+            return error
         return {
             "state": "SUCCESS",
             "incident_count": len(mttd),
@@ -226,11 +233,7 @@ def probe_availability(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         results = payload["results"]
         up = sum(1 for ok in results if ok)
-        longest = 0
-        run = 0
-        for ok in results:
-            run = 0 if ok else run + 1
-            longest = max(longest, run)
+        longest = max((sum(1 for _ in streak) for ok, streak in groupby(results, key=bool) if not ok), default=0)
         availability = up / len(results)
         return {
             "state": "SUCCESS",

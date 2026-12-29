@@ -23,9 +23,12 @@ import re
 from typing import Any, TypeGuard
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 _PARAM_FORM = re.compile(r"\{[^{}/]*\}|:[A-Za-z_][A-Za-z0-9_]*")
 _PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# One brace group: "{body" with the brace that ends it ("}", a nested "{", or none at end of text), or a stray "}".
+_BRACE = re.compile(r"\{([^{}]*)([{}]?)|\}")
 _METHOD = re.compile(r"[A-Za-z]{1,10}\Z")
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}\Z")
 _EXACT = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
@@ -44,24 +47,22 @@ def openapi_path_params(payload: dict[str, Any]) -> dict[str, Any]:
         if not template.startswith("/"):
             return _invalid("template", "template must start with '/'")
         names: list[str] = []
-        current: list[str] | None = None
-        for char in template:
-            if char == "{":
-                if current is not None:
-                    return _invalid("template", "nested '{' in path template")
-                current = []
-            elif char == "}":
-                if current is None:
-                    return _invalid("template", "unmatched '}' in path template")
-                name = "".join(current)
-                if not _PARAM_NAME.match(name):
-                    return _invalid("template", f"invalid parameter name {name!r}")
-                names.append(name)
-                current = None
-            elif current is not None:
-                current.append(char)
-        if current is not None:
-            return _invalid("template", "unclosed '{' in path template")
+
+        def take_param(brace: re.Match[str]) -> dict[str, Any] | None:
+            body, end = brace.groups()
+            if body is None:
+                return _invalid("template", "unmatched '}' in path template")
+            if end == "{":
+                return _invalid("template", "nested '{' in path template")
+            if not end:
+                return _invalid("template", "unclosed '{' in path template")
+            if not _PARAM_NAME.match(body):
+                return _invalid("template", f"invalid parameter name {body!r}")
+            names.append(body)
+            return None
+
+        if (problem := kernel.first(take_param, _BRACE.finditer(template))) is not None:
+            return problem
         duplicates = sorted({name for name in names if names.count(name) > 1})
         return {"state": "SUCCESS", "params": names, "param_count": len(names), "duplicates": duplicates}
 
@@ -73,15 +74,27 @@ def _route_shape(path: str) -> str:
     return shaped.rstrip("/") or "/"
 
 
+def _endpoint(route: dict[str, Any]) -> tuple[str, str] | None:
+    """(METHOD, path) of one route entry, or None when the method is blank or the path does not start with '/'."""
+    method = route["method"].strip().upper()
+    path = route["path"].strip()
+    return (method, path) if method and path.startswith("/") else None
+
+
 def route_collision(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         groups: dict[tuple[str, str], list[str]] = {}
-        for index, route in enumerate(payload["routes"]):
-            method = route["method"].strip().upper()
-            path = route["path"].strip()
-            if not method or not path.startswith("/"):
+
+        def group_route(index: int, route: dict[str, Any]) -> dict[str, Any] | None:
+            endpoint = _endpoint(route)
+            if endpoint is None:
                 return _invalid("routes", f"route {index} needs a method and a path starting with '/'")
+            method, path = endpoint
             groups.setdefault((method, _route_shape(path)), []).append(path)
+            return None
+
+        if (problem := kernel.first_star(group_route, enumerate(payload["routes"]))) is not None:
+            return problem
         collisions = [
             f"{method} {shape} <- {', '.join(paths)}"
             for (method, shape), paths in groups.items()
@@ -121,6 +134,12 @@ def method_status_check(payload: dict[str, Any]) -> dict[str, Any]:
     return respond(payload, work)
 
 
+def _comparator(token: str) -> str | None:
+    """The operator of one comparator token such as ">=1.2.3", or None when the token is not one."""
+    operator = next((op for op in _COMPARATORS if token.startswith(op)), None)
+    return operator if operator is not None and _VERSION.match(token[len(operator):]) else None
+
+
 def semver_range_class(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         text = payload["range"].strip()
@@ -138,12 +157,10 @@ def semver_range_class(payload: dict[str, Any]) -> dict[str, Any]:
                 return _invalid("range", f"{text[0]} range needs a version")
             kind, bounded = ("caret" if text[0] == "^" else "tilde"), True
         elif text[0] in "<>=":
-            operators: list[str] = []
-            for token in text.split():
-                operator = next((op for op in _COMPARATORS if token.startswith(op)), None)
-                if operator is None or not _VERSION.match(token[len(operator):]):
-                    return _invalid("range", f"invalid comparator token {token!r}")
-                operators.append(operator)
+            tokens = text.split()
+            operators = [_comparator(token) for token in tokens]
+            if None in operators:
+                return _invalid("range", f"invalid comparator token {tokens[operators.index(None)]!r}")
             kind = "comparator"
             bounded = any(op in ("<", "<=", "=") for op in operators)
         elif _EXACT.match(text):
@@ -191,9 +208,10 @@ def coverage_delta(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         before = payload["before"]
         after = payload["after"]
-        for field, value in (("before", before), ("after", after)):
-            if not 0 <= value <= 100:
-                return _invalid(field, "coverage must be between 0 and 100")
+
+        outside = next((field for field, value in (("before", before), ("after", after)) if not 0 <= value <= 100), None)
+        if outside is not None:
+            return _invalid(outside, "coverage must be between 0 and 100")
         # direction and regressed come from the same comparison; delta keeps full precision (only float
         # noise below 1e-12 is rounded away) so a tiny drop is never reported as flat.
         direction = "up" if after > before else "down" if after < before else "flat"
@@ -236,16 +254,14 @@ def perf_regression(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("max_regression_pct", "max_regression_pct must be a number between 0 and 1000")
         if not isinstance(benchmarks, list) or not benchmarks:
             return _invalid("benchmarks", "at least one benchmark is required")
-        seen: set[str] = set()
-        regressions: list[dict[str, Any]] = []
-        worst: float | None = None
-        for index, item in enumerate(benchmarks):
+        changes: dict[str, float] = {}  # benchmark name -> change in percent, in benchmark order
+
+        def measure(index: int, item: object) -> dict[str, Any] | None:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
                 return _invalid("benchmarks", f"benchmark {index} needs a non-empty name")
             name = item["name"].strip()
-            if name in seen:
+            if name in changes:
                 return _invalid("benchmarks", f"benchmark name {name!r} appears twice")
-            seen.add(name)
             before, after = item.get("before_ms"), item.get("after_ms")
             if not _finite_number(before) or before <= 0:
                 return _invalid("benchmarks", f"benchmark {name!r} needs before_ms above 0 (the baseline)")
@@ -254,15 +270,17 @@ def perf_regression(payload: dict[str, Any]) -> dict[str, Any]:
             pct = (after - before) * 100.0 / before
             if not math.isfinite(pct):
                 return _invalid("benchmarks", f"benchmark {name!r}: after_ms is too large relative to before_ms to compare")
-            pct = round(pct, 4) + 0.0
-            worst = pct if worst is None or pct > worst else worst
-            if pct > limit:
-                regressions.append({"name": name, "pct": pct})
+            changes[name] = round(pct, 4) + 0.0
+            return None
+
+        if (problem := kernel.first_star(measure, enumerate(benchmarks))) is not None:
+            return problem
+        regressions = [{"name": name, "pct": pct} for name, pct in changes.items() if pct > limit]
         return {
             "state": "SUCCESS",
             "checked": len(benchmarks),
             "regressions": regressions,
-            "worst_pct": worst,
+            "worst_pct": max(changes.values(), default=None),
             "regressed": bool(regressions),
         }
 
@@ -288,7 +306,8 @@ def dependency_class(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         manifest: dict[str, tuple[int, int, int]] = {}
         spelled: dict[str, str] = {}
-        for package, version in payload["manifest"].items():
+
+        def pin_package(package: str, version: object) -> dict[str, Any] | None:
             name = _dep_name(package)
             parsed = _dep_version(version)
             if name is None or parsed is None:
@@ -297,18 +316,20 @@ def dependency_class(payload: dict[str, Any]) -> dict[str, Any]:
                 return _invalid("manifest", f"manifest entries {spelled[name]!r} and {package!r} name the same package (names compare lower-cased)")
             spelled[name] = package
             manifest[name] = parsed
-        allowlist = set()
-        for entry in payload["allowlist"]:
-            name = _dep_name(entry)
-            if name is None:
-                return _invalid("allowlist", "allowlist entries must be package names")
-            allowlist.add(name)
+            return None
+
+        if (problem := kernel.first_star(pin_package, payload["manifest"].items())) is not None:
+            return problem
+        allowlist = set(map(_dep_name, payload["allowlist"]))
+        if None in allowlist:
+            return _invalid("allowlist", "allowlist entries must be package names")
         proposed = payload["proposed"]
         if not isinstance(proposed, list) or not proposed:
             return _invalid("proposed", "at least one proposed dependency is required")
         seen: set[str] = set()
         items: list[dict[str, Any]] = []
-        for index, entry in enumerate(proposed):
+
+        def classify(index: int, entry: object) -> dict[str, Any] | None:
             name = _dep_name(entry.get("package")) if isinstance(entry, dict) else None
             target = _dep_version(entry.get("version")) if isinstance(entry, dict) else None
             if name is None:
@@ -343,6 +364,10 @@ def dependency_class(payload: dict[str, Any]) -> dict[str, Any]:
                 else:
                     level, reason = "L2", "allowlisted and semver-compatible"
             items.append({"package": name, "change": change, "level": level, "reason": reason})
+            return None
+
+        if (problem := kernel.first_star(classify, enumerate(proposed))) is not None:
+            return problem
         return {"state": "SUCCESS", "items": items, "l3_count": sum(1 for item in items if item["level"] == "L3")}
 
     return respond(payload, work)
@@ -351,31 +376,37 @@ def dependency_class(payload: dict[str, Any]) -> dict[str, Any]:
 def route_auth_coverage(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         public: set[tuple[str, str]] = set()
-        for index, entry in enumerate(payload["public"]):
-            method = entry["method"].strip().upper()
-            path = entry["path"].strip()
-            if not method or not path.startswith("/"):
+
+        def allow_public(index: int, entry: dict[str, Any]) -> dict[str, Any] | None:
+            endpoint = _endpoint(entry)
+            if endpoint is None:
                 return _invalid("public", f"public route {index} needs a method and a path starting with '/'")
+            method, path = endpoint
             public.add((method, _route_shape(path)))
+            return None
+
+        if (problem := kernel.first_star(allow_public, enumerate(payload["public"]))) is not None:
+            return problem
         unprotected: list[str] = []
-        public_used = 0
+        exempt: list[str] = []
         routes = payload["routes"]
-        for index, route in enumerate(routes):
-            method = route["method"].strip().upper()
-            path = route["path"].strip()
-            if not method or not path.startswith("/"):
+
+        def check_auth(index: int, route: dict[str, Any]) -> dict[str, Any] | None:
+            endpoint = _endpoint(route)
+            if endpoint is None:
                 return _invalid("routes", f"route {index} needs a method and a path starting with '/'")
-            if route["auth"]:
-                continue
-            if (method, _route_shape(path)) in public:
-                public_used += 1
-            else:
-                unprotected.append(f"{method} {path}")
+            if not route["auth"]:
+                method, path = endpoint
+                (exempt if (method, _route_shape(path)) in public else unprotected).append(f"{method} {path}")
+            return None
+
+        if (problem := kernel.first_star(check_auth, enumerate(routes))) is not None:
+            return problem
         return {
             "state": "SUCCESS",
             "checked": len(routes),
             "unprotected": unprotected,
-            "public_used": public_used,
+            "public_used": len(exempt),
             "covered": not unprotected,
         }
 
@@ -426,9 +457,11 @@ def patch_shape_check(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(pins, list) or not pins:
             flag("contracts_bound", "bind at least one contract as Name@MAJOR.MINOR.PATCH")
         else:
-            for pin in pins:
-                if not isinstance(pin, str) or not _CONTRACT_PIN.match(pin):
-                    flag("contracts_bound", f"{pin!r} is not Name@MAJOR.MINOR.PATCH")
+            problems.extend(
+                {"field": "contracts_bound", "msg": f"{pin!r} is not Name@MAJOR.MINOR.PATCH"}
+                for pin in pins
+                if not isinstance(pin, str) or not _CONTRACT_PIN.match(pin)
+            )
         tests = patch.get("tests_added")
         if isinstance(tests, bool) or not isinstance(tests, int):
             flag("tests_added", "tests_added must be an integer")
@@ -442,11 +475,12 @@ def patch_shape_check(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(checks, dict) or not checks:
             flag("checks", "checks must be a non-empty object of check name to pass, fail or skipped")
         else:
-            for name, value in checks.items():
-                if not isinstance(value, str) or not _CHECK_VALUE.match(value):
-                    flag(f"checks.{name}", "value must be pass, fail or skipped[:reason]")
-                elif value == "fail":
-                    failed = True
+            problems.extend(
+                {"field": f"checks.{name}", "msg": "value must be pass, fail or skipped[:reason]"}
+                for name, value in checks.items()
+                if not isinstance(value, str) or not _CHECK_VALUE.match(value)
+            )
+            failed = "fail" in checks.values()
         valid = not problems
         return {
             "state": "SUCCESS",
