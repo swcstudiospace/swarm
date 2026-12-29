@@ -646,6 +646,12 @@ class PhaseStateStore:
         try:
             with _tx(conn):
                 existing, pending = self._read_conn(conn, phase_id)
+                # A held phase keeps its stage for raw puts too (owner
+                # writes included); same-stage evidence rewrites pass.
+                if existing is not None and _canonical_stage(stage) != _canonical_stage(existing["stage"]):
+                    from .dataplane.schema import refuse_held_phase
+
+                    refuse_held_phase(conn, phase_id)
                 if existing is not None and not owner:
                     self._check_put_fence(existing, stage, verdict, state)
                 elif existing is None and not owner:

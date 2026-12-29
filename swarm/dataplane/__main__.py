@@ -77,6 +77,16 @@ def _verdict(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     return phase_regions.apply_verdict(plane, **a)
 
 
+def _hold(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)  # a hold stops the phase for everyone; phases record no owner who could also ask
+    return phase_regions.hold(plane, actor=actor, **a)
+
+
+def _unhold(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)  # a runner-started session shares the orchestrator's principal
+    return phase_regions.release(plane, actor=actor, **a)
+
+
 def _settle(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     _controller(actor)
     return budget.settle(plane, **a)
@@ -155,8 +165,8 @@ OPERATIONS: dict[str, Operation] = {
     "chart.enable": lambda p, who, a: statechart.enable(p, actor=who),
     "chart.send": lambda p, who, a: statechart.send(p, actor=who, **a),
     "chart.project": lambda p, who, a: statechart.project(p.store, **a),
-    "phase.hold": lambda p, who, a: phase_regions.hold(p, actor=who, **a),
-    "phase.release": lambda p, who, a: phase_regions.release(p, actor=who, **a),
+    "phase.hold": _hold,
+    "phase.release": _unhold,
     "phase.verdict": _verdict,
     "phase.regions": lambda p, who, a: phase_regions.regions(p, **a),
     "pool.supervise": _supervise,

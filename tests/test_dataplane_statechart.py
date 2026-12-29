@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from dataplane_harness import CLAIMED, HUMAN, PLANNED, add_task, open_plane
+from swarm.dataplane import __main__ as cli
 from swarm.dataplane import amendments, hooks, phase_regions, runner, statechart
 from swarm.dataplane.core import Actor, Plane
 from swarm.dataplane.schema import installed
@@ -97,6 +98,39 @@ def test_given_a_verdict_arrives_while_the_phase_is_held_when_it_is_applied_then
     phase_regions.hold(plane, "1", actor=HUMAN, delivery_id="d1")
     regions = phase_regions.apply_verdict(plane, "1", "gaps_found", correlation_id="run-1", delivery_id="d2")
     assert (regions.verdict, regions.stage, regions.hold) == ("gaps_found", "verification", "held")
+
+
+def test_given_a_held_phase_when_a_raw_put_moves_its_stage_then_it_is_refused(tmp_path):
+    """Given a held phase, when a raw put moves its stage, then it is refused; a same-stage evidence rewrite is not."""
+    plane = open_plane(tmp_path)
+    phases = _phase_in(plane, "planned")
+    phase_regions.hold(plane, "1", actor=HUMAN, delivery_id="d1")
+    state = phases.get_phase_state("1")
+    with pytest.raises(SwarmError, match="held"):
+        phases.put_phase_state({**state, "stage": "executing"})
+    assert phases.get_phase_state("1")["stage"] == "planned"
+    rewritten = phases.put_phase_state({**state, "evidence": {**state["evidence"], "units": {"u1": "done"}}})
+    assert (rewritten["stage"], rewritten["evidence"]["units"]) == ("planned", {"u1": "done"})
+    phase_regions.release(plane, "1", actor=HUMAN, delivery_id="d2")
+    assert phases.put_phase_state({**rewritten, "stage": "executing"})["stage"] == "executing"
+
+
+@pytest.mark.parametrize("env", [{"SWARM_AGENT": "a09-devops"}, {"SWARM_AGENT": "a01-orchestrator", "SWARM_CHILD": "1"}])
+def test_given_a_session_that_is_not_the_orchestrator_when_it_holds_or_releases_a_phase_then_it_is_refused(
+        tmp_path, monkeypatch, env):
+    plane = open_plane(tmp_path)
+    _phase_in(plane, "verification")
+    for name in cli._AGENT_MARKERS:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SwarmError, match="orchestrator or a human"):
+        cli.OPERATIONS["phase.hold"](plane, cli.current_actor(), {"phase_id": "1", "delivery_id": "d1"})
+    assert phase_regions.regions(plane, "1").hold == "running"
+    phase_regions.hold(plane, "1", actor=Actor("A01"), delivery_id="d2")
+    with pytest.raises(SwarmError, match="orchestrator or a human"):
+        cli.OPERATIONS["phase.release"](plane, cli.current_actor(), {"phase_id": "1", "delivery_id": "d3"})
+    assert phase_regions.regions(plane, "1").hold == "held"
 
 
 def test_given_the_shadow_is_switched_on_when_the_scheduler_sweeps_then_it_folds_without_a_chart_start(tmp_path, monkeypatch):

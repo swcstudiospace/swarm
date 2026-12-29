@@ -36,7 +36,10 @@ def _view(record: Record) -> SwarmSupervisorNode:
 
 def supervise(plane: Plane, pool_id: str, *, actor: Actor, strategy: SwarmRestartStrategy = "one_for_one",
               max_restarts: int = 3, window_s: float = 600) -> SwarmSupervisorNode:
-    """The calling coordinator takes charge of an existing workpool's lanes (idempotent)."""
+    """The calling coordinator takes charge of an existing workpool's lanes (idempotent). The first one keeps the
+    pool for good, so only the orchestrator (the runner) or a human may call."""
+    if not (actor.human or actor.principal == "A01"):
+        raise SwarmError(ErrorCode.E_POLICY, "only the orchestrator or a human supervises a pool")
     if strategy not in STRATEGIES:
         raise SwarmError(ErrorCode.E_INPUT, f"strategy must be one of {STRATEGIES}")
     if isinstance(max_restarts, bool) or not isinstance(max_restarts, int) or max_restarts < 0:

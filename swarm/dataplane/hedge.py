@@ -34,8 +34,8 @@ class SwarmHedgeCancel:
 def _settle_budget(plane: Plane, task_id: str, attempt_id: str, *, release: bool) -> None:
     """Charge a winning hedge's reservation, or give a losing hedge's back.
 
-    The primary attempt's reservation is keyed by attempt number, never by hedge id, so
-    settling the primary attempt here is a no-op; a hedge reservation settles/releases once."""
+    A hedge reservation settles/releases once. The primary's is keyed by attempt and rework number, never by
+    hedge id: releasing a failed primary here is a no-op (`budget.reconcile` settles it, as the attempt started)."""
     record = plane.get(budget.FEATURE, plane.store.get(task_id)["correlation_id"])
     if record is None:
         return
@@ -43,6 +43,24 @@ def _settle_budget(plane: Plane, task_id: str, attempt_id: str, *, release: bool
         budget.release(plane, record.key, f"{task_id}:{attempt_id}")
     else:
         budget.settle(plane, record.key, f"{task_id}:{attempt_id}")
+
+
+def _primary_won(plane: Plane, task_id: str, raced: int) -> None:
+    """The primary won the race for task attempt `raced`: charge its reservation, give every hedge's back."""
+    record = plane.get(budget.FEATURE, plane.store.get(task_id)["correlation_id"])
+    if record is None:
+        return
+
+    def close(item: tuple[str, dict[str, Any]]) -> None:
+        key, reservation = item
+        if reservation["task_id"] != task_id:
+            return
+        if key.startswith(f"{task_id}:hedge-"):
+            budget.release(plane, record.key, key)
+        elif reservation["attempt"] <= raced:
+            budget.settle(plane, record.key, key)
+
+    each(close, list(record.data["reservations"].items()))
 
 
 def _view(record: Record) -> SwarmHedge:
@@ -86,11 +104,14 @@ def critical(plane: Plane, task: dict[str, Any]) -> bool:
 
 
 def start(plane: Plane, task_id: str, *, actor: Actor, agent_id: str, worktree: str | Path) -> SwarmHedge | None:
-    """single -> racing, or None when the task is not late and critical or budget or isolation is unavailable."""
+    """single -> racing, or None when the task is not late and critical or budget or isolation is unavailable.
+    Only the task's own agent, the orchestrator or a human races it."""
     ident(agent_id, "agent_id")
     path = Path(worktree).resolve()
     with plane.tx():
         task = plane.store.get(task_id)
+        if not (actor.human or actor.principal in ("A01", task["assigned_to"] or task["agent_id"])):
+            raise SwarmError(ErrorCode.E_POLICY, "only the task's agent, the orchestrator or a human starts a hedge")
         record = plane.get(FEATURE, task_id)
         if record is not None and record.state == "racing":
             return _view(record)
@@ -151,7 +172,10 @@ def passed(plane: Plane, task_id: str, attempt_id: str, envelope: dict[str, Any]
             record.data["winner"] = attempt_id
             record.data["cancel"] = [a for a in record.data["attempts"] if a != attempt_id]
             plane.move(record, "settled", actor=str(envelope["source"]))
-            _settle_budget(plane, task_id, attempt_id, release=False)
+            if attempt_id == PRIMARY:
+                _primary_won(plane, task_id, record.data["task_attempt"])
+            else:
+                _settle_budget(plane, task_id, attempt_id, release=False)
             plane.emit("swarm.hedge.settled", {"task_id": task_id, "winner": attempt_id}, task_id=task_id)
     return _view(record)
 
