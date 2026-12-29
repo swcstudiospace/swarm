@@ -8,6 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from swarm.skill_registry import Skill, load_skills, skills_for_owner, validate_skills  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from typing import Any  # noqa: E402
 AGENTS = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
 
 DONT = {
@@ -346,11 +348,14 @@ def main() -> int:
     if errors:
         print("error: invalid skill sources, nothing written:\n  " + "\n  ".join(errors), file=sys.stderr)
         return 1
-    for a in AGENTS:
+
+    def write_agent_skill(a: dict[str, Any]) -> None:
         d = ROOT / "skills" / a["slug"]
         d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(agent_skill(a))
         print("wrote", d / "SKILL.md")
+
+    kernel.each(write_agent_skill, AGENTS)
     # legacy root orchestrate (kept)
     od = ROOT / "skills" / "orchestrate"
     od.mkdir(parents=True, exist_ok=True)
@@ -363,17 +368,21 @@ def main() -> int:
     (omp_orch / "SKILL.md").write_text(swarm_orchestrate_skill())
     print("wrote", omp_orch / "SKILL.md")
 
-    for a in AGENTS:
+    def write_omp_agent_skill(a: dict[str, Any]) -> None:
         d = ROOT / "omp" / "skills" / a["slug"]
         d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(omp_skill(a, skills_for_owner(sources, a["slug"])), encoding="utf-8")
         print("wrote", d / "SKILL.md")
 
-    for s in sources:
+    kernel.each(write_omp_agent_skill, AGENTS)
+
+    def write_omp_source_skill(s: Skill) -> None:
         d = ROOT / "omp" / "skills" / s.name
         d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(source_skill(s), encoding="utf-8")
         print("wrote", d / "SKILL.md")
+
+    kernel.each(write_omp_source_skill, sources)
     return 0
 
 

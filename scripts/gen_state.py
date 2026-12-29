@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript, Ctx  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 PROGRAM_DOC = Path("docs/design/program-fabric.md")
 DEFAULT_OUT = Path(".planning/STATE.md")
@@ -92,8 +93,12 @@ def project(root: Path) -> dict[str, Any]:
     w_ids, phase_ids = _program_items(root)
     titles = _merged_titles(root)
     merged_tokens: set[str] = set()
-    for title in titles:
+
+    def visit_title(title: str) -> None:
+        nonlocal merged_tokens
         merged_tokens |= _tokens_in(title)
+
+    kernel.each(visit_title, titles)
     states = {item: ("merged" if item in merged_tokens else "open") for item in w_ids + phase_ids}
     return {
         "states": states,

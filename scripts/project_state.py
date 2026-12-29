@@ -59,22 +59,27 @@ def load_graph_state(plans_dir: Path) -> list[dict[str, Any]]:
     files = sorted(plans_dir.glob("*.json"))
     if not files:
         raise SwarmError(ErrorCode.E_DEP, f"project_state: no Swarm graph state in {plans_dir}")
-    tasks: list[dict[str, Any]] = []
-    for path in files:
+
+    def plan_rows(path: Path) -> list[dict[str, Any]]:
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SwarmError(ErrorCode.E_INPUT, f"project_state: unreadable plan {path.name}: {exc}") from exc
         if not isinstance(record, dict) or not isinstance(record.get("tasks"), list):
             raise SwarmError(ErrorCode.E_INPUT, f"project_state: plan {path.name} carries no tasks list")
-        for task in record["tasks"]:
+
+        def task_row(task: Any) -> dict[str, Any]:
             if not isinstance(task, dict) or not task.get("task_id"):
                 raise SwarmError(ErrorCode.E_INPUT, f"project_state: plan {path.name} has a task with no task_id")
-            tasks.append({
+            return {
                 "plan": path.name,
                 "task_id": str(task["task_id"]),
                 "state": str(task.get("state") or "PLANNED"),
-            })
+            }
+
+        return [task_row(task) for task in record["tasks"]]
+
+    tasks = [row for path in files for row in plan_rows(path)]
     if not tasks:
         raise SwarmError(ErrorCode.E_DEP, f"project_state: graph state in {plans_dir} names no tasks")
     return tasks

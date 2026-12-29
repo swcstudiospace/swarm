@@ -18,7 +18,10 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, TextIO
+from typing import Callable, Iterable, Mapping, TextIO, TypeVar
+from collections import deque
+from functools import reduce
+from itertools import accumulate, chain, repeat, starmap, takewhile
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -107,6 +110,13 @@ def _flow(rest: str) -> list[str] | None:
 
 _BOM = "\ufeff"
 
+_T = TypeVar("_T")
+
+
+def _each(apply: Callable[[_T], object], items: Iterable[_T]) -> None:
+    """Call `apply` on every item, in order, for its effect."""
+    deque(map(apply, items), maxlen=0)
+
 
 def _key_re(key: str) -> str:
     """A YAML mapping key, plain or quoted (`extensions`, `"extensions"`, `'extensions'`)."""
@@ -114,49 +124,58 @@ def _key_re(key: str) -> str:
     return rf"(?:{k}|\"{k}\"|'{k}')"
 
 
+def _find_key(lines: list[str], key: str, start: int, depth: int, nested: bool) -> tuple[int, int, str] | None:
+    """(line number, indent, rest of line) of `key` in the block indented deeper than `depth` that begins at `start`."""
+    pattern = re.compile(rf"^\s*{_key_re(key)}\s*:(.*)$")
+    block = takewhile(
+        lambda entry: _indent(entry[1]) > depth,
+        ((i, lines[i]) for i in range(start, len(lines)) if not _skip(lines[i])),
+    )
+    return next(
+        (
+            (i, _indent(raw), m.group(1))
+            for i, raw in block
+            if (m := pattern.match(raw)) and (nested or _indent(raw) == 0)
+        ),
+        None,
+    )
+
+
+def _block_list(lines: list[str], indent: int) -> list[str] | None:
+    """The `- item` lines under a key at `indent`; None when the block holds anything else."""
+    item = re.compile(r"^\s*-\s+(.*)$")
+    body = takewhile(
+        lambda raw: _indent(raw) > indent or (_indent(raw) == indent and item.match(raw)),
+        (raw for raw in lines if not _skip(raw)),
+    )
+    values = [_scalar(m.group(1)) if (m := item.match(raw)) and _indent(raw) >= indent else None for raw in body]
+    return None if None in values else values
+
+
 def _read_list(text: str, *keys: str) -> list[str] | None:
     """Lenient reader for a (nested) YAML string list, block or flow style; None when absent or unreadable."""
     lines = text.removeprefix(_BOM).splitlines()
-    start, depth = 0, -1
-    for n, key in enumerate(keys):
-        found = None
-        for i in range(start, len(lines)):
-            raw = lines[i]
-            if _skip(raw):
-                continue
-            w = _indent(raw)
-            if w <= depth:
-                break
-            m = re.match(rf"^\s*{_key_re(key)}\s*:(.*)$", raw)
-            if m and (n > 0 or w == 0):
-                found = (i, w, m.group(1))
-                break
-        if not found:
+
+    def enter(position: tuple[int, int] | None, numbered: tuple[int, str]) -> tuple[int, int] | None:
+        """(first line, indent) of the mapping under a parent key."""
+        if position is None:
             return None
-        i, w, rest = found
-        if n < len(keys) - 1:
-            if _strip_comment(rest).strip():
-                return None
-            start, depth = i + 1, w
-            continue
-        if _strip_comment(rest).strip():
-            return _flow(rest)
-        items: list[str] = []
-        for raw in lines[i + 1:]:
-            if _skip(raw):
-                continue
-            m = re.match(r"^\s*-\s+(.*)$", raw)
-            if m and _indent(raw) >= w:
-                item = _scalar(m.group(1))
-                if item is None:
-                    return None
-                items.append(item)
-                continue
-            if _indent(raw) <= w:
-                break
+        n, key = numbered
+        found = _find_key(lines, key, *position, nested=n > 0)
+        if found is None or _strip_comment(found[2]).strip():
             return None
-        return items
-    return None
+        return found[0] + 1, found[1]
+
+    position = reduce(enter, enumerate(keys[:-1]), (0, -1))
+    if position is None:
+        return None
+    found = _find_key(lines, keys[-1], *position, nested=len(keys) > 1)
+    if found is None:
+        return None
+    i, indent, rest = found
+    if _strip_comment(rest).strip():
+        return _flow(rest)
+    return _block_list(lines[i + 1:], indent)
 
 
 @dataclass
@@ -186,31 +205,31 @@ def _parse_extensions(text: str) -> _Block | None:
     rest = _KEY.match(lines[k].rstrip("\r\n")).group(1)  # type: ignore[union-attr]
     if _strip_comment(rest).strip():
         raise InstallError("`extensions` is flow-style or not a block list")
-    items: list[str] = []
-    prefix: str | None = None
-    last = k
-    for i in range(k + 1, len(lines)):
-        raw = lines[i].rstrip("\r\n")
-        if _skip(raw):
-            continue
-        m = re.match(r"^([ \t]*)-[ \t]+(.*)$", raw)
-        if prefix is None:
-            if not m:
-                raise InstallError("`extensions` is empty or not a block list")
-            prefix = m.group(1)
-        if m and m.group(1) == prefix:
-            item = _scalar(m.group(2))
-            if item is None:
-                raise InstallError(f"unsupported `extensions` item: {m.group(2).strip()}")
-            items.append(item)
-            last = i
-            continue
-        if _indent(raw) == 0 and not raw.lstrip().startswith("-"):
-            break
-        raise InstallError("`extensions` has nested or multi-line items")
-    if prefix is None:
+    item_line = re.compile(r"^([ \t]*)-[ \t]+(.*)$")
+    body = ((i, line.rstrip("\r\n")) for i, line in enumerate(lines[k + 1:], k + 1) if not _skip(line.rstrip("\r\n")))
+    head = next(body, None)
+    opening = item_line.match(head[1]) if head else None
+    if head is None or opening is None:
         raise InstallError("`extensions` is empty or not a block list")
-    return _Block(items, last + 1, prefix)
+    prefix = opening.group(1)
+
+    def in_block(entry: tuple[int, str]) -> bool:
+        raw = entry[1]
+        m = item_line.match(raw)
+        return bool(m and m.group(1) == prefix) or _indent(raw) != 0 or raw.lstrip().startswith("-")
+
+    def read_item(entry: tuple[int, str]) -> tuple[int, str]:
+        i, raw = entry
+        m = item_line.match(raw)
+        if not m or m.group(1) != prefix:
+            raise InstallError("`extensions` has nested or multi-line items")
+        item = _scalar(m.group(2))
+        if item is None:
+            raise InstallError(f"unsupported `extensions` item: {m.group(2).strip()}")
+        return i, item
+
+    entries = [read_item(entry) for entry in takewhile(in_block, chain([head], body))]
+    return _Block([item for _, item in entries], entries[-1][0] + 1, prefix)
 
 
 _PLAIN = re.compile(r"[\w/][\w./+@~-]*")
@@ -269,13 +288,14 @@ def _frontmatter(path: Path) -> dict[str, tuple[str, list[str]]] | None:
     lines = text.removeprefix(_BOM).splitlines()
     if not lines or lines[0].rstrip() != "---":
         return None
+    end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip() == "---"), None)
+    if end is None:
+        return None
     out: dict[str, tuple[str, list[str]]] = {}
     key: str | None = None
-    for line in lines[1:]:
-        if line.rstrip() == "---":
-            return out
-        if _skip(line):
-            continue
+
+    def read_line(line: str) -> None:
+        nonlocal key
         m = re.match(r"""^("[^"]*"|'[^']*'|[A-Za-z_][\w.-]*)[ \t]*:(?:[ \t]+(.*))?$""", line)
         if m:
             key = k = m.group(1).strip("\"'")
@@ -284,7 +304,9 @@ def _frontmatter(path: Path) -> dict[str, tuple[str, list[str]]] | None:
             out[key][1].append(line.strip())
         else:
             key = None
-    return None
+
+    _each(read_line, (line for line in lines[1:end] if not _skip(line)))
+    return out
 
 
 def _fm_string(value: tuple[str, list[str]] | None) -> str | None:
@@ -383,21 +405,14 @@ def package_names(pkg: Path = PKG) -> tuple[set[str], set[str]]:
 
 
 def _nearest(start: Path, rel: str) -> Path | None:
-    for d in (start, *start.parents):
-        if (d / rel).is_dir():
-            return d / rel
-    return None
+    return next((d / rel for d in (start, *start.parents) if (d / rel).is_dir()), None)
 
 
 def _skill_ancestors(ws: Path, home: Path) -> list[Path]:
     """omp's `getAncestorDirs(cwd, repoRoot ?? home)`: `ws` up to its git toplevel, else `$HOME`, inclusive; to `/`
     when that stop dir is not an ancestor (closest first)."""
     top = next((d for d in (ws, *ws.parents) if (d / ".git").exists()), None)
-    stop = top or home
-    out = [ws]
-    while out[-1] != stop and out[-1].parent != out[-1]:
-        out.append(out[-1].parent)
-    return out
+    return _chain_to(top or home, ws)
 
 
 _READ_LIMIT = 1_048_576  # a config or agent file larger than this is not one this installer will load
@@ -420,15 +435,9 @@ def _read(path: Path, *, limit: int | None = None) -> str | None:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             return None
-        parts: list[bytes] = []
-        total = 0
-        while total <= limit:
-            chunk = os.read(fd, limit + 1 - total)
-            if chunk == b"":
-                break
-            parts.append(chunk)
-            total += len(chunk)
-        data = b"".join(parts)
+        data = bytearray()
+        chunks = iter(lambda: os.read(fd, limit + 1 - len(data)), b"")
+        all(data.extend(chunk) or len(data) <= limit for chunk in chunks)  # stops at EOF or once over `limit`
     except OSError:
         return None
     finally:
@@ -488,31 +497,35 @@ def shadow_scan(
         if not d.is_dir():
             return
         pattern, names = ("*.md", agent_names) if kind == "agent" else ("*/SKILL.md", skill_names)
-        for f in sorted(d.glob(pattern)):
+
+        def consider(f: Path) -> None:
             if not f.is_file() or f in seen or (kind == "skill" and f.parent.name.startswith(".")):
-                continue
+                return
             name = _agent_name(f) if kind == "agent" else _skill_name(f)
             if name in names:
                 seen.add(f)
                 found.append(Shadow(kind, name, f, level, custom))
+
+        _each(consider, sorted(d.glob(pattern)))
 
     # agents: nearest project dir (walks to /), the one user dir, earlier extension roots
     project_agents = _nearest(ws, ".omp/agents")
     if project_agents:
         scan(project_agents, "agent", "project")
     scan(_user_agents_dir(home, env), "agent", "user")
-    for root in before:
-        scan(Path(root) / "agents", "agent", "extension")
+    _each(lambda root: scan(Path(root) / "agents", "agent", "extension"), before)
     # skills: ws and ancestors, the agent dir, earlier extension roots, skills.customDirectories
-    for d in _skill_ancestors(ws, home):
-        scan(d / ".omp" / "skills", "skill", "project")
+    _each(lambda d: scan(d / ".omp" / "skills", "skill", "project"), _skill_ancestors(ws, home))
     scan(user_dir(home, env) / "skills", "skill", "user")
-    for root in before:
-        scan(Path(root) / "skills", "skill", "extension")
-    for level, cfg, base in (("project", ws / ".omp" / "config.yml", ws), ("user", _user_yaml(home, env), home)):
+    _each(lambda root: scan(Path(root) / "skills", "skill", "extension"), before)
+
+    def scan_custom(level: str, cfg: Path | None, base: Path) -> None:
         text = _read(cfg) if cfg else None
-        for entry in (_read_list(text, "skills", "customDirectories") or []) if text else []:
-            scan(_resolve_entry(entry, base, home), "skill", level, custom=True)
+        entries = (_read_list(text, "skills", "customDirectories") or []) if text else []
+        _each(lambda entry: scan(_resolve_entry(entry, base, home), "skill", level, custom=True), entries)
+
+    scan_custom("project", ws / ".omp" / "config.yml", ws)
+    scan_custom("user", _user_yaml(home, env), home)
     return found
 
 
@@ -565,15 +578,7 @@ def _inherited(ws: Path, home: Path, env: Mapping[str, str]) -> tuple[list[str],
     if value is not None:
         return value, project
     agent = user_dir(home, env)
-    user_yaml: Path | None = None
-    for name in ("config.yml", "config.yaml"):
-        candidate = agent / name
-        try:
-            os.lstat(candidate)
-        except OSError:
-            continue
-        user_yaml = candidate
-        break
+    user_yaml = next((c for c in (agent / "config.yml", agent / "config.yaml") if os.path.lexists(c)), None)
     if user_yaml is not None:
         text = _text_or_missing(user_yaml)
         if text is not None:  # removed between the lstat above and the read: fall through
@@ -609,33 +614,36 @@ def unsafe_destinations(ws: Path, dests: list[Path]) -> list[str]:
 
     Directories pass as destinations (sibling installers check export roots); the omp write path
     additionally refuses non-regular destinations at write time (`_stat_dest`)."""
-    reasons: list[str] = []
-    for dest in dests:
-        p = Path(dest)
-        while p != ws:
-            try:
-                st = os.lstat(p)
-            except FileNotFoundError:
-                pass  # absent: nothing planted here; keep walking toward `ws`
-            except OSError as exc:
-                reasons.append(f"{p} is unreadable ({exc.strerror})")
-                break
-            else:
-                if stat.S_ISLNK(st.st_mode):
-                    reasons.append(f"{p} is a symlink")
-                    break
-                if p == dest:
-                    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-                        reasons.append(f"{dest} is a hardlink (nlink={st.st_nlink})")
-                        break
-                elif not stat.S_ISDIR(st.st_mode):
-                    reasons.append(f"{p} is not a directory")
-                    break
-            if p.parent == p:
-                reasons.append(f"{dest} is outside {ws}")
-                break
-            p = p.parent
+    reasons = [reason for dest in dests if (reason := _unsafe_reason(ws, dest))]
     return list(dict.fromkeys(reasons))
+
+
+def _chain_to(ws: Path, dest: Path) -> list[Path]:
+    """`dest` and its parents up to and including `ws`, or up to the filesystem root when `dest` is outside `ws`."""
+    lineage = [Path(dest), *Path(dest).parents]
+    return lineage[: lineage.index(ws) + 1] if ws in lineage else lineage
+
+
+def _unsafe_reason(ws: Path, dest: Path) -> str | None:
+    """The first reason a component from `dest` up to (not including) `ws` makes `dest` unsafe, else None."""
+
+    def problem(p: Path) -> str | None:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return None  # absent: nothing planted here; keep walking toward `ws`
+        except OSError as exc:
+            return f"{p} is unreadable ({exc.strerror})"
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if p == dest:
+            return f"{dest} is a hardlink (nlink={st.st_nlink})" if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 else None
+        return None if stat.S_ISDIR(st.st_mode) else f"{p} is not a directory"
+
+    chain = _chain_to(ws, dest)
+    inside = chain[-1] == ws
+    found = next((reason for reason in map(problem, chain[:-1] if inside else chain) if reason), None)
+    return found or (None if inside else f"{dest} is outside {ws}")
 
 
 def _check_destinations(ws: Path, dests: list[Path]) -> None:
@@ -650,25 +658,14 @@ def _record_dest_state(ws: Path, dests: list[Path]) -> dict[str, list[tuple[str,
     The write path re-resolves each component with `O_NOFOLLOW` and refuses on any difference, so a
     symlink or hardlink swapped in between the plan check and the write, or a replaced directory,
     fails closed instead of winning the race. Call only after `_check_destinations` passed."""
-    state: dict[str, list[tuple[str, tuple[int, int] | None]]] = {}
-    for dest in dests:
-        parts: list[Path] = []
-        p = Path(dest)
-        while True:
-            parts.append(p)
-            if p == ws or p.parent == p:
-                break
-            p = p.parent
-        chain: list[tuple[str, tuple[int, int] | None]] = []
-        for comp in reversed(parts):
-            try:
-                st = os.lstat(comp)
-            except OSError:
-                chain.append((str(comp), None))
-            else:
-                chain.append((str(comp), (st.st_dev, st.st_ino)))
-        state[str(dest)] = chain
-    return state
+    def identity(comp: Path) -> tuple[str, tuple[int, int] | None]:
+        try:
+            st = os.lstat(comp)
+        except OSError:
+            return str(comp), None
+        return str(comp), (st.st_dev, st.st_ino)
+
+    return {str(dest): [identity(comp) for comp in reversed(_chain_to(ws, dest))] for dest in dests}
 
 
 def _revalidate_destinations(
@@ -683,7 +680,8 @@ def _revalidate_destinations(
     and `baseline` maps each existing component to its fresh (dev, ino) for the write path to pin."""
     reasons: list[str] = []
     baseline: dict[str, tuple[int, int]] = {}
-    for dest in dests:
+
+    def revalidate(dest: Path) -> None:
         try:
             dst = os.lstat(dest)
         except OSError:
@@ -698,62 +696,53 @@ def _revalidate_destinations(
             elif dst.st_nlink > 1:
                 reasons.append(f"{dest} is a hardlink (nlink={dst.st_nlink})")
         want = dict(state.get(str(dest), []))
-        chain: list[Path] = []
-        p = Path(dest)
-        while True:
-            chain.append(p)
-            if p == ws or p.parent == p:
-                break
-            p = p.parent
+        chain = _chain_to(ws, dest)
         if chain[-1] != ws:
             reasons.append(f"{dest} is outside {ws}")
-            continue
-        for comp in reversed(chain):
+            return
+
+        def problem(comp: Path) -> str | None:
             key = str(comp)
             expected = want.get(key)
             try:
                 fd = os.open(comp, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | (os.O_DIRECTORY if comp != dest else 0))
             except FileNotFoundError:
                 if expected is None and key in want:
-                    continue
-                reasons.append(f"{comp} disappeared after the plan check")
-                break
+                    return None
+                return f"{comp} disappeared after the plan check"
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
-                    reasons.append(f"{comp} is a symlink")
-                elif exc.errno == errno.ENOTDIR:
-                    reasons.append(f"{comp} is not a directory")
-                else:
-                    reasons.append(f"{comp} is unreadable ({exc.strerror})")
-                break
+                    return f"{comp} is a symlink"
+                if exc.errno == errno.ENOTDIR:
+                    return f"{comp} is not a directory"
+                return f"{comp} is unreadable ({exc.strerror})"
             try:
                 st = os.fstat(fd)
             finally:
                 os.close(fd)
             if comp != dest:
                 if not stat.S_ISDIR(st.st_mode):
-                    reasons.append(f"{comp} is not a directory")
-                    break
+                    return f"{comp} is not a directory"
             elif stat.S_ISDIR(st.st_mode):
-                reasons.append(f"{dest} is a directory")
-                break
+                return f"{dest} is a directory"
             elif not stat.S_ISREG(st.st_mode):
-                reasons.append(f"{dest} is not a regular file")
-                break
+                return f"{dest} is not a regular file"
             elif st.st_nlink > 1:
-                reasons.append(f"{dest} is a hardlink (nlink={st.st_nlink})")
-                break
+                return f"{dest} is a hardlink (nlink={st.st_nlink})"
             seen = (st.st_dev, st.st_ino)
             if key not in want:
-                reasons.append(f"{comp} changed after the plan check")
-                break
+                return f"{comp} changed after the plan check"
             if expected is None:
-                reasons.append(f"{comp} appeared after the plan check")
-                break
+                return f"{comp} appeared after the plan check"
             if expected != seen:
-                reasons.append(f"{comp} changed after the plan check")
-                break
+                return f"{comp} changed after the plan check"
             baseline[key] = seen
+            return None
+
+        if found := next((reason for reason in map(problem, reversed(chain)) if reason), None):
+            reasons.append(found)
+
+    _each(revalidate, dests)
     return list(dict.fromkeys(reasons)), baseline
 
 
@@ -826,7 +815,8 @@ def _safe_ensure_parent(ws: Path, dest: Path, baseline: dict[str, tuple[int, int
         raise UnsafeDestination(f"{ws} is unreadable ({exc.strerror})") from None
     cur = ws
     try:
-        for part in rel.parts:
+        def enter(part: str) -> None:
+            nonlocal cur, cur_fd
             nxt = cur / part
             key = str(nxt)
             try:
@@ -872,6 +862,8 @@ def _safe_ensure_parent(ws: Path, dest: Path, baseline: dict[str, tuple[int, int
             os.close(cur_fd)
             cur_fd = fd
             cur = nxt
+
+        _each(enter, rel.parts)
     except BaseException:
         os.close(cur_fd)
         raise
@@ -893,17 +885,12 @@ def _same_bytes(dest: Path, before: os.stat_result, data: bytes, dir_fd: int | N
             return False
         if live.st_size != len(data):
             return False
-        parts: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if chunk == b"":
-                break
-            parts.append(chunk)
+        live_bytes = b"".join(iter(lambda: os.read(fd, 65536), b""))
     except OSError:
         return False
     finally:
         os.close(fd)
-    return b"".join(parts) == data
+    return live_bytes == data
 
 
 def _safe_write_bytes(
@@ -940,10 +927,8 @@ def _safe_write_bytes(
         if mode is not None:
             os.fchmod(fd, mode)
         os.ftruncate(fd, 0)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
+        # One os.write per step, each dropping what was written; the empty (falsy) view ends the walk.
+        all(accumulate(repeat(None), lambda view, _: view[os.write(fd, view):], initial=memoryview(data)))
     finally:
         os.close(fd)
 
@@ -1121,17 +1106,14 @@ def install_omp(
         )
     if mode == "copy" and plan.linked:
         say(f"WARNING copy mode: {plan.config} also links the package ({plan.linked}); the copies in {ws / '.omp'} shadow it")
-    for shadow in plan.shadows:
-        say(shadow.line())
+    _each(say, (shadow.line() for shadow in plan.shadows))
     if mode == "copy":
-        for shadow in plan.copy_blockers:
-            say(shadow.line())
+        _each(say, (shadow.line() for shadow in plan.copy_blockers))
     if mode == "copy":
         say(COPY_WARNING)
         changed = 0
         if dry_run:
-            for src, dest in plan.copies:
-                say(f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}")
+            _each(say, (f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}" for src, dest in plan.copies))
         else:
             written: list[Path] = []
             failed: Path | None = None
@@ -1139,7 +1121,9 @@ def install_omp(
                 reasons, baseline = _revalidate_destinations(ws, [d for _, d in plan.copies], plan.dest_state)
                 if reasons:
                     raise UnsafeDestination("; ".join(reasons))
-                for src, dest in plan.copies:
+
+                def copy_one(src: Path, dest: Path) -> None:
+                    nonlocal failed
                     failed = dest
                     data = src.read_bytes()
                     src_mode = stat.S_IMODE(os.stat(src).st_mode)
@@ -1152,6 +1136,8 @@ def install_omp(
                     finally:
                         os.close(parent_fd)
                     failed = None
+
+                deque(starmap(copy_one, plan.copies), maxlen=0)
                 changed = len(written)
             except InstallError as exc:
                 say(_partial_error(ws, exc, written, failed) if written else _error(ws, exc))
@@ -1170,8 +1156,7 @@ def install_omp(
             (plan.old or "").splitlines(keepends=True), plan.new.splitlines(keepends=True),
             fromfile=str(plan.config) if plan.old is not None else "/dev/null", tofile=str(plan.config),
         )
-        for line in diff:
-            out.write(line if line.endswith("\n") else line + "\n")
+        out.writelines(line if line.endswith("\n") else line + "\n" for line in diff)
     else:
         try:
             reasons, baseline = _revalidate_destinations(ws, [plan.config], plan.dest_state)

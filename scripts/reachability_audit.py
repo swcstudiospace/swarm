@@ -10,6 +10,8 @@ import argparse
 import ast
 import json
 from pathlib import Path
+from collections import deque
+from collections.abc import Iterable
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,14 +32,27 @@ def discover_modules(root: Path) -> dict[str, Path]:
     swarm_dir = root / "swarm"
     if not swarm_dir.is_dir():
         return {}
-    modules: dict[str, Path] = {}
-    for path in sorted(swarm_dir.rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
-        name = module_name(path, root)
-        if name is not None:
-            modules[name] = path
-    return modules
+    return {
+        name: path
+        for path in sorted(swarm_dir.rglob("*.py"))
+        if "__pycache__" not in path.parts and (name := module_name(path, root)) is not None
+    }
+
+
+def _imported_names(node: ast.AST, current_module: str | None) -> Iterable[str]:
+    """The dotted names one AST node may import from the swarm package."""
+    if isinstance(node, ast.Import):
+        return (alias.name for alias in node.names if alias.name.startswith("swarm."))
+    if not isinstance(node, ast.ImportFrom):
+        return ()
+    base = node.module or ""
+    if node.level >= 1 and current_module is not None:
+        parts = current_module.split(".")
+        package = parts[: max(0, len(parts) - node.level)]
+        base = ".".join(part for part in [*package, base] if part)
+    if not base.startswith("swarm"):
+        return ()
+    return (base, *(f"{base}.{alias.name}" for alias in node.names))
 
 
 def imports_of(path: Path, known: set[str], current_module: str | None = None) -> set[str]:
@@ -45,66 +60,37 @@ def imports_of(path: Path, known: set[str], current_module: str | None = None) -
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError):
         return set()
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = alias.name
-                if name.startswith("swarm.") and name in known:
-                    found.add(name)
-                elif name == "swarm":
-                    continue
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if node.level >= 1 and current_module is not None:
-                parts = current_module.split(".")
-                drop = node.level
-                package = parts[: max(0, len(parts) - drop)]
-                base = ".".join(part for part in [*package, module] if part)
-            else:
-                base = module
-            if base.startswith("swarm"):
-                if base in known:
-                    found.add(base)
-                for alias in node.names:
-                    candidate = f"{base}.{alias.name}" if base else alias.name
-                    if candidate in known:
-                        found.add(candidate)
-            elif base == "swarm":
-                for alias in node.names:
-                    candidate = f"swarm.{alias.name}"
-                    if candidate in known:
-                        found.add(candidate)
-    return found
+    return {name for node in ast.walk(tree) for name in _imported_names(node, current_module) if name in known}
+
+
+def _handler_modules(path: Path) -> list[str]:
+    """The handler module of every tool entry in one registry file; none when it is unreadable or not JSON."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries: list[Any] = []
+    if isinstance(data, dict):
+        entries = [
+            entry
+            for value in data.values()
+            for entry in (value if isinstance(value, list) else [value] if isinstance(value, dict) else [])
+        ]
+    elif isinstance(data, list):
+        entries = data
+    return [
+        module
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("handler"), str)
+        if (module := entry["handler"].split(":", 1)[0].strip())
+    ]
 
 
 def _registry_handler_modules(root: Path) -> list[str]:
-    out: list[str] = []
     registry_dir = root / "registry"
     if not registry_dir.is_dir():
-        return out
-    for path in sorted(registry_dir.rglob("*.tools.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            entries: list[Any] = []
-            for value in data.values():
-                if isinstance(value, list):
-                    entries.extend(value)
-                elif isinstance(value, dict):
-                    entries.append(value)
-        elif isinstance(data, list):
-            entries = data
-        else:
-            entries = []
-        for entry in entries:
-            if isinstance(entry, dict) and isinstance(entry.get("handler"), str):
-                module = entry["handler"].split(":", 1)[0].strip()
-                if module:
-                    out.append(module)
-    return sorted(set(out))
+        return []
+    return sorted({module for path in sorted(registry_dir.rglob("*.tools.json")) for module in _handler_modules(path)})
 
 
 def audit_reachability(root: Path) -> dict[str, Any]:
@@ -114,26 +100,20 @@ def audit_reachability(root: Path) -> dict[str, Any]:
         name: imports_of(path, known, name) for name, path in modules.items()
     }
     entry_files = sorted((root / "scripts").glob("*.py")) if (root / "scripts").is_dir() else []
-    entrypoints: list[str] = []
-    roots: set[str] = set()
-    for script in entry_files:
-        entrypoints.append(script.relative_to(root).as_posix())
-        for dep in imports_of(script, known, None):
-            roots.add(dep)
-    for handler in _registry_handler_modules(root):
-        if handler in known:
-            entrypoints.append(f"registry:{handler}")
-            roots.add(handler)
-    reachable: set[str] = set()
-    stack = sorted(roots)
-    while stack:
-        current = stack.pop()
-        if current in reachable:
-            continue
-        reachable.add(current)
-        for dep in sorted(edges.get(current, set())):
-            if dep not in reachable:
-                stack.append(dep)
+    entrypoints = [script.relative_to(root).as_posix() for script in entry_files]
+    roots = {dep for script in entry_files for dep in imports_of(script, known)}
+    handlers = [handler for handler in _registry_handler_modules(root) if handler in known]
+    entrypoints.extend(f"registry:{handler}" for handler in handlers)
+    roots.update(handlers)
+    reachable = set(roots)
+    queue = list(roots)
+
+    def follow(name: str) -> None:
+        found = edges.get(name, set()) - reachable
+        reachable.update(found)
+        queue.extend(found)
+
+    deque(map(follow, queue), maxlen=0)  # breadth first: the queue grows while it is walked
     orphans = [
         {"module": name, "path": modules[name].relative_to(root).as_posix()}
         for name in sorted(known - reachable)

@@ -18,6 +18,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding, derive_verdict  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from typing import Any  # noqa: E402
+from collections.abc import Iterator  # noqa: E402
+from itertools import chain, starmap  # noqa: E402
 
 try:
     import yaml  # type: ignore
@@ -38,30 +42,26 @@ def load(path: Path):
 
 
 def discover(root: Path) -> list[Path]:
-    out = []
-    for p in iter_files(root, exts=(".json", ".yaml", ".yml")):
+
+    def declares_contract(p: Path) -> bool:
         try:
             head = p.read_text(errors="replace")[:4000]
         except OSError:
-            continue
-        if re.search(r'^\s*"?(openapi|asyncapi)"?\s*:', head, re.M):
-            out.append(p)
-    return sorted(out)
+            return False
+        return re.search(r'^\s*"?(openapi|asyncapi)"?\s*:', head, re.M) is not None
+
+    return sorted(filter(declares_contract, iter_files(root, exts=(".json", ".yaml", ".yml"))))
 
 
 def operations(doc: dict) -> dict[str, dict]:
     """Return {"METHOD /path" | "channel:action": op} for either spec flavour."""
-    ops = {}
-    for path, item in (doc.get("paths") or {}).items():
-        for m in METHODS:
-            if isinstance(item, dict) and m in item:
-                ops[f"{m.upper()} {path}"] = item[m] or {}
-    for ch, item in (doc.get("channels") or {}).items():
-        for act in ("publish", "subscribe"):
-            if isinstance(item, dict) and act in item:
-                ops[f"{ch}:{act}"] = item[act] or {}
-    for name, op in (doc.get("operations") or {}).items():  # AsyncAPI 3
-        ops[f"op:{name}"] = op or {}
+    ops = {f"{m.upper()} {path}": item[m] or {}
+           for path, item in (doc.get("paths") or {}).items() if isinstance(item, dict)
+           for m in METHODS if m in item}
+    ops.update((f"{ch}:{act}", item[act] or {})
+               for ch, item in (doc.get("channels") or {}).items() if isinstance(item, dict)
+               for act in ("publish", "subscribe") if act in item)
+    ops.update((f"op:{name}", op or {}) for name, op in (doc.get("operations") or {}).items())  # AsyncAPI 3
     return ops
 
 
@@ -88,7 +88,8 @@ def validate(doc, path: Path, findings: list, fid) -> dict:
     if not ops:
         findings.append(make_finding(fid(), "minor", "structure", "contract declares no operations", location=loc))
     seen_ids = set()
-    for key, op in ops.items():
+
+    def check_operation(key: str, op: dict[Any, Any]) -> None:
         oid = op.get("operationId")
         if kind == "openapi" or ":" in key:
             if not oid:
@@ -100,31 +101,35 @@ def validate(doc, path: Path, findings: list, fid) -> dict:
             findings.append(make_finding(fid(), "major", "structure", f"{key} has no responses", location=loc))
         if kind == "asyncapi" and not (op.get("message") or op.get("messages") or op.get("action")):
             findings.append(make_finding(fid(), "major", "structure", f"{key} has no message/action", location=loc))
+
+    kernel.each_star(check_operation, ops.items())
     return {"file": loc, "kind": kind, "spec_version": ver, "info_version": info_ver, "operations": len(ops)}
 
 
 def breaking(base: dict, new: dict, loc: str, findings: list, fid) -> list[str]:
-    changes = []
     b_ops, n_ops = operations(base), operations(new)
-    for key in b_ops:
+
+    def operation_changes(key: str) -> Iterator[str]:
         if key not in n_ops:
-            changes.append(f"removed operation {key}")
-            continue
+            yield f"removed operation {key}"
+            return
         b_req = {p.get("name") for p in b_ops[key].get("parameters") or [] if p.get("required")}
         n_req = {p.get("name") for p in n_ops[key].get("parameters") or [] if p.get("required")}
-        for name in sorted(n_req - b_req):
-            changes.append(f"{key}: new required parameter {name}")
-        for code in set(b_ops[key].get("responses") or {}) - set(n_ops[key].get("responses") or {}):
-            changes.append(f"{key}: removed response {code}")
+        yield from (f"{key}: new required parameter {name}" for name in sorted(n_req - b_req))
+        yield from (f"{key}: removed response {code}"
+                    for code in set(b_ops[key].get("responses") or {}) - set(n_ops[key].get("responses") or {}))
+
+    changes = list(chain.from_iterable(map(operation_changes, b_ops)))
     b_schemas, n_schemas = required_props(base), required_props(new)
-    for name, req in b_schemas.items():
+
+    def schema_changes(name: str, req: set[Any]) -> Iterator[str]:
         if name not in n_schemas:
-            changes.append(f"removed schema {name}")
+            yield f"removed schema {name}"
         else:
-            for prop in sorted(n_schemas[name] - req):
-                changes.append(f"schema {name}: new required property {prop}")
-    for c in changes:
-        findings.append(make_finding(fid(), "major", "breaking", c, location=loc, owner_suggestion="A03"))
+            yield from (f"schema {name}: new required property {prop}" for prop in sorted(n_schemas[name] - req))
+
+    changes.extend(chain.from_iterable(starmap(schema_changes, b_schemas.items())))
+    findings.extend(make_finding(fid(), "major", "breaking", c, location=loc, owner_suggestion="A03") for c in changes)
     b_v, n_v = str((base.get("info") or {}).get("version")), str((new.get("info") or {}).get("version"))
     if changes and b_v.split(".")[0] == n_v.split(".")[0]:
         findings.append(make_finding(fid(), "major", "versioning",
@@ -144,18 +149,19 @@ def run(args, ctx) -> dict:
         return f"CF-{counter[0]:03d}"
     files = [ctx.root / args.file if not Path(args.file).is_absolute() else Path(args.file)] if args.file else discover(ctx.root)
     findings, contracts, changes, skipped = [], [], [], []
-    for f in files:
+
+    def check_contract(f: Path) -> None:
         if not f.exists():
             findings.append(make_finding(fid(), "major", "input", f"file not found: {f}"))
-            continue
+            return
         try:
             doc, skip = load(f)
         except Exception as e:  # noqa: BLE001 - parse errors are findings, not crashes
             findings.append(make_finding(fid(), "major", "input", f"cannot parse: {e}", location=str(f)))
-            continue
+            return
         if skip:
             skipped.append({"file": str(f), "reason": skip})
-            continue
+            return
         contracts.append(validate(doc, f, findings, fid))
         if args.base:
             base_path = ctx.root / args.base if not Path(args.base).is_absolute() else Path(args.base)
@@ -163,7 +169,9 @@ def run(args, ctx) -> dict:
             if base_doc is None:
                 findings.append(make_finding(fid(), "major", "input", f"base contract unavailable: {bskip}", location=str(base_path)))
             else:
-                changes += breaking(base_doc, doc, str(f), findings, fid)
+                changes.extend(breaking(base_doc, doc, str(f), findings, fid))
+
+    kernel.each(check_contract, files)
     if not files:
         return {"status": "ok", "summary": "no OpenAPI/AsyncAPI contracts found", "contracts": [], "findings": [], "verdict": "pass"}
     verdict = derive_verdict(findings)

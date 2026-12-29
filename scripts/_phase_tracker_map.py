@@ -55,16 +55,14 @@ def dir_matches(name: str, key: str) -> bool:
 
 
 def artifact_counts(root: Path, key: str) -> dict[str, int]:
-    counts = {name: 0 for name, _ in ARTIFACT_PATTERNS}
-    for relative in ARTIFACT_ROOTS:
-        base = root / relative
-        if not base.is_dir():
-            continue
-        for entry in sorted(base.iterdir()):
-            if entry.is_dir() and dir_matches(entry.name, key):
-                for name, pattern in ARTIFACT_PATTERNS:
-                    counts[name] += len(list(entry.glob(pattern)))
-    return counts
+    matched = [
+        entry
+        for relative in ARTIFACT_ROOTS
+        if (base := root / relative).is_dir()
+        for entry in sorted(base.iterdir())
+        if entry.is_dir() and dir_matches(entry.name, key)
+    ]
+    return {name: sum(len(list(entry.glob(pattern))) for entry in matched) for name, pattern in ARTIFACT_PATTERNS}
 
 
 def roadmap_checked(v24_text: str, key: str) -> bool:
@@ -78,25 +76,22 @@ def roadmap_checked(v24_text: str, key: str) -> bool:
     return pattern.search(v24_text) is not None
 
 
+def phase_status(following: list[str]) -> str | None:
+    """The status line of a phase section, looking no further than the next heading."""
+    found = next((line for line in following if line.startswith(("### ", STATUS_PREFIX))), "")
+    return found[len(STATUS_PREFIX) :].strip() if found.startswith(STATUS_PREFIX) else None
+
+
 def parse_phases(text: str) -> dict[str, dict[str, str | None]]:
     lines = text.splitlines()
-    lines_by_key: dict[str, dict[str, str | None]] = {}
-    for index, line in enumerate(lines):
-        match = HEADING_RE.match(line)
-        if not match:
-            continue
-        status: str | None = None
-        for following in lines[index + 1 :]:
-            if following.startswith("### "):
-                break
-            if following.startswith(STATUS_PREFIX):
-                status = following[len(STATUS_PREFIX) :].strip()
-                break
-        lines_by_key[match.group("key")] = {
+    return {
+        match.group("key"): {
             "title": match.group("title").strip(),
-            "status": status,
+            "status": phase_status(lines[index + 1 :]),
         }
-    return lines_by_key
+        for index, line in enumerate(lines)
+        if (match := HEADING_RE.match(line))
+    }
 
 
 def build_map(root: Path, graph_id: str | None = None) -> dict:
@@ -108,38 +103,32 @@ def build_map(root: Path, graph_id: str | None = None) -> dict:
     graph_match = GRAPH_RE.search(state_text)
     latest_graph_id = graph_id or (graph_match.group(0) if graph_match else None)
 
-    v24_start = 0
-    for index, line in enumerate(roadmap_text.splitlines()):
-        if line.startswith("### ") and "v2.4" in line:
-            v24_start = index
-            break
-    v24_lines = roadmap_text.splitlines()[v24_start:]
+    lines = roadmap_text.splitlines()
+    v24_start = next((index for index, line in enumerate(lines) if line.startswith("### ") and "v2.4" in line), 0)
+    v24_lines = lines[v24_start:]
     v24_text = "\n".join(v24_lines)
 
     phases = parse_phases(roadmap_text)
-    for line in v24_lines:
-        match = CHECKLIST_PHASE_RE.match(line)
-        if match and match.group("key") not in phases:
-            phases[match.group("key")] = {
-                "title": match.group("title").strip(),
-                "status": None,
-            }
+    # update() inserts pair by pair, so the first checklist mention of a phase without a section wins.
+    phases.update(
+        (match.group("key"), {"title": match.group("title").strip(), "status": None})
+        for match in map(CHECKLIST_PHASE_RE.match, v24_lines)
+        if match and match.group("key") not in phases
+    )
 
-    entries = []
-    for key in sorted(phases, key=sort_key):
-        record = phases[key]
-        entries.append(
-            {
-                "phase": key,
-                "title": record["title"],
-                "status": record["status"],
-                "roadmap_checked": roadmap_checked(v24_text, key),
-                "artifacts": artifact_counts(root, key),
-                "linear_id": None,
-                "notion_id": None,
-                "graph_id": latest_graph_id,
-            }
-        )
+    entries = [
+        {
+            "phase": key,
+            "title": phases[key]["title"],
+            "status": phases[key]["status"],
+            "roadmap_checked": roadmap_checked(v24_text, key),
+            "artifacts": artifact_counts(root, key),
+            "linear_id": None,
+            "notion_id": None,
+            "graph_id": latest_graph_id,
+        }
+        for key in sorted(phases, key=sort_key)
+    ]
     return {
         "generated_from": ".planning/ROADMAP.md",
         "latest_graph_id": latest_graph_id,

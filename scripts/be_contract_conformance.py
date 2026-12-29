@@ -12,11 +12,13 @@ from __future__ import annotations
 import json
 import re
 import sys
+from itertools import dropwhile, takewhile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 SRC_EXTS = (".py", ".js", ".ts", ".mjs", ".cjs", ".go")
@@ -54,63 +56,59 @@ def load_contract(path: Path) -> dict:
 
 def _yaml_paths_fallback(text: str) -> dict:
     """Minimal YAML reader: extracts `paths:` → path → method keys by indentation only."""
-    paths, cur, in_paths = {}, None, False
-    for line in text.splitlines():
-        if re.match(r"^paths:\s*$", line):
-            in_paths = True
-            continue
-        if in_paths and re.match(r"^\S", line):
-            break
-        m = re.match(r"^  (/\S*):\s*$", line)
-        if in_paths and m:
-            cur = m.group(1)
-            paths[cur] = {}
-            continue
-        m = re.match(r"^    (\w+):\s*$", line)
-        if in_paths and cur and m and m.group(1).lower() in METHODS:
-            paths[cur][m.group(1).lower()] = {}
-    return {"paths": paths}
+    header = r"^paths:\s*$"
+    from_paths = dropwhile(lambda line: not re.match(header, line), text.splitlines())
+    block = list(takewhile(lambda line: re.match(header, line) or not re.match(r"^\S", line), from_paths))
+    starts = [(i, m.group(1)) for i, line in enumerate(block) if (m := re.match(r"^  (/\S*):\s*$", line))]
+    ends = [i for i, _ in starts[1:]] + [len(block)]
+    return {"paths": {
+        path: {m.group(1).lower(): {} for line in block[start + 1:end]
+               if (m := re.match(r"^    (\w+):\s*$", line)) and m.group(1).lower() in METHODS}
+        for (start, path), end in zip(starts, ends)
+    }}
 
 
 def contract_routes(doc: dict) -> set[tuple[str, str]]:
-    routes = set()
-    for p, ops in (doc.get("paths") or {}).items():
-        if not isinstance(ops, dict):
-            continue
-        for m in ops:
-            if m.lower() in METHODS:
-                routes.add((m.upper(), norm_path(p)))
-    return routes
+    return {(m.upper(), norm_path(p))
+            for p, ops in (doc.get("paths") or {}).items() if isinstance(ops, dict)
+            for m in ops if m.lower() in METHODS}
+
+
+def _match_route(pat: re.Pattern[str], line: str) -> tuple[list[str], str] | None:
+    """(methods, path) that `pat` finds declared on `line`."""
+    m = pat.search(line)
+    if not m:
+        return None
+    g = m.groups()
+    if len(g) == 1:
+        return ["ANY"], g[0]
+    if pat is ROUTE_PATTERNS[1]:
+        return [x.strip(" '\"").upper() for x in (g[1] or "GET").split(",") if x.strip()], g[0]
+    return [g[0].upper()], g[1]
+
+
+def _source_lines(root: Path, f: Path) -> list[str]:
+    """The lines of a source file that may declare routes: none for test trees and unreadable files."""
+    if any(part in ("tests", "test", "__tests__", "spec") for part in f.relative_to(root).parts):
+        return []
+    try:
+        return f.read_text(errors="ignore").splitlines()
+    except OSError:
+        return []
 
 
 def implemented_routes(root: Path, prefix: str) -> dict[tuple[str, str], str]:
     found: dict[tuple[str, str], str] = {}
-    for f in iter_files(root, exts=SRC_EXTS):
-        if any(part in ("tests", "test", "__tests__", "spec") for part in f.relative_to(root).parts):
-            continue
-        try:
-            lines = f.read_text(errors="ignore").splitlines()
-        except OSError:
-            continue
-        for i, line in enumerate(lines, 1):
-            if line.lstrip().startswith(("#", "//", "*")):
-                continue
-            for pat in ROUTE_PATTERNS:
-                m = pat.search(line)
-                if not m:
-                    continue
-                g = m.groups()
-                if len(g) == 1:
-                    methods, path = ["ANY"], g[0]
-                elif pat is ROUTE_PATTERNS[1]:
-                    path = g[0]
-                    methods = [x.strip(" '\"").upper() for x in (g[1] or "GET").split(",") if x.strip()]
-                else:
-                    methods, path = [g[0].upper()], g[1]
-                if not path.startswith("/"):
-                    continue
-                for meth in methods:
-                    found.setdefault((meth, norm_path(prefix + path)), f"{f.relative_to(root)}:{i}")
+    declared = (
+        ((meth, norm_path(prefix + path)), f"{f.relative_to(root)}:{i}")
+        for f in iter_files(root, exts=SRC_EXTS)
+        for i, line in enumerate(_source_lines(root, f), 1)
+        if not line.lstrip().startswith(("#", "//", "*"))
+        for methods, path in filter(None, (_match_route(pat, line) for pat in ROUTE_PATTERNS))
+        if path.startswith("/")
+        for meth in methods
+    )
+    kernel.each_star(found.setdefault, declared)  # the first declaration of a route wins
     return found
 
 
@@ -132,20 +130,19 @@ def run(args, ctx) -> dict:
                 "summary": f"E-INPUT: contract file {cpath} missing"}
     want = contract_routes(load_contract(cpath))
     have_any = {p for (m, p) in impl if m == "ANY"}
-    findings, missing, extra = [], [], []
-    for meth, path in sorted(want):
-        if (meth, path) not in impl and path not in have_any:
-            missing.append(f"{meth} {path}")
-            findings.append(make_finding(f"BC-{len(findings)+1:03d}", "major", "contract",
-                                         f"contract route {meth} {path} has no implementation",
-                                         evidence=str(cpath.name), owner_suggestion="A05"))
+    unimplemented = [(meth, path) for meth, path in sorted(want) if (meth, path) not in impl and path not in have_any]
     want_paths = {p for _, p in want}
-    for (meth, path), loc in sorted(impl.items()):
-        if (meth, path) not in want and not (meth == "ANY" and path in want_paths):
-            extra.append(f"{meth} {path} ({loc})")
-            findings.append(make_finding(f"BC-{len(findings)+1:03d}", "minor", "contract",
-                                         f"implemented route {meth} {path} not in contract (needs contract.change.request)",
-                                         location=loc, owner_suggestion="A03"))
+    undocumented = [(meth, path, loc) for (meth, path), loc in sorted(impl.items())
+                    if (meth, path) not in want and not (meth == "ANY" and path in want_paths)]
+    missing = [f"{meth} {path}" for meth, path in unimplemented]
+    extra = [f"{meth} {path} ({loc})" for meth, path, loc in undocumented]
+    findings = [make_finding(f"BC-{n:03d}", "major", "contract", f"contract route {meth} {path} has no implementation",
+                             evidence=str(cpath.name), owner_suggestion="A05")
+                for n, (meth, path) in enumerate(unimplemented, 1)]
+    findings += [make_finding(f"BC-{n:03d}", "minor", "contract",
+                              f"implemented route {meth} {path} not in contract (needs contract.change.request)",
+                              location=loc, owner_suggestion="A03")
+                 for n, (meth, path, loc) in enumerate(undocumented, len(findings) + 1)]
     status = "fail" if missing else "ok"
     return {"status": status, "contract": str(cpath), "contract_routes": len(want), "implemented_routes": len(impl),
             "missing": missing, "extra": extra, "findings": findings,

@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 MIG_DIRS = ("alembic/versions", "migrations", "db/migrate", "prisma/migrations", "supabase/migrations",
             "sql/migrations", "database/migrations", "migrate")
@@ -40,17 +41,12 @@ FORWARD_END = re.compile(r"\bdef\s+downgrade\b|\bdef\s+down\b|\bexport\s+(?:asyn
 
 def find_migrations(root: Path, extra: str | None) -> list[Path]:
     dirs = [root / d for d in MIG_DIRS] + ([Path(extra) if Path(extra).is_absolute() else root / extra] if extra else [])
-    seen: dict[Path, None] = {}
-    for d in dirs:
-        if d.is_dir():
-            for f in iter_files(d, exts=MIG_EXTS):
-                if f.name not in ("__init__.py", "env.py", "schema.rb", "schema.prisma", "migration_lock.toml") \
-                        and not f.name.endswith((".test.ts", ".spec.ts", "_test.go")):
-                    seen[f] = None
+    seen = dict.fromkeys(
+        f for d in dirs if d.is_dir() for f in iter_files(d, exts=MIG_EXTS)
+        if f.name not in ("__init__.py", "env.py", "schema.rb", "schema.prisma", "migration_lock.toml")
+        and not f.name.endswith((".test.ts", ".spec.ts", "_test.go")))
     if not seen:  # loose Flyway-style *.sql anywhere
-        for f in iter_files(root, exts=(".sql",)):
-            if VERSION_RE.match(f.name):
-                seen[f] = None
+        seen = dict.fromkeys(f for f in iter_files(root, exts=(".sql",)) if VERSION_RE.match(f.name))
     return sorted(seen)
 
 
@@ -83,32 +79,37 @@ def run(args, ctx) -> dict:
     if args.file:
         files = [Path(x) if Path(x).is_absolute() else ctx.root / x for x in args.file]
     findings, irreversible, destructive, version_issues, versions = [], [], [], [], []
-    for f in files:
+
+    def check_migration(f: Path) -> None:
         text = f.read_text(errors="ignore")
         rel = str(f.relative_to(ctx.root)) if f.is_relative_to(ctx.root) else str(f)
         if f.name.startswith("U") or ".down." in f.name or f.name == "down.sql":
-            continue                                       # undo scripts are not migrations themselves
+            return                                       # undo scripts are not migrations themselves
         if not has_down(f, text):
             irreversible.append(rel)
             findings.append(make_finding(f"DM-{len(findings)+1:03d}", "major", "reversibility",
                                          "migration has no down/rollback path", location=rel, owner_suggestion="A07"))
         m_end = FORWARD_END.search(text)
         forward = text[:m_end.start()] if m_end else text       # only the forward path is applied to prod
-        for sev, kind, pat in DESTRUCTIVE:
-            for m in pat.finditer(forward):
-                line = text.count("\n", 0, m.start()) + 1
-                if text[max(0, text.rfind("\n", 0, m.start())):m.start()].lstrip().startswith(("--", "#", "//")):
-                    continue
-                destructive.append(f"{rel}:{line} {kind}")
-                findings.append(make_finding(f"DM-{len(findings)+1:03d}", sev, f"destructive:{kind}",
-                                             f"destructive DDL ({kind}) requires L4 human approval + rollback rehearsal",
-                                             evidence=m.group(0)[:160].strip(), location=f"{rel}:{line}", owner_suggestion="A07"))
+
+        hits = [(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}", sev, kind, m)
+                for sev, kind, pat in DESTRUCTIVE for m in pat.finditer(forward)
+                if not text[max(0, text.rfind("\n", 0, m.start())):m.start()].lstrip().startswith(("--", "#", "//"))]
+        destructive.extend(f"{where} {kind}" for where, _, kind, _ in hits)
+        findings.extend(
+            make_finding(f"DM-{n:03d}", sev, f"destructive:{kind}",
+                         f"destructive DDL ({kind}) requires L4 human approval + rollback rehearsal",
+                         evidence=m.group(0)[:160].strip(), location=where, owner_suggestion="A07")
+            for n, (where, sev, kind, m) in enumerate(hits, len(findings) + 1))
         v = version_of(f)
         if v:
             versions.append((str(f.parent), v, rel))
+
+    kernel.each(check_migration, files)
     seen: dict[tuple[str, str], str] = {}
     prev: dict[str, str] = {}
-    for d, v, rel in versions:                                  # ordered by path ⇒ per-dir filename order
+
+    def check_version(d: str, v: str, rel: str) -> None:
         if (d, v) in seen:
             version_issues.append(f"duplicate version {v}: {seen[(d, v)]} and {rel}")
         seen.setdefault((d, v), rel)
@@ -116,8 +117,10 @@ def run(args, ctx) -> dict:
             version_issues.append(f"version {v} ({rel}) does not increase over preceding {prev[d]}")
         if v.isdigit():
             prev[d] = max(v, prev.get(d, "0"), key=int)
-    for issue in version_issues:
-        findings.append(make_finding(f"DM-{len(findings)+1:03d}", "major", "version-order", issue, owner_suggestion="A07"))
+
+    kernel.each_star(check_version, versions)  # ordered by path ⇒ per-dir filename order
+    findings.extend(make_finding(f"DM-{n:03d}", "major", "version-order", issue, owner_suggestion="A07")
+                    for n, issue in enumerate(version_issues, len(findings) + 1))
     blocking = [f for f in findings if f["severity"] in ("major", "critical", "blocker")]
     status = "fail" if blocking else "ok"
     return {"status": status, "migrations": len(files), "files": [str(f) for f in files], "irreversible": irreversible,

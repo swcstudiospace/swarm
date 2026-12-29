@@ -77,13 +77,18 @@ import re
 import stat
 import sys
 from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from itertools import accumulate, batched, islice, starmap, tee
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
 from swarm.tools.a20_tools import tag_coverage  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 try:
     import yaml
@@ -133,6 +138,7 @@ TAGGABLE_CFN = {
 }
 LIFECYCLE_TF = {"aws_s3_bucket": "s3", "aws_cloudwatch_log_group": "logs", "aws_ecr_repository": "ecr"}
 LIFECYCLE_CFN = {"AWS::S3::Bucket": "s3", "AWS::Logs::LogGroup": "logs", "AWS::ECR::Repository": "ecr"}
+LIFECYCLE_RESOURCE_TARGETS = {"aws_s3_bucket_lifecycle_configuration": "aws_s3_bucket", "aws_ecr_lifecycle_policy": "aws_ecr_repository"}
 LIFECYCLE_ADVICE = {
     "s3": "add a lifecycle rule (transition cold data, abort incomplete multipart uploads; any expiry is the data owner's decision)",
     "logs": "set retention_in_days (the owner chooses it): a log group without retention keeps data forever",
@@ -146,133 +152,136 @@ _UNKNOWN = "(expression)"
 # --- Terraform (HCL) -------------------------------------------------------------------------------------------
 
 
-def _template_end(text: str, i: int) -> int:
-    """Index just past the `}` that closes a template sequence whose body starts at `i` (after `${` or `%{`); strings
-    inside it are lexed as strings, so a brace or a quote in them does not count. Unterminated: len(text)."""
-    depth, n = 1, len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            i = _string_end(text, i)
-        elif ch == "{":
-            depth += 1
-            i += 1
-        elif ch == "}":
-            depth -= 1
-            i += 1
-            if depth == 0:
-                return i
-        else:
-            i += 1
-    return n
+_TEMPLATE_MARK = re.compile(r'["{}]')
+# string text up to the closing quote, the line end or a template opener; an escaped opener (`$${`, `%%{`) is text
+_STRING_RUN = re.compile(r'(?:[^"\\\n$%]++|\\[\s\S]|\$\$\{|%%\{|[$%](?!\{))*+')
+_HCL_MARK = re.compile(r'#|//|/\*|"|<<')
+_HEREDOC = re.compile(r"<<[-~]?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n")
+_NOT_NEWLINE = re.compile(r"[^\n]")
+_BRACKET = re.compile(r"[{\[(}\])]")
+_REST_OF_LINE = re.compile(r"[^\n]*")
 
 
 def _string_end(text: str, i: int) -> int:
     """Index just past the quoted string that opens at `text[i]`. A string cannot span lines, so a stray quote ends at
-    the line end; `${ ... }` and `%{ ... }` sequences may nest quoted strings and span lines; `$${` and `%%{` are literal."""
-    j, n = i + 1, len(text)
-    while j < n:
-        ch = text[j]
-        if ch == "\\":
-            j += 2
-        elif ch == '"':
-            return j + 1
-        elif ch == "\n":
-            return j
-        elif ch in "$%" and text.startswith(ch + "{", j + 1):
-            j += 3  # escaped template opener: literal text
-        elif ch in "$%" and text.startswith("{", j + 1):
-            j = _template_end(text, j + 2)
+    the line end; `${ ... }` and `%{ ... }` sequences may nest quoted strings and span lines; `$${` and `%%{` are literal.
+    Unterminated at the end of the text: len(text)."""
+    # one entry per open string (0) or template sequence (its brace depth), innermost last: nesting uses no call frames
+    frames = [0]
+    deepest = sys.getrecursionlimit()  # a deeper nest is refused as too deep to parse
+
+    def in_string(at: int) -> int | kernel.Land[int]:
+        stop = _STRING_RUN.match(text, at).end()  # type: ignore[union-attr]  # the run may be empty, so it always matches
+        if text.startswith(("${", "%{"), stop):
+            if len(frames) >= deepest:
+                raise RecursionError("template sequences are nested too deeply")
+            frames.append(1)
+            return stop + 2
+        if text.startswith('"', stop):
+            end = stop + 1
+        elif text.startswith("\n", stop):
+            end = stop
         else:
-            j += 1
-    return n
+            return kernel.Land(len(text))
+        frames.pop()
+        return end if frames else kernel.Land(end)
+
+    def in_template(at: int) -> int | kernel.Land[int]:
+        mark = _TEMPLATE_MARK.search(text, at)
+        if mark is None:
+            return kernel.Land(len(text))
+        if mark[0] == '"':
+            frames.append(0)
+        else:
+            frames[-1] += 1 if mark[0] == "{" else -1
+            if frames[-1] == 0:
+                frames.pop()  # back in the string that opened the sequence
+        return mark.end()
+
+    return kernel.drive(lambda at: in_template(at) if frames[-1] else in_string(at), i + 1)
 
 
 def _mask_hcl(text: str) -> tuple[str, str]:
     """(masked, skeleton), both the same length as `text`. masked blanks comments and heredoc bodies; skeleton also
     blanks string contents (quotes kept), so brace depth can be counted without being fooled by "${...}"."""
     masked, skeleton = list(text), list(text)
-    i, n = 0, len(text)
+    n = len(text)
 
     def blank(start: int, stop: int, both: bool = True) -> None:
-        for k in range(start, stop):
-            if text[k] != "\n":
-                skeleton[k] = " "
-                if both:
-                    masked[k] = " "
+        spaces = _NOT_NEWLINE.sub(" ", text[start:stop])
+        skeleton[start:stop] = spaces
+        if both:
+            masked[start:stop] = spaces
 
-    while i < n:
-        ch = text[i]
-        if ch == "#" or text.startswith("//", i):
+    def next_region(at: int) -> int | kernel.Land[None]:
+        mark = _HCL_MARK.search(text, at)
+        if mark is None:
+            return kernel.Land(None)
+        i = mark.start()
+        if mark[0] in ("#", "//"):
             end = text.find("\n", i)
             end = n if end < 0 else end
             blank(i, end)
-            i = end
-        elif text.startswith("/*", i):
+            return end
+        if mark[0] == "/*":
             end = text.find("*/", i + 2)
             end = n if end < 0 else end + 2
             blank(i, end)
-            i = end
-        elif ch == '"':
+            return end
+        if mark[0] == '"':
             end = _string_end(text, i)
             closed = end - 1 if end <= n and end > i + 1 and text[end - 1] == '"' else end
             blank(i + 1, closed, both=False)
-            i = end
-        else:
-            heredoc = re.match(r"<<[-~]?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\r?\n", text[i:i + 80]) if ch == "<" else None
-            if heredoc:
-                tag = heredoc.group(1)
-                body_start = i + heredoc.end()
-                end_match = re.compile(rf"^[ \t]*{re.escape(tag)}[ \t\r]*$", re.M).search(text, body_start)
-                end = end_match.end() if end_match else n
-                blank(body_start, end)
-                i = end
-            else:
-                i += 1
+            return end
+        heredoc = _HEREDOC.match(text, i, i + 80)
+        if not heredoc:
+            return i + 1
+        body_start = heredoc.end()
+        end_match = re.compile(rf"^[ \t]*{re.escape(heredoc.group(1))}[ \t\r]*$", re.M).search(text, body_start)
+        end = end_match.end() if end_match else n
+        blank(body_start, end)
+        return end
+
+    kernel.drive(next_region, 0)
     return "".join(masked), "".join(skeleton)
 
 
 def _close_index(skeleton: str, open_index: int) -> int:
     """Index of the bracket closing the one at `open_index`, or -1."""
-    depth = 0
-    for k in range(open_index, len(skeleton)):
-        ch = skeleton[k]
-        if ch in "{[(":
-            depth += 1
-        elif ch in "}])":
-            depth -= 1
-            if depth == 0:
-                return k
-    return -1
+    marks, counted = tee(_BRACKET.finditer(skeleton, open_index))
+    depths = accumulate(1 if mark[0] in "{[(" else -1 for mark in counted)
+    return next((mark.start() for mark, depth in zip(marks, depths) if depth == 0 and mark[0] in "}])"), -1)
+
+
+def _nesting(line: str) -> int:
+    """How many more brackets `line` opens than it closes."""
+    return sum(map(line.count, "{[(")) - sum(map(line.count, "}])"))
+
+
+def _top_level_lines(skeleton: str) -> Iterator[tuple[int, str]]:
+    """(offset, line) of every line of `skeleton` that starts at bracket depth 0, lazily."""
+    lines = skeleton.split("\n")
+    offsets = accumulate((len(line) + 1 for line in lines), initial=0)
+    depths = accumulate(map(_nesting, lines), initial=0)
+    return ((offset, line) for line, offset, depth in zip(lines, offsets, depths) if depth == 0)
 
 
 def _top_level_attr(masked: str, skeleton: str, name: str) -> str | None:
     """Raw value text of a depth-0 attribute `name = value` inside a block body, else None."""
-    depth = 0
-    pos = 0
     pattern = re.compile(rf"[ \t]*{re.escape(name)}[ \t]*=[ \t]*")
-    for line in skeleton.split("\n"):
-        if depth == 0:
-            match = pattern.match(line)
-            if match:
-                start = pos + match.end()
-                if start < len(masked) and masked[start] in "{[(":
-                    end = _close_index(skeleton, start)
-                    return masked[start:end + 1] if end >= 0 else masked[start:pos + len(line)]
-                return masked[start:pos + len(line)].strip()
-        depth += sum(line.count(c) for c in "{[(") - sum(line.count(c) for c in "}])")
-        pos += len(line) + 1
-    return None
+    found = next(((offset + match.end(), offset + len(line)) for offset, line in _top_level_lines(skeleton) if (match := pattern.match(line))), None)
+    if found is None:
+        return None
+    start, line_end = found
+    if start < len(masked) and masked[start] in "{[(":
+        end = _close_index(skeleton, start)
+        return masked[start:end + 1] if end >= 0 else masked[start:line_end]
+    return masked[start:line_end].strip()
 
 
 def _has_top_level_block(skeleton: str, name: str) -> bool:
-    depth = 0
     pattern = re.compile(rf"[ \t]*{re.escape(name)}\b[^=\n{{]*\{{")
-    for line in skeleton.split("\n"):
-        if depth == 0 and pattern.match(line):
-            return True
-        depth += sum(line.count(c) for c in "{[(") - sum(line.count(c) for c in "}])")
-    return False
+    return any(pattern.match(line) for _, line in _top_level_lines(skeleton))
 
 
 _HCL_TAG_ENTRY = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|([A-Za-z0-9_.:/-]+))[ \t]*=[ \t]*("(?:[^"\\]|\\.)*"|[^,\n}]+)')
@@ -289,6 +298,12 @@ def _literal_map(raw: str | None) -> bool:
     return raw is not None and raw.startswith("{") and re.match(r"\{\s*for\b", raw) is None
 
 
+def _hcl_tag_value(raw: str) -> str:
+    """The text of a plain quoted tag value, else _UNKNOWN."""
+    quoted = re.fullmatch(r'"(.*)"', raw)
+    return quoted.group(1) if quoted and not _HCL_INTERPOLATED.search(quoted.group(1)) else _UNKNOWN
+
+
 def _hcl_tags(masked: str, skeleton: str) -> dict | None:
     """Literal tag map of the block, {} when there is no tags attribute, None when it is not a literal map or a tag key is
     an interpolation (the key is then unknown, so the map cannot be judged; _hcl_tag_key_reasons names the key)."""
@@ -300,11 +315,7 @@ def _hcl_tags(masked: str, skeleton: str) -> dict | None:
     entries = _hcl_tag_entries(raw)
     if any(_HCL_INTERPOLATED.search(key) for key, _ in entries):
         return None
-    tags: dict[str, str] = {}
-    for key, value in entries:
-        quoted = re.fullmatch(r'"(.*)"', value)
-        tags[key] = quoted.group(1) if quoted and not _HCL_INTERPOLATED.search(quoted.group(1)) else _UNKNOWN
-    return tags
+    return {key: _hcl_tag_value(value) for key, value in entries}
 
 
 def _hcl_tag_key_reasons(rtype: str, body_m: str, body_s: str) -> list[str]:
@@ -423,13 +434,9 @@ def _dir_key(rel: str) -> str:
 
 def _blocks(masked: str, skeleton: str, kind: str) -> list[tuple[str, str]]:
     """(masked, skeleton) bodies of every `kind "label" { ... }` block whose braces balance."""
-    bodies = []
-    for head in re.finditer(rf'^[ \t]*{kind}[ \t]+"[^"]*"[ \t]*\{{', masked, re.M):
-        open_index = head.end() - 1
-        close = _close_index(skeleton, open_index)
-        if close >= 0:
-            bodies.append((masked[open_index + 1:close], skeleton[open_index + 1:close]))
-    return bodies
+    heads = re.finditer(rf'^[ \t]*{kind}[ \t]+"[^"]*"[ \t]*\{{', masked, re.M)
+    spans = ((head.end(), _close_index(skeleton, head.end() - 1)) for head in heads)
+    return [(masked[start:close], skeleton[start:close]) for start, close in spans if close >= 0]
 
 
 _HCL_PROVIDER_PASS = re.compile(r"([A-Za-z0-9_-]+)\s*=\s*[A-Za-z0-9_-]+(?:\.([A-Za-z0-9_-]+))?")
@@ -461,68 +468,73 @@ def _hcl_scope(directory: str, masked: str, skeleton: str) -> tuple[set[str], bo
     of its own (Terraform does not pass the default provider down to such a module), and the local child modules it calls, each as its
     directory and the providers it is passed (see _module_providers). Only a default_tags block of a provider counts: a variable or local
     with that name tags nothing."""
-    tagged: set[str] = set()
-    own_provider = False
-    for bm, bs in _blocks(masked, skeleton, "provider"):
-        alias = _top_level_attr(bm, bs, "alias")
-        if alias is None:
-            own_provider = True
-        if _has_top_level_block(bs, "default_tags"):
-            tagged.add((alias or "").strip('"'))
-    calls = []
-    for bm, bs in _blocks(masked, skeleton, "module"):
-        local = re.fullmatch(r'"(\.\.?/[^"$]*)"', _top_level_attr(bm, bs, "source") or "")
-        if local:
-            calls.append((posixpath.normpath(posixpath.join(directory, local.group(1))), _module_providers(_top_level_attr(bm, bs, "providers"))))
+    providers = [(_top_level_attr(bm, bs, "alias"), _has_top_level_block(bs, "default_tags")) for bm, bs in _blocks(masked, skeleton, "provider")]
+    tagged = {(alias or "").strip('"') for alias, default_tags in providers if default_tags}
+    own_provider = any(alias is None for alias, _ in providers)
+    modules = (
+        (re.fullmatch(r'"(\.\.?/[^"$]*)"', _top_level_attr(bm, bs, "source") or ""), bm, bs)
+        for bm, bs in _blocks(masked, skeleton, "module")
+    )
+    calls = [
+        (posixpath.normpath(posixpath.join(directory, local.group(1))), _module_providers(_top_level_attr(bm, bs, "providers")))
+        for local, bm, bs in modules if local
+    ]
     return tagged, own_provider, calls
+
+
+def _hcl_resource_fact(path: str, rtype: str, name: str, line: int, body_m: str, body_s: str) -> dict:
+    instance_types = [m.group(2) for m in re.finditer(r'\b(instance_type|instance_class|node_type)[ \t]*=[ \t]*"([^"$]+)"', body_m)]
+    listed = _top_level_attr(body_m, body_s, "instance_types")
+    if listed:
+        instance_types += re.findall(r'"([^"$]+)"', listed)
+    volume_types = [m.group(1) for m in re.finditer(r'\bvolume_type[ \t]*=[ \t]*"([^"$]+)"', body_m)]
+    if rtype == "aws_ebs_volume":
+        own = _top_level_attr(body_m, body_s, "type")
+        if own and re.fullmatch(r'"[^"$]+"', own):
+            volume_types.append(own.strip('"'))
+    retention = _top_level_attr(body_m, body_s, "retention_in_days")
+    lifecycle = _hcl_lifecycle(rtype, body_m, body_s, retention)
+    return {
+        "file": path, "line": line, "ref": f"{rtype}.{name}", "type": rtype, "name": name,
+        "source": "terraform", "instance_types": instance_types, "volume_types": volume_types,
+        "tags": _hcl_tags(body_m, body_s) if rtype in TAGGABLE_TF else None,
+        "provider_alias": _provider_alias(_top_level_attr(body_m, body_s, "provider")),
+        "lifecycle": lifecycle,
+        "body": body_m,
+        "unevaluated": _hcl_unevaluated(rtype, body_m, body_s) + _retention_reason(LIFECYCLE_TF.get(rtype), lifecycle) + _hcl_tag_key_reasons(rtype, body_m, body_s),
+    }
+
+
+def _hcl_module_block_fact(path: str, label: str, line: int, open_index: int, masked: str, skeleton: str) -> dict:
+    close = _close_index(skeleton, open_index)
+    if close < 0:  # unbalanced braces: the source is unknown, so the block is an unanalysed input
+        return _module_fact(path, label, line, None, [])
+    body_m, body_s = masked[open_index + 1:close], skeleton[open_index + 1:close]
+    source = re.fullmatch(r'"(\.\.?/[^"$]*)"', _top_level_attr(body_m, body_s, "source") or "")
+    child = posixpath.normpath(posixpath.join(_dir_key(path), source.group(1))) if source else None
+    constructs = [reason for key, reason in (("count", COUNT_REASON), ("for_each", FOR_EACH_REASON)) if _top_level_attr(body_m, body_s, key) is not None]
+    return _module_fact(path, label, line, child, constructs)
 
 
 def _hcl_facts(path: str, text: str) -> tuple[list[dict], tuple[set[str], bool, list[tuple[str, object]]], int]:
     """Resource facts of one .tf file, its provider and module scope (see _hcl_scope), and how many resource blocks could
     not be delimited (unbalanced braces) and were therefore not evaluated."""
     masked, skeleton = _mask_hcl(text)
-    facts = []
-    unclosed = 0
     newlines = [index for index, char in enumerate(text) if char == "\n"]
-    for head in re.finditer(r'^[ \t]*resource[ \t]+"([A-Za-z0-9_]+)"[ \t]+"([^"]+)"[ \t]*\{', masked, re.M):
-        open_index = head.end() - 1
-        close = _close_index(skeleton, open_index)
-        if close < 0:
-            unclosed += 1
-            continue
-        body_m, body_s = masked[open_index + 1:close], skeleton[open_index + 1:close]
-        rtype, name = head.group(1), head.group(2)
-        instance_types = [m.group(2) for m in re.finditer(r'\b(instance_type|instance_class|node_type)[ \t]*=[ \t]*"([^"$]+)"', body_m)]
-        listed = _top_level_attr(body_m, body_s, "instance_types")
-        if listed:
-            instance_types += re.findall(r'"([^"$]+)"', listed)
-        volume_types = [m.group(1) for m in re.finditer(r'\bvolume_type[ \t]*=[ \t]*"([^"$]+)"', body_m)]
-        if rtype == "aws_ebs_volume":
-            own = _top_level_attr(body_m, body_s, "type")
-            if own and re.fullmatch(r'"[^"$]+"', own):
-                volume_types.append(own.strip('"'))
-        retention = _top_level_attr(body_m, body_s, "retention_in_days")
-        facts.append({
-            "file": path, "line": bisect_left(newlines, head.start()) + 1, "ref": f"{rtype}.{name}", "type": rtype, "name": name,
-            "source": "terraform", "instance_types": instance_types, "volume_types": volume_types,
-            "tags": _hcl_tags(body_m, body_s) if rtype in TAGGABLE_TF else None,
-            "provider_alias": _provider_alias(_top_level_attr(body_m, body_s, "provider")),
-            "lifecycle": _hcl_lifecycle(rtype, body_m, body_s, retention),
-            "body": body_m,
-            "unevaluated": _hcl_unevaluated(rtype, body_m, body_s) + _retention_reason(LIFECYCLE_TF.get(rtype), _hcl_lifecycle(rtype, body_m, body_s, retention)) + _hcl_tag_key_reasons(rtype, body_m, body_s),
-        })
-    for head in re.finditer(r'^[ \t]*module[ \t]+"([^"]+)"[ \t]*\{', masked, re.M):
-        line = bisect_left(newlines, head.start()) + 1
-        close = _close_index(skeleton, head.end() - 1)
-        if close < 0:  # unbalanced braces: the source is unknown, so the block is an unanalysed input
-            facts.append(_module_fact(path, head.group(1), line, None, []))
-            continue
-        body_m, body_s = masked[head.end():close], skeleton[head.end():close]
-        source = re.fullmatch(r'"(\.\.?/[^"$]*)"', _top_level_attr(body_m, body_s, "source") or "")
-        child = posixpath.normpath(posixpath.join(_dir_key(path), source.group(1))) if source else None
-        constructs = [reason for key, reason in (("count", COUNT_REASON), ("for_each", FOR_EACH_REASON)) if _top_level_attr(body_m, body_s, key) is not None]
-        facts.append(_module_fact(path, head.group(1), line, child, constructs))
-    return facts, _hcl_scope(_dir_key(path), masked, skeleton), unclosed
+    resources = [
+        (head, _close_index(skeleton, head.end() - 1))
+        for head in re.finditer(r'^[ \t]*resource[ \t]+"([A-Za-z0-9_]+)"[ \t]+"([^"]+)"[ \t]*\{', masked, re.M)
+    ]
+    facts = [
+        _hcl_resource_fact(path, head.group(1), head.group(2), bisect_left(newlines, head.start()) + 1,
+                           masked[head.end():close], skeleton[head.end():close])
+        for head, close in resources if close >= 0
+    ]
+    facts.extend(
+        _hcl_module_block_fact(path, head.group(1), bisect_left(newlines, head.start()) + 1, head.end() - 1, masked, skeleton)
+        for head in re.finditer(r'^[ \t]*module[ \t]+"([^"]+)"[ \t]*\{', masked, re.M)
+    )
+    return facts, _hcl_scope(_dir_key(path), masked, skeleton), sum(close < 0 for _, close in resources)
 
 
 def _hcl_lifecycle(rtype: str, body_m: str, body_s: str, retention: str | None) -> bool | None:
@@ -550,14 +562,14 @@ def _walk(value, keys, found: list, seen: set | None = None) -> None:
     if not isinstance(value, (dict, list)) or id(value) in seen:
         return
     seen.add(id(value))
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if key in keys:
-                found.extend(item for item in (child if isinstance(child, list) else [child]) if isinstance(item, str))
-            _walk(child, keys, found, seen)
-    else:
-        for child in value:
-            _walk(child, keys, found, seen)
+
+    def collected(key: object, child: object) -> object:
+        if key in keys:
+            found.extend(item for item in (child if isinstance(child, list) else [child]) if isinstance(item, str))
+        return child
+
+    # a comprehension calling _walk itself: one frame per level of nesting
+    [_walk(child, keys, found, seen) for child in (starmap(collected, value.items()) if isinstance(value, dict) else value)]
 
 
 def _strings(value, seen: set | None = None) -> list[str]:
@@ -568,10 +580,7 @@ def _strings(value, seen: set | None = None) -> list[str]:
     if not isinstance(value, (dict, list)) or id(value) in seen:
         return []
     seen.add(id(value))
-    out: list[str] = []
-    for child in (value.values() if isinstance(value, dict) else value):
-        out.extend(_strings(child, seen))
-    return out
+    return [text for child in (value.values() if isinstance(value, dict) else value) for text in _strings(child, seen)]
 
 
 def _tag_map(raw) -> dict | None:
@@ -582,14 +591,12 @@ def _tag_map(raw) -> dict | None:
             return None
         return {str(k): v if isinstance(v, str) else _UNKNOWN for k, v in raw.items()}
     if isinstance(raw, list):
-        tags: dict[str, str] = {}
-        for item in raw:
-            key = item.get("Key", item.get("key")) if isinstance(item, dict) else None
-            if not isinstance(key, str):
-                return None
-            value = item.get("Value", item.get("value"))
-            tags[key] = value if isinstance(value, str) else _UNKNOWN
-        return tags
+        entries = [item if isinstance(item, dict) else {} for item in raw]
+        keys = [entry.get("Key", entry.get("key")) for entry in entries]
+        if not all(isinstance(key, str) for key in keys):
+            return None
+        values = (entry.get("Value", entry.get("value")) for entry in entries)
+        return {key: value if isinstance(value, str) else _UNKNOWN for key, value in zip(keys, values)}
     return None
 
 
@@ -606,42 +613,52 @@ TF_VALUE_KEYS = ("instance_type", "instance_class", "node_type", "instance_types
 CFN_VALUE_KEYS = ("InstanceType", "InstanceTypes", "DBInstanceClass", "CacheNodeType", "VolumeType")
 
 
+def _value_kind(value: object) -> str:
+    if isinstance(value, str):
+        return "an interpolation"
+    return "an intrinsic function" if _is_intrinsic(value) else "an expression"
+
+
 def _value_problems(key: str, value) -> list[str]:
     """Reasons for a type value that is not a plain string: an interpolation, an intrinsic function or another
     expression. The value itself is never echoed."""
-    out = []
-    for item in value if isinstance(value, list) else [value]:
-        if isinstance(item, str) and "${" not in item and "%{" not in item:
-            continue
-        if isinstance(item, str):
-            out.append(f"{key} is an interpolation and was not evaluated")
-        elif isinstance(item, dict) and any(k == "Ref" or str(k).startswith("Fn::") for k in item):
-            out.append(f"{key} is an intrinsic function and was not evaluated")
-        else:
-            out.append(f"{key} is an expression and was not evaluated")
-    return out
+    return [
+        f"{key} is {_value_kind(item)} and was not evaluated"
+        for item in (value if isinstance(value, list) else [value])
+        if not (isinstance(item, str) and "${" not in item and "%{" not in item)
+    ]
+
+
+def _mapping_entries(node: object) -> Iterator[tuple[object, object]]:
+    """Every (key, value) entry of every mapping at or below `node`, depth first; shared YAML aliases are visited once."""
+    stack, seen = [node], set()
+
+    def expand() -> Iterable[tuple[object, object]]:
+        current = stack.pop()
+        if id(current) in seen:
+            return ()
+        seen.add(id(current))
+        if isinstance(current, dict):
+            stack.extend(current.values())
+            return current.items()
+        if isinstance(current, list):
+            stack.extend(current)
+        return ()
+
+    return kernel.emit_while(lambda: stack, expand)
 
 
 def _doc_unevaluated(node, keys: tuple[str, ...], structural: bool) -> list[str]:
     """Reasons for every type value under `keys`, at any depth, that is not a plain string; with `structural`, every
-    Terraform `dynamic` block as well. Shared YAML aliases are visited once."""
-    out: list[str] = []
-    stack, seen = [node], set()
-    while stack:
-        current = stack.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, dict):
-            for key, child in current.items():
-                if key in keys:
-                    out.extend(_value_problems(str(key), child))
-                if structural and key == "dynamic" and isinstance(child, (dict, list)):
-                    out.append("dynamic block is not evaluated")
-                stack.append(child)
-        elif isinstance(current, list):
-            stack.extend(current)
-    return out
+    Terraform `dynamic` block as well."""
+    return [
+        reason
+        for key, child in _mapping_entries(node)
+        for reason in (
+            *(_value_problems(str(key), child) if key in keys else ()),
+            *(("dynamic block is not evaluated",) if structural and key == "dynamic" and isinstance(child, (dict, list)) else ()),
+        )
+    ]
 
 
 def _tf_json_tag_key_reasons(rtype: str, attrs: dict) -> list[str]:
@@ -688,13 +705,12 @@ def _hcl_family(raw: str) -> str:
 def _hcl_unevaluated(rtype: str, body_m: str, body_s: str) -> list[str]:
     """Constructs in one resource body that A20 does not evaluate, as reasons without their values. Attribute names are
     found in the skeleton, so text inside strings and comments is never read as an attribute."""
-    out: list[str] = []
-    for name in _HCL_SCALARS:
-        for match in re.finditer(rf"\b{name}[ \t]*=[ \t]*", body_s):
-            end = body_m.find("\n", match.end())
-            raw = body_m[match.end(): len(body_m) if end < 0 else end].strip()
-            if not _HCL_LITERAL.match(raw):
-                out.append(f"{name} is {_hcl_family(raw)} and was not evaluated")
+    raws = (
+        (name, _REST_OF_LINE.match(body_m, match.end())[0].strip())  # type: ignore[index]  # it may be empty, so it always matches
+        for name in _HCL_SCALARS
+        for match in re.finditer(rf"\b{name}[ \t]*=[ \t]*", body_s)
+    )
+    out = [f"{name} is {_hcl_family(raw)} and was not evaluated" for name, raw in raws if not _HCL_LITERAL.match(raw)]
     listed = _top_level_attr(body_m, body_s, "instance_types")
     if listed is not None and not _HCL_LIST.fullmatch(listed):
         out.append(f"instance_types is {_hcl_family(listed)} and was not evaluated")
@@ -735,20 +751,93 @@ def _unevaluated(fact: dict, analysed_dirs: set[str]) -> list[str]:
     return [MODULE_REASON, *fact["unevaluated"]]
 
 
+def _is_module_block(block: object) -> bool:
+    return isinstance(block, dict) and isinstance(block.get("source"), str)
+
+
 def _tf_json_modules(value) -> tuple[list[tuple[str, dict]], list[str]]:
     """(block entries, other entries) of a top-level `module` value. A value is a Terraform module mapping only when at least one
     entry is a block (a mapping, or a one-element list holding one, with a string `source`): then each block is a module block and
     each other entry is named as an unevaluated module entry. A value with no block entry, such as {"a": 1}, is an ordinary object."""
     if not isinstance(value, dict):
         return [], []
-    blocks, others = [], []
-    for label, body in value.items():
-        block = body[0] if isinstance(body, list) and body else body
-        if isinstance(block, dict) and isinstance(block.get("source"), str):
-            blocks.append((str(label), block))
-        else:
-            others.append(str(label))
-    return (blocks, others) if blocks else ([], [])
+    entries = [(str(label), body[0] if isinstance(body, list) and body else body) for label, body in value.items()]
+    blocks = [(label, block) for label, block in entries if _is_module_block(block)]
+    return (blocks, [label for label, block in entries if not _is_module_block(block)]) if blocks else ([], [])
+
+
+def _tf_json_fact(path: str, rtype: str, name: str, attrs: object) -> dict:
+    attrs = attrs[0] if isinstance(attrs, list) and attrs else attrs
+    attrs = attrs if isinstance(attrs, dict) else {}
+    instance_types: list = []
+    volume_types: list = []
+    _walk(attrs, ("instance_type", "instance_class", "node_type", "instance_types"), instance_types)
+    _walk(attrs, ("volume_type",), volume_types)
+    if rtype == "aws_ebs_volume":
+        _walk({"volume_type": attrs.get("type")}, ("volume_type",), volume_types)
+    kind = LIFECYCLE_TF.get(rtype)
+    lifecycle = None
+    if kind == "s3":
+        lifecycle = "lifecycle_rule" in attrs
+    elif kind == "logs":
+        lifecycle = _retention_of(attrs, "retention_in_days")
+    elif kind == "ecr":
+        lifecycle = False
+    tags = None
+    if rtype in TAGGABLE_TF:
+        tags = None if _tf_json_tag_key_reasons(rtype, attrs) else _tf_json_tag_values(_declared_tags(attrs, "tags"))
+    return {"file": path, "line": 0, "ref": f"{rtype}.{name}", "type": rtype, "name": name, "source": "terraform",
+            "instance_types": instance_types, "volume_types": volume_types, "tags": tags,
+            "provider_alias": _provider_alias(attrs["provider"] if "provider" in attrs else None),
+            "lifecycle": lifecycle, "body": " ".join(_strings(attrs)), "unevaluated": _tf_json_unevaluated(rtype, attrs) + _retention_reason(kind, lifecycle)}
+
+
+def _tf_json_module_fact(path: str, label: str, body: dict) -> dict:
+    source = body["source"]
+    local = posixpath.normpath(posixpath.join(_dir_key(path), source)) if re.fullmatch(r"\.\.?/[^$]*", source) else None
+    constructs = [reason for key, reason in (("count", COUNT_REASON), ("for_each", FOR_EACH_REASON)) if key in body]
+    return _module_fact(path, label, 0, local, constructs)
+
+
+def _cfn_fact(path: str, name: str, res: object) -> dict:
+    if not isinstance(res, dict):
+        return _unevaluated_fact(path, name, "resource body is not a mapping and was not evaluated")
+    if not isinstance(res.get("Type"), str):
+        return _unevaluated_fact(path, name, "resource Type is not a literal string and the resource was not evaluated")
+    rtype, raw_props = res["Type"], res.get("Properties")
+    if raw_props is None or (isinstance(raw_props, dict) and not _is_intrinsic(raw_props)):
+        props, unknown = raw_props or {}, None
+    elif _is_intrinsic(raw_props):
+        props, unknown = {}, "Properties is an intrinsic function and was not evaluated"
+    else:
+        props, unknown = {}, "Properties is not a mapping and was not evaluated"
+    instance_types: list = []
+    volume_types: list = []
+    _walk(props, ("InstanceType", "InstanceTypes", "DBInstanceClass", "CacheNodeType"), instance_types)
+    _walk(props, ("VolumeType",), volume_types)
+    kind = LIFECYCLE_CFN.get(rtype)
+    lifecycle, tags = None, None
+    if unknown is None:
+        if kind == "s3":
+            lifecycle = bool(props.get("LifecycleConfiguration"))
+        elif kind == "logs":
+            lifecycle = _retention_of(props, "RetentionInDays")
+        elif kind == "ecr":
+            lifecycle = bool(props.get("LifecyclePolicy"))
+        tags = _declared_tags(props, "Tags") if rtype in TAGGABLE_CFN else None
+        unevaluated = _doc_unevaluated(props, CFN_VALUE_KEYS, structural=False) + _retention_reason(kind, lifecycle)
+    else:
+        unevaluated = [unknown]
+    return {"file": path, "line": 0, "ref": f"{rtype}:{name}", "type": rtype, "name": name, "source": "cloudformation",
+            "instance_types": instance_types, "volume_types": volume_types, "tags": tags,
+            "lifecycle": lifecycle, "body": "", "unevaluated": unevaluated}
+
+
+def _list_item_notes(path: str, label: str, index: int, item: object) -> list[dict]:
+    """What is wrong with a *List item itself, before the facts of the item."""
+    if not isinstance(item, dict):
+        return [_unevaluated_fact(path, f"{label}[{index}]", f"{label} item is not a mapping and was not evaluated")]
+    return [] if isinstance(item.get("kind"), str) else [_unevaluated_fact(path, f"{label}[{index}]", f"{label} item has no kind and was not evaluated")]
 
 
 def _doc_facts(path: str, doc) -> list[dict]:
@@ -756,87 +845,32 @@ def _doc_facts(path: str, doc) -> list[dict]:
     if not isinstance(doc, dict):
         return facts
     if path.lower().endswith(".tf.json") and isinstance(doc.get("resource"), dict):  # Terraform JSON: read only from *.tf.json files
-        for rtype, named in doc["resource"].items():
-            for name, attrs in (named.items() if isinstance(named, dict) else []):
-                attrs = attrs[0] if isinstance(attrs, list) and attrs else attrs
-                attrs = attrs if isinstance(attrs, dict) else {}
-                instance_types, volume_types = [], []
-                _walk(attrs, ("instance_type", "instance_class", "node_type", "instance_types"), instance_types)
-                _walk(attrs, ("volume_type",), volume_types)
-                if rtype == "aws_ebs_volume":
-                    _walk({"volume_type": attrs.get("type")}, ("volume_type",), volume_types)
-                kind = LIFECYCLE_TF.get(rtype)
-                lifecycle = None
-                if kind == "s3":
-                    lifecycle = "lifecycle_rule" in attrs
-                elif kind == "logs":
-                    lifecycle = _retention_of(attrs, "retention_in_days")
-                elif kind == "ecr":
-                    lifecycle = False
-                tags = None
-                if rtype in TAGGABLE_TF:
-                    tags = None if _tf_json_tag_key_reasons(rtype, attrs) else _tf_json_tag_values(_declared_tags(attrs, "tags"))
-                facts.append({"file": path, "line": 0, "ref": f"{rtype}.{name}", "type": rtype, "name": name, "source": "terraform",
-                              "instance_types": instance_types, "volume_types": volume_types, "tags": tags,
-                              "provider_alias": _provider_alias(attrs["provider"] if "provider" in attrs else None),
-                              "lifecycle": lifecycle, "body": " ".join(_strings(attrs)), "unevaluated": _tf_json_unevaluated(rtype, attrs) + _retention_reason(LIFECYCLE_TF.get(rtype), lifecycle)})
+        facts.extend(
+            _tf_json_fact(path, rtype, name, attrs)
+            for rtype, named in doc["resource"].items() if isinstance(named, dict)
+            for name, attrs in named.items()
+        )
     if path.lower().endswith(".tf.json"):  # Terraform reads JSON configuration only from *.tf.json files: elsewhere a module key is data
         blocks, others = _tf_json_modules(doc.get("module"))
-        for label, body in blocks:  # Terraform JSON module blocks: each is not evaluated
-            source = body["source"]
-            local = posixpath.normpath(posixpath.join(_dir_key(path), source)) if re.fullmatch(r"\.\.?/[^$]*", source) else None
-            constructs = [reason for key, reason in (("count", COUNT_REASON), ("for_each", FOR_EACH_REASON)) if key in body]
-            facts.append(_module_fact(path, label, 0, local, constructs))
-        for label in others:  # a non-block sibling of a Terraform module mapping is named, not silently skipped
-            facts.append(_unevaluated_fact(path, f"module.{label}", "module entry is not a Terraform module block and was not evaluated"))
+        facts.extend(_tf_json_module_fact(path, label, body) for label, body in blocks)  # Terraform JSON module blocks: each is not evaluated
+        facts.extend(  # a non-block sibling of a Terraform module mapping is named, not silently skipped
+            _unevaluated_fact(path, f"module.{label}", "module entry is not a Terraform module block and was not evaluated") for label in others
+        )
     resources = doc.get("Resources")
     if isinstance(resources, dict):  # CloudFormation
-        for name, res in resources.items():
-            if not isinstance(res, dict):
-                facts.append(_unevaluated_fact(path, name, "resource body is not a mapping and was not evaluated"))
-                continue
-            if not isinstance(res.get("Type"), str):
-                facts.append(_unevaluated_fact(path, name, "resource Type is not a literal string and the resource was not evaluated"))
-                continue
-            rtype, raw_props = res["Type"], res.get("Properties")
-            if raw_props is None or (isinstance(raw_props, dict) and not _is_intrinsic(raw_props)):
-                props, unknown = raw_props or {}, None
-            elif _is_intrinsic(raw_props):
-                props, unknown = {}, "Properties is an intrinsic function and was not evaluated"
-            else:
-                props, unknown = {}, "Properties is not a mapping and was not evaluated"
-            instance_types, volume_types = [], []
-            _walk(props, ("InstanceType", "InstanceTypes", "DBInstanceClass", "CacheNodeType"), instance_types)
-            _walk(props, ("VolumeType",), volume_types)
-            kind = LIFECYCLE_CFN.get(rtype)
-            lifecycle, tags = None, None
-            if unknown is None:
-                if kind == "s3":
-                    lifecycle = bool(props.get("LifecycleConfiguration"))
-                elif kind == "logs":
-                    lifecycle = _retention_of(props, "RetentionInDays")
-                elif kind == "ecr":
-                    lifecycle = bool(props.get("LifecyclePolicy"))
-                tags = _declared_tags(props, "Tags") if rtype in TAGGABLE_CFN else None
-                unevaluated = _doc_unevaluated(props, CFN_VALUE_KEYS, structural=False) + _retention_reason(kind, lifecycle)
-            else:
-                unevaluated = [unknown]
-            facts.append({"file": path, "line": 0, "ref": f"{rtype}:{name}", "type": rtype, "name": name, "source": "cloudformation",
-                          "instance_types": instance_types, "volume_types": volume_types, "tags": tags,
-                          "lifecycle": lifecycle, "body": "", "unevaluated": unevaluated})
+        facts.extend(_cfn_fact(path, name, res) for name, res in resources.items())
     kind = doc.get("kind")
     if isinstance(kind, str) and kind.endswith("List"):  # List and every *List kind, each item judged by its own kind
         label = "List" if kind == "List" else kind
         items = doc.get("items")
         if not isinstance(items, list) and (kind == "List" or kind[:-4] in K8S_WORKLOADS):
             facts.append(_unevaluated_fact(path, label, f"{label} items value is not a list and was not evaluated"))
-        for index, item in enumerate(items if isinstance(items, list) else []):
-            if isinstance(item, dict):
-                if not isinstance(item.get("kind"), str):
-                    facts.append(_unevaluated_fact(path, f"{label}[{index}]", f"{label} item has no kind and was not evaluated"))
-                facts.extend(_doc_facts(path, item))
-            else:
-                facts.append(_unevaluated_fact(path, f"{label}[{index}]", f"{label} item is not a mapping and was not evaluated"))
+        facts.extend([  # _doc_facts is called from this comprehension, not a generator: one frame per level of nesting
+            fact
+            for index, item in enumerate(items if isinstance(items, list) else [])
+            for part in (_list_item_notes(path, label, index, item), _doc_facts(path, item) if isinstance(item, dict) else [])
+            for fact in part
+        ])
     elif isinstance(kind, str):
         facts.append(_k8s_fact(path, doc))
     return [f for f in facts if f]
@@ -849,6 +883,15 @@ def _is_intrinsic(value) -> bool:
 
 def _map(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _container_summary(container: dict) -> dict:
+    resources = _map(container.get("resources"))
+    requests, limits = _map(resources.get("requests")), _map(resources.get("limits"))
+    # A limit with no request is copied into the request by Kubernetes
+    # (https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/).
+    return {"name": str(container.get("name", "?")), "requests": sorted({str(k) for k in requests} | {str(k) for k in limits}),
+            "limits": sorted(str(k) for k in limits)}
 
 
 def _k8s_fact(path: str, doc: dict) -> dict | None:
@@ -874,24 +917,18 @@ def _k8s_fact(path: str, doc: dict) -> dict | None:
         return {"file": path, "line": 0, "ref": ref, "type": kind, "name": meta.get("name", "?"), "source": "kubernetes",
                 "instance_types": [], "volume_types": [], "tags": None, "lifecycle": None, "body": "", "containers": [],
                 "unevaluated": ["pod template or spec is not a mapping and the workload was not evaluated"]}
-    containers, bad_entries = [], 0
-    for group in ("containers", "initContainers"):
-        listed = spec.get(group)
-        if listed is not None and not isinstance(listed, list):
-            return {"file": path, "line": 0, "ref": ref, "type": kind, "name": meta.get("name", "?"), "source": "kubernetes",
-                    "instance_types": [], "volume_types": [], "tags": None, "lifecycle": None, "body": "", "containers": containers,
-                    "unevaluated": [f"{group} is not a list and the workload was not evaluated"]}
-        for container in listed or []:
-            if not isinstance(container, dict):
-                bad_entries += 1
-                continue
-            resources = _map(container.get("resources"))
-            requests, limits = _map(resources.get("requests")), _map(resources.get("limits"))
-            # A limit with no request is copied into the request by Kubernetes
-            # (https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/).
-            containers.append({"name": str(container.get("name", "?")), "requests": sorted({str(k) for k in requests} | {str(k) for k in limits}),
-                               "limits": sorted(str(k) for k in limits)})
-    unevaluated = [f"{bad_entries} container entr{'y' if bad_entries == 1 else 'ies'} not a mapping and not evaluated"] if bad_entries else []
+    groups = ("containers", "initContainers")
+    listed = [spec.get(group) for group in groups]
+    broken = next((index for index, items in enumerate(listed) if items is not None and not isinstance(items, list)), None)
+    entries = [container for items in listed[:broken] for container in items or []]
+    containers = [_container_summary(container) for container in entries if isinstance(container, dict)]
+    bad_entries = len(entries) - len(containers)
+    if broken is not None:
+        unevaluated = [f"{groups[broken]} is not a list and the workload was not evaluated"]
+    elif bad_entries:
+        unevaluated = [f"{bad_entries} container entr{'y' if bad_entries == 1 else 'ies'} not a mapping and not evaluated"]
+    else:
+        unevaluated = []
     return {"file": path, "line": 0, "ref": ref, "type": kind, "name": meta.get("name", "?"), "source": "kubernetes",
             "instance_types": [], "volume_types": [], "tags": None, "lifecycle": None, "body": "", "containers": containers,
             "unevaluated": unevaluated}
@@ -936,17 +973,22 @@ def _yaml_loader(found: list):
     def construct_mapping(self, node, deep=False):
         if isinstance(node, yaml.MappingNode):
             seen = set()
-            for key_node, _ in node.value:
-                if key_node.tag == "tag:yaml.org,2002:merge":
-                    continue  # a `<<` merge is flattened by PyYAML; it is not a key
-                key = self.construct_object(key_node, deep=True)
+
+            def record_repeat(key: object) -> None:
                 try:
                     hash(key)
                 except TypeError:
-                    continue  # an unhashable key is rejected by PyYAML itself
+                    return  # an unhashable key is rejected by PyYAML itself
                 if key in seen:
                     found.append((key, node is getattr(self, "root_node", None)))
                 seen.add(key)
+
+            keys = (
+                self.construct_object(key_node, deep=True)
+                for key_node, _ in node.value
+                if key_node.tag != "tag:yaml.org,2002:merge"  # a `<<` merge is flattened by PyYAML; it is not a key
+            )
+            kernel.each(record_repeat, keys)
         return yaml.SafeLoader.construct_mapping(self, node, deep=deep)
 
     Loader.construct_document = construct_document
@@ -979,33 +1021,39 @@ def _size_rank(instance_type: str) -> tuple[str, str, int, bool] | None:
     return prefix or "", family, (int(multiplier) if multiplier else 1) if multiplier is not None else 0, bool(metal)
 
 
-def _k8s_findings(fact: dict) -> list[dict]:
+def _container_findings(fact: dict, container: dict) -> list[dict]:
     out = []
-    for container in fact.get("containers", []):
-        missing = [r for r in ("cpu", "memory") if r not in container["requests"]]
-        if missing:
-            out.append(_finding("k8s-missing-requests", "major", f"{fact['ref']} container {container['name']} has no {' or '.join(missing)} request: the scheduler cannot bin-pack it and cost cannot be attributed (a LimitRange default is not evaluated)", fact, container["name"]))
-        if "memory" not in container["limits"]:
-            out.append(_finding("k8s-missing-limits", "minor", f"{fact['ref']} container {container['name']} has no memory limit: one leak can take the node", fact, container["name"]))
+    missing = [r for r in ("cpu", "memory") if r not in container["requests"]]
+    if missing:
+        out.append(_finding("k8s-missing-requests", "major", f"{fact['ref']} container {container['name']} has no {' or '.join(missing)} request: the scheduler cannot bin-pack it and cost cannot be attributed (a LimitRange default is not evaluated)", fact, container["name"]))
+    if "memory" not in container["limits"]:
+        out.append(_finding("k8s-missing-limits", "minor", f"{fact['ref']} container {container['name']} has no memory limit: one leak can take the node", fact, container["name"]))
+    return out
+
+
+def _k8s_findings(fact: dict) -> list[dict]:
+    return [finding for container in fact.get("containers", []) for finding in _container_findings(fact, container)]
+
+
+def _instance_type_findings(fact: dict, instance_type: str, max_xlarge: int) -> list[dict]:
+    ranked = _size_rank(instance_type)
+    if ranked is None:
+        return []
+    out = []
+    prefix, family, multiplier, metal = ranked
+    if (prefix == "" and family in PREVIOUS_GEN_FAMILIES) or (prefix == "cache" and family in PREVIOUS_GEN_CACHE_FAMILIES):
+        out.append(_finding("iac-previous-generation-instance", "minor", f"{fact['ref']} uses previous-generation {instance_type}: a current family is cheaper per unit of work", fact, instance_type))
+    if metal:
+        out.append(_finding("iac-oversized-instance", "minor", f"{fact['ref']} uses bare-metal {instance_type}: confirm the workload needs the whole host", fact, instance_type))
+    elif multiplier >= 2 * max_xlarge:
+        out.append(_finding("iac-oversized-instance", "major", f"{fact['ref']} uses {instance_type} ({multiplier}xlarge, at least twice the {max_xlarge}xlarge review size): right-size or justify", fact, instance_type))
+    elif multiplier >= max_xlarge:
+        out.append(_finding("iac-oversized-instance", "minor", f"{fact['ref']} uses {instance_type} ({multiplier}xlarge, review size is {max_xlarge}xlarge): confirm utilization", fact, instance_type))
     return out
 
 
 def _instance_findings(fact: dict, max_xlarge: int) -> list[dict]:
-    out = []
-    for instance_type in sorted(set(fact["instance_types"])):
-        ranked = _size_rank(instance_type)
-        if ranked is None:
-            continue
-        prefix, family, multiplier, metal = ranked
-        if (prefix == "" and family in PREVIOUS_GEN_FAMILIES) or (prefix == "cache" and family in PREVIOUS_GEN_CACHE_FAMILIES):
-            out.append(_finding("iac-previous-generation-instance", "minor", f"{fact['ref']} uses previous-generation {instance_type}: a current family is cheaper per unit of work", fact, instance_type))
-        if metal:
-            out.append(_finding("iac-oversized-instance", "minor", f"{fact['ref']} uses bare-metal {instance_type}: confirm the workload needs the whole host", fact, instance_type))
-        elif multiplier >= 2 * max_xlarge:
-            out.append(_finding("iac-oversized-instance", "major", f"{fact['ref']} uses {instance_type} ({multiplier}xlarge, at least twice the {max_xlarge}xlarge review size): right-size or justify", fact, instance_type))
-        elif multiplier >= max_xlarge:
-            out.append(_finding("iac-oversized-instance", "minor", f"{fact['ref']} uses {instance_type} ({multiplier}xlarge, review size is {max_xlarge}xlarge): confirm utilization", fact, instance_type))
-    return out
+    return [finding for instance_type in sorted(set(fact["instance_types"])) for finding in _instance_type_findings(fact, instance_type, max_xlarge)]
 
 
 def _volume_findings(fact: dict) -> list[dict]:
@@ -1016,22 +1064,18 @@ def _volume_findings(fact: dict) -> list[dict]:
 def _lifecycle_findings(facts: list[dict]) -> list[dict]:
     """A bucket or repository is covered by a lifecycle resource that names it in the same directory (a Terraform module). Only a reference to the
     managed resource counts: data.<type>.<name> reads a data source, which is not the resource."""
-    covered: set[tuple[str, str, str]] = set()
-    for fact in facts:
-        folder = os.path.dirname(fact["file"])
-        if fact["type"] == "aws_s3_bucket_lifecycle_configuration":
-            covered.update((folder, "aws_s3_bucket", name) for name in re.findall(r"(?<![\w.])aws_s3_bucket\.([A-Za-z0-9_-]+)", fact["body"]))
-        elif fact["type"] == "aws_ecr_lifecycle_policy":
-            covered.update((folder, "aws_ecr_repository", name) for name in re.findall(r"(?<![\w.])aws_ecr_repository\.([A-Za-z0-9_-]+)", fact["body"]))
-    out = []
-    for fact in facts:
-        kind = LIFECYCLE_TF.get(fact["type"]) or LIFECYCLE_CFN.get(fact["type"])
-        if kind is None or fact["lifecycle"] is not False:
-            continue
-        if (os.path.dirname(fact["file"]), fact["type"], fact["name"]) in covered:
-            continue
-        out.append(_finding("iac-missing-lifecycle", "minor", f"{fact['ref']}: {LIFECYCLE_ADVICE[kind]}", fact))
-    return out
+    covered = {
+        (os.path.dirname(fact["file"]), target, name)
+        for fact in facts if (target := LIFECYCLE_RESOURCE_TARGETS.get(fact["type"]))
+        for name in re.findall(rf"(?<![\w.]){target}\.([A-Za-z0-9_-]+)", fact["body"])
+    }
+    return [
+        _finding("iac-missing-lifecycle", "minor", f"{fact['ref']}: {LIFECYCLE_ADVICE[kind]}", fact)
+        for fact in facts
+        if (kind := LIFECYCLE_TF.get(fact["type"]) or LIFECYCLE_CFN.get(fact["type"])) is not None
+        and fact["lifecycle"] is False
+        and (os.path.dirname(fact["file"]), fact["type"], fact["name"]) not in covered
+    ]
 
 
 def _tag_inheriting_dirs(tagged: dict[str, set[str]], provider_dirs: set[str], module_calls: dict[str, list]) -> dict[str, set[str]]:
@@ -1039,21 +1083,32 @@ def _tag_inheriting_dirs(tagged: dict[str, set[str]], provider_dirs: set[str], m
     and "" for each local child module that receives a tagged provider from its parent. A child that declares an unaliased provider of its
     own takes no default from its parent (Terraform passes the default down only without one)."""
     reach = {directory: set(aliases) for directory, aliases in tagged.items()}
+
+    def gains_default(parent: str, child: str, passed: object) -> bool:
+        """Record that `child` takes a tagged default from `parent`; True when that is news."""
+        if child in provider_dirs:
+            return False
+        if passed is None:
+            sent = {""} & reach[parent]
+        elif passed == "*":
+            sent = set(reach[parent])
+        else:
+            sent = {passed.get("aws", "")} & reach[parent]  # type: ignore[attr-defined]
+        if not sent or "" in reach.get(child, set()):
+            return False
+        reach.setdefault(child, set()).add("")
+        return True
+
     frontier = list(reach)
-    while frontier:
+
+    def follow_calls() -> bool | None:
+        if not frontier:
+            return True
         parent = frontier.pop()
-        for child, passed in module_calls.get(parent, ()):
-            if child in provider_dirs:
-                continue
-            if passed is None:
-                sent = {""} & reach[parent]
-            elif passed == "*":
-                sent = set(reach[parent])
-            else:
-                sent = {passed.get("aws", "")} & reach[parent]
-            if sent and "" not in reach.get(child, set()):
-                reach.setdefault(child, set()).add("")
-                frontier.append(child)
+        frontier.extend(child for child, passed in module_calls.get(parent, ()) if gains_default(parent, child, passed))
+        return None
+
+    kernel.unfold(follow_calls)
     return reach
 
 
@@ -1070,41 +1125,49 @@ def _inherits_tags(fact: dict, reach: dict[str, set[str]]) -> bool:
     return alias in reaching
 
 
+def _unjudged_reason(fact: dict, required: list[str], reach: dict[str, set[str]]) -> str | None:
+    """Why the tags of a taggable resource cannot be judged, or None when they can."""
+    if fact["tags"] is None:
+        return "tags are an expression and were not judged"
+    if fact["source"] == "terraform" and _inherits_tags(fact, reach):
+        return "tags inherited from provider default_tags were not judged"
+    if any(fact["tags"].get(key) == _UNKNOWN for key in required):
+        return "a required tag value is an expression and was not judged"
+    return None
+
+
+def _tag_chunk_findings(chunk: tuple[tuple[str, dict], ...], required: list[str]) -> list[dict]:
+    """Tag findings for one tag_coverage request of at most TAG_CHUNK (resource id, fact) pairs."""
+    resources = [{"id": rid, "monthly_cost": 0, "tags": [{"key": key, "value": value} for key, value in sorted(fact["tags"].items())]} for rid, fact in chunk]
+    result = tag_coverage({"resources": resources, "required_keys": required})
+    if result["state"] != "SUCCESS":
+        raise SwarmError(ErrorCode.E_INPUT, f"tag check refused its input: {result.get('field')}: {result.get('message')}")
+    by_id = dict(chunk)
+
+    def finding(item: dict) -> dict:
+        fact = by_id[item["id"]]
+        detail = item["summary"].removeprefix(f"{item['id']} (0/month) ")
+        return _finding("iac-untagged-resource", item["severity"], f"{fact['ref']}: {detail}", fact)
+
+    return [finding(item) for item in result["findings"]]
+
+
 def _tag_findings(facts: list[dict], required: list[str], reach: dict[str, set[str]]) -> tuple[list[dict], list[dict], list[str]]:
     """Tag findings, the skipped checks, and one reason per taggable resource that was not judged (label and path only)."""
-    skipped, out, reasons = [], [], []
     if not required:
-        return out, [{"check": "iac-untagged-resource", "status": "skipped:no-required-tags"}], reasons
-    candidates = []
-    numbered = 0
-    for fact in facts:
-        where = f"{fact['file']}::{fact['ref']}"
-        if fact["tags"] is None:
-            if fact["type"] in TAGGABLE_TF or fact["type"] in TAGGABLE_CFN:
-                reasons.append(f"{where}: tags are an expression and were not judged")
-            continue
-        if fact["source"] == "terraform" and _inherits_tags(fact, reach):
-            reasons.append(f"{where}: tags inherited from provider default_tags were not judged")
-            continue
-        if any(fact["tags"].get(key) == _UNKNOWN for key in required):
-            reasons.append(f"{where}: a required tag value is an expression and was not judged")
-            continue
-        numbered += 1
-        rid = f"{fact['file']}::{fact['ref']}#{numbered}"
-        candidates.append((rid, fact))
+        return [], [{"check": "iac-untagged-resource", "status": "skipped:no-required-tags"}], []
+    verdicts = [
+        (fact, _unjudged_reason(fact, required, reach))
+        for fact in facts
+        if fact["tags"] is not None or fact["type"] in TAGGABLE_TF or fact["type"] in TAGGABLE_CFN
+    ]
+    reasons = [f"{fact['file']}::{fact['ref']}: {reason}" for fact, reason in verdicts if reason is not None]
+    judged = (fact for fact, reason in verdicts if reason is None)
+    candidates = [(f"{fact['file']}::{fact['ref']}#{number}", fact) for number, fact in enumerate(judged, 1)]
+    skipped = []
     if any(f["source"] == "terraform" and f["tags"] is not None and _inherits_tags(f, reach) for f in facts):
         skipped.append({"check": "iac-untagged-resource", "status": "skipped:provider-default-tags", "detail": "Terraform tags are inherited from provider default_tags and are not evaluated"})
-    for start in range(0, len(candidates), TAG_CHUNK):
-        chunk = candidates[start:start + TAG_CHUNK]
-        resources = [{"id": rid, "monthly_cost": 0, "tags": [{"key": key, "value": value} for key, value in sorted(fact["tags"].items())]} for rid, fact in chunk]
-        result = tag_coverage({"resources": resources, "required_keys": required})
-        if result["state"] != "SUCCESS":
-            raise SwarmError(ErrorCode.E_INPUT, f"tag check refused its input: {result.get('field')}: {result.get('message')}")
-        by_id = dict(chunk)
-        for item in result["findings"]:
-            fact = by_id[item["id"]]
-            detail = item["summary"].removeprefix(f"{item['id']} (0/month) ")
-            out.append(_finding("iac-untagged-resource", item["severity"], f"{fact['ref']}: {detail}", fact))
+    out = [finding for chunk in batched(candidates, TAG_CHUNK) for finding in _tag_chunk_findings(chunk, required)]
     return out, skipped, reasons
 
 
@@ -1114,38 +1177,36 @@ def _tag_findings(facts: list[dict], required: list[str], reach: dict[str, set[s
 def _candidates(root: Path, base: Path, counters: dict, reasons: list[str]):
     """Candidate manifest files below `base`, sorted, never following symlinks, at most MAX_FILES. A directory that cannot
     be listed, or is a symlink, adds one reason naming its path. SILENT_DIRS are never read and add no reason."""
-    seen = 0
-
     def unreadable(error: OSError) -> None:
         target = Path(error.filename) if getattr(error, "filename", None) else base
         reasons.append(f"{target.relative_to(root).as_posix()}: directory could not be read")
 
-    for folder, dirs, files in os.walk(base, followlinks=False, onerror=unreadable):
-        kept = []
-        for d in sorted(dirs):
-            here = os.path.join(folder, d)
-            if d in SILENT_DIRS:
-                continue
-            if os.path.islink(here):
-                reasons.append(f"{Path(here).relative_to(root).as_posix()}: symlinked directory not followed")
-                continue
-            kept.append(d)
-        dirs[:] = kept
-        for name in sorted(files):
-            lower = name.lower()
-            if not lower.endswith((".tf", ".json", ".yaml", ".yml", ".template")):
-                continue
-            full = Path(folder, name)
-            if full.is_symlink():
-                counters["symlink"] += 1
-                reasons.append(f"{full.relative_to(root).as_posix()}: symlink not followed")
-                continue
-            if seen >= MAX_FILES:
-                counters["truncated"] = True
-                reasons.append(f"more than {MAX_FILES} candidate files: the rest were not read")
-                return
-            seen += 1
-            yield full
+    def keep_dir(folder: str, name: str) -> bool:
+        here = os.path.join(folder, name)
+        if name in SILENT_DIRS:
+            return False
+        if os.path.islink(here):
+            reasons.append(f"{Path(here).relative_to(root).as_posix()}: symlinked directory not followed")
+            return False
+        return True
+
+    def regular(folder: str, name: str) -> Path | None:
+        full = Path(folder, name)
+        if full.is_symlink():
+            counters["symlink"] += 1
+            reasons.append(f"{full.relative_to(root).as_posix()}: symlink not followed")
+            return None
+        return full
+
+    manifests = (
+        entry for entry in walk_files(base, unreadable, keep_dir)
+        if entry[1].lower().endswith((".tf", ".json", ".yaml", ".yml", ".template"))
+    )
+    found = filter(None, starmap(regular, manifests))
+    yield from islice(found, MAX_FILES)
+    if next(found, None) is not None:
+        counters["truncated"] = True
+        reasons.append(f"more than {MAX_FILES} candidate files: the rest were not read")
 
 
 _NOT_JSON = object()  # sentinel: the text is not valid JSON
@@ -1176,11 +1237,11 @@ def _json_load(text: str):
     objects = []  # (object, its repeated keys) for every object, so the root's own repeats can be told apart
 
     def pairs(items):
-        obj, found = {}, []
-        for key, value in items:
-            if key in obj:
-                found.append(key)
-            obj[key] = value
+        obj = dict(items)
+        found = []
+        if len(obj) < len(items):
+            first_at = {key: index for index, (key, _) in reversed(list(enumerate(items)))}
+            found = [key for index, (key, _) in enumerate(items) if first_at[key] != index]
         objects.append((obj, found))
         return obj
 
@@ -1202,17 +1263,30 @@ def _yaml_docs(text: str) -> tuple[list, list[tuple[list, list]]]:
     """Every YAML document of `text`, and for each one its repeated mapping keys as (all depths, root only). Raises
     yaml.YAMLError when PyYAML rejects the text."""
     found: list = []
-    docs, per_doc = [], []
-    for doc in yaml.load_all(text, Loader=_yaml_loader(found)):  # each document is built before it is yielded
-        docs.append(doc)
-        per_doc.append(([key for key, _ in found], [key for key, is_root in found if is_root]))
+
+    def with_repeats(doc: object) -> tuple[object, tuple[list, list]]:
+        repeats = ([key for key, _ in found], [key for key, is_root in found if is_root])
         found.clear()
-    return docs, per_doc
+        return doc, repeats
+
+    # each document is built before it is yielded
+    loaded = [with_repeats(doc) for doc in yaml.load_all(text, Loader=_yaml_loader(found))]
+    return [doc for doc, _ in loaded], [repeats for _, repeats in loaded]
 
 
 def _incomplete(reasons: list[str], analysed: int) -> list[dict]:
     """The shared fail-closed rule (swarm/scan_status.py), in this script's finding shape."""
     return [{**item, "file": "", "location": ""} for item in incomplete_findings(reasons, analysed)]
+
+
+def _extend_doc_facts(facts: list[dict], rel: str, doc: dict) -> bool:
+    """Add the facts of one document; False when it could not be evaluated. One malformed document must not abort the
+    scan of the rest of the tree."""
+    try:
+        facts.extend(_doc_facts(rel, doc))
+    except (AttributeError, TypeError, KeyError, IndexError, ValueError, RecursionError, OverflowError):
+        return False
+    return True
 
 
 def scan(root: Path, base: Path, required_tags: list[str], max_xlarge: int) -> dict:
@@ -1223,42 +1297,43 @@ def scan(root: Path, base: Path, required_tags: list[str], max_xlarge: int) -> d
     provider_dirs: set[str] = set()  # directories that declare an unaliased provider of their own
     module_calls: dict[str, list] = {}  # directory -> (child directory, providers passed) of each local child module it calls
     unclosed: dict[str, int] = {}
-    scanned, passed = 0, 0
     analysed_dirs: set[str] = set()  # directories that had at least one analysed file
-    for path in _candidates(root, base, counters, reasons):
+
+    def analyse(path: Path) -> str:
+        """Read one candidate into the facts and reasons above: "scanned", "passed" (no mapping document) or "skipped"."""
         rel = path.relative_to(root).as_posix()
         try:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):  # a FIFO or device named *.json would block the read
                 counters["parse_error"] += 1
                 reasons.append(f"{rel}: not a regular file")
-                continue
+                return "skipped"
             if info.st_size > MAX_FILE_BYTES:
                 counters["too_large"] += 1
                 reasons.append(f"{rel}: larger than 1 MiB")
-                continue
+                return "skipped"
             data = path.read_bytes()
         except OSError:
             counters["parse_error"] += 1
             reasons.append(f"{rel}: could not be read")
-            continue
+            return "skipped"
         if b"\0" in data:
             counters["binary"] += 1
             reasons.append(f"{rel}: binary")
-            continue
+            return "skipped"
         try:
             text = data.decode("utf-8-sig")  # a byte-order mark is not part of the first line
         except UnicodeDecodeError:
             counters["binary"] += 1
             reasons.append(f"{rel}: binary")
-            continue
+            return "skipped"
         lower = path.name.lower()
         template_doc, template_dupes = _json_or_sentinel(text) if lower.endswith(".template") else (_NOT_JSON, ([], []))  # a .template is JSON when its text is valid JSON
         yaml_format = lower.endswith((".yaml", ".yml")) or (lower.endswith(".template") and template_doc is _NOT_JSON)
         if yaml_format and yaml is None:
             counters["yaml_skipped"] += 1
             reasons.append(f"{rel}: YAML not read, PyYAML is not importable")
-            continue
+            return "skipped"
         try:
             if lower.endswith(".tf"):
                 tf_facts, (file_tagged, own_provider, calls), not_delimited = _hcl_facts(rel, text)
@@ -1271,9 +1346,8 @@ def scan(root: Path, base: Path, required_tags: list[str], max_xlarge: int) -> d
                 module_calls.setdefault(directory, []).extend(calls)
                 if not_delimited:
                     unclosed[rel] = not_delimited
-                scanned += 1
                 analysed_dirs.add(directory)
-                continue
+                return "scanned"
             if lower.endswith(".json"):
                 value, dupes = _json_load(text)
                 docs, doc_dupes = [value], [dupes]
@@ -1290,34 +1364,38 @@ def scan(root: Path, base: Path, required_tags: list[str], max_xlarge: int) -> d
         except (ValueError, RecursionError, yaml.YAMLError if yaml else ValueError):
             counters["parse_error"] += 1
             reasons.append(f"{rel}: could not be parsed")
-            continue
-        for doc, (repeats, root_repeats) in zip(docs, doc_dupes):  # a repeated key is a finding only in a document analysed as IaC
-            if isinstance(doc, dict) and _is_iac_document(doc, root_repeats, lower.endswith(".tf.json")):
-                reasons.extend(f'{rel}: duplicate key "{key}" in the document: the earlier value was not evaluated' for key in dict.fromkeys(repeats))
-        malformed, mapping_docs = False, 0
-        for doc in docs:
-            if not isinstance(doc, dict):
-                continue  # a top-level array or scalar is not an IaC document, and an empty YAML document holds no content: passed over
-            mapping_docs += 1
-            try:
-                facts.extend(_doc_facts(rel, doc))
-            except (AttributeError, TypeError, KeyError, IndexError, ValueError, RecursionError, OverflowError):
-                malformed = True  # one malformed document must not abort the scan of the rest of the tree
-        if malformed:
+            return "skipped"
+
+        # a repeated key is a finding only in a document analysed as IaC
+        reasons.extend(
+            f'{rel}: duplicate key "{key}" in the document: the earlier value was not evaluated'
+            for doc, (repeats, root_repeats) in zip(docs, doc_dupes)
+            if isinstance(doc, dict) and _is_iac_document(doc, root_repeats, lower.endswith(".tf.json"))
+            for key in dict.fromkeys(repeats)
+        )
+        # a top-level array or scalar is not an IaC document, and an empty YAML document holds no content: passed over
+        evaluated = [_extend_doc_facts(facts, rel, doc) for doc in docs if isinstance(doc, dict)]
+        if not all(evaluated):
             counters["parse_error"] += 1
             reasons.append(f"{rel}: a document could not be evaluated")
-        elif mapping_docs:
-            scanned += 1
-            analysed_dirs.add(_dir_key(rel))
-        else:
-            passed += 1  # no mapping document (an empty file, or only arrays and scalars): passed over, not in files_scanned
-    for fact in facts:
-        reasons.extend(f"{fact['file']}::{fact['ref']}: {construct}" for construct in _unevaluated(fact, analysed_dirs))
-    findings: list[dict] = []
-    for fact in facts:
-        findings.extend(_k8s_findings(fact) if fact["source"] == "kubernetes" else [])
-        findings.extend(_instance_findings(fact, max_xlarge))
-        findings.extend(_volume_findings(fact))
+            return "skipped"
+        if not evaluated:
+            return "passed"  # no mapping document (an empty file, or only arrays and scalars): passed over, not in files_scanned
+        analysed_dirs.add(_dir_key(rel))
+        return "scanned"
+
+    outcomes = Counter(analyse(path) for path in _candidates(root, base, counters, reasons))
+    scanned, passed = outcomes["scanned"], outcomes["passed"]
+    reasons.extend(f"{fact['file']}::{fact['ref']}: {construct}" for fact in facts for construct in _unevaluated(fact, analysed_dirs))
+    findings: list[dict] = [
+        finding
+        for fact in facts
+        for finding in (
+            *(_k8s_findings(fact) if fact["source"] == "kubernetes" else ()),
+            *_instance_findings(fact, max_xlarge),
+            *_volume_findings(fact),
+        )
+    ]
     findings.extend(_lifecycle_findings(facts))
     tag_findings, tag_skipped, tag_reasons = _tag_findings([f for f in facts if f["source"] != "kubernetes"], required_tags, _tag_inheriting_dirs(tagged, provider_dirs, module_calls))
     findings.extend(tag_findings)
@@ -1333,9 +1411,7 @@ def scan(root: Path, base: Path, required_tags: list[str], max_xlarge: int) -> d
     findings.extend(_incomplete(reasons, scanned + passed))
     findings.sort(key=lambda f: (-SEVERITY_RANK[f["severity"]], f["file"], f["id"]))
     counts = {severity: sum(1 for f in findings if f["severity"] == severity) for severity in SEVERITY_RANK}
-    by_rule: dict[str, int] = {}
-    for finding in findings:
-        by_rule[finding["rule"]] = by_rule.get(finding["rule"], 0) + 1
+    by_rule = Counter(finding["rule"] for finding in findings)
     return {
         "status": scan_status(findings),
         "files_scanned": scanned,

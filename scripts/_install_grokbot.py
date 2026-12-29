@@ -52,6 +52,9 @@ from _install_cursor import (  # noqa: E402
     require_real_dirs,
 )
 from _install_omp import UnsafeDestination, unsafe_destinations  # noqa: E402
+from collections import deque  # noqa: E402
+from functools import partial  # noqa: E402
+from itertools import chain, starmap  # noqa: E402
 
 STAMP_REL = "grokbot/.agent-swarm-grokbot.json"
 STAMP_INSTALLER = "agent-swarm-grokbot"
@@ -89,10 +92,7 @@ def _declared_lanes(seat_text: str, missing: list[str]) -> set[str]:
     lanes: set[str] = set()
     roles = seat_doc.get("roles") if isinstance(seat_doc, dict) else None
     if isinstance(roles, list):
-        for role in roles:
-            lane = role.get("lane") if isinstance(role, dict) else None
-            if isinstance(lane, str) and lane:
-                lanes.add(lane)
+        lanes.update(lane for role in roles if isinstance(role, dict) and isinstance(lane := role.get("lane"), str) and lane)
     if not lanes:
         missing.append(f"{SEAT_MAP_REL} (no lanes)")
     return lanes
@@ -110,22 +110,21 @@ def export_sources(source: Path | None = None) -> dict[str, str]:
         files[SEAT_MAP_REL] = seat.read_text(encoding="utf-8")
     skills = root / "grokbot" / "skills"
     if skills.is_dir() and not skills.is_symlink():
-        for skill in sorted(skills.glob("swarm-*/SKILL.md")):
+        def export_skill(skill: Path) -> None:
             rel = skill.relative_to(root).as_posix()
             if skill.is_symlink() or skill.parent.is_symlink():
                 missing.append(rel)
-                continue
+                return
             files[rel] = skill.read_text(encoding="utf-8")
+
+        deque(map(export_skill, sorted(skills.glob("swarm-*/SKILL.md"))), maxlen=0)
     else:
         missing.append("grokbot/skills")
     if DISPATCH_REL not in files:
         missing.append(DISPATCH_REL)
     if SEAT_MAP_REL in files:
         lanes = _declared_lanes(files[SEAT_MAP_REL], missing)
-        for lane in sorted(lanes):
-            rel = f"grokbot/skills/swarm-{lane}/SKILL.md"
-            if rel not in files:
-                missing.append(rel)
+        missing.extend(rel for lane in sorted(lanes) if (rel := f"grokbot/skills/swarm-{lane}/SKILL.md") not in files)
     if missing:
         raise GrokbotInstallError(
             "error: Grok Bot export sources missing or symlinked: " + ", ".join(dict.fromkeys(missing))
@@ -186,18 +185,19 @@ def _stamp_is_ours(stamp: dict | None, target: Path, sources: dict[str, str]) ->
     recorded = stamp.get("files")
     if not isinstance(recorded, dict):
         return False
-    for rel in sources:
+
+    def diverged(rel: str) -> bool:
         dest = _dest(target, rel)
         require_real_dirs(target, dest.parent)
         if dest.is_symlink():
             raise UnsafeDestination(f"{dest} is a symlink")
         blob = _open_nofollow_read(dest, target)
         if blob is None:
-            continue
-        prev = recorded.get(rel)
-        if not isinstance(prev, str) or prev != _bytes_sha(blob):
             return False
-    return True
+        prev = recorded.get(rel)
+        return not isinstance(prev, str) or prev != _bytes_sha(blob)
+
+    return not any(map(diverged, sources))
 
 
 def _recorded_rels(target: Path) -> list[str]:
@@ -218,25 +218,25 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
     raw, stamp = _read_stamp(stamp_path, target)
     ours = _stamp_is_ours(stamp, target, sources)
     recorded = stamp.get("files") if ours and isinstance(stamp, dict) else {}
-    writes: dict[str, str] = {}
-    refusals: list[str] = []
-    for rel, content in sources.items():
+
+    def may_write(rel: str, content: str) -> bool | None:
+        """True to write ``rel``, False to refuse it, None when it is already current."""
         dest = _dest(target, rel)
         require_real_dirs(target, dest.parent)
         if dest.is_symlink():
             raise UnsafeDestination(f"{dest} is a symlink")
         if not dest.exists():
-            writes[rel] = content
-            continue
+            return True
         if _same_text(dest, content, target):
-            continue
+            return None
         prev = recorded.get(rel) if isinstance(recorded, dict) else None
         blob = _open_nofollow_read(dest, target) if dest.is_file() else None
         current = _bytes_sha(blob) if blob is not None else None
-        if isinstance(prev, str) and prev == current:
-            writes[rel] = content
-        else:
-            refusals.append(rel)
+        return isinstance(prev, str) and prev == current
+
+    verdicts = list(zip(sources, starmap(may_write, sources.items())))
+    writes: dict[str, str] = {rel: sources[rel] for rel, verdict in verdicts if verdict}
+    refusals: list[str] = [rel for rel, verdict in verdicts if verdict is False]
     if raw is None:
         writes[STAMP_REL] = expected
     elif raw != expected:
@@ -247,26 +247,28 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
     removals: list[str] = []
     kept: list[str] = []
     if ours and isinstance(recorded, dict) and not refusals:
-        for rel in sorted(recorded):
+        def retire(rel: str) -> None:
             if rel in sources or rel == STAMP_REL or not _managed(rel):
-                continue
+                return
             prev = recorded.get(rel)
             if not isinstance(prev, str):
-                continue
+                return
             dest = _dest(target, rel)
             require_real_dirs(target, dest.parent)
             if dest.is_symlink():
                 kept.append(rel)
-                continue
+                return
             if not dest.is_file():
-                continue
+                return
             blob = _open_nofollow_read(dest, target)
             if blob is None:
-                continue
+                return
             if _bytes_sha(blob) == prev:
                 removals.append(rel)
             else:
                 kept.append(rel)
+
+        deque(map(retire, sorted(recorded)), maxlen=0)
     if refusals:
         return {}, refusals, [], []
     return writes, [], removals, kept
@@ -287,17 +289,17 @@ def _check_symlinks(target: Path, sources: dict[str, str]) -> None:
 def _backup_conflicts(dest_root: Path, writes: dict[str, str], removals: list[str]) -> list[Path]:
     dests = [_dest(dest_root, rel) for rel in sorted(writes)]
     dests.extend(_dest(dest_root, rel) for rel in removals)
-    found: list[Path] = []
-    for dest in dests:
+
+    def occupied_backup(dest: Path) -> Path | None:
         require_real_dirs(dest_root, dest.parent)
         if not (dest.is_file() and not dest.is_symlink()):
-            continue
+            return None
         bak = _backup_path(dest)
         if bak.is_symlink():
             raise UnsafeDestination(f"{bak} is a symlink")
-        if bak.exists():
-            found.append(bak)
-    return found
+        return bak if bak.exists() else None
+
+    return [bak for bak in map(occupied_backup, dests) if bak is not None]
 
 
 def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None:
@@ -312,18 +314,21 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
     replaced: list[tuple[Path, bytes | None]] = []
     removed: list[tuple[Path, bytes]] = []
     try:
-        for rel in sorted(r for r in writes if r != STAMP_REL):
+        def publish(rel: str) -> None:
             _publish(_dest(dest_root, rel), writes[rel], replaced, dest_root)
-        for rel in removals:
+
+        deque(map(publish, sorted(r for r in writes if r != STAMP_REL)), maxlen=0)
+
+        def remove(rel: str) -> None:
             if not _managed(rel):
-                continue
+                return
             path = _dest(dest_root, rel)
             require_real_dirs(dest_root, path.parent)
             if path.is_symlink() or not path.is_file():
-                continue
+                return
             data = _open_nofollow_read(path, dest_root)
             if data is None:
-                continue
+                return
             _save_backup(path, data, dest_root)
             try:
                 path.unlink()
@@ -334,6 +339,8 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
                     pass
                 raise
             removed.append((path, data))
+
+        deque(map(remove, removals), maxlen=0)
         if STAMP_REL in writes:
             _publish(_dest(dest_root, STAMP_REL), writes[STAMP_REL], replaced, dest_root)
     except (OSError, UnsafeDestination, ExistingBackup) as exc:
@@ -342,21 +349,17 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
             raise RestoreIncomplete(unrestored) from exc
         raise
     else:
-        left: list[Path] = []
-        for path, prev in replaced:
-            if prev is None:
-                continue
+
+        def leftover_backup(path: Path) -> Path | None:
             try:
                 require_real_dirs(dest_root, path.parent)
                 _drop_backup(path)
             except (OSError, UnsafeDestination):
-                left.append(_backup_path(path))
-        for path, _data in removed:
-            try:
-                require_real_dirs(dest_root, path.parent)
-                _drop_backup(path)
-            except (OSError, UnsafeDestination):
-                left.append(_backup_path(path))
+                return _backup_path(path)
+            return None
+
+        backed_up = chain((path for path, prev in replaced if prev is not None), (path for path, _data in removed))
+        left = [bak for bak in map(leftover_backup, backed_up) if bak is not None]
         if left:
             raise BackupCleanupIncomplete(left)
 
@@ -403,22 +406,19 @@ def install_grokbot(
         )
         return 2
     paths = sorted(writes)
-    for rel in kept:
-        why = "symlink" if _dest(dest_root, rel).is_symlink() else "local edits"
-        print(f"kept: {rel} ({why}; left in place)", file=stderr)
+    kept_lines = (f"kept: {rel} ({'symlink' if _dest(dest_root, rel).is_symlink() else 'local edits'}; left in place)" for rel in kept)
+    deque(map(partial(print, file=stderr), kept_lines), maxlen=0)
+    say = partial(print, file=stdout)
+    removal_lines = (f"remove: {rel}" for rel in removals)
     if check:
         if paths or removals:
             print("stale:", ", ".join(paths), file=stdout)
         else:
             print("up-to-date", ", ".join(paths), file=stdout)
-        for rel in removals:
-            print(f"remove: {rel}", file=stdout)
+        deque(map(say, removal_lines), maxlen=0)
         return 1 if paths or removals else 0
     if dry_run:
-        for rel in paths:
-            print(rel, file=stdout)
-        for rel in removals:
-            print(f"remove: {rel}", file=stdout)
+        deque(map(say, chain(paths, removal_lines)), maxlen=0)
         if not paths and not removals:
             print("up-to-date", file=stderr)
         return 0

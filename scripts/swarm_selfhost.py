@@ -87,10 +87,9 @@ def _blocked_reason(store: TaskStore, task: dict[str, Any]) -> str:
         detail = str(history[-1]["reason"])
     if not detail:
         notes = task.get("notes_json") or {}
-        for key in ("error", "needs", "last_error"):
-            if notes.get(key):
-                detail = json.dumps(notes[key], default=str)[:500] if not isinstance(notes[key], str) else notes[key][:500]
-                break
+        noted = next((notes[key] for key in ("error", "needs", "last_error") if notes.get(key)), None)
+        if noted:
+            detail = noted[:500] if isinstance(noted, str) else json.dumps(noted, default=str)[:500]
     return f"{tid}: state={state}" + (f"; {detail}" if detail else "")
 
 
@@ -101,33 +100,29 @@ def _collect(swarm_dir_path: Path, correlation_id: str, status_data: dict[str, A
     blocked: list[str] = []
     events_file = swarm_dir_path / "events.jsonl"
     if events_file.exists():
-        for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            rec = _parse_json(line)
-            if rec is None:
-                continue
-            for holder in (rec, rec.get("payload") if isinstance(rec.get("payload"), dict) else {}):
-                cid = holder.get("correlation_id")
-                if isinstance(cid, str) and cid:
-                    seen.add(cid)
+        lines = events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        holders = (
+            holder
+            for rec in map(_parse_json, lines)
+            if rec is not None
+            for holder in (rec, rec.get("payload"))
+            if isinstance(holder, dict)
+        )
+        seen.update(cid for holder in holders if isinstance(cid := holder.get("correlation_id"), str) and cid)
     db = swarm_dir_path / "tasks.db"
     if db.exists():
         store = TaskStore(db, read_only=True)
         try:
             rows = store.list(correlation_id=correlation_id)
-            for row in rows:
-                if row.get("correlation_id"):
-                    seen.add(str(row["correlation_id"]))
-                tasks.append({"id": row["task_id"], "state": row["state"]})
-                if row["state"] != "DONE":
-                    blocked.append(_blocked_reason(store, row))
+            seen.update(str(row["correlation_id"]) for row in rows if row.get("correlation_id"))
+            tasks.extend({"id": row["task_id"], "state": row["state"]} for row in rows)
+            blocked.extend(_blocked_reason(store, row) for row in rows if row["state"] != "DONE")
         finally:
             store.close()
     if not tasks and status_data and isinstance(status_data.get("tasks"), list):
-        for row in status_data["tasks"]:
-            if isinstance(row, dict) and row.get("task_id"):
-                tasks.append({"id": row["task_id"], "state": row.get("state", "")})
-                if row.get("state") != "DONE":
-                    blocked.append(f"{row['task_id']}: state={row.get('state', '')}")
+        listed = [row for row in status_data["tasks"] if isinstance(row, dict) and row.get("task_id")]
+        tasks.extend({"id": row["task_id"], "state": row.get("state", "")} for row in listed)
+        blocked.extend(f"{row['task_id']}: state={row.get('state', '')}" for row in listed if row.get("state") != "DONE")
     if not tasks:
         blocked.append(f"no tasks found in task store for correlation {correlation_id}")
     all_done = bool(tasks) and all(t["state"] == "DONE" for t in tasks)

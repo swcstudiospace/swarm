@@ -63,16 +63,19 @@ import re
 import stat
 import sys
 from pathlib import Path
-from collections import namedtuple
+from collections import Counter, namedtuple
+from functools import cache, reduce
 import heapq
-from itertools import islice
+from itertools import accumulate, chain, islice, product, repeat, starmap, takewhile
 from urllib.parse import parse_qsl, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
 from swarm.tools.a28_tools import CHAINS, MAX_CHAIN_ID, SEVERITY_RANK, TESTNET_NAME_TOKENS, TESTNET_NAME_WORDS, _secret_like  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_CANDIDATES = 2000
@@ -115,11 +118,11 @@ SEGMENT_KEY_RE = re.compile(r"[A-Za-z0-9_-]{20,}")
 # environment-variable templates (${KEY}, $KEY, {{KEY}}, {KEY}, <KEY>, %KEY%): a bare "%" or "$" inside a literal secret is not one
 TEMPLATE_RE = re.compile(r"\$\{[^{}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|<[^<>]+>|%[A-Za-z_][A-Za-z0-9_]*%")
 
-NAME_TO_ID: dict[str, int] = {}
-for _id, (_name, _cls, _aliases) in CHAINS.items():
-    NAME_TO_ID[re.sub(r"[^a-z0-9]+", "-", _name.lower()).strip("-")] = _id
-    for _alias in _aliases:
-        NAME_TO_ID[_alias] = _id
+NAME_TO_ID: dict[str, int] = {
+    key: _id
+    for _id, (_name, _cls, _aliases) in CHAINS.items()
+    for key in (re.sub(r"[^a-z0-9]+", "-", _name.lower()).strip("-"), *_aliases)
+}
 
 
 def _norm_key(key: str) -> str:
@@ -186,28 +189,21 @@ class _Scope:
 
     def items(self):
         """(chain id, direction, where) for every entry in scope, nearest object first."""
-        scope = self
-        while scope is not None:
-            for (chain_id, dirs), where in scope.entries.items():
-                yield chain_id, dirs, where
-            scope = scope.parent
+        lineage = takewhile(lambda scope: scope is not None, accumulate(repeat(None), lambda scope, _: scope.parent, initial=self))
+        yield from ((chain_id, dirs, where) for scope in lineage for (chain_id, dirs), where in scope.entries.items())
 
     def extremes(self, key_dirs: frozenset) -> tuple:
         """(lowest overlapping main, lowest overlapping test, lowest main, lowest test) in scope, each (chain id, where) or None.
         A main id is a mainnet or unknown chain; a test id a testnet or local chain. Overlapping shares a direction word with
         key_dirs. Computed once per direction set and cached on the scope, so a host check is a lookup, not a walk of the scope."""
         if key_dirs not in self._extremes:
-            ov_main, ov_test, all_main, all_test = self.parent.extremes(key_dirs) if self.parent is not None else (None, None, None, None)
-            for (chain_id, dirs), where in self.entries.items():
-                cand = (chain_id, where)
-                overlap = bool(key_dirs) and bool(dirs & key_dirs)
-                if _chain_class(chain_id) in MAINNET_LIKE:
-                    all_main = _least(all_main, cand)
-                    ov_main = _least(ov_main, cand) if overlap else ov_main
-                else:
-                    all_test = _least(all_test, cand)
-                    ov_test = _least(ov_test, cand) if overlap else ov_test
-            self._extremes[key_dirs] = (ov_main, ov_test, all_main, all_test)
+            inherited = self.parent.extremes(key_dirs) if self.parent is not None else (None, None, None, None)
+            own = [((chain_id, where), _side(chain_id), not dirs.isdisjoint(key_dirs)) for (chain_id, dirs), where in self.entries.items()]
+            lowest = (
+                min((cand for cand, side, overlaps in own if side == wanted and overlaps >= need), default=None)
+                for need, wanted in ((True, 0), (True, 1), (False, 0), (False, 1))
+            )
+            self._extremes[key_dirs] = tuple(map(_least, inherited, lowest))
         return self._extremes[key_dirs]
 
     def view(self, name_dirs: frozenset) -> "_View":
@@ -228,45 +224,42 @@ class _Index:
         self.mask: dict = {}  # chain id -> bits of the words of its entries
         self.first: dict = {}  # chain id -> (entry index, where) of its first entry
         self.by_word: dict = {}  # (bit, chain id) -> (entry index, where) of its first entry with that word
-        for index, (chain_id, dirs, where) in enumerate(entries):
-            bits = 0
-            for word in dirs:
-                bit = self.bit.setdefault(word, len(self.bit))
-                bits |= 1 << bit
-                self.by_word.setdefault((bit, chain_id), (index, where))
-            if chain_id in self.mask:
-                self.mask[chain_id] |= bits
-            else:
-                self.mask[chain_id] = bits
-                self.first[chain_id] = (index, where)
+        kernel.each_star(self._add, enumerate(entries))
         self.lists: dict = {}  # bit -> (main, test) lists of (entry index, chain id, where), sorted
-        for (bit, chain_id), (index, where) in self.by_word.items():
+
+        def file_word(pair: tuple, hit: tuple) -> None:
+            bit, chain_id = pair
+            index, where = hit
             self.lists.setdefault(bit, ([], []))[_side(chain_id)].append((index, chain_id, where))
-        self.overall = ([], [])  # (main, test) lists over every chain id in scope
-        for chain_id, (index, where) in self.first.items():
-            self.overall[_side(chain_id)].append((index, chain_id, where))
-        for main, test in [*self.lists.values(), self.overall]:
-            main.sort()
-            test.sort()
+
+        kernel.each_star(file_word, self.by_word.items())
+        self.overall = tuple(  # (main, test) lists over every chain id in scope
+            [(index, chain_id, where) for chain_id, (index, where) in self.first.items() if _side(chain_id) == side] for side in (0, 1)
+        )
+        kernel.each(list.sort, chain.from_iterable([*self.lists.values(), self.overall]))
         self.total = (len(self.overall[0]), len(self.overall[1]))
         size = 1 << len(self.bit)
         self.full = size - 1
-        self.sub = ([0] * size, [0] * size)  # per side: the chain ids whose mask lies within each set of words
-        for chain_id, bits in self.mask.items():
-            self.sub[_side(chain_id)][bits] += 1
-        for table in self.sub:
-            for bit in range(len(self.bit)):
-                step = 1 << bit
-                for word_set in range(size):
-                    if word_set & step:
-                        table[word_set] += table[word_set ^ step]
+        within = Counter((_side(chain_id), bits) for chain_id, bits in self.mask.items())
+        self.sub = tuple([within[side, word_set] for word_set in range(size)] for side in (0, 1))  # per side: the chain ids whose mask lies within each set of words
+
+        def fold_bit(table: list[int], step: int) -> None:
+            # entries without the step bit never change in this pass, so reading the old table is exact
+            table[:] = [count + table[word_set ^ step] if word_set & step else count for word_set, count in enumerate(table)]
+
+        kernel.each_star(fold_bit, product(self.sub, [1 << bit for bit in range(len(self.bit))]))
+
+    def _add(self, index: int, entry: tuple) -> None:
+        chain_id, dirs, where = entry
+        bits = [self.bit.setdefault(word, len(self.bit)) for word in dirs]
+        kernel.each(lambda bit: self.by_word.setdefault((bit, chain_id), (index, where)), bits)
+        if chain_id not in self.mask:
+            self.first[chain_id] = (index, where)
+        self.mask[chain_id] = self.mask.get(chain_id, 0) | sum(1 << bit for bit in bits)
 
     def view(self, name_dirs: frozenset) -> "_View":
         """The candidates for one direction set: the overlapping chain ids when there are any, else all of them in scope."""
-        nb = 0
-        for word in name_dirs:
-            if word in self.bit:
-                nb |= 1 << self.bit[word]
+        nb = sum(1 << self.bit[word] for word in name_dirs if word in self.bit)
         outside = self.full ^ nb
         counts = (self.total[0] - self.sub[0][outside], self.total[1] - self.sub[1][outside])
         if counts[0] or counts[1]:
@@ -289,18 +282,12 @@ class _View:
         """(chain id, where) in scope order for one side (0 mainnet-like, 1 test-like) or both (None). A chain id appears once, at its
         earliest overlapping entry."""
         if self.overlap:
-            lists = []
-            for bit in _set_bits(self.nb):
-                pair = self.index.lists.get(bit)
-                if pair is not None:
-                    lists.extend(pair if side is None else (pair[side],))
+            pairs = (self.index.lists.get(bit) for bit in _set_bits(self.nb))
+            lists = [entries for pair in pairs if pair is not None for entries in (pair if side is None else (pair[side],))]
         else:
             lists = list(self.index.overall) if side is None else [self.index.overall[side]]
         seen: set = set()
-        for _, chain_id, where in heapq.merge(*lists):
-            if chain_id not in seen:
-                seen.add(chain_id)
-                yield chain_id, where
+        yield from ((chain_id, where) for _, chain_id, where in heapq.merge(*lists) if not (chain_id in seen or seen.add(chain_id)))
 
     def use_iter(self):
         return self._entries(None)
@@ -324,17 +311,16 @@ class _View:
 
     def in_family(self, family) -> list:
         """(chain id, where) for the family members in view, in scope order: one lookup per family id."""
-        hits = []
-        for chain_id in family:
-            if not self.has(chain_id):
-                continue
-            if self.overlap:
-                index, where = min(self.index.by_word[(bit, chain_id)] for bit in _set_bits(self.index.mask[chain_id] & self.nb))
-            else:
-                index, where = self.index.first[chain_id]
-            hits.append((index, chain_id, where))
-        hits.sort()
+        hits = sorted(self._placed(chain_id) for chain_id in family if self.has(chain_id))
         return [(chain_id, where) for _, chain_id, where in hits]
+
+    def _placed(self, chain_id) -> tuple:
+        """(entry index, chain id, where) of a chain id in view."""
+        if self.overlap:
+            index, where = min(self.index.by_word[(bit, chain_id)] for bit in _set_bits(self.index.mask[chain_id] & self.nb))
+        else:
+            index, where = self.index.first[chain_id]
+        return index, chain_id, where
 
 
 
@@ -357,13 +343,7 @@ def _as_mainnet(chain_id: int) -> str:
 
 def _skip_family(pairs, family, limit: int) -> list:
     """The first limit (chain id, where) pairs whose chain id is not in family; at most len(family) pairs are skipped."""
-    out = []
-    for chain_id, where in pairs:
-        if chain_id not in family:
-            out.append((chain_id, where))
-            if len(out) == limit:
-                break
-    return out
+    return list(islice((pair for pair in pairs if pair[0] not in family), limit))
 
 
 def name_groups(chosen: _View, raw: str, norm: str, family, primary, testnet: bool, directional: bool, several: bool) -> list:
@@ -488,16 +468,8 @@ def _names_chain(key) -> bool:
     sees what is left: a chain word beside it still counts (chainlinkChains, chainlinkchain). It is not removed when a chain compound prefix comes
     right before it (ND14-3, ND15-1; blockchainlink, crosschainlink, XMultiChainlink ...), which keeps its chain word; ChainLink, chainLink, chain-link
     and chain_link are not the product name and keep their chain (R4, ND14-1, ND14-2)."""
-    text = str(key)
-    kept, last = [], 0
-    for match in _CHAINLINK.finditer(text):
-        start = match.start()
-        if _compound_before(text, start):
-            continue
-        kept.append(text[last:start])
-        last = match.end()
-    kept.append(text[last:])
-    return any(part in _norm_key("".join(kept)) for part in CHAIN_NETWORK_SUBSTRINGS)
+    kept = _CHAINLINK.sub(lambda match: match[0] if _compound_before(match.string, match.start()) else "", str(key))
+    return any(part in _norm_key(kept) for part in CHAIN_NETWORK_SUBSTRINGS)
 
 
 def _hold_of(key) -> _Hold:
@@ -524,11 +496,10 @@ def _is_holder_key(key) -> bool:
 def _endpoint_shape(node: dict) -> bool:
     """True for an object with a URL-shaped key (url, rpcUrl, http, endpoint...), whatever its list key is called: an endpoint entry.
     Explorer, faucet and similar URLs do not count."""
-    for key in node:
-        norm = _norm_key(key)
-        if any(part in norm for part in ("url", "endpoint", "rpc", "http")) and not any(part in norm for part in NOT_RPC_URL_PARTS):
-            return True
-    return False
+    return any(
+        any(part in norm for part in ("url", "endpoint", "rpc", "http")) and not any(part in norm for part in NOT_RPC_URL_PARTS)
+        for norm in map(_norm_key, node)
+    )
 
 
 def _is_label(name_norm: str, flags: dict, name_dirs: frozenset) -> bool:
@@ -693,10 +664,7 @@ class _Scan:
             legs = self.leg_entries(rel, node, path, key_dirs) if any(_direction(key) for key in node) else []
             scope = ctx.get("scope")
             if own or legs:
-                frame: dict = {}
-                for chain_id, dirs, where in own + legs:
-                    frame.setdefault((chain_id, dirs), where)
-                scope = _Scope(frame, scope)
+                scope = _Scope({(chain_id, dirs): where for chain_id, dirs, where in self.unique(own + legs)}, scope)
             here["scope"] = scope
             # an object with chain ids of its own judges its endpoints by those ids alone, as check_names does for its names; an
             # inherited id must not stand in for them. An object without ids of its own inherits the nearest enclosing own-id scope,
@@ -704,10 +672,7 @@ class _Scan:
             # with legs and no ids of its own keeps the full scope (None here), which fails closed.
             own_scope = None
             if own:
-                own_frame: dict = {}
-                for chain_id, dirs, where in own:
-                    own_frame.setdefault((chain_id, dirs), where)
-                own_scope = _Scope(own_frame, None)
+                own_scope = _Scope({(chain_id, dirs): where for chain_id, dirs, where in self.unique(own)}, None)
             elif not legs:
                 own_scope = ctx.get("own_scope")
             here["own_scope"] = own_scope
@@ -739,7 +704,8 @@ class _Scan:
             endpoint = depth > 0 and not chain_keys and url and (not shape_keys or not token_r3)
             flags = {"container": container or endpoint, "metadata": metadata, "url": url, "chain": bool(chain_keys), "network": network, "declares": declares}
             self.check_object(rel, node, path, here, own, legs, key_dirs, flags)
-            for key, value in node.items():
+
+            def walk_member(key, value) -> None:
                 child = f"{path}.{_safe_key(key)}" if path else _safe_key(key)
                 norm = _norm_key(key)
                 rpc_here = in_rpc or (any(part in norm for part in URL_KEY_PARTS) and not any(part in norm for part in NOT_RPC_URL_PARTS))
@@ -747,9 +713,13 @@ class _Scan:
                     rpc_here = True
                 child_hold = _hold_of(key) if _is_holder_key(key) else (EMPTY_HOLD if hold is None or chain_keys else hold)
                 self.walk(rel, value, child, here, depth + 1, rpc_here, key_dirs | _direction(key), norm, child_hold)
+
+            kernel.each_star(walk_member, node.items())
         elif isinstance(node, list):
-            for index, value in enumerate(node):
+            def walk_element(index: int, value) -> None:
                 self.walk(rel, value, f"{path}[{index}]", ctx, depth + 1, in_rpc, key_dirs, slot, hold)
+
+            kernel.each_star(walk_element, enumerate(node))
         elif isinstance(node, str) and in_rpc:
             text = node.strip()
             if URL_RE.match(text):
@@ -761,25 +731,21 @@ class _Scan:
     def unique(entries: list) -> list:
         """One entry per (chain id, direction), first occurrence kept."""
         seen: set = set()
-        out = []
-        for entry in entries:
-            if (entry[0], entry[1]) not in seen:
-                seen.add((entry[0], entry[1]))
-                out.append(entry)
-        return out
+        return [entry for entry in entries if not ((entry[0], entry[1]) in seen or seen.add((entry[0], entry[1])))]
 
     def own_entries(self, rel: str, node: dict, path: str, chain_keys: list, key_dirs: frozenset) -> list:
         """(chain id, direction, where) for the chain-id keys of one object; a direction is inherited from the keys above it."""
-        out = []
-        for key in sorted(chain_keys, key=str):
+
+        def entry(key) -> tuple | None:
             where = f"{path}.{_safe_key(key)}" if path else _safe_key(key)
             chain_id = _parse_chain_id(node[key])
             if chain_id is None:
                 self.add(rel, "chain-id-unparseable", "minor", where, "the chain id is not a positive integer, decimal text or 0x hex text")
                 self.reasons.append(f"{rel}:{where}: the chain id is not a positive integer, decimal text or 0x hex text, so its network checks were skipped")
-                continue
-            out.append((chain_id, key_dirs | _direction(key), where))
-        return out
+                return None
+            return chain_id, key_dirs | _direction(key), where
+
+        return [found for found in map(entry, sorted(chain_keys, key=str)) if found is not None]
 
     def leg_entries(self, rel: str, node: dict, path: str, key_dirs: frozenset) -> list:
         """The chain ids under the direction-keyed children of one object (its legs), each with the directions inherited on the way."""
@@ -793,34 +759,33 @@ class _Scan:
                 truncated[0] = True
                 return []
             budget[0] -= 1
-            out = []
             if isinstance(value, dict):
                 chain_keys = set(_chain_keys_of(value))
-                for key, child in value.items():
+
+                def member(key, child) -> list:
                     child_where = f"{where}.{_safe_key(key)}" if where else _safe_key(key)
                     child_dirs = dirs | _direction(key)
-                    if key in chain_keys:
-                        chain_id = _parse_chain_id(child)
-                        if chain_id is not None:
-                            out.append((chain_id, child_dirs, child_where))
-                    out += collect(child, child_dirs, child_where, depth + 1)
-            elif isinstance(value, list):
-                for index, child in enumerate(value):
-                    out += collect(child, dirs, f"{where}[{index}]", depth + 1)
-            return out
+                    chain_id = _parse_chain_id(child) if key in chain_keys else None
+                    here = [] if chain_id is None else [(chain_id, child_dirs, child_where)]
+                    return here + collect(child, child_dirs, child_where, depth + 1)
 
-        found = []
-        for key, value in node.items():
-            if _direction(key):
-                found += collect(value, key_dirs | _direction(key), f"{path}.{_safe_key(key)}" if path else _safe_key(key), 1)
+                return list(chain.from_iterable(starmap(member, value.items())))
+            if isinstance(value, list):
+                return list(chain.from_iterable(collect(child, dirs, f"{where}[{index}]", depth + 1) for index, child in enumerate(value)))
+            return []
+
+        found = list(chain.from_iterable(
+            collect(value, key_dirs | _direction(key), f"{path}.{_safe_key(key)}" if path else _safe_key(key), 1)
+            for key, value in node.items()
+            if _direction(key)
+        ))
         if truncated[0]:
             self.reasons.append(f"{rel}:{path or '.'}: more than {MAX_NODES} nodes under a direction key: not all of its chain ids were checked")
         return found
 
     def check_object(self, rel: str, node: dict, path: str, here: dict, own: list, legs: list, key_dirs: frozenset, flags: dict) -> None:
         """The checks of one object: its own chain ids, its ids and legs together (mixed networks, conflicts), and its name keys."""
-        for chain_id, _dirs, where in self.unique(own):
-            self.check_chain(rel, chain_id, where, here)
+        kernel.each_star(lambda chain_id, _dirs, where: self.check_chain(rel, chain_id, where, here), self.unique(own))
         entries = self.unique(own + legs)
         classes = {_chain_class(chain_id) for chain_id, _, _ in entries}
         if "testnet" in classes and classes & set(MAINNET_LIKE):
@@ -829,13 +794,11 @@ class _Scan:
         undirected = sorted({chain_id for chain_id, dirs, _ in entries if not dirs})
         if len(undirected) > 1:
             problems.append(f"one object names {len(undirected)} different chain ids ({', '.join(str(i) for i in undirected)}) without a direction: one network per object")
-        groups: dict[str, set] = {}
-        for chain_id, dirs, _ in entries:
-            for word in dirs:
-                groups.setdefault(word, set()).add(chain_id)
-        for word in sorted(groups):
-            if len(groups[word]) > 1:
-                problems.append(f"the {word} direction names {len(groups[word])} different chain ids: one network per direction")
+        named = (
+            (word, len({chain_id for chain_id, dirs, _ in entries if word in dirs}))
+            for word in sorted(set().union(*(dirs for _, dirs, _ in entries)))
+        )
+        problems.extend(f"the {word} direction names {count} different chain ids: one network per direction" for word, count in named if count > 1)
         if problems:
             self.add(rel, "chain-id-keys-disagree", "major", path, "; ".join(problems))
         self.check_names(rel, node, path, here, own, key_dirs, flags)
@@ -846,19 +809,18 @@ class _Scan:
         name on a mainnet or unknown id of an entry that is not metadata. Any other name is a network name, judged by name_groups.
         Each name costs a lookup of its family and a count, and emits at most MAX_NAME_LOCATIONS findings."""
         scope = here.get("scope")
-        index = None  # ND10-1: the own chain ids are indexed once per object, at the first name key that needs them
-        for key, value in node.items():
+        own_index = cache(lambda: _Index(own))  # ND10-1: the own chain ids are indexed once per object, at the first name key that needs them
+
+        def judge_name(key, value) -> None:
             if not _is_name_key(key) or not isinstance(value, str):
-                continue
+                return
             name_dirs = key_dirs | _direction(key)
             if own:
-                if index is None:
-                    index = _Index(own)
-                chosen = index.view(name_dirs)
+                chosen = own_index().view(name_dirs)
             else:
                 chosen = scope.view(name_dirs) if scope is not None else _Index(()).view(name_dirs)
             if not chosen.count:
-                continue
+                return
             norm = _norm_name(value)
             family = _family(norm)
             testnet = _says_testnet(norm)
@@ -875,30 +837,38 @@ class _Scan:
                 else:
                     noun = "name"
                 self.emit_groups(rel, label_groups(chosen, value, norm, family, testnet, capped, noun))
-                continue
+                return
             primary = NAME_TO_ID.get(norm)
             self.emit_groups(rel, name_groups(chosen, value, norm, family, primary, testnet, bool(name_dirs), chosen.count > 1))
             if chosen.count == 1:
                 chain_id, where = chosen.only()
                 self.record_name(rel, value, norm, chain_id, where)
 
+        kernel.each_star(judge_name, node.items())
+
     def emit_groups(self, rel: str, groups: list) -> None:
         """Emit at most MAX_NAME_LOCATIONS findings for one name, most severe group first. Every offender is counted: the offenders a
         listing does not show go to self.suppressed, so counts holds the true total (ND9-4). A listed finding says how many offenders of
         its kind there are in all. The first group with any offender always lists, so the most severe kind sets the verdict."""
-        shown = 0
-        for severity, total, locate, message in sorted(groups, key=lambda group: _SEVERITY_ORDER[group[0]]):
+
+        def emit_group(shown: int, group: tuple) -> int:
+            severity, total, locate, message = group
             if total <= 0:
-                continue
+                return shown
             take = min(total, MAX_NAME_LOCATIONS - shown)
             if take > 0:
-                for chain_id, where in locate(take):
+                def report(chain_id: int, where: str) -> None:
                     text = message(chain_id)
                     if total > take:
                         text += f" ({total} chain ids of this kind in scope; the first {take} are listed)"
                     self.add(rel, "chain-id-name-mismatch", severity, where, text)
+
+                kernel.each_star(report, locate(take))
                 shown += take
             self.suppressed[severity] += total - max(take, 0)
+            return shown
+
+        reduce(emit_group, sorted(groups, key=lambda group: _SEVERITY_ORDER[group[0]]), 0)
 
     def check_chain(self, rel: str, chain_id: int, where: str, ctx: dict) -> None:
         cls = _chain_class(chain_id)
@@ -918,8 +888,7 @@ class _Scan:
 
 
     def check_url(self, rel: str, url: str, where: str, ctx: dict, key_dirs: frozenset = frozenset()) -> None:
-        for rule, severity, message in _url_problems(url):
-            self.add(rel, rule, severity, where, message)
+        kernel.each_star(lambda rule, severity, message: self.add(rel, rule, severity, where, message), _url_problems(url))
         scope = ctx.get("own_scope")
         if scope is None:
             scope = ctx.get("scope")
@@ -970,14 +939,9 @@ def _env_value(raw: str) -> str:
 
 
 def _parse_env(text: str) -> dict:
-    out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.removeprefix("export ").partition("=")
-        out[key.strip()] = _env_value(value)
-    return out
+    lines = (line.strip() for line in text.splitlines())
+    pairs = (line.removeprefix("export ").partition("=") for line in lines if line and not line.startswith("#") and "=" in line)
+    return {key.strip(): _env_value(value) for key, _, value in pairs}
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -1005,27 +969,27 @@ def _candidates(base: Path, root: Path, reasons: list[str], flags: dict):
     def unlistable(err: OSError) -> None:
         reasons.append(f"{_rel(Path(err.filename or base), root)}: directory could not be listed, not scanned")
 
-    for current, dirs, files in os.walk(base, followlinks=False, onerror=unlistable):
-        keep = []
-        for d in sorted(dirs):
-            here = Path(current) / d
-            if d in SKIP_DIRS:
-                continue
-            if here.is_symlink():
-                reasons.append(f"{_rel(here, root)}: symlinked directory, not followed")
-                continue
-            keep.append(d)
-        dirs[:] = keep
-        for name in sorted(files):
-            visited += 1
-            if visited > MAX_VISITED:
-                flags["visit_capped"] = True
-                reasons.append(f"more than {MAX_VISITED} files under the scanned path: the rest were not listed")
-                return
-            path = Path(current) / name
-            kind = _kind(path)
-            if kind and name not in SKIP_FILES:
-                yield path, kind
+    def keep_dir(current: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        here = Path(current) / name
+        if here.is_symlink():
+            reasons.append(f"{_rel(here, root)}: symlinked directory, not followed")
+            return False
+        return True
+
+    def within_limit(_entry: tuple[str, str]) -> bool:
+        nonlocal visited
+        visited += 1
+        if visited <= MAX_VISITED:
+            return True
+        flags["visit_capped"] = True
+        reasons.append(f"more than {MAX_VISITED} files under the scanned path: the rest were not listed")
+        return False
+
+    listed = takewhile(within_limit, walk_files(base, unlistable, keep_dir))
+    typed = ((path, _kind(path)) for path in (Path(current) / name for current, name in listed))
+    yield from ((path, kind) for path, kind in typed if kind and path.name not in SKIP_FILES)
 
 
 def _kind(path: Path) -> str | None:
@@ -1042,24 +1006,28 @@ def scan(root: Path, base: Path) -> dict:
     reasons: list[str] = scanner.reasons  # one label and path per in-scope input that was not analysed; incomplete_findings turns them into a finding
     candidates, truncated_files = 0, False
     flags = {"visit_capped": False}
-    for path, kind in _candidates(base, root, reasons, flags):
+
+    def scan_file(entry: tuple[Path, str]) -> bool | None:
+        """Scan one candidate; True stops the walk at the candidate cap."""
+        nonlocal candidates, truncated_files
+        path, kind = entry
         rel = _rel(path, root)
         if path.is_symlink():
             skipped["symlink"] += 1
             reasons.append(f"{rel}: symlink, not followed")
-            continue
+            return None
         if candidates >= MAX_CANDIDATES:
             truncated_files = True
-            break
+            return True
         candidates += 1
         if kind == "yaml" and yaml_mod is None:
             seen["yaml"] += 1
             reasons.append(f"{rel}: not checked, PyYAML is not installed")
-            continue
+            return None
         if kind == "toml" and toml_mod is None:
             seen["toml"] += 1
             reasons.append(f"{rel}: not checked, no TOML parser is available")
-            continue
+            return None
         try:
             # the type is checked on the open descriptor: a FIFO named like a config file is refused before a read, and O_NONBLOCK makes
             # the open of a FIFO with no writer return at once instead of waiting for one
@@ -1069,20 +1037,20 @@ def scan(root: Path, base: Path) -> dict:
                 if not stat.S_ISREG(info.st_mode):
                     skipped["unparsed"] += 1
                     reasons.append(f"{rel}: not a regular file, not checked")
-                    continue
+                    return None
                 if info.st_size > MAX_FILE_BYTES:
                     skipped["too_large"] += 1
                     reasons.append(f"{rel}: larger than 1 MiB, not checked")
-                    continue
+                    return None
                 raw = handle.read()
         except OSError:
             skipped["unparsed"] += 1
             reasons.append(f"{rel}: could not be read, not checked")
-            continue
+            return None
         if b"\0" in raw:
             skipped["binary"] += 1
             reasons.append(f"{rel}: binary, not checked")
-            continue
+            return None
         text = raw.decode("utf-8", errors="replace")
         try:
             if kind == "json":
@@ -1096,9 +1064,10 @@ def scan(root: Path, base: Path) -> dict:
         except (ValueError, RecursionError, yaml_mod.YAMLError if yaml_mod else ValueError):
             skipped["unparsed"] += 1
             reasons.append(f"{rel}: could not be parsed as {kind}, not checked")
-            continue
+            return None
         seen[kind] += 1
-        for doc in docs:
+
+        def scan_document(doc) -> None:
             scanner.budget, scanner.exhausted, scanner.too_deep = MAX_NODES, False, False
             scanner.walk(rel, doc, "", {}, 0)
             if scanner.exhausted:
@@ -1106,6 +1075,11 @@ def scan(root: Path, base: Path) -> dict:
                 reasons.append(f"{rel}: more than {MAX_NODES} nodes, only part checked")
             if scanner.too_deep:
                 reasons.append(f"{rel}: nested deeper than {MAX_DEPTH} levels, that part not checked")
+
+        kernel.each(scan_document, docs)
+        return None
+
+    kernel.first(scan_file, _candidates(base, root, reasons, flags))
     if truncated_files:
         scanner.add(".", "scan-truncated", "minor", "", f"more than {MAX_CANDIDATES} candidate files: the rest were not scanned")
         reasons.append(f"more than {MAX_CANDIDATES} candidate files: the rest were not scanned")
@@ -1119,9 +1093,8 @@ def scan(root: Path, base: Path) -> dict:
     scanner.findings += [{**item, "file": ".", "location": ".", "message": item["summary"]} for item in incomplete_findings(reasons, files_scanned)]
     ordered = sorted(scanner.findings, key=lambda f: (-SEVERITY_RANK[f["severity"]], f["file"], f["rule"], f["location"]))
     findings, cut = ordered[:MAX_FINDINGS], ordered[MAX_FINDINGS:]
-    dropped = dict(scanner.dropped)
-    for finding in cut:
-        dropped[finding["severity"]] += 1
+    overflow = Counter(finding["severity"] for finding in cut)
+    dropped = {sev: count + overflow[sev] for sev, count in scanner.dropped.items()}
     unlisted = sum(dropped.values())
     # a finding that did not fit in the list still counts: a blocker past the cap must not leave the status ok
     counts = {sev: sum(1 for f in findings if f["severity"] == sev) + dropped[sev] + scanner.suppressed[sev] for sev in SEVERITY_RANK}

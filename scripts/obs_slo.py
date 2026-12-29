@@ -59,28 +59,31 @@ def define(args, root: Path) -> dict:
             "summary": f"slo.manifest written for {args.service}: {args.sli} objective {args.objective:.4%} over {args.window}"}
 
 
+def _parse_event(line: str, latency_ms: float | None) -> tuple[float, bool] | None:
+    """(timestamp, ok) for one JSONL line; None for a blank or undecodable one."""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    ok = bool(ev.get("ok", True))
+    if latency_ms is not None and ev.get("latency_ms") is not None:
+        ok = ok and float(ev["latency_ms"]) <= latency_ms
+    ts = ev.get("ts")
+    try:
+        ts = float(ts) if not isinstance(ts, str) else time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (TypeError, ValueError):
+        ts = time.time()
+    return ts, ok
+
+
 def read_events(path: Path, latency_ms: float | None) -> list[tuple[float, bool]]:
     if not path.exists():
         raise SwarmError(ErrorCode.E_INPUT, f"events file not found: {path}")
-    out = []
-    for line in path.read_text(errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        ok = bool(ev.get("ok", True))
-        if latency_ms is not None and ev.get("latency_ms") is not None:
-            ok = ok and float(ev["latency_ms"]) <= latency_ms
-        ts = ev.get("ts")
-        try:
-            ts = float(ts) if not isinstance(ts, str) else time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
-        except (TypeError, ValueError):
-            ts = time.time()
-        out.append((ts, ok))
-    return out
+    lines = path.read_text(errors="ignore").splitlines()
+    return [event for line in lines if (event := _parse_event(line, latency_ms)) is not None]
 
 
 def count_problem(good: int, total: int) -> tuple[str, str] | None:
@@ -113,18 +116,22 @@ def burn_at_least(good: int, total: int, objective: float, threshold: float) -> 
     return total > 0 and Fraction(total - good, total) >= _exact(threshold) * (1 - _exact(objective))
 
 
+def _window_stats(outcomes: list[bool], objective: float) -> dict:
+    good, total = sum(outcomes), len(outcomes)
+    sli, burn_rate = burn(good, total, objective)
+    return {"good": good, "total": total, "sli": sli, "burn_rate": burn_rate}
+
+
 def evaluate(args, ctx) -> dict:
     m = load_manifest(args.service, ctx.root) or {"service": args.service, "sli": args.sli, "objective": args.objective,
                                           "window": args.window, "latency_threshold_ms": args.latency_ms, "runbook": args.runbook}
     objective, lat = float(m["objective"]), (m.get("latency_threshold_ms") if m.get("sli") == "latency" else None)
-    per_window, source = {}, "counts"
+    source = "counts"
     if args.events:
         source, evs = "events", read_events(Path(args.events), lat)
         now = args.now or (max(t for t, _ in evs) if evs else time.time())
-        for name, secs in WINDOWS.items():
-            sel = [ok for t, ok in evs if now - secs <= t <= now]
-            sli, br = burn(sum(sel), len(sel), objective)
-            per_window[name] = {"good": sum(sel), "total": len(sel), "sli": sli, "burn_rate": br}
+        per_window = {name: _window_stats([ok for t, ok in evs if now - secs <= t <= now], objective)
+                      for name, secs in WINDOWS.items()}
         good, total = sum(ok for _, ok in evs), len(evs)
     else:
         if args.total is None:

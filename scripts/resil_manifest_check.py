@@ -48,7 +48,6 @@ budget of the workloads in its namespace unanalysed. No external binary is requi
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -58,6 +57,10 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools import a25_tools  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from swarm.fswalk import walk_files  # noqa: E402
+from functools import reduce  # noqa: E402
+from itertools import chain, islice, starmap  # noqa: E402
 
 try:
     import yaml
@@ -131,23 +134,41 @@ def _node_budget_exceeded(documents: list, remaining: int) -> tuple[str | None, 
     rejected file costs what it walked up to the point of rejection: the scan allowance `remaining` (checked per node, so a walk
     never goes past it), MAX_NODES per document and MAX_FILE_NODES per file."""
     total = 0
-    for document in documents:
-        count, stack = 0, [document]
-        while stack:
-            node = stack.pop()
-            count += 1
-            if total + count > remaining:
-                return "scan-node-budget-spent", total + count
-            if count > MAX_NODES:
-                return f"more-than-{MAX_NODES}-nodes", total + count
-            if isinstance(node, dict):
-                stack.extend(node.values())
-            elif isinstance(node, list):
-                stack.extend(node)
+
+    def charge(document) -> tuple[str, int] | None:
+        nonlocal total
+        # one node past the tighter allowance is enough to know it is exceeded
+        limit = max(0, min(remaining - total, MAX_NODES))
+        count = _node_count(document, limit + 1)
+        if total + count > remaining:
+            return "scan-node-budget-spent", total + count
+        if count > MAX_NODES:
+            return f"more-than-{MAX_NODES}-nodes", total + count
         total += count
         if total > MAX_FILE_NODES:
             return f"more-than-{MAX_FILE_NODES}-nodes-in-file", total
-    return None, total
+        return None
+
+    exceeded = kernel.first(charge, documents)
+    return (None, total) if exceeded is None else exceeded
+
+
+def _children(node):
+    return node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+
+
+def _node_count(document, cap: int) -> int:
+    """Nodes of a parsed document, counting a node reached through two aliases twice, up to `cap` (at least 1). Walked a level at a
+    time, so the per-node work stays in C and no level is ever longer than the allowance left."""
+    count, level = 0, [document]
+
+    def descend() -> int | None:
+        nonlocal count, level
+        count += len(level)
+        level = list(islice(chain.from_iterable(map(_children, level)), cap - count))
+        return None if level else count
+
+    return kernel.unfold(descend)
 
 
 def _budget_namespace(item: dict) -> str:
@@ -197,27 +218,29 @@ def _candidates(target: Path) -> tuple[list[Path], list[str], bool]:
             label = where.name
         reasons.append(f"unreadable-directory:{label}:{type(error).__name__}")
 
-    for directory, dirnames, filenames in os.walk(target, followlinks=False, onerror=unlistable):
-        kept = []
-        for name in sorted(dirnames):
-            if name in SKIP_DIRS:
-                continue
-            if (Path(directory) / name).is_symlink():
-                reasons.append(f"symlink:{name}")
-                continue
-            kept.append(name)
-        dirnames[:] = kept
-        for filename in sorted(filenames):
-            path = Path(directory) / filename
-            if path.suffix not in EXTENSIONS:
-                continue
-            if path.is_symlink():
-                reasons.append(f"symlink:{filename}")
-                continue
-            if len(found) >= MAX_FILES:
-                return found, reasons, True
-            found.append(path)
-    return found, reasons, False
+    def keep_dir(directory: str, name: str) -> bool:
+        if name in SKIP_DIRS:
+            return False
+        if (Path(directory) / name).is_symlink():
+            reasons.append(f"symlink:{name}")
+            return False
+        return True
+
+    def collect(directory: str, filename: str) -> bool | None:
+        """Keep one manifest file; True when the file limit stops the walk."""
+        path = Path(directory) / filename
+        if path.suffix not in EXTENSIONS:
+            return None
+        if path.is_symlink():
+            reasons.append(f"symlink:{filename}")
+            return None
+        if len(found) >= MAX_FILES:
+            return True
+        found.append(path)
+        return None
+
+    capped = kernel.first_star(collect, walk_files(target, unlistable, keep_dir))
+    return found, reasons, capped is not None
 
 
 def _kind_of(value) -> str:
@@ -291,11 +314,12 @@ def _malformed(item: dict) -> list[str]:
                 if not isinstance(containers, list):
                     bad.append(f"spec.template.spec.containers:{_kind_of(containers)}")
                 else:
-                    for index, container in enumerate(containers):
-                        if not isinstance(container, dict):
-                            bad.append(f"spec.template.spec.containers[{index}]:{_kind_of(container)}")
-                        elif _text(container.get("name")) in (None, ""):
-                            bad.append("spec.template.spec.containers.name")
+                    bad.extend(
+                        "spec.template.spec.containers.name" if isinstance(container, dict)
+                        else f"spec.template.spec.containers[{index}]:{_kind_of(container)}"
+                        for index, container in enumerate(containers)
+                        if not isinstance(container, dict) or _text(container.get("name")) in (None, "")
+                    )
     if kind == "PodDisruptionBudget":
         selector = spec.get("selector")
         if selector is not None and not isinstance(selector, dict):
@@ -308,16 +332,18 @@ def _malformed(item: dict) -> list[str]:
         expressions = selector.get("matchExpressions")
         if expressions is not None and not isinstance(expressions, list):
             bad.append("spec.selector.matchExpressions")
-        for expr in _l(expressions):
-            if not isinstance(expr, dict):
-                bad.append("spec.selector.matchExpressions")
-                continue
-            if not isinstance(expr.get("key"), str):
-                bad.append("spec.selector.matchExpressions.key")
-            values = expr.get("values")
-            if values is not None and (not isinstance(values, list) or not all(isinstance(value, str) for value in values)):
-                bad.append("spec.selector.matchExpressions.values")
+        bad.extend(chain.from_iterable(map(_expression_faults, _l(expressions))))
     return bad
+
+
+def _expression_faults(expr) -> list[str]:
+    if not isinstance(expr, dict):
+        return ["spec.selector.matchExpressions"]
+    faults = [] if isinstance(expr.get("key"), str) else ["spec.selector.matchExpressions.key"]
+    values = expr.get("values")
+    if values is not None and (not isinstance(values, list) or not all(isinstance(value, str) for value in values)):
+        faults.append("spec.selector.matchExpressions.values")
+    return faults
 
 
 
@@ -386,9 +412,10 @@ def _documents(path: Path, skipped: list[str], yaml_skipped: list[int], unanalys
                 return
         objects.append(item)
 
-    for document in loaded:
+    def take_document(document) -> list[dict] | None:
+        """Collect one document's objects; a result ends the file with it."""
         if document is None:  # an empty YAML document holds nothing
-            continue
+            return None
         if isinstance(document, list):  # as in A16: a top-level sequence is unparseable, its content is not attributed
             if shaped:
                 skipped.append(f"unparseable:{path.name}:top-level-sequence")
@@ -396,25 +423,31 @@ def _documents(path: Path, skipped: list[str], yaml_skipped: list[int], unanalys
         if not isinstance(document, dict):
             if shaped:
                 skipped.append(f"non-mapping-document:{path.name}")
-            continue
+            return None
         if str(document.get("kind", "")).endswith("List"):
             items = document.get("items")
             if not isinstance(items, list):
                 skipped.append(f"list-items-not-a-sequence:{path.name}")
-                continue
-            for index, item in enumerate(items):
+                return None
+
+            def take_item(index: int, item) -> None:
                 if not isinstance(item, dict):
                     skipped.append(f"list-item-not-a-mapping:{path.name}:items[{index}]")
                 elif not isinstance(item.get("kind"), str):
                     skipped.append(f"list-item-without-kind:{path.name}:items[{index}]")
                 else:
                     take(item)
+
+            kernel.each_star(take_item, enumerate(items))
         elif not isinstance(document.get("kind"), str):
             if "apiVersion" in document and path.name not in KIND_ONLY_FILE_NAMES:
                 skipped.append(f"document-without-kind:{path.name}")
         else:
             take(document)
-    return objects
+        return None
+
+    stopped = kernel.first(take_document, loaded)
+    return objects if stopped is None else stopped
 
 
 class _SelectorBudgetSpent(Exception):
@@ -429,12 +462,13 @@ def _selector_matches(selector, labels: dict, charge=None) -> bool:
     spend = charge if charge is not None else (lambda units=1: None)
     if not isinstance(selector, dict):
         return False
-    for key, value in _d(selector.get("matchLabels")).items():
+
+    def label_matches(key, value) -> bool:
         spend()
         text_key, want = _text(key), _text(value)
-        if text_key is None or want is None or labels.get(text_key) != want:
-            return False
-    for expr in _l(selector.get("matchExpressions")):
+        return not (text_key is None or want is None or labels.get(text_key) != want)
+
+    def expression_matches(expr) -> bool:
         expr = _d(expr)
         raw_values = _l(expr.get("values"))
         spend(1 + len(raw_values))
@@ -453,9 +487,9 @@ def _selector_matches(selector, labels: dict, charge=None) -> bool:
             ok = not present
         else:
             return False
-        if not ok:
-            return False
-    return True
+        return ok
+
+    return all(starmap(label_matches, _d(selector.get("matchLabels")).items())) and all(map(expression_matches, _l(selector.get("matchExpressions"))))
 
 
 class _PdbIndex:
@@ -474,7 +508,9 @@ class _PdbIndex:
         self.comparisons = 0
         self.filed: dict[tuple[str, tuple], list[int]] = {}
         self.unlabelled: dict[str, list[int]] = {}
-        for position, (_, obj, namespace) in enumerate(budgets):
+
+        def file_budget(position: int, budget: tuple[str, dict, str]) -> None:
+            _, obj, namespace = budget
             selector = _d(_d(obj.get("spec")).get("selector"))
             pairs = sorted(((_text(key), _text(value)) for key, value in _d(selector.get("matchLabels")).items()),
                            key=lambda pair: (str(pair[0]), str(pair[1])))
@@ -482,6 +518,8 @@ class _PdbIndex:
                 self.filed.setdefault((namespace, pairs[0]), []).append(position)
             else:
                 self.unlabelled.setdefault(namespace, []).append(position)
+
+        kernel.each_star(file_budget, enumerate(budgets))
 
     def _charge(self, units: int = 1) -> None:
         """Spend `units` of the scan's selector allowance before the work they pay for; raises _SelectorBudgetSpent if they do not fit."""
@@ -498,17 +536,19 @@ class _PdbIndex:
             unlabelled = self.unlabelled.get(namespace, [])
             self._charge(len(unlabelled))
             candidates = list(unlabelled)
-            for pair in labels.items():
+
+            def add_filed(pair: tuple) -> None:
                 filed = self.filed.get((namespace, pair), [])
                 if filed:  # a label pair with no filed budget costs nothing: a dictionary miss compares nothing
                     self._charge(len(filed))
                     candidates.extend(filed)
-            hits: list[tuple[str, dict]] = []
-            for position in sorted(candidates):
-                rel, obj, _ = self.budgets[position]
-                if _selector_matches(_d(obj.get("spec")).get("selector"), labels, self._charge):
-                    hits.append((rel, obj))
-            return hits
+
+            kernel.each(add_filed, labels.items())
+            return [
+                (rel, obj)
+                for rel, obj, _ in map(self.budgets.__getitem__, sorted(candidates))
+                if _selector_matches(_d(obj.get("spec")).get("selector"), labels, self._charge)
+            ]
         except _SelectorBudgetSpent:
             return None
 
@@ -533,13 +573,16 @@ def _probe(raw, name: str, where: str, skipped: list[str]) -> dict | None:
     else:
         raise ValueError(f"{name} probe has no httpGet, tcpSocket, grpc or exec handler")
     probe = {"kind": kind, "endpoint": endpoint[:200]}
-    for source, target in PROBE_FIELDS.items():
+
+    def copy_field(source: str, target: str) -> None:
         if source in raw:
             low, high = PROBE_LIMITS[target]
             value = _int(raw[source])
             if value is None or not low <= value <= high:
                 raise ValueError(f"{name}.{source} must be an integer in {low}..{high}")
             probe[target] = value
+
+    kernel.each_star(copy_field, PROBE_FIELDS.items())
     return probe
 
 
@@ -612,8 +655,8 @@ def _hook_seconds(handler: dict, here: str, skipped: list[str]) -> int:
     if not handler:
         skipped.append(f"{here}: preStop hook names no hook kind (exec, sleep, httpGet or tcpSocket): not analysed")
         return 0
-    seconds = 0
-    for kind in handler:
+
+    def admit_kind(seconds: int, kind) -> int:
         if kind == "sleep":
             value = _int(_d(handler.get("sleep")).get("seconds"))
             if value is None:
@@ -622,34 +665,37 @@ def _hook_seconds(handler: dict, here: str, skipped: list[str]) -> int:
                 skipped.append(f"{here}: preStop sleep.seconds is not a positive integer of at most {MAX_DURATION_DIGITS} digits: "
                                "not analysed")
             else:
-                seconds = _admit(value, here, skipped, seconds)
+                return _admit(value, here, skipped, seconds)
         elif kind == "exec":
-            seconds = _admit(_exec_seconds(handler.get("exec"), here, skipped), here, skipped, seconds)
+            return _admit(_exec_seconds(handler.get("exec"), here, skipped), here, skipped, seconds)
         else:
             label = kind if kind in ("httpGet", "tcpSocket") else "unrecognised"
             skipped.append(f"{here}: preStop {label} hook has no computable duration: not analysed")
-    return seconds
+        return seconds
+
+    return reduce(admit_kind, handler, 0)
 
 
 def _prestop_seconds(containers: list, where: str, skipped: list[str]) -> int:
     """Longest preStop hook of the containers, in seconds. Every hook without a readable duration is a skip reason."""
-    longest = 0
-    for container in containers:
+
+    def container_seconds(container) -> int:
         here = f"{where} container {_text(container.get('name'))[:63]}"
         lifecycle = container.get("lifecycle")
         if lifecycle is None:
-            continue
+            return 0
         if not isinstance(lifecycle, dict):
             skipped.append(f"{here}: lifecycle is not a mapping: preStop not analysed")
-            continue
+            return 0
         handler = lifecycle.get("preStop")
         if handler is None:
-            continue
+            return 0
         if not isinstance(handler, dict):
             skipped.append(f"{here}: preStop hook is not a mapping: not analysed")
-            continue
-        longest = max(longest, _hook_seconds(handler, here, skipped))
-    return longest
+            return 0
+        return _hook_seconds(handler, here, skipped)
+
+    return max(map(container_seconds, containers), default=0)
 
 
 def _has_prestop(containers: list) -> bool:
@@ -691,7 +737,10 @@ def _scan(root: Path, target: Path) -> dict:
     objects: list[tuple[str, dict]] = []
     unanalysed_budgets: list[str] = []
     budget = {"nodes_left": MAX_SCAN_NODES, "bytes_left": MAX_SCAN_BYTES, "spent": None, "read": 0}
-    for index, path in enumerate(files):
+
+    def read_file(index: int, path: Path) -> bool | None:
+        """Read one manifest; True when a spent scan allowance leaves the rest unread."""
+        nonlocal analysed
         rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
         before = (len(skipped), yaml_skipped[0])
         objects.extend((rel, obj) for obj in _documents(path, skipped, yaml_skipped, unanalysed_budgets, budget))
@@ -699,9 +748,12 @@ def _scan(root: Path, target: Path) -> dict:
             unread = len(files) - index - 1
             if unread:
                 skipped.append(f"not-read-after-scan-{budget['spent']}-budget:{unread}-files")
-            break
+            return True
         if (len(skipped), yaml_skipped[0]) == before:
             analysed += 1
+        return None
+
+    kernel.first_star(read_file, enumerate(files))
     if yaml_skipped[0]:
         skipped.append(f"yaml:skipped:tool-missing ({yaml_skipped[0]} files)")
 
@@ -711,12 +763,13 @@ def _scan(root: Path, target: Path) -> dict:
 
     pdbs = [(rel, obj) for rel, obj in objects if obj["kind"] == "PodDisruptionBudget"]
     budgets = _PdbIndex([(rel, obj, meta(obj)[0]) for rel, obj in pdbs])
-    hpas: dict[tuple[str, str, str], int | None] = {}
-    for _, obj in objects:
-        if obj["kind"] == "HorizontalPodAutoscaler":
-            spec = _d(obj.get("spec"))
-            ref = _d(spec.get("scaleTargetRef"))
-            hpas[(meta(obj)[0], _text(ref.get("kind")) or "", _text(ref.get("name")) or "")] = _replica_count(spec.get("minReplicas"))
+
+    def autoscaler_floor(obj: dict) -> tuple[tuple[str, str, str], int | None]:
+        spec = _d(obj.get("spec"))
+        ref = _d(spec.get("scaleTargetRef"))
+        return (meta(obj)[0], _text(ref.get("kind")) or "", _text(ref.get("name")) or ""), _replica_count(spec.get("minReplicas"))
+
+    hpas = dict(autoscaler_floor(obj) for _, obj in objects if obj["kind"] == "HorizontalPodAutoscaler")
     findings: list[dict] = []
     workloads = 0
     selector_state = {"spent_in": None, "later": 0}
@@ -724,18 +777,20 @@ def _scan(root: Path, target: Path) -> dict:
     def add(rule: str, severity: str, summary: str, rel: str, workload: str) -> None:
         findings.append({"id": rule, "severity": severity, "summary": summary, "location": rel, "workload": workload})
 
-    for rel, obj in sorted(((r, o) for r, o in objects if o["kind"] in POD_WORKLOADS), key=lambda ro: (ro[0], ro[1]["kind"], meta(ro[1]))):
+    def check_workload(rel: str, obj: dict) -> None:
+        nonlocal workloads
         namespace, name = meta(obj)
         kind = obj["kind"]
         ref = f"{namespace}/{kind}/{name}"
         spec = _d(obj.get("spec"))
         template = _d(spec.get("template"))
         podspec = _d(template.get("spec"))
-        labels: dict[str, str] = {}
-        for raw_key, raw_value in _d(_d(template.get("metadata")).get("labels")).items():
-            text_key, text_value = _text(raw_key), _text(raw_value)
-            if text_key is not None and text_value is not None:
-                labels[text_key] = text_value
+        raw_labels = _d(_d(template.get("metadata")).get("labels")).items()
+        labels: dict[str, str] = {
+            text_key: text_value
+            for text_key, text_value in ((_text(key), _text(value)) for key, value in raw_labels)
+            if text_key is not None and text_value is not None
+        }
         containers = [c for c in _l(podspec.get("containers")) if isinstance(c, dict)]
         workloads += 1
         replicas: int | None = 1
@@ -772,9 +827,11 @@ def _scan(root: Path, target: Path) -> dict:
                     matching[0][0], ref)
             else:
                 entry = payload["workloads"][0]
-                for source, target_key in (("minAvailable", "min_available"), ("maxUnavailable", "max_unavailable")):
-                    if source in pspec:
-                        entry[target_key] = "" if isinstance(pspec[source], bool) else str(pspec[source])
+                entry.update(
+                    (target_key, "" if isinstance(pspec[source], bool) else str(pspec[source]))
+                    for source, target_key in (("minAvailable", "min_available"), ("maxUnavailable", "max_unavailable"))
+                    if source in pspec
+                )
                 policy = pspec.get("unhealthyPodEvictionPolicy")
                 if policy in ("IfHealthyBudget", "AlwaysAllow"):
                     entry["unhealthy_pod_eviction_policy"] = policy
@@ -782,35 +839,44 @@ def _scan(root: Path, target: Path) -> dict:
                 if result["state"] == "INVALID_INPUT":
                     add("pdb-invalid", "major", result["message"], matching[0][0] if matching else rel, ref)
                 else:
-                    for f in result["findings"]:
+                    def report_budget(f: dict) -> None:
                         add(f["id"], f["severity"], f["summary"], matching[0][0] if matching and f["id"] != "pdb-missing" else rel, ref)
+
+                    kernel.each(report_budget, result["findings"])
         if kind in SCALED_WORKLOADS and replicas is not None:
             # --- topology spread ---
-            for rule, severity, summary in _spread(podspec, replicas):
-                add(rule, severity, summary, rel, ref)
+            kernel.each_star(lambda rule, severity, summary: add(rule, severity, summary, rel, ref), _spread(podspec, replicas))
         # --- probes ---
         serves = any(_l(_d(c).get("ports")) for c in containers)
         # Pod readiness is the AND of its containers' readiness: only a container that exposes ports takes traffic, so a
         # portless sidecar (log shipper, agent) is checked as a worker and is not asked for a readiness probe.
         probe_groups: dict[bool, list[dict]] = {True: [], False: []}
         try:
-            for c in containers:
+            def read_probes(c: dict) -> None:
                 entry = {"name": _text(c.get("name"))[:63]}
-                for key, field in (("startupProbe", "startup"), ("livenessProbe", "liveness"), ("readinessProbe", "readiness")):
-                    probe = _probe(c.get(key), key, f"{rel}:{entry['name']}", skipped)
-                    if probe is not None:
-                        entry[field] = probe
+                probes = (
+                    (field, _probe(c.get(key), key, f"{rel}:{entry['name']}", skipped))
+                    for key, field in (("startupProbe", "startup"), ("livenessProbe", "liveness"), ("readinessProbe", "readiness"))
+                )
+                entry.update((field, probe) for field, probe in probes if probe is not None)
                 probe_groups[bool(_l(c.get("ports")))].append(entry)
-            for group_serves, group in probe_groups.items():
+
+            kernel.each(read_probes, containers)
+
+            def check_probes(group_serves: bool, group: list[dict]) -> None:
                 if not group:
-                    continue
+                    return
                 result = a25_tools.probe_check({"workload": name, "serves_traffic": group_serves, "containers": group})
                 if result["state"] == "INVALID_INPUT":
                     add("probe-invalid", "major", result["message"], rel, ref)
                 else:
-                    for f in result["findings"]:
+                    def report_probe(f: dict) -> None:
                         if f["id"] != "liveness-missing":
                             add(f["id"], f["severity"], f"{f['subject'].split('/', 1)[-1]}: {f['summary']}", rel, ref)
+
+                    kernel.each(report_probe, result["findings"])
+
+            kernel.each_star(check_probes, probe_groups.items())
         except ValueError as exc:
             add("probe-invalid", "major", str(exc), rel, ref)
         # --- graceful shutdown ---
@@ -822,15 +888,15 @@ def _scan(root: Path, target: Path) -> dict:
             result = a25_tools.shutdown_check({
                 "workload": name, "serves_traffic": serves, "termination_grace_period_seconds": grace, "prestop_seconds": prestop,
                 "app_drain_seconds": 0, "handles_sigterm": True, "keeps_serving_after_sigterm": True, "endpoint_propagation_seconds": 0})
-            for f in result["findings"]:
-                add(f["id"], f["severity"], f["summary"], rel, ref)
+            kernel.each(lambda f: add(f["id"], f["severity"], f["summary"], rel, ref), result["findings"])
             if serves and not _has_prestop(containers):
                 add("no-prestop", "minor", "serving pod without a preStop hook: endpoint removal races SIGTERM; add a short preStop sleep "
                     "or confirm the app keeps serving while it drains", rel, ref)
+
+    kernel.each_star(check_workload, sorted(((r, o) for r, o in objects if o["kind"] in POD_WORKLOADS), key=lambda ro: (ro[0], ro[1]["kind"], meta(ro[1]))))
     if selector_state["later"]:
         skipped.append(f"not-compared-after-scan-selector-budget:{selector_state['later']}-workloads")
-    for incomplete in incomplete_findings(skipped, analysed):
-        findings.append({**incomplete, "location": ".", "workload": ""})
+    findings.extend({**incomplete, "location": ".", "workload": ""} for incomplete in incomplete_findings(skipped, analysed))
     findings.sort(key=lambda f: (a25_tools.SEVERITIES.index(f["severity"]), f["location"], f["workload"], f["id"], f["summary"]))
     counts = {severity: sum(f["severity"] == severity for f in findings) for severity in a25_tools.SEVERITIES}
     return {"status": scan_status(findings), "findings": findings, "files_scanned": budget["read"], "workloads_checked": workloads,

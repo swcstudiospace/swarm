@@ -29,6 +29,8 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools import a17_tools  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
+from typing import Any  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_DESCRIPTORS = 2000
@@ -66,29 +68,26 @@ def _discover(root: Path, target: Path, skipped: list[str]) -> tuple[list[Path],
         return [target], False
     found: list[Path] = []
     visited = 0
-    truncated = False
 
     def unlistable(error: OSError) -> None:
         directory = Path(error.filename) if error.filename else target
         skipped.append(f"skipped:unreadable-dir:{_rel(root, directory)}: {error.__class__.__name__}")
 
-    for current, dirs, files in os.walk(target, followlinks=False, onerror=unlistable):
-        for name in dirs:
-            if name not in SKIP_DIRS and (Path(current) / name).is_symlink():
-                skipped.append(f"skipped:symlink-dir:{_rel(root, Path(current) / name)}")
+    def scan_directory(current: str, dirs: list[str], files: list[str]) -> bool | None:
+        """True when a bound cut the walk inside this directory."""
+        nonlocal visited
+        skipped.extend(f"skipped:symlink-dir:{_rel(root, Path(current) / name)}"
+                       for name in dirs if name not in SKIP_DIRS and (Path(current) / name).is_symlink())
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        for name in sorted(files):
-            visited += 1
-            if visited > MAX_VISITED:  # the file walk is bounded too: files past the bound are unexamined, so the scan is incomplete
-                truncated = True
-                break
-            if DESCRIPTOR_NAME.fullmatch(name):
-                if len(found) >= MAX_DESCRIPTORS:  # only a descriptor beyond the bound makes the descriptor scan incomplete
-                    truncated = True
-                    break
-                found.append(Path(current) / name)
-        if truncated:
-            break
+        budget = MAX_VISITED - visited  # the file walk is bounded too: files past the bound are unexamined, so the scan is incomplete
+        visited += len(files)
+        matches = [name for name in sorted(files)[:budget] if DESCRIPTOR_NAME.fullmatch(name)]
+        room = MAX_DESCRIPTORS - len(found)
+        found.extend(Path(current) / name for name in matches[:room])
+        # only a descriptor beyond the bound makes the descriptor scan incomplete
+        return True if len(files) > budget or len(matches) > room else None
+
+    truncated = kernel.first_star(scan_directory, os.walk(target, followlinks=False, onerror=unlistable)) is not None
     return found, truncated
 
 
@@ -150,10 +149,8 @@ def _tier(metadata: dict, annotations: dict) -> str:
     labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
     if _text(labels.get("tier")):
         return _text(labels["tier"])
-    for key in sorted(k for k in annotations if isinstance(k, str)):
-        if key.rsplit("/", 1)[-1] == "tier" and _text(annotations[key]):
-            return _text(annotations[key])
-    return ""
+    return next((value for key in sorted(k for k in annotations if isinstance(k, str))
+                 if key.rsplit("/", 1)[-1] == "tier" and (value := _text(annotations[key]))), "")
 
 
 def _raw(value) -> str:
@@ -199,28 +196,31 @@ def lint_tree(root: Path, target: Path, tiers: tuple[str, ...]) -> dict:
     where: list[str] = []
     refs: dict[str, str] = {}
     scanned = 0
-    for path in files:
+
+    def lint_descriptor(path: Path) -> None:
+        nonlocal scanned
         text = _read(root, path, skipped)
         if text is None:
-            continue
+            return
         rel = _rel(root, path)
         docs, status = _documents(text, path.suffix.lower() in (".yaml", ".yml"), yaml_module)
         if status == "tool-missing":
             skipped.append(f"skipped:tool-missing:{rel}")
             findings.append(_finding("yaml-skipped", rel, "info", "skipped:tool-missing: PyYAML is not importable, so this YAML descriptor was not linted", rel))
-            continue
+            return
         scanned += 1
         if status != "ok":
             findings.append(_finding("parse-error", rel, "blocker", f"descriptor does not parse: {status[len('parse-error:'):]}", rel))
-            continue
+            return
         docs = [d for d in docs if d is not None]
         if not docs:
             findings.append(_finding("descriptor-empty", rel, "major", "file holds no entity document", rel))
-        for number, doc in enumerate(docs, start=1):
+
+        def lint_document(number: int, doc: Any) -> None:
             location = rel if len(docs) == 1 else f"{rel}#doc{number}"
             if not isinstance(doc, dict) or not _text(doc.get("kind")) or not isinstance(doc.get("metadata"), dict):
                 findings.append(_finding("descriptor-invalid", location, "major", "document is not an entity: kind and metadata are required", location))
-                continue
+                return
             api_version = _text(doc.get("apiVersion"))
             subject = a17_tools._label(f"{_text(doc.get('kind')).lower()}:{_text(doc['metadata'].get('name')).lower()}", location)
             if not api_version:
@@ -237,8 +237,11 @@ def lint_tree(root: Path, target: Path, tiers: tuple[str, ...]) -> dict:
             ref = a17_tools._parse_ref(f"{entry['kind']}:{entry['namespace'] or 'default'}/{entry['name']}", "component")
             if ref is not None:
                 refs.setdefault(a17_tools._ref_text(ref), location)
-    for index, finding in a17_tools._lint_entries(entries, tiers):
-        findings.append({**finding, "location": where[index]})
+
+        kernel.each_star(lint_document, enumerate(docs, start=1))
+
+    kernel.each(lint_descriptor, files)
+    findings.extend({**finding, "location": where[index]} for index, finding in a17_tools._lint_entries(entries, tiers))
     if entries and len(entries) <= MAX_GRAPH_ENTRIES:
         graph, graph_reason = _graph_findings(entries, refs)
         findings.extend(graph)
@@ -252,8 +255,10 @@ def lint_tree(root: Path, target: Path, tiers: tuple[str, ...]) -> dict:
         incomplete_reasons.append(f"scan stopped at the bound ({MAX_DESCRIPTORS} descriptors or {MAX_VISITED} files)")
     if not files:
         findings.append(_finding("no-descriptors", "", "info", "no catalog-info descriptor found", "."))
-    for incomplete in incomplete_findings([*skipped, *incomplete_reasons], scanned):
-        findings.append({**incomplete, "summary": incomplete["summary"][: a17_tools.MAX_SUMMARY], "location": "."})
+    findings.extend(
+        {**incomplete, "summary": incomplete["summary"][: a17_tools.MAX_SUMMARY], "location": "."}
+        for incomplete in incomplete_findings([*skipped, *incomplete_reasons], scanned)
+    )
     findings.sort(key=lambda f: (a17_tools.SEVERITY_RANK[f["severity"]], f["location"], f["id"], f["summary"]))
     blocking = sum(1 for f in findings if f["severity"] in ("blocker", "major"))
     listed = sorted(skipped)
@@ -273,25 +278,23 @@ def lint_tree(root: Path, target: Path, tiers: tuple[str, ...]) -> dict:
 
 def _graph_findings(entries: list[dict], refs: dict[str, str]) -> tuple[list[dict], str | None]:
     """Cross-file dependsOn findings from the tool's graph analysis, on entities whose references are well-formed. A graph the tool did not complete is a reason, never a silent clean result."""
-    graph_entries = []
-    for entry in entries:
+    unique: dict[str, dict] = {}
+
+    def add_graph_entry(entry: dict[str, Any]) -> None:
         parsed = a17_tools._parse_ref(f"{entry['kind']}:{entry['namespace'] or 'default'}/{entry['name']}", "component")
         if parsed is None:
-            continue
+            return
         deps = [d for d in entry["depends_on"] if a17_tools._parse_ref(d, "component", parsed[1]) is not None]
-        graph_entries.append({"ref": a17_tools._ref_text(parsed), "lifecycle": entry["lifecycle"], "owner": entry["owner"], "depends_on": deps})
-    unique: dict[str, dict] = {}
-    for g in graph_entries:
-        unique.setdefault(g["ref"], g)  # duplicates are reported by the lint rules; the first definition wins here
+        ref = a17_tools._ref_text(parsed)
+        # duplicates are reported by the lint rules; the first definition wins here
+        unique.setdefault(ref, {"ref": ref, "lifecycle": entry["lifecycle"], "owner": entry["owner"], "depends_on": deps})
+
+    kernel.each(add_graph_entry, entries)
     result = a17_tools.catalog_graph({"entries": list(unique.values())})
     if result.get("state") != "SUCCESS":
         return [], f"dependency graph check did not complete: {result.get('state')}"
-    out = []
-    for f in result["findings"]:
-        rule, _, subject = f["id"].partition("@")
-        if rule in GRAPH_RULES:
-            out.append({**f, "location": refs.get(subject, ".")})
-    return out, None
+    return [{**f, "location": refs.get(subject, ".")} for f in result["findings"]
+            for rule, _, subject in (f["id"].partition("@"),) if rule in GRAPH_RULES], None
 
 
 def run(args, ctx) -> dict:

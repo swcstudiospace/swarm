@@ -1,0 +1,12 @@
+{
+ "schema": "swarm.loop-baseline.v1",
+ "files": {
+  "scripts/orch_plan.py": 20,
+  "scripts/swarm_run.py": 63,
+  "swarm/hook_trigger.py": 1,
+  "swarm/phase_state_store.py": 10,
+  "swarm/substrate_client.py": 3,
+  "swarm/substrate_tee.py": 4,
+  "swarm/taskstore.py": 21
+ }
+}
