@@ -5,6 +5,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 
+from ..continuum.kernel import Land, drive
 from ..errors import ErrorCode, SwarmError
 from ..manifest import get_agent
 from . import statechart
@@ -89,13 +90,16 @@ def _problem(plane: Plane, amendment: SwarmAmendment) -> str | None:
     graph.update({task_id: list(deps) for task_id, deps in amendment.rewire.items() if task_id in graph})
     if any(dep not in graph for deps in graph.values() for dep in deps):
         return "a dependency names a missing node"
-    remaining = {tid: set(deps) for tid, deps in graph.items()}
-    while True:  # iterative peel: a long dependency chain must not hit the recursion limit
+
+    def peel(remaining: dict[str, set[str]]) -> dict[str, set[str]] | Land[dict[str, set[str]]]:
         ready = {tid for tid, deps in remaining.items() if not deps}
         if not ready:
-            break
-        remaining = {tid: deps - ready for tid, deps in remaining.items() if tid not in ready}
-    return "the amendment makes a cycle" if remaining else None
+            return Land(remaining)
+        return {tid: deps - ready for tid, deps in remaining.items() if tid not in ready}
+
+    # iterative peel: a long dependency chain must not hit the recursion limit
+    stuck = drive(peel, {tid: set(deps) for tid, deps in graph.items()})
+    return "the amendment makes a cycle" if stuck else None
 
 
 def _apply(plane: Plane, amendment: SwarmAmendment, actor: Actor) -> None:
