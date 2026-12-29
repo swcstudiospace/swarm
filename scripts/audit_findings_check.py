@@ -297,10 +297,10 @@ def _check_file(root: Path, path: Path, out: list[dict], reasons: list[str], ski
         document, skip, error = _load(path)
     except OSError as exc:
         skipped.append(f"skipped:unreadable: {rel} ({type(exc).__name__})")
-        return _FileTally()
+        return _FileTally(checked=1)
     if skip:
         skipped.append(f"skipped:{skip}: {rel}" + (" (yaml needs PyYAML)" if skip == "tool-missing" else ""))
-        return _FileTally()
+        return _FileTally(checked=1)
     if error:
         out.append(make_finding(f"unparseable:{rel}", "major", "unparseable", f"{rel}: {error}", location=rel))
         reasons.append(f"unparseable: {rel}")

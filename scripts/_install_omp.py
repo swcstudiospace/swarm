@@ -443,8 +443,11 @@ def _read(path: Path, *, limit: int | None = None) -> str | None:
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             return None
         data = bytearray()
-        chunks = iter(lambda: os.read(fd, limit + 1 - len(data)), b"")
-        all(data.extend(chunk) or len(data) <= limit for chunk in chunks)  # stops at EOF or once over `limit`
+        while len(data) <= limit:  # explicit bound: never request past limit+1 total, even if the file grows after fstat
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk[: limit + 1 - len(data)])
     except OSError:
         return None
     finally:
