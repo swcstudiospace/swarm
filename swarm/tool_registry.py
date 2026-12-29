@@ -642,7 +642,8 @@ def _policy_errors(data: dict[str, Any], agents: list[object]) -> list[str]:
             return f"agent {agent.get('id')}: {count} registered tools are below capability_policy.tools.min {low}"
         return None
 
-    return [problem for agent in agents if (problem := count_problem(agent))]
+    errors.extend(problem for agent in agents if (problem := count_problem(agent)))
+    return errors
 
 
 def _baseline_errors(data: dict[str, Any], agents: list[object]) -> list[str]:

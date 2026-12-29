@@ -181,12 +181,9 @@ _RUST_LITERAL = re.compile(
 _RUST_TEST = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*(?:all\s*\(\s*)?test\b|(?:\w+\s*::\s*)?test\b)[^\]]*\]")
 _RUST_TEST_MODULE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\b[^\]]*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 _RUST_LOOP = re.compile(
-    # A for pattern may contain `=` (range patterns such as `1..=5`, bindings) and braces
-    # nested two deep (struct destructuring); a lone `{...}` group alone is not the pattern.
-    # The pattern is only looked ahead at, so an `impl ... for` header cannot consume later loops,
-    # and `in` needs no surrounding space: `for x in(0..3)`, `for (a, b)in v`.
-    r"(?<![\w.])(?:(?P<for>for\b)(?!\s*<)(?=(?:[^;{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})+?(?<![\w$])in\b)"
-    r"|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
+    # Rust reserves `for`: outside `for<'a>` bounds and `impl .. for` headers (see `is_loop`) it opens a loop, however
+    # deeply its pattern nests.
+    r"(?<![\w.])(?:(?P<for>for\b)(?!\s*<)|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
 )
 _RUST_IMPL_BEFORE = re.compile(r"\bimpl\b[^;{}]*$")
 
@@ -298,9 +295,10 @@ def read_baseline(path: Path) -> dict[str, int] | None:
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema") != SCHEMA or not isinstance(data.get("files"), dict):
+    files = data.get("files") if isinstance(data, dict) and data.get("schema") == SCHEMA else None
+    if not isinstance(files, dict) or not all(type(count) is int and count >= 0 for count in files.values()):
         raise ValueError(f"{path}: not a {SCHEMA} document")
-    return {str(k): int(v) for k, v in data["files"].items()}
+    return {str(name): count for name, count in files.items()}
 
 
 def baseline_tracked(root: Path) -> bool:

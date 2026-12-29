@@ -993,21 +993,23 @@ fn scan_assignments(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
 fn scan_bearer(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
     let needle = b"bearer";
     let is_blank = |b| matches!(b, b' ' | b'\t');
+    // `resume`: after a hit the scan goes on at its value, so the word and the blanks behind it are not rescanned
     bytes
         .windows(needle.len())
         .enumerate()
-        .filter(|(_, window)| window.eq_ignore_ascii_case(needle))
-        .for_each(|(start, _)| {
+        .fold(0, |resume, (start, window)| {
             let after = start + needle.len();
             let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
             let spaced = bytes.get(after).is_some_and(|&b| is_blank(b));
-            if boundary_ok && spaced {
-                let value_start = run_end(bytes, after, is_blank);
-                if !is_already_redacted(bytes, value_start) {
-                    let (s, e) = value_span(bytes, value_start);
-                    push_span(spans, s, e);
-                }
+            if start < resume || !window.eq_ignore_ascii_case(needle) || !boundary_ok || !spaced {
+                return resume;
             }
+            let value_start = run_end(bytes, after, is_blank);
+            if !is_already_redacted(bytes, value_start) {
+                let (s, e) = value_span(bytes, value_start);
+                push_span(spans, s, e);
+            }
+            value_start
         });
 }
 

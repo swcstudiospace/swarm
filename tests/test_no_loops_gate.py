@@ -90,6 +90,7 @@ fn f(v: V) {
 }
 """
     assert gate.rust_loops(text) == [(4, "for"), (5, "while"), (6, "for"), (7, "for"), (8, "for")]
+    assert gate.rust_loops("fn g(v: V) {\n    for A { b: B { c: C { d } } } in v {}\n}\n") == [(2, "for")]
 
 
 def repo(tmp_path: Path, files: dict[str, str]) -> Path:
@@ -159,6 +160,14 @@ def test_missing_baseline_is_an_error_and_deleted_tracked_baseline_is_not_recrea
     assert refused.returncode == 2
     assert "deleted tracked baseline" in refused.stderr
     assert not (root / "scripts" / "loop_baseline.json").exists()
+
+
+def test_a_baseline_that_is_not_an_object_is_an_error(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"scripts/loop_baseline.json": "[]\n", "pkg/a.py": "x = 1\n"})
+    refused = run(root)
+    assert refused.returncode == 2 and "not a swarm.loop-baseline.v1 document" in refused.stderr
+    (root / "scripts/loop_baseline.json").write_text('{"schema": "swarm.loop-baseline.v1", "files": {"pkg/a.py": null}}\n')
+    assert run(root).returncode == 2
 
 
 def test_unparsable_source_is_an_error(tmp_path: Path) -> None:

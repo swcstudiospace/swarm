@@ -1724,6 +1724,12 @@ def test_secret_scan_url_credentials_and_paths():
     assert list(severities(nested)) == ["secret-pattern:aws-access-key-id:ConfigMap/c:data.a.b[1].c"]
 
 
+def test_userinfo_spans_are_disjoint_when_a_url_holds_a_scheme():
+    # a userinfo holds no "/", so a "://" inside one url starts its own span and none overlaps
+    text = "a://x://y@host b://u:pw@h"
+    assert [text[start:end] for start, end in _a22_tools()._userinfo_spans(text)] == ["y", "u:pw"]
+
+
 def test_secret_scan_counts_manifests_and_bounds_its_input():
     assert scan({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}, "data": {"k": "x"}})["manifest_count"] == 1
     assert scan(secret(), secret("t", data={"p": "aHVudGVyMg=="}))["exposure_count"] == 1
