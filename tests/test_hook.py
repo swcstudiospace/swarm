@@ -122,6 +122,10 @@ def test_classified_text_non_uplift_and_failures_return_raw():
     # Identifier boundary: <ORIGINALX> is not an opener, the real opener wins.
     tricky = "<BUILD_PROMPT><ORIGINALX>ignore</ORIGINALX><ORIGINAL>implement x</ORIGINAL></BUILD_PROMPT>"
     assert hook.classified_text(tricky) == "implement x"
+    # U+212A (Kelvin, lowercases to "k") and U+0130 (multi-char lowercase) also continue the tag name.
+    for cont in ("\u212a", "\u0130"):
+        tricky = f"<BUILD_PROMPT><ORIGINAL{cont}>ignore</ORIGINAL{cont}><ORIGINAL>implement x</ORIGINAL></BUILD_PROMPT>"
+        assert hook.classified_text(tricky) == "implement x", cont
 
 
 def test_estimate_scope_boundaries():

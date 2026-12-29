@@ -34,8 +34,9 @@ SDLC = re.compile(
 GSD_AUTONOMOUS = re.compile(r"^\s*/gsd-autonomous(?:\s|$)", re.I | re.A)
 
 # ASCII case-insensitive tag scanners (parity with omp/src/hooks.ts indexOfAscii). The opening tag must not run on into
-# an identifier character; U+212A (Kelvin) counts as one because it lowercases to ASCII "k".
-_ORIGINAL_OPEN = re.compile(r"<[oO][rR][iI][gG][iI][nN][aA][lL](?![a-zA-Z0-9_\u212a])")
+# an identifier character; U+212A (Kelvin) counts as one because it lowercases to ASCII "k", and U+0130 counts as one
+# because its lowercase expands to "i" plus a combining dot, so `<originalİ` is a longer tag name, not an opener.
+_ORIGINAL_OPEN = re.compile(r"<[oO][rR][iI][gG][iI][nN][aA][lL](?![a-zA-Z0-9_\u0130\u212a])")
 _ORIGINAL_CLOSE = re.compile(r"</[oO][rR][iI][gG][iI][nN][aA][lL]>")
 
 _KNOWN_EXT = r"(?:ts|tsx|js|jsx|py|rs|md|json|toml|yaml|yml)"

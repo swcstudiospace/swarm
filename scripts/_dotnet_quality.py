@@ -226,16 +226,19 @@ def _kill_group(pgid: int, sig: int) -> None:
         pass
 
 
+_LINGER_WAIT = object()
+
+
 def _linger(pgid: int, deadline: float, tick: Callable[[], object]) -> None:
     """Wait until the group is gone or the deadline passes, calling ``tick`` before each nap."""
-    def step(state: None) -> None | kernel.Land[None]:
+    def step(state: object) -> object | kernel.Land[None]:
         if not (_group_alive(pgid) and time.monotonic() < deadline):
             return kernel.Land(None)
         tick()
         time.sleep(.02)
-        return state
+        return _LINGER_WAIT
 
-    kernel.drive(step, None)
+    kernel.drive(step, _LINGER_WAIT)
 
 
 def _reap(proc: subprocess.Popen, grace: float) -> None:

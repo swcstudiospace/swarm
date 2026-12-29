@@ -10,7 +10,7 @@ and vendored code; Rust ``#[cfg(test)]`` and ``#[test]`` items are tests. Compre
 array methods are expressions, not loop statements. The baseline only ratchets down: a file above its baseline
 fails, and so does a file below it until ``--update`` records the lower count.
 
-Exit codes: 0 clean, 1 baseline violated, 2 a source file could not be parsed or the arguments are wrong.
+Exit codes: 0 clean, 1 baseline violated, 2 a source file could not be parsed, the baseline is missing, or the arguments are wrong.
 Stdlib only and free of loop statements, like the source it checks.
 """
 from __future__ import annotations
@@ -289,6 +289,14 @@ def read_baseline(path: Path) -> dict[str, int] | None:
     return {str(k): int(v) for k, v in data["files"].items()}
 
 
+def baseline_tracked(root: Path) -> bool:
+    """True when the baseline is recorded in HEAD or the index, so its absence on disk means deleted, not bootstrap."""
+    in_head = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"HEAD:{BASELINE}"], capture_output=True)
+    tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", BASELINE],
+                             capture_output=True)
+    return in_head.returncode == 0 or tracked.returncode == 0
+
+
 def write_baseline(path: Path, counts: dict[str, int]) -> None:
     path.write_text(json.dumps({"schema": SCHEMA, "files": dict(sorted(counts.items()))}, indent=1) + "\n")
 
@@ -330,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     counts = {name: len(loops) for name, loops in found.items()}
     if args.update:
+        if baseline is None and baseline_tracked(args.root):
+            print(f"loop gate: refusing to recreate deleted tracked baseline {BASELINE}; restore it instead", file=sys.stderr)
+            return 2
         raised = sorted(n for n, c in counts.items() if baseline is not None and c > baseline.get(n, 0))
         if raised:
             print(f"loop gate: refusing to raise the baseline for {', '.join(raised)}", file=sys.stderr)
@@ -337,7 +348,10 @@ def main(argv: list[str] | None = None) -> int:
         write_baseline(path, counts)
         print(f"loop gate: baseline written, {sum(counts.values())} loop statements")
         return 0
-    return report(found, baseline or {})
+    if baseline is None:
+        print(f"loop gate: missing baseline {BASELINE}; restore it or run python3 scripts/_check_no_loops.py --update", file=sys.stderr)
+        return 2
+    return report(found, baseline)
 
 
 if __name__ == "__main__":
