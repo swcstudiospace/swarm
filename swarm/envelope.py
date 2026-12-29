@@ -31,7 +31,6 @@ from typing import Protocol, cast
 
 from .errors import SwarmError, ErrorCode
 from .state_store import get_swarm_state_store
-from .continuum import kernel
 _BASE64_SHAPE = re.compile(r"([A-Za-z0-9+/]*)(=*)")
 SCHEMA_PREFIX = "swarm.v1."
 PRIORITIES = {"P0", "P1", "P2", "P3"}
@@ -174,7 +173,7 @@ def _private_seed(path: Path, *, fallback: bool) -> bytes | None:
             directory = child
             return None
 
-        if kernel.first(descend, parts[:-1]):
+        if any(map(descend, parts[:-1])):  # stops at the first absent component
             return None
         try:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)

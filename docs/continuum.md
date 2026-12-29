@@ -71,17 +71,16 @@ The task store builds `LEGAL_TRANSITIONS` from `task.chart.json`, and the data-p
 ## Loop gate
 
 ```bash
-python3 scripts/_check_no_loops.py            # compare with the baseline (CI runs this)
-python3 scripts/_check_no_loops.py --update   # lower the baseline to today's counts
+python3 scripts/_check_no_loops.py            # fail on any loop statement (CI runs this)
 python3 scripts/_check_no_loops.py --list     # every loop statement as path:line: kind
 ```
 
 **First-party source** is git-tracked Python, TypeScript/JavaScript and Rust. Tests (including Rust `#[cfg(test)]` and `#[test]` items), fixtures, benches, type declarations, build output, and generated and vendored code are excluded. Comprehensions, iterator adapters and array methods are not loop statements.
 
-**Baseline.** `scripts/loop_baseline.json` records the allowed count per file; unlisted files are allowed none. It only ratchets down: a file above its count fails, and a file below it also fails until `--update` records the lower number. `--update` refuses to raise a count.
+**Zero.** No first-party file may contain a loop statement. There is no per-file allowance: each one is printed as `path:line: kind loop statement` and fails the gate.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | clean (`--list` also exits 0) |
-| 1 | baseline violated, or `--update` refused |
-| 2 | a source file or the baseline could not be parsed, the baseline is missing, or the arguments are wrong |
+| 1 | a loop statement was found |
+| 2 | the scan failed (a source file could not be read or parsed, or git failed), or the arguments are wrong |

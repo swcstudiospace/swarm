@@ -421,6 +421,11 @@ describe("HOOK-02", () => {
     for (const rule of RULES) expect(rule.samples.length).toBeGreaterThan(0);
   });
 
+  // JavaScriptCore regexes give up without an error past about 4.19M escaped characters in one quoted run.
+  test("a quoted word of millions of escapes is still read, not dropped", { timeout: 600_000 }, () => {
+    blockedWith(guardToolCall(bash(`rm -rf "/etc/${"\\ax".repeat(4_300_000)}"`), inside()), "destructive");
+  });
+
   const rows = RULES.flatMap((rule) => rule.samples.map((sample) => [rule.id, sample, rule] as const));
   test.each(rows)("row %s: %s blocks in a swarm session (handler) and passes in main", (id, sample, rule) => {
     const { run } = guardHandler({ activeTools: ["task"] });

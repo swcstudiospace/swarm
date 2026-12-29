@@ -1697,7 +1697,7 @@ def dispatchable(
     far are returned and nothing more is admitted."""
     dataplane.sweep(store)
     ready = [t for t in store.ready(corr) if t["task_id"] not in skip]
-    # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
+
     def stopping() -> bool:
         return stop_requested is not None and stop_requested()
 
@@ -3216,7 +3216,7 @@ class _LoopState(NamedTuple):
     """Scheduler.loop between turns."""
 
     need_pass: bool  # a scheduling pass is due
-    idle: int  # passes in a row that left ready tasks undispatched with nothing in flight
+    idle: int  # passes that left ready tasks undispatched with nothing in flight since the last non-retry idle verdict
 
 
 class Scheduler:
@@ -3508,7 +3508,6 @@ class Scheduler:
         submitted = 0
         admitted: list[tuple[dict, dict]] = []
         if self.delegate is not None:
-            pending = list(batch)
             pending = list(batch)
 
             def admit_next() -> bool | None:

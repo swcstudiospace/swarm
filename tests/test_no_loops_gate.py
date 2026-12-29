@@ -1,7 +1,6 @@
-"""The loop gate: what counts as a loop statement in each language, and the ratchet."""
+"""The loop gate: what counts as a loop statement in each language, and that any one of them fails."""
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -106,70 +105,43 @@ def run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, str(GATE), "--root", str(root), *args], capture_output=True, text=True)
 
 
-def test_ratchet_only_goes_down(tmp_path: Path) -> None:
+def test_any_loop_statement_fails_and_is_named_by_file_and_line(tmp_path: Path) -> None:
     root = repo(
         tmp_path,
         {
-            "scripts/keep.json": "",
-            "pkg/a.py": "for x in y:\n    pass\n",
+            "pkg/a.py": "x = 1\nfor y in z:\n    pass\n",
+            "web/b.ts": "const x = 1;\n\nwhile (x) {}\n",
+            "src/lib.rs": "fn f() {\n    loop {}\n}\n",
+        },
+    )
+    failed = run(root)
+    assert failed.returncode == 1
+    assert sorted(failed.stdout.splitlines()) == [
+        "pkg/a.py:2: for loop statement",
+        "src/lib.rs:2: loop loop statement",
+        "web/b.ts:3: while loop statement",
+    ]
+    assert failed.stderr == "loop gate: FAIL, 3 loop statement(s) in source\n"
+
+
+def test_loops_in_test_code_and_comprehensions_pass(tmp_path: Path) -> None:
+    root = repo(
+        tmp_path,
+        {
+            "pkg/a.py": "x = [y for y in z]\n",
             "tests/test_a.py": "for x in y:\n    pass\n",
-            "src/lib.rs": "#[cfg(test)]\nmod support;\n",
+            "web/a.test.ts": "for (;;) {}\n",
+            "src/lib.rs": "#[cfg(test)]\nmod support;\n#[cfg(test)]\nmod tests {\n    fn t() { loop {} }\n}\n",
             "src/support.rs": "fn f() { loop {} }\n",
         },
     )
-    assert run(root, "--update").returncode == 0
-    baseline = json.loads((root / "scripts/loop_baseline.json").read_text())
-    assert baseline["files"] == {"pkg/a.py": 1}
-    assert run(root).returncode == 0
-
-    (root / "pkg/a.py").write_text("for x in y:\n    pass\nwhile x:\n    pass\n")
-    raised = run(root)
-    assert raised.returncode == 1
-    assert "pkg/a.py:3: while loop statement" in raised.stdout
-    assert run(root, "--update").returncode == 1
-
-    (root / "pkg/a.py").write_text("x = [y for y in z]\n")
-    stale = run(root)
-    assert stale.returncode == 1
-    assert "baseline 1 is stale" in stale.stdout
-    assert run(root, "--update").returncode == 0
-    assert run(root).returncode == 0
-
-
-def test_report_emits_no_extra_newline(capsys: pytest.CaptureFixture[str]) -> None:
-    assert gate.report({}, {}) == 0
-    assert capsys.readouterr().out == "loop gate: ok, 0 loop statements in source\n"
-    assert gate.report({"a.py": [(2, "for")]}, {}) == 1
-    captured = capsys.readouterr()
-    assert captured.out == "a.py:2: for loop statement\na.py: 1 loop statements, baseline 0\n"
-    assert not captured.out.endswith("\n\n")
-
-
-def test_missing_baseline_is_an_error_and_deleted_tracked_baseline_is_not_recreated(tmp_path: Path) -> None:
-    root = repo(tmp_path, {"pkg/a.py": "x = 1\n", "scripts/tool.py": "y = 2\n"})
-    missing = run(root)
-    assert missing.returncode == 2
-    assert "missing baseline" in missing.stderr
-    assert run(root, "--list").returncode == 0  # listing needs no baseline
-    assert run(root, "--update").returncode == 0  # bootstrap: baseline never tracked
-    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "b"],
-                   check=True)
-    (root / "scripts" / "loop_baseline.json").unlink()
-    refused = run(root, "--update")
-    assert refused.returncode == 2
-    assert "deleted tracked baseline" in refused.stderr
-    assert not (root / "scripts" / "loop_baseline.json").exists()
-
-
-def test_a_baseline_that_is_not_an_object_is_an_error(tmp_path: Path) -> None:
-    root = repo(tmp_path, {"scripts/loop_baseline.json": "[]\n", "pkg/a.py": "x = 1\n"})
-    refused = run(root)
-    assert refused.returncode == 2 and "not a swarm.loop-baseline.v1 document" in refused.stderr
-    (root / "scripts/loop_baseline.json").write_text('{"schema": "swarm.loop-baseline.v1", "files": {"pkg/a.py": null}}\n')
-    assert run(root).returncode == 2
+    passed = run(root)
+    assert passed.returncode == 0
+    assert passed.stdout == "loop gate: ok, 0 loop statements in source\n"
 
 
 def test_unparsable_source_is_an_error(tmp_path: Path) -> None:
     root = repo(tmp_path, {"pkg/bad.py": "def (:\n"})
-    assert run(root).returncode == 2
+    refused = run(root)
+    assert refused.returncode == 2
+    assert refused.stderr.startswith("loop gate: ")

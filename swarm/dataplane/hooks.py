@@ -8,7 +8,8 @@ from typing import Any
 from ..taskstore import TaskStore
 from . import bids, budget, lanes, quarantine, realm, statechart, subagents, supervision
 from .config import settings
-from .core import Plane, each
+from ..continuum.kernel import each
+from .core import Plane
 from .schema import installed
 
 _LOG = logging.getLogger(__name__)

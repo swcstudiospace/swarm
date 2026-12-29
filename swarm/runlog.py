@@ -261,11 +261,8 @@ def _validate_schema(value: object, schema: object, path: str, problems: list[st
             problems.extend(f"{path}.{key} is required" for key in required if isinstance(key, str) and key not in value)
         properties = schema.get("properties")
         if isinstance(properties, dict):
-            def check_property(key: str, sub: object) -> None:
-                if key in value:
-                    _validate_schema(value[key], sub, f"{path}.{key}", problems)
-
-            kernel.each_star(check_property, properties.items())
+            # comprehension, not a generator: this runs on every emit and a generator adds a frame switch per part
+            [_validate_schema(value[key], sub, f"{path}.{key}", problems) for key, sub in properties.items() if key in value]  # type: ignore[func-returns-value]
         additional = schema.get("additionalProperties")
         if isinstance(additional, dict):
             def check_additional(key: object, entry: object) -> None:
@@ -275,10 +272,7 @@ def _validate_schema(value: object, schema: object, path: str, problems: list[st
             kernel.each_star(check_additional, value.items())
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
-        def check_sub(sub: object) -> None:
-            _validate_schema(value, sub, path, problems)
-
-        kernel.each(check_sub, all_of)
+        [_validate_schema(value, sub, path, problems) for sub in all_of]  # type: ignore[func-returns-value]
     condition = schema.get("if")
     consequence = schema.get("then")
     if isinstance(condition, dict) and isinstance(consequence, dict):
@@ -289,19 +283,18 @@ def _validate_schema(value: object, schema: object, path: str, problems: list[st
 
 
 def _validate_event(record: Mapping[str, Any]) -> None:
-    problems: list[str] = []
-    problems.extend(f"{key} is required" for key in ("ts", "type", "source", "payload", "msg_id") if key not in record)
-
-    problems.extend(
+    # list comprehensions, not generators: this runs on every emit and they cost no frame per part
+    problems: list[str] = [f"{key} is required" for key in ("ts", "type", "source", "payload", "msg_id") if key not in record]
+    problems += [
         f"{key} must be a non-empty string"
         for key in ("ts", "type", "source", "msg_id")
         if not (isinstance(value := record.get(key), str) and value)
-    )
-    problems.extend(
+    ]
+    problems += [
         f"{key} is required" if key not in record else f"{key} must be a string or null"
         for key in ("correlation_id", "task_id")
         if key not in record or not (record.get(key) is None or isinstance(record.get(key), str))
-    )
+    ]
     if not isinstance(record.get("payload"), dict):
         problems.append("payload must be an object")
     schema = _schema()

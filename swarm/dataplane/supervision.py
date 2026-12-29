@@ -9,7 +9,8 @@ from typing import Any
 from ..errors import ErrorCode, SwarmError
 from ..workpool import TERMINAL_STATES
 from ..workpool_runtime import LaneTask, PoolRunResult, WorkpoolRuntime
-from .core import Actor, Plane, Record, each, ident, number, text
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, ident, number, text
 
 FEATURE = "CF-SWARM-04"
 STRATEGIES = ("one_for_one", "one_for_all", "rest_for_one", "escalate")

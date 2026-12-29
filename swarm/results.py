@@ -79,7 +79,11 @@ def parse_result(text: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             return None
 
-    if (block := kernel.first(parse_block, reversed(JSON_BLOCK.findall(text or "")))) is not None:
+    blocks = JSON_BLOCK.findall(text or "")
+    # The last block almost always parses: try it before setting up a walk over the earlier ones.
+    if blocks and (block := parse_block(blocks.pop())) is not None:
+        return block
+    if (block := kernel.first(parse_block, reversed(blocks))) is not None:
         return block
     try:
         obj = json.loads(text or "")
@@ -636,17 +640,9 @@ def _ancestors(task: dict[str, Any], rows: list[dict[str, Any]]) -> set[str]:
     by_id = {row["task_id"]: row for row in rows}
     seen: set[str] = set()
     frontier = list(task["depends_on"])
-
-    def walk() -> set[str] | None:
-        if not frontier:
-            return seen
-        dep = frontier.pop()
-        if dep not in seen and dep in by_id:
-            seen.add(dep)
-            frontier.extend(by_id[dep]["depends_on"])
-        return None
-
-    return kernel.unfold(walk)
+    # Pops newest-first, including what is pushed during the walk.
+    [(seen.add(dep), frontier.extend(by_id[dep]["depends_on"])) for dep in kernel.emit_while(lambda: frontier, lambda: (frontier.pop(),)) if dep not in seen and dep in by_id]  # type: ignore[func-returns-value]
+    return seen
 
 
 def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | None = None,

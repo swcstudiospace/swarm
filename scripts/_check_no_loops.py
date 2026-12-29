@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""Continuum loop gate: fail when first-party source gains a loop statement.
+"""Continuum loop gate: fail when first-party source has a loop statement.
 
-    python3 scripts/_check_no_loops.py            # compare with scripts/loop_baseline.json
-    python3 scripts/_check_no_loops.py --update   # lower the baseline to today's counts
+    python3 scripts/_check_no_loops.py            # fail on any loop statement (CI runs this)
     python3 scripts/_check_no_loops.py --list     # every loop statement as path:line: kind
 
 First-party source is tracked Python, TypeScript/JavaScript and Rust outside tests, fixtures, benches, generated
 and vendored code; Rust ``#[cfg(test)]`` and ``#[test]`` items are tests. Comprehensions, iterator adapters and
-array methods are expressions, not loop statements. The baseline only ratchets down: a file above its baseline
-fails, and so does a file below it until ``--update`` records the lower count.
+array methods are expressions, not loop statements. The allowed count is zero; there is no per-file allowance.
 
-Exit codes: 0 clean, 1 baseline violated, 2 a source file could not be parsed, the baseline is missing, or the arguments are wrong.
+Exit codes: 0 clean, 1 a loop statement was found, 2 the scan failed (unreadable or unparsable source, or git) or
+the arguments are wrong.
 Stdlib only and free of loop statements, like the source it checks.
 """
 from __future__ import annotations
 
 import argparse
 import ast
-import json
 import re
 import subprocess
 import sys
@@ -25,8 +23,6 @@ from itertools import accumulate, count, islice
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = "scripts/loop_baseline.json"
-SCHEMA = "swarm.loop-baseline.v1"
 PYTHON = (".py", ".pyi")
 SCRIPT = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 RUST = (".rs",)
@@ -291,79 +287,30 @@ def scan(root: Path) -> dict[str, list[Loop]]:
     return {name: found for name in files if name not in tests and (found := loops_in(root / name))}
 
 
-def read_baseline(path: Path) -> dict[str, int] | None:
-    if not path.is_file():
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    files = data.get("files") if isinstance(data, dict) and data.get("schema") == SCHEMA else None
-    if not isinstance(files, dict) or not all(type(count) is int and count >= 0 for count in files.values()):
-        raise ValueError(f"{path}: not a {SCHEMA} document")
-    return {str(name): count for name, count in files.items()}
-
-
-def baseline_tracked(root: Path) -> bool:
-    """True when the baseline is recorded in HEAD or the index, so its absence on disk means deleted, not bootstrap."""
-    in_head = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"HEAD:{BASELINE}"], capture_output=True)
-    tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", BASELINE],
-                             capture_output=True)
-    return in_head.returncode == 0 or tracked.returncode == 0
-
-
-def write_baseline(path: Path, counts: dict[str, int]) -> None:
-    path.write_text(json.dumps({"schema": SCHEMA, "files": dict(sorted(counts.items()))}, indent=1) + "\n")
-
-
-def report(found: dict[str, list[Loop]], baseline: dict[str, int]) -> int:
-    counts = {name: len(loops) for name, loops in found.items()}
-    raised = sorted(name for name, n in counts.items() if n > baseline.get(name, 0))
-    lowered = sorted(name for name, n in baseline.items() if counts.get(name, 0) < n)
-    sys.stdout.write("".join(f"{name}:{line}: {kind} loop statement\n" for name in raised for line, kind in found[name]))
-    sys.stdout.write("".join(f"{name}: {counts[name]} loop statements, baseline {baseline.get(name, 0)}\n" for name in raised))
-    sys.stdout.write("".join(f"{name}: baseline {baseline[name]} is stale, now {counts.get(name, 0)}\n" for name in lowered))
-    total = sum(counts.values())
-    if raised:
-        print(f"loop gate: FAIL, {len(raised)} file(s) gained loop statements ({total} in source)", file=sys.stderr)
+def report(found: dict[str, list[Loop]]) -> int:
+    sys.stdout.write("".join(f"{name}:{line}: {kind} loop statement\n" for name, loops in found.items() for line, kind in loops))
+    total = sum(map(len, found.values()))
+    if total:
+        print(f"loop gate: FAIL, {total} loop statement(s) in source", file=sys.stderr)
         return 1
-    if lowered:
-        print("loop gate: FAIL, run python3 scripts/_check_no_loops.py --update to lower the baseline", file=sys.stderr)
-        return 1
-    print(f"loop gate: ok, {total} loop statements in source")
+    print("loop gate: ok, 0 loop statements in source")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0], allow_abbrev=False)
     parser.add_argument("--root", type=Path, default=ROOT)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--update", action="store_true", help="lower the baseline to the current counts")
-    mode.add_argument("--list", action="store_true", help="print every loop statement")
+    parser.add_argument("--list", action="store_true", help="print every loop statement")
     args = parser.parse_args(argv)
-    path = args.root / BASELINE
     try:
         found = scan(args.root)
-        baseline = read_baseline(path)
     except (SyntaxError, ValueError, subprocess.CalledProcessError, OSError) as error:
         print(f"loop gate: {error}", file=sys.stderr)
         return 2
     if args.list:
         print("".join(f"{n}:{line}: {kind}\n" for n, loops in found.items() for line, kind in loops), end="")
         return 0
-    counts = {name: len(loops) for name, loops in found.items()}
-    if args.update:
-        if baseline is None and baseline_tracked(args.root):
-            print(f"loop gate: refusing to recreate deleted tracked baseline {BASELINE}; restore it instead", file=sys.stderr)
-            return 2
-        raised = sorted(n for n, c in counts.items() if baseline is not None and c > baseline.get(n, 0))
-        if raised:
-            print(f"loop gate: refusing to raise the baseline for {', '.join(raised)}", file=sys.stderr)
-            return 1
-        write_baseline(path, counts)
-        print(f"loop gate: baseline written, {sum(counts.values())} loop statements")
-        return 0
-    if baseline is None:
-        print(f"loop gate: missing baseline {BASELINE}; restore it or run python3 scripts/_check_no_loops.py --update", file=sys.stderr)
-        return 2
-    return report(found, baseline)
+    return report(found)
 
 
 if __name__ == "__main__":

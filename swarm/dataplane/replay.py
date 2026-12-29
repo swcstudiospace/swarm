@@ -15,7 +15,8 @@ from .. import runlog
 from ..errors import ErrorCode, SwarmError
 from ..redact import redact
 from ..taskstore import SATISFIED_STATES
-from .core import SOURCE, Actor, Plane, Record, each, ident
+from ..continuum.kernel import each
+from .core import SOURCE, Actor, Plane, Record, ident
 
 FEATURE = "CF-SWARM-21"
 MAX_FRAMES = 5000
