@@ -21,7 +21,8 @@ from pathlib import Path
 from ..errors import ErrorCode, SwarmError
 from ..merge_lease import MergeLeaseStore
 from . import hedge
-from .core import Actor, Plane, Record, each, ident
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, ident
 
 FEATURE = "CF-SWARM-19"
 _QUEUE_LEASE = 1

@@ -618,10 +618,14 @@ const ANSI_ESCAPE: Record<string, string> = {
 };
 
 /**
- * `word[start, end)` read with dequote's rules: its plain text is pushed onto `out` when one is given (a caller joins
- * them), and the result says whether every quote it opens is closed. One pass; no string is made per character.
+ * The quote regexes below are not used above this length. Past a few million escaped characters JavaScriptCore gives
+ * up on them without an error (no match, nothing replaced), which would read a dangerous command as harmless. The
+ * `walk*` scanners read the same grammar one character at a time and have no such limit.
  */
-function scanQuoted(word: string, start: number, end: number, out: string[] | undefined): boolean {
+const REGEX_SCAN_MAX = 1 << 20;
+
+/** `scanQuoted` one character at a time. */
+function walkQuoted(word: string, start: number, end: number, out: string[] | undefined): boolean {
   let quote: string | undefined;
   walkIndex(start, end, (i) => {
     const c = word[i];
@@ -650,6 +654,51 @@ function scanQuoted(word: string, start: number, end: number, out: string[] | un
 }
 
 /**
+ * `word[start, end)` read with dequote's rules: its plain text is pushed onto `out` when one is given (a caller joins
+ * them), and the result says whether every quote it opens is closed. One pass; no string is made per character.
+ */
+function scanQuoted(word: string, start: number, end: number, out: string[] | undefined): boolean {
+  const open = word[start];
+  // one wholly quoted word with nothing to decode: its body as it stands
+  if ((open === '"' || open === "'") && end - start > 1 && word.indexOf(open, start + 1) === end - 1) {
+    const body = word.slice(start + 1, end - 1);
+    if (open === "'" || !body.includes("\\")) {
+      out?.push(body);
+      return true;
+    }
+  }
+  if (end - start > REGEX_SCAN_MAX) {
+    const pieces: string[] = [];
+    const walked = walkQuoted(word, start, end, out && pieces);
+    out?.push(pieces.join(""));
+    return walked;
+  }
+  let closed = true;
+  const text = word.slice(start, end).replace(QUOTED, (_m, dq?: string, dqEnd?: string, ansi?: string, ansiEnd?: string, sq?: string, sqEnd?: string, escaped?: string) => {
+    if (dq !== undefined) {
+      if (dqEnd !== '"') closed = false;
+      const body = dq.includes("\\") ? dq.replace(/\\([$`"\\\n])/g, "$1") : dq;
+      return dqEnd === "\\" ? `${body}\\` : body;
+    }
+    if (ansi !== undefined) {
+      if (ansiEnd !== "'") closed = false;
+      const body = ansi.includes("\\") ? ansi.replace(ANSI_SEQUENCE, (_s, _c, at: number) => ansiEscape(ansi, at + 1)[0]) : ansi;
+      return ansiEnd === "\\" ? `${body}\\` : body;
+    }
+    if (sq !== undefined) {
+      if (sqEnd !== "'") closed = false;
+      return sq;
+    }
+    return escaped as string;
+  });
+  out?.push(text);
+  return closed;
+}
+/** One quoted run (`"…"`/`$"…"`, `$'…'`, `'…'`, each with what ended it) or a bare escape. */
+const QUOTED = /\$?"([^"\\]*(?:\\[\s\S][^"\\]*)*)("|\\?(?![\s\S]))|\$'([^'\\]*(?:\\(?:c[\s\S]|(?!c[\s\S])[\s\S])[^'\\]*)*)('|\\?(?![\s\S]))|'([^']*)('?)|\\([\s\S])/g;
+const ANSI_SEQUENCE = /\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c[\s\S]|[\s\S])/g;
+
+/**
  * A shell word without its quoting (`'…'` literal; `"…"` and `$"…"` where `\` escapes only `$`, backtick, `"`, `\`
  * and newline; `$'…'` with its C escapes decoded; a bare `\x` is x), and whether every quote it opens is closed.
  */
@@ -657,25 +706,21 @@ function dequote(word: string): { text: string; closed: boolean } {
   if (!/["'\\]/.test(word)) return { text: word, closed: true };
   const out: string[] = [];
   const closed = scanQuoted(word, 0, word.length, out);
-  return { text: out.join(""), closed };
+  return { text: out[0], closed };
 }
 const unquote = (word: string): string => dequote(word).text;
-
-/** Whitespace by `\s`: ASCII runs in place, any other code unit through the regex (same set, exactly). */
-const SIMPLIFY_SPACE = /\s/;
-const isBlankCode = (c: number): boolean =>
-  c === 32 || (c >= 9 && c <= 13) || (c > 127 && SIMPLIFY_SPACE.test(String.fromCharCode(c)));
 
 /**
  * The shell words of a segment, as written: split on blanks outside quotes, a quoted run (with its blanks) or an
  * escape staying inside its word. With a quote left open (bash would reject the line) the blanks split everywhere.
  */
 function shellWords(text: string): string[] {
-  return Array.from(shellWordsEach(text));
+  if (text.length > REGEX_SCAN_MAX) return Array.from(walkWords(text));
+  return text.match(shellQuoteOpen(text) ? /\S+/g : SHELL_WORDS) ?? [];
 }
 
-/** Whether shellWords' quoting leaves a quote open at the end of `text` (the blanks then split everywhere). */
-function shellQuoteOpen(text: string): boolean {
+/** `shellQuoteOpen` one character at a time. */
+function walkQuoteOpen(text: string): boolean {
   let quote: string | undefined;
   walkIndex(0, text.length, (i) => {
     const c = text[i];
@@ -694,12 +739,9 @@ function shellQuoteOpen(text: string): boolean {
   return quote !== undefined;
 }
 
-/**
- * The words of shellWords, one at a time: a caller that reads only the leading words never builds the array of a
- * long line (a 1 MB segment of one-character words is a million strings).
- */
-function shellWordsEach(text: string): IterableIterator<string> {
-  if (shellQuoteOpen(text)) {
+/** `shellWordsEach` one character at a time. */
+function walkWords(text: string): IterableIterator<string> {
+  if (walkQuoteOpen(text)) {
     // the blanks split everywhere (as `text.split(/\s+/)`): each run of non-blanks is a word
     const runs = text.matchAll(/\S+/g);
     return iterate(() => runs.next().value?.[0]);
@@ -735,40 +777,60 @@ function shellWordsEach(text: string): IterableIterator<string> {
   });
 }
 
+/** A quoted span or escape; a capture that took part marks a quote left open at the end of the text. */
+const QUOTE_SPAN = /\\[\s\S]|\$'[^'\\]*(?:\\[\s\S][^'\\]*)*(?:'|(\\?(?![\s\S])))|'[^']*(?:'|((?![\s\S])))|"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|(\\?(?![\s\S])))/g;
+/** One shell word of a text whose quotes all close. */
+const SHELL_WORDS = /(?:[^ \t\n\r'"\\$]+|\$'[^'\\]*(?:\\[\s\S][^'\\]*)*'|\$|'[^']*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|\\[\s\S]?)+/g;
+
+/** Whether shellWords' quoting leaves a quote open at the end of `text` (the blanks then split everywhere). */
+function shellQuoteOpen(text: string): boolean {
+  if (text.length > REGEX_SCAN_MAX) return walkQuoteOpen(text);
+  if (!text.includes("'") && !text.includes('"')) return false;
+  QUOTE_SPAN.lastIndex = 0;
+  const scan = (): boolean => {
+    const m = QUOTE_SPAN.exec(text);
+    if (m === null) return false;
+    if (m[1] !== undefined || m[2] !== undefined || m[3] !== undefined) {
+      QUOTE_SPAN.lastIndex = 0;
+      return true;
+    }
+    return unfold<boolean>(() => {
+      const next = QUOTE_SPAN.exec(text);
+      if (next === null) return false;
+      if (next[1] === undefined && next[2] === undefined && next[3] === undefined) return undefined;
+      QUOTE_SPAN.lastIndex = 0;
+      return true;
+    });
+  };
+  return scan();
+}
+
+/**
+ * The words of shellWords, one at a time: a caller that reads only the leading words never builds the array of a
+ * long line (a 1 MB segment of one-character words is a million strings).
+ */
+function shellWordsEach(text: string): IterableIterator<string> {
+  if (text.length > REGEX_SCAN_MAX) return walkWords(text);
+  const words = text.matchAll(shellQuoteOpen(text) ? /\S+/g : SHELL_WORDS);
+  return iterate(() => words.next().value?.[0]);
+}
+
 /**
  * Every blank-delimited token that is a plain word once unquoted (`"rm"`, `\sudo`, `r""m`, `'-i'`) written plain, so
  * PREFIX, the shell `-c` parsing and the regex rows see the command bash runs. A token whose unquoted form holds a blank, quote,
  * operator, expansion, glob, `=`, `#`, `!` or `~`, or that leaves a quote open, keeps its quotes.
  */
+const LONE_QUOTE = /^[^"'\\]*["'][^"'\\]*$/;
 const simplifyWords = (text: string): string => {
-  // one forward pass over the characters, not a regex match per token: a token is a run of non-blanks, and only one
-  // holding a quote or backslash is unquoted. Per-token matches allocate per token and go superlinear on a long line.
-  let out = "";
-  let copied = 0; // text before `copied` is already in `out`
-  const plain: string[] = []; // one accumulator for every token: the pieces of the token's unquoted text
-  const n = text.length;
-  walkIndex(0, n, (start) => {
-    if (isBlankCode(text.charCodeAt(start))) return start + 1;
-    let special = false;
-    const end = walkIndex(start, n, (i) => {
-      const c = text.charCodeAt(i);
-      if (isBlankCode(c)) return undefined;
-      if (c === 34 || c === 39 || c === 92) special = true; // `"`, `'`, `\`
-      return i + 1;
-    });
-    // a token that leaves a quote open is kept as written: that is found with nothing built (no array push, no string)
-    if (special && scanQuoted(text, start, end, undefined)) {
-      plain.length = 0;
-      scanQuoted(text, start, end, plain);
-      const unquoted = plain.join("");
-      if (unquoted !== "" && !/[\s"'\\<>|&;()`$*?[\]{}=#!~\u0001]/.test(unquoted)) {
-        out += text.slice(copied, start) + unquoted;
-        copied = end;
-      }
-    }
-    return end;
+  if (!/["'\\]/.test(text)) return text;
+  // only a token holding a quote or backslash is visited; the lookbehind starts a match at a token start only (linear)
+  return text.replace(/(?<!\S)[^\s"'\\]*["'\\]\S*/g, (token) => {
+    // a lone quote with no escape never closes: kept, with nothing built
+    if (LONE_QUOTE.test(token)) return token;
+    const { text: unquoted, closed } = dequote(token);
+    // a token that leaves a quote open is kept as written
+    return closed && unquoted !== "" && !/[\s"'\\<>|&;()`$*?[\]{}=#!~\u0001]/.test(unquoted) ? unquoted : token;
   });
-  return copied === 0 ? text : out + text.slice(copied);
 };
 
 /** The value of a `-c LINE` / `-cLINE` / `--command[=]LINE` option among `words` (unquoted). */
@@ -885,7 +947,7 @@ function splitHeredocEnd(text: string, from: number, delimiter: string): number 
   let found = text.length;
   walkIndex(from, text.length, (j) => {
     // the line matches once its leading tabs (`<<-`) are skipped; compared in place, so no line is copied
-    const start = walkIndex(j, text.length, (i) => (text[i] === "\t" ? i + 1 : undefined));
+    const start = text[j] === "\t" ? walkIndex(j, text.length, (i) => (text[i] === "\t" ? i + 1 : undefined)) : j;
     const nl = text.indexOf("\n", start);
     const end = nl === -1 ? text.length : nl;
     if (end - start !== delimiter.length || !text.startsWith(delimiter, start)) return end + 1;
@@ -992,6 +1054,12 @@ function repairSplitUnbalancedQuote(text: string, scan: SplitScan): void {
   tail[0] = { ...tail[0], text: `${text.slice(scan.quoteFrom, scan.quoteAt)}${scan.quote}${tail[0].text}` };
   scan.out.push(...tail);
 }
+/** Characters no branch of the split scanner reads, outside quotes and inside each kind of quote. */
+const SPLIT_PLAIN_RUN = /[^'"\\#<>;|&(){}\s]+/y;
+const SPLIT_SPACES = /[ \t]+/y;
+const SPLIT_DQUOTE_RUN = /[^"\\]+/y;
+const SPLIT_SQUOTE_RUN = /[^']+/y;
+const SPLIT_ANSI_RUN = /[^'\\]+/y;
 function splitTopLevel(text: string, quotesOn = true): Piece[] {
   // Preserve literal spans by index instead of allocating a string node for every character.
   const scan: SplitScan = {
@@ -1000,6 +1068,26 @@ function splitTopLevel(text: string, quotesOn = true): Piece[] {
     heredoc: undefined, redirect: false, plain: "", extglob: 0, out: [],
   };
   walkIndex(0, text.length, (i) => {
+    const run = scan.quote === undefined ? SPLIT_PLAIN_RUN : scan.quote === '"' ? SPLIT_DQUOTE_RUN : scan.quote === "'" ? SPLIT_SQUOTE_RUN : SPLIT_ANSI_RUN;
+    run.lastIndex = i;
+    if (run.test(text)) {
+      const end = run.lastIndex;
+      scan.to = end;
+      if (scan.quote === undefined) {
+        scan.blank = false;
+        scan.plain = text[end - 1];
+      } else scan.plain = "";
+      scan.redirect = false;
+      return end;
+    }
+    SPLIT_SPACES.lastIndex = i;
+    if (scan.quote === undefined && SPLIT_SPACES.test(text)) {
+      const end = SPLIT_SPACES.lastIndex;
+      scan.to = end;
+      scan.plain = text[end - 1];
+      scan.redirect = false;
+      return end;
+    }
     const afterRedirect = scan.redirect;
     const before = scan.plain;
     scan.redirect = false;
@@ -1160,6 +1248,7 @@ function cutInput(command: string): string {
 }
 /** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
 function attachCutPayload(item: Normalized, text: string, depth: number, cuts: string[], attached: Set<number>): void {
+  if (!text.includes(CUT)) return;
   each(text.matchAll(CUT_TOKEN), (m) => {
     const n = m[1].charCodeAt(0) - 0xe000;
     attached.add(n);
@@ -1547,7 +1636,7 @@ function signerShellReads(seg: Segment, facts: GuardFacts): boolean {
   const targets: string[] = [];
   walkIndex(0, redirects.length, (i) => {
     const raw = redirects[i];
-    if (!hasUnquoted(raw, (c) => c === "<")) return i + 1;
+    if (!hasUnquoted(raw, isLessThan)) return i + 1;
     const word = unquote(raw);
     const op = /^(?:\d*<>)|^(?:\d*<)(?!<)/.exec(word);
     if (op !== null) {
@@ -2236,7 +2325,7 @@ function scriptStemOf(path: string): string | undefined {
  * at the operator (`0<file`, `<file`, `<<EOF`) stays one word. A quoted or backslash-escaped `<` stays inside the word.
  */
 function splitStdinRedirect(word: string): string[] {
-  const at = unquotedIndex(word, (c) => c === "<");
+  const at = unquotedIndex(word, isLessThan);
   if (at === -1) return [word];
   const before = word.slice(0, at);
   return /^[0-9]*$/.test(before) ? [word] : [before, word.slice(at)];
@@ -2250,8 +2339,11 @@ function isStdinFileWord(plain: string): boolean {
   return rest === undefined || (rest !== "<" && rest !== ">" && rest !== "&");
 }
 
+const isLessThan = (c: string): boolean => c === "<";
+
 /** The index of the first character `match` accepts outside quotes and not backslash-escaped; -1 when there is none. */
 function unquotedIndex(word: string, match: (ch: string) => boolean): number {
+  if (match === isLessThan && !word.includes("<")) return -1;
   let quote: string | undefined;
   let found = -1;
   walkIndex(0, word.length, (i) => {
@@ -2285,7 +2377,7 @@ function stdinFileSuffix(text: string): string {
   walkIndex(0, words.length, (i) => {
     const raw = words[i];
     // `-<file` stays one shell word here; splitStdinRedirect handles it on the interpreter argv, not as a `-c` suffix.
-    if (splitStdinRedirect(raw).length !== 1 || !hasUnquoted(raw, (c) => c === "<")) return i + 1;
+    if (splitStdinRedirect(raw).length !== 1 || !hasUnquoted(raw, isLessThan)) return i + 1;
     const plain = unquote(raw);
     if (!isStdinFileWord(plain)) return i + 1;
     const op = plain.startsWith("0<") ? 2 : 1;
@@ -2314,7 +2406,7 @@ function stdinTargets(marked: string): string[] {
   const out: string[] = [];
   walkIndex(0, words.length, (i) => {
     const raw = words[i];
-    if (!hasUnquoted(raw, (c) => c === "<")) return i + 1;
+    if (!hasUnquoted(raw, isLessThan)) return i + 1;
     const plain = unquote(raw);
     const op = STDIN_REDIRECT.exec(plain);
     if (op === null) return i + 1;
@@ -2347,7 +2439,7 @@ function programWords(text: string): string[] {
     splitStdinRedirect(raw[i]).forEach((part) => {
       const plain = unquote(part);
       // A quoted `<` is an argument (`-W '<x'`). Only an unquoted operator is a redirect.
-      if (!hasUnquoted(part, (c) => c === "<") || !STDIN_REDIRECT.test(plain)) all.push(plain);
+      if (!hasUnquoted(part, isLessThan) || !STDIN_REDIRECT.test(plain)) all.push(plain);
     });
     return i + 1;
   });
@@ -2381,7 +2473,7 @@ function readsProgramFromStdin(seg: Segment): boolean {
     return w.startsWith("-") ? i + 1 : stdinIsData(); // a real script word
   });
   if (data || !saw) return false;
-  return piped || shellWords(marked).flatMap(splitStdinRedirect).some((w) => hasUnquoted(w, (c) => c === "<") && STDIN_REDIRECT.test(unquote(w)));
+  return piped || shellWords(marked).flatMap(splitStdinRedirect).some((w) => hasUnquoted(w, isLessThan) && STDIN_REDIRECT.test(unquote(w)));
 }
 
 /** The stem of the file an interpreter is reading as its program, when that file is named by a stdin redirect. */

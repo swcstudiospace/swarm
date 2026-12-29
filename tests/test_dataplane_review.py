@@ -14,7 +14,8 @@ from swarm import runlog, substrate_client, substrate_tee
 from swarm.clock import FakeClock
 from swarm.dataplane import (__main__ as cli, config, fleet, lanes, merge_queue, outbox, quarantine, realm, replay, runner,
                              snapshots, supervision)
-from swarm.dataplane.core import Actor, each
+from swarm.continuum.kernel import each
+from swarm.dataplane.core import Actor
 from swarm.dataplane.remote import Remote
 from swarm.errors import SwarmError
 from swarm.taskstore import TaskState as S

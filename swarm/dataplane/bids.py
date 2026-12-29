@@ -12,7 +12,8 @@ from typing import Any
 from ..claims import parse_claims
 from ..errors import ErrorCode, SwarmError
 from ..manifest import by_capability, get_agent
-from .core import MAX_ITEMS, Actor, Plane, Record, each, ident, number
+from ..continuum.kernel import each
+from .core import MAX_ITEMS, Actor, Plane, Record, ident, number
 
 FEATURE = "CF-SWARM-08"
 _UNSTARTED = ("CREATED", "VALIDATED", "PLANNED", "RETRY")

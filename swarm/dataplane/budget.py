@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..errors import ErrorCode, SwarmError
-from .core import Actor, Plane, Record, each, ident, number
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, ident, number
 
 FEATURE = "CF-SWARM-14"
 DEFAULT_TASK_TOKENS = 200_000

@@ -13,6 +13,7 @@ export type BarTheme = Partial<Pick<Theme, "fg" | "bold" | "getFgAnsi" | "getBgA
 
 const SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 /** CSI, OSC (BEL or ST terminated) and two-character escapes. */
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 
@@ -43,6 +44,9 @@ export function clipToWidth(text: string, width: number): string {
   const plain = stripAnsi(text);
   if (displayWidth(plain) <= width) return plain;
   const budget = width - 1;
+  // printable ASCII is one column and one cluster per character: the cut is a plain slice
+  const head = plain.slice(0, budget + 1);
+  if (head.length > budget && PRINTABLE_ASCII.test(head)) return `${plain.slice(0, budget)}…`;
   let out = "";
   first(SEGMENTER.segment(plain), ({ segment }) => {
     if (displayWidth(out + segment) > budget) return true;

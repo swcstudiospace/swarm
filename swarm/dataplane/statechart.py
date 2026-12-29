@@ -16,7 +16,8 @@ from typing import Any
 from ..errors import ErrorCode, SwarmError
 from ..lifecycle import RunState
 from ..taskstore import SATISFIED_STATES, TaskStore
-from .core import MAX_ITEMS, Actor, Plane, Record, each, ident
+from ..continuum.kernel import each
+from .core import MAX_ITEMS, Actor, Plane, Record, ident
 
 FEATURE = "CF-SWARM-01"
 CHART_KEY = "chart"

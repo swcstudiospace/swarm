@@ -27,7 +27,7 @@ import type {
 import { swarmDir as resolveSwarmDir } from "./paths.ts";
 import { type BarSegment, type BarTheme, clipToWidth, composeBar, displayWidth, fitsBar, stripAnsi } from "./swarm_dock.ts";
 import { isSessionId, parseTokenSavings, type TokenSavingsSnapshot, tokenChips } from "./token_savings.ts";
-import { each, first, unfold, walkIndex } from "./continuum.ts";
+import { first, unfold, walkIndex } from "./continuum.ts";
 
 export const SWARM_BAR_KEY = "agent-swarm";
 export const PROGRESS_CHANNEL = "task:subagent:progress";
@@ -303,26 +303,26 @@ function commentAt(s: string, p: number): boolean {
 function valueStarts(line: string): Array<[number, boolean]> {
   const out: Array<[number, boolean]> = [];
   NAME_SEP.lastIndex = 0;
-  each(line.matchAll(NAME_SEP), (m) => {
+  eachMatch(line, NAME_SEP, (m) => {
     const end = m.index! + m[0].length;
     const eq = m[2]!.includes("=");
     if (!eq && line.startsWith("//", end)) return;
     if (isNameHit(m[1]!, eq)) out.push([end, true]);
   });
   FLAG_SEP.lastIndex = 0;
-  each(line.matchAll(FLAG_SEP), (m) => {
+  eachMatch(line, FLAG_SEP, (m) => {
     if (isNameHit(m[1]!, false)) out.push([m.index! + m[0].length, false]);
   });
   PAIR.lastIndex = 0;
-  each(line.matchAll(PAIR), (m) => {
+  eachMatch(line, PAIR, (m) => {
     if (isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
   });
   SUBSCRIPT.lastIndex = 0;
-  each(line.matchAll(SUBSCRIPT), (m) => {
+  eachMatch(line, SUBSCRIPT, (m) => {
     if (isSensitiveKey(m[2]!)) out.push([m.index! + m[0].length, true]);
   });
   ESC_PAIR.lastIndex = 0;
-  each(line.matchAll(ESC_PAIR), (m) => {
+  eachMatch(line, ESC_PAIR, (m) => {
     if (m.groups!.bs!.length % 2 === 1 && isSensitiveKey(m.groups!.name!)) out.push([m.index! + m[0].length, true]);
   });
   return out.sort((a, b) => a[0] - b[0]);
@@ -1222,7 +1222,7 @@ function yamlSpans(s: string, spans: number[], rd: Reader): void {
   if (!s.includes("\n") || !s.includes(":")) return;
   ([[YAML_NAME, 3], [YAML_BLOCK_KEY, 1]] as const).forEach(([rx, indentGroup]) => {
     let last = 0;
-    each(s.matchAll(rx), (m) => {
+    eachMatch(s, rx, (m) => {
       const at = m.index as number;
       if (at < last || !isSensitiveKey(m[2]!)) return;
       const start = at + m[0].length;
@@ -1259,6 +1259,7 @@ function lastContinuation(s: string, pos: number, end: number, kind: number, rd:
 /** Report the value that follows every sensitive `NAME<sep>` match of `sep`: one forward pass with a cursor (no recursion, no rescans). */
 function scan(s: string, sep: RegExp, kind: number, eqSep: boolean, spans: number[], rd: Reader): void {
   let keyFail = 0;
+  if (s.search(sep) < 0) return;
   sep.lastIndex = 0;
   unfold(() => {
     const m = sep.exec(s);
@@ -1302,7 +1303,7 @@ function headerEnd(rd: Reader, valueStart: number): number {
 /** The value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value. */
 function subscriptSpans(s: string, spans: number[], rd: Reader): void {
   SUBSCRIPT.lastIndex = 0;
-  unfold(() => {
+  if (s.search(SUBSCRIPT) >= 0) unfold(() => {
     const m = SUBSCRIPT.exec(s);
     if (m === null) return true;
     if (!isSensitiveKey(m[2]!)) return;
@@ -1317,6 +1318,7 @@ function subscriptSpans(s: string, spans: number[], rd: Reader): void {
 
 function headerSpans(s: string, spans: number[], rd: Reader): void {
   let pos = 0;
+  if (s.search(HEADER) < 0) return;
   unfold(() => {
     HEADER.lastIndex = pos;
     const m = HEADER.exec(s);
@@ -1339,7 +1341,7 @@ const ESC_PAIR = /(?<!\\)(?<bs>\\{1,31})"(?<name>[^"'\\\n]{1,80})\k<bs>"[ \t]{0,
  */
 function pairSpans(s: string, spans: number[], rd: Reader): void {
   PAIR.lastIndex = 0;
-  unfold(() => {
+  if (s.search(PAIR) >= 0) unfold(() => {
     const m = PAIR.exec(s);
     if (m === null) return true;
     const p = PAIR.lastIndex;
@@ -1353,7 +1355,7 @@ function pairSpans(s: string, spans: number[], rd: Reader): void {
     }
   });
   ESC_PAIR.lastIndex = 0;
-  unfold(() => {
+  if (s.search(ESC_PAIR) >= 0) unfold(() => {
     const m = ESC_PAIR.exec(s);
     if (m === null) return true;
     const p = ESC_PAIR.lastIndex;
@@ -1368,6 +1370,22 @@ function pairSpans(s: string, spans: number[], rd: Reader): void {
   });
 }
 
+/** Visits the matches of the global `rx` (none of them empty) on the regex itself: no clone, no iterator. */
+function eachMatch(s: string, rx: RegExp, visit: (m: RegExpExecArray) => void): void {
+  rx.lastIndex = 0;
+  const first = rx.exec(s);
+  if (first === null) return;
+  visit(first);
+  const second = rx.exec(s);
+  if (second === null) return;
+  visit(second);
+  unfold(() => {
+    const m = rx.exec(s);
+    if (m === null) return true;
+    visit(m);
+  });
+}
+
 /**
  * Every [start, end) of `s` that must disappear, as a flat list. EVERY detector reads the original text and only reports: nothing is
  * rewritten while detecting, so no detector can measure a value another detector has already shortened, and the union in `redactText`
@@ -1375,13 +1393,13 @@ function pairSpans(s: string, spans: number[], rd: Reader): void {
  */
 function collectSpans(s: string): number[] {
   const spans: number[] = [];
-  each(s.matchAll(PEM), (m) => {
+  eachMatch(s, PEM, (m) => {
     spans.push(m.index as number, (m.index as number) + m[0].length);
   });
-  [BEARER, BASIC].forEach((rx) => each(s.matchAll(rx), (m) => {
+  [BEARER, BASIC].forEach((rx) => eachMatch(s, rx, (m) => {
     spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length);
   }));
-  each(s.matchAll(USERINFO), (m) => {
+  eachMatch(s, USERINFO, (m) => {
     spans.push((m.index as number) + m[1]!.length, (m.index as number) + m[0].length - 1); // the '@' stays
   });
   const rd = new Reader(s);
@@ -1390,7 +1408,7 @@ function collectSpans(s: string): number[] {
   yamlSpans(s, spans, rd);
   scan(s, NAME_SEP, BARE_NAME, true, spans, rd);
   scan(s, FLAG_SEP, BARE_FLAG, false, spans, rd);
-  [JWT, ...TOKENS].forEach((rx) => each(s.matchAll(rx), (m) => {
+  [JWT, ...TOKENS].forEach((rx) => eachMatch(s, rx, (m) => {
     spans.push(m.index as number, (m.index as number) + m[0].length);
   }));
   pairSpans(s, spans, rd);

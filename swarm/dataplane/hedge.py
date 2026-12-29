@@ -10,7 +10,8 @@ from ..errors import ErrorCode, SwarmError
 from ..gates import validate_verdict
 from ..taskstore import TaskStore
 from . import budget
-from .core import Actor, Plane, Record, each, ident
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, ident
 
 FEATURE = "CF-SWARM-16"
 PRIMARY = "primary"

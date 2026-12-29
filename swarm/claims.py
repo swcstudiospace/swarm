@@ -23,14 +23,13 @@ from functools import lru_cache
 from typing import Any, Protocol
 
 from ._native_loader import load_native, pure_python_requested
-from .continuum import kernel
 
 EXCLUSIVE = "exclusive"
 SHARED = "shared"
 MODES = (EXCLUSIVE, SHARED)
 _DRIVE = re.compile(r"^[A-Za-z]:")
-# One token per match: a run of '*', one any-char ('?' or a [..] class), or a literal character.
-_TOKEN = re.compile(r"(\*+)|(\?|\[(?:[^\]]|(?<=\[)\])+\])|(.)", re.DOTALL)
+_CLASS = re.compile(r"\[(?:[^\]]|(?<=\[)\])+\]")
+_STARS = re.compile(r"\*\*+")
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -43,11 +42,11 @@ def normalize_pattern(pattern: str) -> str:
     if p.startswith("/") or p.startswith("~") or _DRIVE.match(p):
         raise ValueError(f"claim pattern must be repo-relative, got {pattern!r}")
     directory = p.endswith("/")
-    parts = [seg for seg in p.split("/") if seg not in ("", ".")]
-    if ".." in parts:
+    previous = ""
+    # One pass: drop empty and `.` segments; a run of `**` segments means the same as one.
+    segments = [previous := seg for seg in p.split("/") if seg and seg != "." and not (seg == "**" == previous)]
+    if ".." in segments:
         raise ValueError(f"claim pattern must not contain '..': {pattern!r}")
-    # A run of `**` segments means the same as one.
-    segments = [seg for previous, seg in zip(["", *parts], parts) if not seg == previous == "**"]
     if not segments:
         raise ValueError(f"claim pattern is empty: {pattern!r}")
     if directory and segments[-1] != "**":
@@ -97,7 +96,8 @@ def parse_claims(notes: Any) -> list[Claim]:
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
         raise ValueError("notes.claims must be a list")
-    return [_parse_claim(item) for item in raw]
+    # The two common shapes are built inline; `_parse_claim` handles the rest.
+    return [item if isinstance(item, Claim) else Claim(item) if isinstance(item, str) else _parse_claim(item) for item in raw]
 
 
 def _parse_claim(item: Any) -> Claim:
@@ -112,7 +112,11 @@ def _parse_claim(item: Any) -> Claim:
 
 def _tokens(segment: str) -> tuple[str, ...]:
     """Segment glob -> tokens: '*' (any run), '?' (any one char; also stands in for a [..] class), or a literal char."""
-    return tuple("*" if run else "?" if one else "L" + literal for run, one, literal in _TOKEN.findall(segment))
+    if "[" in segment:
+        segment = _CLASS.sub("?", segment)
+    if "**" in segment:
+        segment = _STARS.sub("*", segment)
+    return tuple([c if c in "*?" else "L" + c for c in segment])
 
 
 @lru_cache(maxsize=4096)
@@ -331,7 +335,7 @@ class NativeClaimTable:
         candidate pair needs no check (the native table said it conflicts), a key with several keeps those that `_conflicts` accepts.
         """
         wants: dict[str, list[Claim]] = {}
-        kernel.each(lambda claim: wants.setdefault(claim.pattern, []).append(claim), requested)
+        [wants.setdefault(claim.pattern, []).append(claim) for claim in requested]  # type: ignore[func-returns-value]  # inline: a call per claim is measurable here
         replay: dict[tuple[str, str, str], Iterator[tuple[Claim, Claim]]] = {}
 
         def resolve(holder: str, held_pattern: str, want_pattern: str) -> ClaimConflict:

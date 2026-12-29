@@ -23,7 +23,8 @@ from ..manifest import get_agent
 from ..taskstore import TaskStore
 from . import fleet, hedge, outbox, relay, subagents, triggers
 from .config import Settings, settings
-from .core import Actor, Plane, each
+from ..continuum.kernel import each
+from .core import Actor, Plane
 from .remote import Remote
 
 _LOG = logging.getLogger(__name__)

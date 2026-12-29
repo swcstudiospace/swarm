@@ -17,7 +17,7 @@ import { callingAgent, sessionAgent } from "./context.ts";
 import { SWARM_SLUGS } from "./guard.ts";
 import { phoenixConfigured, phoenixSessionId, triggerPhoenix } from "./phoenix.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartResult, ExtensionContext } from "./omp-api.ts";
-import { unfold, walkIndex } from "./continuum.ts";
+import { unfold } from "./continuum.ts";
 
 /** Prompts containing these (case-insensitive) are owned by other plugins or explicitly opt out. */
 export const NEGATIVE = ["/uplift", "/think", "explain only", "/all-in-one:"] as const;
@@ -119,12 +119,12 @@ export function estimateScope(text: string): EngagementScope {
     if (token && ((backticked && token.includes("/")) || PATH_WITH_EXTENSION.test(token) || KNOWN_EXTENSION.test(token)))
       files.add(token);
   };
-  Array.from(text.matchAll(/`([^`]+)`/g), (match) => (match[1] ?? "").trim()).forEach((span) => {
+  (text.match(/`[^`]+`/g) ?? []).forEach((match) => {
+    const span = match.slice(1, -1).trim();
     if (span && !/\s/.test(span) && (span.includes("/") || KNOWN_EXTENSION.test(span))) add(span, true);
   });
   text.replace(/`/g, " ").split(/\s+/).forEach((token) => add(token));
-  const lines = Array.from(text.matchAll(/(\d+)\s*(?:lines?|loc)\b/gi), (match) => Number.parseInt(match[1] ?? "0", 10) || 0)
-    .reduce((max, count) => Math.max(max, count), 0);
+  const lines = (text.match(/\d+\s*(?:lines?|loc)\b/gi) ?? []).reduce((max, match) => Math.max(max, Number.parseInt(match, 10) || 0), 0);
   return { files: files.size, lines };
 }
 
@@ -190,21 +190,10 @@ const ORIGINAL_CLOSE = "</original>";
  * character, so indexes stay on `text`. U+0130 lowercases to two characters; a lowercased copy of the whole
  * prompt would shift the closing tag. */
 function indexOfAscii(text: string, needle: string, from: number): number {
-  const n = needle.length;
-  let matched = 0;
-  let found = -1;
-  walkIndex(from, text.length, (i) => {
-    const low = text.charAt(i).toLowerCase();
-    if (low.length === 1 && low === needle.charAt(matched)) {
-      matched++;
-      if (matched === n) {
-        found = i - n + 1;
-        return undefined;
-      }
-    } else matched = low.length === 1 && low === needle.charAt(0) ? 1 : 0;
-    return i + 1;
-  });
-  return found;
+  // without the `u` flag `i` never folds a non-ASCII character onto an ASCII one, and `needle` holds no regex syntax
+  const found = new RegExp(needle, "gi");
+  found.lastIndex = from;
+  return found.exec(text)?.index ?? -1;
 }
 
 /** True for one ASCII identifier character (`[a-z0-9_]`). A multi-character lowercase is not a match. */

@@ -19,7 +19,8 @@ from typing import Any
 from ..errors import ErrorCode, SwarmError
 from ..foreign_dispatch import dispatch_id_for
 from .config import REALM_KEY_PREFIX
-from .core import Plane, Record, bounded, each, ident, number, text
+from ..continuum.kernel import each
+from .core import Plane, Record, bounded, ident, number, text
 
 FEATURE = "CF-SWARM-09"
 RECEIVER_TTL_S = 90.0

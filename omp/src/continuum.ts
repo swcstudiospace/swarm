@@ -74,10 +74,44 @@ export function unfold<R>(step: () => R | undefined | void): R {
  */
 export function walkIndex(start: number, end: number, step: (index: number) => number | undefined): number {
 	let index = start;
+	let next: number | undefined;
+	// short walks (a command's words) call `step` directly: no walk closure, no kernel frames
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
+	if (index >= end) return index;
+	next = step(index);
+	if (next === undefined) return index;
+	index = next;
 	unfold(() => {
-		const next = index < end ? step(index) : undefined;
-		if (next === undefined) return true;
-		index = next;
+		const following = index < end ? step(index) : undefined;
+		if (following === undefined) return true;
+		index = following;
 	});
 	return index;
 }

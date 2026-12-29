@@ -196,16 +196,18 @@ fn has_lone_surrogate_escape(bytes: &[u8]) -> bool {
     let mut in_string = false;
     let mut at = 0;
     gsd_continuum::unfold(|| {
-        let Some(&byte) = bytes.get(at) else {
+        // Jump to the next byte that can change the state: a quote, or a backslash inside a string.
+        let Some(skip) = bytes.get(at..).and_then(|rest| {
+            rest.iter()
+                .position(|&byte| byte == b'"' || (in_string && byte == b'\\'))
+        }) else {
             return Some(false);
         };
-        if !in_string {
-            in_string = byte == b'"';
+        at += skip;
+        if bytes[at] == b'"' {
+            in_string = !in_string;
             at += 1;
-        } else if byte == b'"' {
-            in_string = false;
-            at += 1;
-        } else if byte == b'\\' && bytes.get(at + 1) == Some(&b'u') {
+        } else if bytes.get(at + 1) == Some(&b'u') {
             let Some(unit) = hex4(&bytes[at + 2..]) else {
                 return Some(false);
             };
@@ -221,10 +223,8 @@ fn has_lone_surrogate_escape(bytes: &[u8]) -> bool {
             } else if (0xDC00..0xE000).contains(&unit) {
                 return Some(true);
             }
-        } else if byte == b'\\' {
-            at += 2;
         } else {
-            at += 1;
+            at += 2;
         }
         None
     })

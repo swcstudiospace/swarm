@@ -93,8 +93,7 @@ def extract_prompt(payload: object) -> str:
     if not isinstance(payload, dict):
         return ""
 
-    direct = next((v for v in (payload.get("prompt"), payload.get("user_prompt")) if isinstance(v, str)), None)
-    if direct is not None:
+    if isinstance(direct := payload.get("prompt"), str) or isinstance(direct := payload.get("user_prompt"), str):
         return direct
     inputs = payload.get("inputs")
     if isinstance(inputs, dict) and isinstance(inputs.get("prompt"), str):
