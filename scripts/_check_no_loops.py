@@ -295,9 +295,10 @@ def read_baseline(path: Path) -> dict[str, int] | None:
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("files"), dict):
+    files = data.get("files") if isinstance(data, dict) and data.get("schema") == SCHEMA else None
+    if not isinstance(files, dict) or not all(type(count) is int and count >= 0 for count in files.values()):
         raise ValueError(f"{path}: not a {SCHEMA} document")
-    return {str(k): int(v) for k, v in data["files"].items()}
+    return {str(name): count for name, count in files.items()}
 
 
 def baseline_tracked(root: Path) -> bool:

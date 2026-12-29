@@ -166,6 +166,8 @@ def test_a_baseline_that_is_not_an_object_is_an_error(tmp_path: Path) -> None:
     root = repo(tmp_path, {"scripts/loop_baseline.json": "[]\n", "pkg/a.py": "x = 1\n"})
     refused = run(root)
     assert refused.returncode == 2 and "not a swarm.loop-baseline.v1 document" in refused.stderr
+    (root / "scripts/loop_baseline.json").write_text('{"schema": "swarm.loop-baseline.v1", "files": {"pkg/a.py": null}}\n')
+    assert run(root).returncode == 2
 
 
 def test_unparsable_source_is_an_error(tmp_path: Path) -> None:
