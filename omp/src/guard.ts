@@ -264,7 +264,10 @@ export function guardBashRules(event: ToolCallEvent, facts: GuardFacts): ToolCal
   // the bash tool's `cwd` is where the command starts; an internal URL (`local://…`) is a directory the guard cannot place
   const cwd = "cwd" in input && typeof input.cwd === "string" ? input.cwd.trim() : "";
   const start = cwd === "" ? facts.cwd : /^[a-z][\w+.-]*:\/\//i.test(cwd) ? undefined : resolvePath(cwd, shellFacts);
-  const hit = matchRule(command, shellFacts, start);
+  // The command is also judged with every backslash-newline read as a blank. That reading only ever adds refusals.
+  const hit =
+    matchRule(command, shellFacts, start) ??
+    (/\\\r?\n/.test(command) ? matchRule(command.replace(/\\\r?\n/g, " "), shellFacts, start) : undefined);
   return hit === undefined ? undefined : { block: true, reason: ruleReason(hit) };
 }
 
@@ -1240,11 +1243,120 @@ function cutSubstitutions(text: string, cuts: string[]): { rest: string; count: 
  * Cut out by cutInput/cutSubstitutions, classified by classifySegment, expanded by buildSegmentPayload, attached by
  * attachCutPayload, with orphans from collectOrphanCuts. No behavior change from the single-function form.
  */
-/** Backslash-newline joins and `${IFS}`/`$IFS` blanks, as written. */
+/** A `<<WORD` whose body starts at the next newline; a quoted WORD keeps its body literal, `<<-` strips leading tabs. */
+interface PendingHeredoc {
+  delimiter: string;
+  literal: boolean;
+  tabs: boolean;
+}
+
+/** What an unquoted `(`, `$(` or backtick opened: the quoting to return to, and whether it is arithmetic. */
+interface ContinuationFrame {
+  quote: string | undefined;
+  arithmetic: boolean;
+  backtick: boolean;
+}
+
+/** The index after the terminator line of the heredoc body at `from`; the continuations of an unquoted body go to `cuts`. */
+function continuationHeredocEnd(text: string, from: number, doc: PendingHeredoc, cuts: number[]): number {
+  let logical = "";
+  let after = text.length;
+  walkIndex(from, text.length, (at) => {
+    const newline = text.indexOf("\n", at);
+    const end = newline === -1 ? text.length : newline;
+    const line = text.slice(at, end);
+    if (!doc.literal && newline !== -1 && /(?:^|[^\\])(?:\\\\)*\\$/.test(line)) {
+      cuts.push(end - 1);
+      logical += line.slice(0, -1);
+      return end + 1;
+    }
+    logical += line;
+    if ((doc.tabs ? logical.replace(/^\t+/, "") : logical) === doc.delimiter) {
+      after = Math.min(end + 1, text.length);
+      return undefined;
+    }
+    logical = "";
+    return end + 1;
+  });
+  return after;
+}
+
+/**
+ * `command` with bash's line continuations removed: a backslash-newline goes with nothing in its place (`r\⏎m` is `rm`),
+ * except where bash keeps it — inside `'…'`/`$'…'`, in a comment, in the body of a quoted heredoc — and after an escaped
+ * backslash (`\\⏎`). One forward pass.
+ */
+function joinContinuations(command: string): string {
+  if (!command.includes("\\\n")) return command;
+  const cuts: number[] = []; // the backslashes whose pair is removed, in order
+  const frames: ContinuationFrame[] = [];
+  const heredocs: PendingHeredoc[] = [];
+  let quote: string | undefined; // `'`, `$'` or `"`
+  const open = (arithmetic: boolean, backtick: boolean) => {
+    frames.push({ quote, arithmetic: arithmetic || (frames.at(-1)?.arithmetic ?? false), backtick });
+    quote = undefined;
+  };
+  walkIndex(0, command.length, (i) => {
+    const c = command[i];
+    if (quote === "'" || quote === "$'") {
+      if (c === "\\" && quote === "$'") return i + 2;
+      if (c === "'") quote = undefined;
+      return i + 1;
+    }
+    if (c === "\\") {
+      if (command[i + 1] === "\n") cuts.push(i);
+      return i + 2;
+    }
+    if (c === "`") {
+      if (quote === undefined && frames.at(-1)?.backtick) quote = frames.pop()?.quote;
+      else open(false, true);
+      return i + 1;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = undefined;
+      if (c !== "$" || command[i + 1] !== "(") return i + 1;
+      open(command[i + 2] === "(", false);
+      return i + 2;
+    }
+    const top = frames.at(-1);
+    const arithmetic = top?.arithmetic ?? false;
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "$" && (command[i + 1] === "'" || command[i + 1] === '"')) {
+      quote = command[i + 1] === "'" ? "$'" : '"';
+      return i + 2;
+    } else if (c === "(") open(command[i + 1] === "(", false);
+    else if (c === ")") quote = frames.pop()?.quote;
+    else if (c === "#" && !arithmetic && (i === 0 || /[\s;&|()<>`]/.test(command[i - 1]))) {
+      // a comment ends at the newline (or the closing backtick); its own backslash-newline continues nothing
+      const newline = command.indexOf("\n", i);
+      const tick = top?.backtick ? command.indexOf("`", i) : -1;
+      const end = newline === -1 ? command.length : newline;
+      return tick === -1 ? end : Math.min(tick, end);
+    } else if (c === "<" && !arithmetic && command[i + 1] === "<" && command[i + 2] !== "<" && command[i - 1] !== "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(command);
+      if (m === null) return i + 2;
+      const word = m[1] ?? m[2] ?? m[3];
+      heredocs.push({ delimiter: word.replace(/[\\"']/g, ""), literal: m[3] === undefined || /[\\"']/.test(word), tabs: m[0][2] === "-" });
+      return i + m[0].length;
+    } else if (c === "\n" && heredocs.length > 0) {
+      let after = i + 1;
+      each(heredocs.splice(0), (doc) => {
+        after = continuationHeredocEnd(command, after, doc, cuts);
+      });
+      return after;
+    }
+    return i + 1;
+  });
+  if (cuts.length === 0) return command;
+  const kept = cuts.map((cut, n) => command.slice(n === 0 ? 0 : cuts[n - 1] + 2, cut));
+  return kept.join("") + command.slice(cuts[cuts.length - 1] + 2);
+}
+
+/** Line continuations joined as bash joins them, and `${IFS}`/`$IFS` as the blanks they expand to. */
 function cutInput(command: string): string {
-  // a backslash-newline continues the line: `git \` ⏎ `push --force` is one command
   // `${IFS}` / `$IFS` separate words exactly like a blank
-  return command.replace(/\\\r?\n/g, " ").replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
+  return joinContinuations(command).replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
 }
 /** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
 function attachCutPayload(item: Normalized, text: string, depth: number, cuts: string[], attached: Set<number>): void {

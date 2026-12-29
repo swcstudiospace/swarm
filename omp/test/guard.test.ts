@@ -421,6 +421,22 @@ describe("HOOK-02", () => {
     for (const rule of RULES) expect(rule.samples.length).toBeGreaterThan(0);
   });
 
+  test.each([
+    ["a continuation inside the program word", "r\\\nm -rf /etc"],
+    ["a continuation inside a subcommand", "git pu\\\nsh --force origin main"],
+    ["a comment does not continue", "# note \\\nrm -rf /etc"],
+    ["an escaped backslash does not continue", "echo a\\\\\nrm -rf /etc"],
+    ["a quoted heredoc ends at its delimiter", "cat <<'EOF'\nfoo\\\nEOF\nrm -rf /etc"],
+    ["a comment inside a substitution", 'echo "$( # note \\\nrm -rf /etc )"'],
+    ["CRLF is not a continuation", "true \\\r\nrm -rf /etc"],
+  ])("%s", (_name, command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
+  test("a continued line that an unquoted heredoc swallows stays data", () => {
+    expect(guardToolCall(bash("cat <<EOF\nfoo\\\nEOF\nrm -rf /etc\nEOF"), inside())).toBeUndefined();
+  });
+
   // JavaScriptCore regexes give up without an error past about 4.19M escaped characters in one quoted run.
   test("a quoted word of millions of escapes is still read, not dropped", { timeout: 600_000 }, () => {
     blockedWith(guardToolCall(bash(`rm -rf "/etc/${"\\ax".repeat(4_300_000)}"`), inside()), "destructive");
