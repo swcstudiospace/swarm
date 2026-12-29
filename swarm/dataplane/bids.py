@@ -102,13 +102,14 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
         task = plane.store.get(task_id)
         # Eligibility is rechecked at close: a bid recorded while eligible must not be
         # awarded to an agent that has since lost the capability (or left the manifest).
-        bids: list[str] = []
-        for bidder in record.data["bids"]:
+
+        def eligible(bidder: str) -> bool:
             try:
-                if task["capability"] in get_agent(bidder)["capabilities"]:
-                    bids.append(bidder)
+                return task["capability"] in get_agent(bidder)["capabilities"]
             except KeyError:
-                continue
+                return False
+
+        bids: list[str] = [bidder for bidder in record.data["bids"] if eligible(bidder)]
         winner: str | None
         if bids:
             wanted = _files(task)

@@ -23,6 +23,7 @@ from typing import Any, cast
 
 from .envelope import insecure_dev_key, real_key_configured
 from .errors import SwarmError, ErrorCode
+from .continuum.kernel import each_star, emit_while, first
 from .fsm import allowed as _fsm_allowed, require_legal as _fsm_require_legal
 from .paths import swarm_dir
 from .gates import validate_verdict
@@ -47,21 +48,13 @@ class TaskState(str, Enum):
 
 
 S = TaskState
+# The task statechart (also imported by the TS machine) is the table: state -> legal next states.
+# The chart ships inside the package: a missing file is a broken install.
+_CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "task.chart.json").read_text(encoding="utf-8"))
 LEGAL_TRANSITIONS: dict[TaskState, set[TaskState]] = {
-    S.CREATED: {S.VALIDATED, S.CANCELLED},
-    S.VALIDATED: {S.PLANNED, S.BLOCKED, S.CANCELLED},
-    S.PLANNED: {S.CLAIMED, S.BLOCKED, S.FAILED, S.CANCELLED},
-    S.CLAIMED: {S.IN_PROGRESS, S.FAILED, S.RETRY, S.BLOCKED, S.CANCELLED},
-    S.IN_PROGRESS: {S.IN_REVIEW, S.FAILED, S.RETRY, S.BLOCKED, S.CANCELLED},
-    S.IN_REVIEW: {S.APPROVED, S.CHANGES_REQUESTED, S.FAILED, S.CANCELLED},
-    S.CHANGES_REQUESTED: {S.IN_PROGRESS, S.ESCALATED, S.CANCELLED},
-    S.APPROVED: {S.DONE, S.CANCELLED},
-    S.BLOCKED: {S.PLANNED, S.CLAIMED, S.CANCELLED, S.ESCALATED},
-    S.FAILED: {S.RETRY, S.ESCALATED, S.CANCELLED},
-    S.RETRY: {S.PLANNED, S.CLAIMED, S.ESCALATED},
-    S.ESCALATED: {S.PLANNED, S.CANCELLED},
-    S.DONE: set(),
-    S.CANCELLED: set(),
+    TaskState(state): {TaskState(target) for target in targets}
+    # Table iteration order keeps the terminal states (no exits) last; the sort is stable for the rest.
+    for state, targets in sorted(_CHART["transitions"].items(), key=lambda row: not row[1])
 }
 MAX_REWORK_LOOPS = 2
 SATISFIED_STATES = {S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value}
@@ -117,25 +110,25 @@ def _validate_retry_budget(partial: Mapping[str, Any], *, edge: tuple[TaskState,
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"unknown retry budget field(s) {bad} for {edge[0].value}->{edge[1].value}; "
                          f"known: {sorted(_RETRY_BUDGET_FIELDS)}")
-    out: dict[str, Any] = {}
-    for field, value in partial.items():
+
+    def checked(field: str, value: object) -> object:
         if field == "max_attempts":
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"retry budget max_attempts for {edge[0].value}->{edge[1].value} "
                                  f"must be a positive int, got {value!r}")
-            out[field] = value
-        else:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} "
-                                 f"must be a finite number, got {value!r}")
-            num = float(value)
-            if not math.isfinite(num) or (field == "jitter" and not 0.0 <= num <= 1.0) or (field != "jitter" and num <= 0):
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"retry budget {field} for {edge[0].value}->{edge[1].value} is out of range, got {value!r}")
-            out[field] = num
-    return out
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"retry budget {field} for {edge[0].value}->{edge[1].value} "
+                             f"must be a finite number, got {value!r}")
+        num = float(value)
+        if not math.isfinite(num) or (field == "jitter" and not 0.0 <= num <= 1.0) or (field != "jitter" and num <= 0):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"retry budget {field} for {edge[0].value}->{edge[1].value} is out of range, got {value!r}")
+        return num
+
+    return {field: checked(field, value) for field, value in partial.items()}
 
 
 def retry_budget_for(edge: object, *, task_max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -152,13 +145,16 @@ def retry_budget_for(edge: object, *, task_max_attempts: int = DEFAULT_MAX_ATTEM
         return budget
     if not isinstance(overrides, Mapping):
         raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget overrides must be a mapping edge -> budget, got {type(overrides).__name__}")
-    for key, partial in overrides.items():
+
+    def merge(key: object, partial: Any) -> None:
         key_edge = _canonical_retry_edge(key)  # every configured edge must be known, loud even if unused here
         if not isinstance(partial, Mapping):
             raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {key_edge[0].value}->{key_edge[1].value} must be a mapping, got {type(partial).__name__}")
         validated = _validate_retry_budget(partial, edge=key_edge)
         if key_edge == canonical:
             budget.update(validated)
+
+    each_star(merge, overrides.items())
     return budget
 
 
@@ -471,19 +467,19 @@ def transition_stamp_parity(before: list[dict[str, Any]], after: list[dict[str, 
     """U3 parity report: diff two transition-row snapshots field-wise.
     ``parity_ok`` iff row counts and ids match and every differing
     field is a stamp field — i.e. the migration changed stamps only."""
-    diffs: list[dict[str, Any]] = []
     after_by_id = {r.get("id"): r for r in after}
-    for b in before:
+    before_ids = {r.get("id") for r in before}
+
+    def row_diffs(b: dict[str, Any]) -> list[dict[str, Any]]:
         a = after_by_id.get(b.get("id"))
         if a is None:
-            diffs.append({"id": b.get("id"), "field": "__row__", "before": b, "after": None})
-            continue
-        for field in sorted(set(b) | set(a)):
-            if b.get(field) != a.get(field):
-                diffs.append({"id": b.get("id"), "field": field, "before": b.get(field), "after": a.get(field)})
-    for a in after:
-        if a.get("id") not in {r.get("id") for r in before}:
-            diffs.append({"id": a.get("id"), "field": "__row__", "before": None, "after": a})
+            return [{"id": b.get("id"), "field": "__row__", "before": b, "after": None}]
+        return [{"id": b.get("id"), "field": field, "before": b.get(field), "after": a.get(field)}
+                for field in sorted(set(b) | set(a)) if b.get(field) != a.get(field)]
+
+    diffs: list[dict[str, Any]] = [diff for b in before for diff in row_diffs(b)]
+    diffs += [{"id": a.get("id"), "field": "__row__", "before": None, "after": a}
+              for a in after if a.get("id") not in before_ids]
     return {
         "rows_before": len(before),
         "rows_after": len(after),
@@ -535,12 +531,11 @@ def connect_readonly(path: str | Path, *, timeout: float = 30) -> sqlite3.Connec
         primary = "mode=ro&immutable=1"
     else:
         primary = "mode=ro"
-    candidates = [primary]
-    for params in ("mode=ro&readonly_shm=1", "mode=ro&immutable=1", "mode=ro"):
-        if params not in candidates:
-            candidates.append(params)
+    candidates = dict.fromkeys((primary, "mode=ro&readonly_shm=1", "mode=ro&immutable=1", "mode=ro"))
     last: sqlite3.Error | None = None
-    for params in candidates:
+
+    def attempt(params: str) -> sqlite3.Connection | None:
+        nonlocal last
         try:
             conn = sqlite3.connect(f"{db.as_uri()}?{params}", uri=True, timeout=timeout)
             try:
@@ -552,7 +547,11 @@ def connect_readonly(path: str | Path, *, timeout: float = 30) -> sqlite3.Connec
             return conn
         except sqlite3.Error as exc:
             last = exc
-            continue
+            return None
+
+    opened = first(attempt, candidates)
+    if opened is not None:
+        return opened
     if last is not None:
         raise last
     raise SwarmError(ErrorCode.E_DEP, f"connect_readonly: no read-only mode succeeded for {path}")
@@ -579,11 +578,14 @@ class TaskStore:
         if retry_budgets is not None:
             if not isinstance(retry_budgets, Mapping):
                 raise SwarmError(ErrorCode.E_CONTRACT, f"retry_budgets must be a mapping edge -> budget, got {type(retry_budgets).__name__}")
-            for _edge, _partial in retry_budgets.items():
+
+            def remember(_edge: object, _partial: Any) -> None:
                 _canonical = _canonical_retry_edge(_edge)
                 if not isinstance(_partial, Mapping):
                     raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget for {_canonical[0].value}->{_canonical[1].value} must be a mapping, got {type(_partial).__name__}")
                 self._retry_budgets[_canonical] = _validate_retry_budget(_partial, edge=_canonical)
+
+            each_star(remember, retry_budgets.items())
         self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
         # Transitions made inside an enclosing transaction(), mirrored once it commits and dropped if it rolls back.
         self._pending_mirrors: builtins.list[tuple[TaskRow, TaskRow, str]] = []
@@ -637,17 +639,20 @@ class TaskStore:
         """D-14: in-place, idempotent add of the signed-envelope columns to a v1 verdicts table.
         No backup is taken; legacy rows keep NULL envelope_json and count as missing."""
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(verdicts)")}
-        for col, ddl in (
-            ("envelope_json", "ALTER TABLE verdicts ADD COLUMN envelope_json TEXT"),
-            ("sig", "ALTER TABLE verdicts ADD COLUMN sig TEXT"),
-        ):
+
+        def add_column(col: str, ddl: str) -> None:
             if col in cols:
-                continue
+                return
             try:
                 self.conn.execute(ddl)
             except sqlite3.OperationalError as e:  # concurrent opener added it first
                 if "duplicate column" not in str(e):
                     raise
+
+        each_star(add_column, (
+            ("envelope_json", "ALTER TABLE verdicts ADD COLUMN envelope_json TEXT"),
+            ("sig", "ALTER TABLE verdicts ADD COLUMN sig TEXT"),
+        ))
         self._commit()
 
     def _migrate_parity_coverage(self) -> None:
@@ -688,8 +693,8 @@ class TaskStore:
         """U3: idempotent additive forward migration on open — stamp
         column + NULL backfill for both transition-audit tables (see
         :func:`forward_transition_stamps`)."""
-        changed = False
-        for table in TRANSITION_TABLES:
+
+        def migrate(table: str) -> bool:
             # A missing partial index means forward-transition-stamps
             # creates one (a write): commit only when something actually
             # changed, so a fully stamped reopen issues no COMMIT/write
@@ -699,8 +704,10 @@ class TaskStore:
                 (f"idx_{table}_table_version_null",),
             ).fetchone()
             report = forward_transition_stamps(self.conn, table)
-            changed = changed or had_index is None or bool(report["added_column"]) or bool(report["stamped_rows"])
-        if changed:
+            return had_index is None or bool(report["added_column"]) or bool(report["stamped_rows"])
+
+        changed = [migrate(table) for table in TRANSITION_TABLES]  # every table migrates, then one commit
+        if any(changed):
             self._commit()
 
     def _commit(self) -> None:
@@ -767,8 +774,7 @@ class TaskStore:
                     self._notify_committed()
                 mirrors, self._pending_mirrors = self._pending_mirrors, []
         # Outside the thread lock: a mirror runs subprocesses and must not stall other writers.
-        for before, after, reason in mirrors:
-            self._mirror_transition(before, after, reason)
+        each_star(self._mirror_transition, mirrors)
 
     # ---- CRUD -------------------------------------------------------------
     def create(
@@ -999,13 +1005,15 @@ class TaskStore:
     def record_graph_edges(self, correlation_id: str, edges: Iterable[tuple[str, str, float]]) -> int:
         """Idempotently record predecessor edges; returns rows written."""
         now = time.time()
-        written = 0
-        for node_id, predecessor_id, priority in edges:
+
+        def insert(node_id: str, predecessor_id: str, priority: float) -> int:
             cursor = self.conn.execute(
                 "INSERT OR IGNORE INTO graph_edges (correlation_id, node_id, predecessor_id, priority, ts) VALUES (?,?,?,?,?)",
                 (correlation_id, node_id, predecessor_id, float(priority), now),
             )
-            written += cursor.rowcount
+            return cursor.rowcount
+
+        written = sum(insert(node_id, predecessor_id, priority) for node_id, predecessor_id, priority in edges)
         self._commit()
         return written
 
@@ -1692,13 +1700,14 @@ class TaskStore:
         }
 
     def update(self, task_id: str, **fields: object) -> TaskRow:
-        cols: list[str] = []
-        args: list[Any] = []
-        for k, v in fields.items():
+        def assignment(k: str, v: object) -> tuple[str, Any]:
             if k not in _TASK_COLUMNS:
                 raise SwarmError(ErrorCode.E_INPUT, f"unknown task column: {k!r}", task_id=task_id)
-            cols.append(f"{k}=?")
-            args.append(json.dumps(v) if k in _JSON_COLS else v)
+            return f"{k}=?", json.dumps(v) if k in _JSON_COLS else v
+
+        assignments = [assignment(k, v) for k, v in fields.items()]
+        cols: list[str] = [col for col, _ in assignments]
+        args: list[Any] = [arg for _, arg in assignments]
         cols.append("updated_at=?")
         args.append(time.time())
         args.append(task_id)
@@ -1872,12 +1881,15 @@ class TaskStore:
         if task_id is not None:
             clauses.append("task_id=?")
             args.append(task_id)
-        for frm, n in self.conn.execute(
-            f"SELECT from_state, COUNT(*) FROM transitions WHERE {' AND '.join(clauses)} GROUP BY from_state", args
-        ):
+
+        def tally(frm: str, n: int) -> None:
             key = f"{frm}->{S.RETRY.value}"
             if key in counts:
                 counts[key] = int(n)
+
+        each_star(tally, self.conn.execute(
+            f"SELECT from_state, COUNT(*) FROM transitions WHERE {' AND '.join(clauses)} GROUP BY from_state", args
+        ))
         # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
         # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
         # The exact reason alone is caller-suppliable on a manual RETRY->ESCALATED
@@ -2013,12 +2025,14 @@ class TaskStore:
     def _latest_rows(self, task: TaskRow, *, include_stale: bool = False) -> dict[str, TaskRow]:
         """Highest-id row per gate of `task`, inserted at or after its last rework unless include_stale."""
         since = 0.0 if include_stale else _verdicts_since(task)
-        out: dict[str, TaskRow] = {}
-        for r in self.conn.execute("SELECT * FROM verdicts WHERE task_id=? AND ts>=? ORDER BY id", (task["task_id"], since)):
+
+        def decoded(r: sqlite3.Row) -> TaskRow:
             d = dict(r)
             d["findings"] = json.loads(d["findings"])
-            out[d["gate"]] = d
-        return out
+            return d
+
+        rows = self.conn.execute("SELECT * FROM verdicts WHERE task_id=? AND ts>=? ORDER BY id", (task["task_id"], since))
+        return {d["gate"]: d for d in (decoded(r) for r in rows)}
 
     def required_gates(self, task_id: str) -> builtins.list[str]:
         """Gates from risk class, unless the plan overrides them via notes.gates (e.g. [] for
@@ -2075,9 +2089,10 @@ class TaskStore:
         if not isinstance(gate, str) or not gate or not isinstance(targets, list):
             return None
         tid = task["task_id"]
-        for target_id in targets:
+
+        def failed_on(target_id: object) -> str | None:
             if not isinstance(target_id, str) or not target_id:
-                continue
+                return None
             try:
                 target = task if target_id == tid else self.get(target_id)
             except SwarmError:
@@ -2085,19 +2100,21 @@ class TaskStore:
                 # gate_for names capabilities, not tasks): a missing owned target
                 # is skipped here. Verdict enforcement for real rows happens at
                 # intake (U11), not in this transition-time check.
-                continue
+                return None
             row = self._latest_rows(target).get(gate)
             if row is None or self._check_row(target, gate, row, now) != "fail":
-                continue
+                return None
             if target_id == tid:
                 return gate
             try:
                 issuer = validate_verdict(json.loads(row["envelope_json"])).get("gate_task")
             except Exception:  # noqa: BLE001 - an unreadable envelope is not a fail this task recorded
-                continue
+                return None
             if issuer == tid:
                 return gate
-        return None
+            return None
+
+        return first(failed_on, targets)
 
     def missing_gate_reasons(self, task_id: str) -> dict[str, str]:
         """Required gates lacking a verified, current, unexpired pass/waive verdict → reason, in required order.
@@ -2109,11 +2126,8 @@ class TaskStore:
         task = self.get(task_id)
         latest = self._latest_rows(task)
         now = time.time()
-        out = {}
-        for g in _gates_of(task):
-            reason = self._check_row(task, g, latest.get(g), now)
-            if reason != "ok":
-                out[g] = reason
+        checked = ((g, self._check_row(task, g, latest.get(g), now)) for g in _gates_of(task))
+        out = {g: reason for g, reason in checked if reason != "ok"}
         owned = self._owned_target_fail(task, now)
         if owned is not None and owned not in out:
             out[owned] = "fail"
@@ -2132,18 +2146,16 @@ class TaskStore:
         if reasons is None:
             reasons = self.missing_gate_reasons(task_id)
         latest = self.latest_verdicts(task_id)
-        out = {}
-        for g in self.required_gates(task_id):
-            if g in reasons or g not in latest:
-                continue
+
+        def accepted(g: str) -> bool:
             try:
                 issuer = validate_verdict(json.loads(latest[g]["envelope_json"])).get("gate_task")
-                accepted = issuer is None or self.get(issuer)["state"] in ACCEPTED_ISSUER_STATES
+                return issuer is None or self.get(issuer)["state"] in ACCEPTED_ISSUER_STATES
             except Exception:  # noqa: BLE001 - any unreadable envelope or unknown issuer is untrusted
-                accepted = False
-            if not accepted:
-                out[g] = "unaccepted"
-        return out
+                return False
+
+        return {g: "unaccepted" for g in self.required_gates(task_id)
+                if g not in reasons and g in latest and not accepted(g)}
 
     def gate_verdict_since(self, target: str, *, gate: str, gate_task_id: str, since: float) -> bool:
         """True when a `gate` row on `target` holds a verifying signed envelope for that gate and target that
@@ -2153,14 +2165,18 @@ class TaskStore:
 
     def gate_verdict_value_since(self, target: str, *, gate: str, gate_task_id: str, since: float) -> str | None:
         """The signed verdict of the latest row gate_verdict_since accepts (same filtering), else None."""
-        for r in self.conn.execute("SELECT envelope_json FROM verdicts WHERE task_id=? AND gate=? ORDER BY id DESC", (target, gate)):
+
+        def signed(r: sqlite3.Row) -> tuple[str] | None:
             try:
                 p = validate_verdict(json.loads(r["envelope_json"]))
                 if p["gate"] == gate and p["task_id"] == target and p.get("gate_task") == gate_task_id and float(p["issued_at"]) >= since:
-                    return cast(str, p["verdict"])  # validate_verdict only checks that the key exists; a signed verdict is a string
+                    return (cast(str, p["verdict"]),)  # validate_verdict only checks that the key exists; a signed verdict is a string
             except Exception:
-                continue
-        return None
+                return None
+            return None
+
+        found = first(signed, self.conn.execute("SELECT envelope_json FROM verdicts WHERE task_id=? AND gate=? ORDER BY id DESC", (target, gate)))
+        return None if found is None else found[0]
 
     # ---- artifacts --------------------------------------------------------
     def add_artifact(self, task_id: str, *, kind: str, uri: str, version: str = "1", digest: str = "", producer: str = "") -> None:
@@ -2193,11 +2209,10 @@ class TaskStore:
 
     def _row(self, row: sqlite3.Row) -> TaskRow:
         d = dict(row)
-        for c in _JSON_COLS:
-            # Parity contract (transition_matrix vec-row-corrupt-*): a corrupt cell
-            # refuses the command instead of degrading. Do not guard this: the
-            # vectors pin refusal-on-corrupt as intended behavior.
-            d[c] = json.loads(d[c] or ("{}" if c == "budget" else "[]"))
+        # Parity contract (transition_matrix vec-row-corrupt-*): a corrupt cell
+        # refuses the command instead of degrading. Do not guard this: the
+        # vectors pin refusal-on-corrupt as intended behavior.
+        d.update({c: json.loads(d[c] or ("{}" if c == "budget" else "[]")) for c in _JSON_COLS})
         try:
             d["notes_json"] = json.loads(d["notes"]) if d.get("notes") else {}
             if not isinstance(d["notes_json"], dict):
@@ -2229,19 +2244,22 @@ class TaskStore:
     @staticmethod
     def _admission_depth(value: object) -> int:
         """Iterative nesting depth: scalar 0, []/{} 1, each nested level adds 1."""
-        deepest = 0
         stack: list[tuple[object, int]] = [(value, 0)]
-        while stack:
+
+        def visit() -> int:
+            """Pop one node, queue its children, return its level (0 for a scalar)."""
             item, depth = stack.pop()
             if isinstance(item, dict):
-                level = depth + 1
-                deepest = max(deepest, level)
-                stack.extend((v, level) for v in item.values())
+                children: Iterable[object] = item.values()
             elif isinstance(item, (list, tuple)):
-                level = depth + 1
-                deepest = max(deepest, level)
-                stack.extend((v, level) for v in item)
-        return deepest
+                children = item
+            else:
+                return 0
+            level = depth + 1
+            stack.extend((v, level) for v in children)
+            return level
+
+        return max(emit_while(lambda: stack, lambda: (visit(),)), default=0)
 
     @classmethod
     def _admission_payload_bytes(cls, payload: bytes | str | dict[str, Any] | builtins.list[Any]) -> bytes:

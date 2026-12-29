@@ -80,6 +80,7 @@ import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
 from contextlib import contextmanager, nullcontext
+from itertools import chain, count
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -94,6 +95,7 @@ from swarm.blast_radius import join_result_text, lane_section, prepare_slice_wor
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
 from swarm import loop_guard, tool_usage  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 from swarm import scheduler_delegate  # noqa: E402
 from swarm.dataplane import hooks as dataplane  # noqa: E402
 from swarm.dataplane import runner as dataplane_runner  # noqa: E402
@@ -190,16 +192,16 @@ def signer_deny_metadata(controller_env: dict[str, str]) -> str | None:
 
 
 def upstream_context(store: TaskStore, task: dict) -> str:
-    parts = []
-    for dep in task["depends_on"]:
+    def block(dep: str) -> str:
         d = store.get(dep)
         outs = "\n".join(f"  - {o['kind']}: {o['uri']} (v{o['version']})" for o in d["outputs"]) or "  - (no registered artifacts)"
         result = d["notes_json"].get("result") or {}
-        parts.append(
+        return (
             f"### {dep} — {d['title']} ({d['agent_id']}, {d['state']})\n{outs}\n"
             + (f"summary: {result.get('summary_md', '')[:1200]}" if result else "")
         )
-    return "\n".join(parts) or "(no upstream tasks)"
+
+    return "\n".join([block(dep) for dep in task["depends_on"]]) or "(no upstream tasks)"
 
 
 HANDOVER_DEP_CHARS = 1200  # per dependency: the same budget as the upstream summary above
@@ -215,10 +217,11 @@ def _handover_block(dep: str, doc: dict) -> str:
         return text if len(text) <= n else text[: n - 1] + "…"
 
     lines = [f"### {dep} ({doc.get('from_agent') or '?'} → {doc.get('to_agent') or '?'})", f"goal: {clip(doc.get('goal'))}"]
-    for key in ("remaining", "blockers", "open_questions", "constraints"):
+    def section(key: str) -> list[str]:
         items = [clip(i, 160) for i in (doc.get(key) or []) if i][:HANDOVER_LIST_MAX]
-        if items:
-            lines += [f"{key.replace('_', ' ')}:", *(f"- {i}" for i in items)]
+        return [f"{key.replace('_', ' ')}:", *(f"- {i}" for i in items)] if items else []
+
+    lines += [line for key in ("remaining", "blockers", "open_questions", "constraints") for line in section(key)]
     artifacts = [a for a in (doc.get("artifacts") or []) if isinstance(a, dict)][:HANDOVER_LIST_MAX]
     if artifacts:
         lines += [
@@ -246,9 +249,9 @@ def handover_section(task: dict, repo: Path) -> str:
     inspect_fn = getattr(handover, "inspect_handover", None)
     if inspect_fn is None:
         return ""
-    blocks: list[str] = []
     receiver = task.get("agent_id")
-    for dep in task["depends_on"]:
+
+    def usable_block(dep: str) -> str | None:
         try:
             # one inspection decides and supplies the document: the dependency's plan (correlation), staleness and the
             # receiver's own handover first (a task can hand over to several receivers, A15 and A14 of one release), the
@@ -256,9 +259,12 @@ def handover_section(task: dict, repo: Path) -> str:
             status, doc = inspect_fn(dep, root=repo, to_agent=receiver or None, correlation_id=task.get("correlation_id"))
         except (SwarmError, OSError, ValueError) as exc:
             _LOG.debug("handover of %s skipped (%s: %s)", dep, type(exc).__name__, exc)
-            continue
+            return None
         if (status or {}).get("status") in ("ok", "partial") and isinstance(doc, dict):
-            blocks.append(_handover_block(dep, doc))
+            return _handover_block(dep, doc)
+        return None
+
+    blocks = [found for dep in task["depends_on"] if (found := usable_block(dep)) is not None]
     if not blocks:
         return ""
     body = "\n".join(blocks)
@@ -909,19 +915,22 @@ def omp_stream_text(stdout: str) -> tuple[str, dict]:
     text parts from the last terminal agent_end, plus — when the session yielded successfully — a trailing fenced
     json block of the yield data, so parse_result (last block wins) takes the yield payload first."""
     session_id, turns, end = None, 0, None
-    for line in stdout.splitlines():
+    def absorb(line: str) -> None:
+        nonlocal session_id, turns, end
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
-            continue
+            return
         if not isinstance(ev, dict):
-            continue
+            return
         if ev.get("type") == "session":
             session_id = ev.get("id")
         elif ev.get("type") == "turn_end":
             turns += 1
         elif ev.get("type") == "agent_end" and ev.get("isTerminal") is not False:
             end = ev
+
+    kernel.each(absorb, stdout.splitlines())
     meta = {"session_id": session_id, "total_cost_usd": None, "num_turns": turns, "is_error": True}
     if end is None:
         return "", meta
@@ -936,19 +945,17 @@ def omp_stream_text(stdout: str) -> tuple[str, dict]:
     )
     meta["total_cost_usd"] = sum(((m.get("usage") or {}).get("cost") or {}).get("total") or 0 for m in assistants)
     meta["is_error"] = last.get("stopReason") in ("error", "aborted")
-    for m in reversed(messages):
-        if m.get("role") != "toolResult" or m.get("toolName") != "yield":
-            continue
-        details = m.get("details")
+    yielded = next((m for m in reversed(messages) if m.get("role") == "toolResult" and m.get("toolName") == "yield"), None)
+    if yielded is not None:
+        details = yielded.get("details")
         details = details if isinstance(details, dict) else {}
-        if m.get("isError") is False and details.get("status") == "success":
+        if yielded.get("isError") is False and details.get("status") == "success":
             if isinstance(details.get("data"), dict):
                 text += f"\n```json\n{json.dumps(details['data'])}\n```"
         else:
             # D-02: an error yield fails the session, whatever json block the assistant text carries (WR-02)
-            meta["yield_error"] = details.get("error") or f"yield status={details.get('status')} isError={m.get('isError')}"
+            meta["yield_error"] = details.get("error") or f"yield status={details.get('status')} isError={yielded.get('isError')}"
             meta["is_error"] = True
-        break
     return text, meta
 
 
@@ -1042,13 +1049,21 @@ def _group_alive(pgid: int) -> bool:
 def _end_group(pgid: int, deadline: float) -> None:
     """Return once no process is left in the group, SIGKILLing what is still there at `deadline` (monotonic). The
     leader's exit proves nothing: a tool with its own pipes can outlive SIGTERM after its parent has gone."""
-    while _group_alive(pgid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    def linger(until: float) -> None:
+        """Wait until the group is empty or `until` (monotonic) has passed."""
+
+        def poll() -> bool | None:
+            if _group_alive(pgid) and time.monotonic() < until:
+                time.sleep(0.05)
+                return None
+            return True
+
+        kernel.unfold(poll)
+
+    linger(deadline)
     if _group_alive(pgid):
         kill_group(pgid, signal.SIGKILL)
-        settle = time.monotonic() + 2  # SIGKILL cannot be caught; what is left is the init process reaping orphans
-        while _group_alive(pgid) and time.monotonic() < settle:
-            time.sleep(0.05)
+        linger(time.monotonic() + 2)  # SIGKILL cannot be caught; what is left is the init process reaping orphans
         if _group_alive(pgid):
             _LOG.error("process group %s still alive after SIGKILL; left running", pgid)
 
@@ -1062,29 +1077,38 @@ def kill_sessions(grace: float = 5, reason: str = SHUTDOWN_REASON) -> None:
         _STOPPING.set()
         _stop_reason = reason
         sessions = list(_SESSIONS.values())
-    for group in sessions:
-        group.stop(reason, grace=grace)
+    kernel.each(lambda group: group.stop(reason, grace=grace), sessions)
     groups = [group.pgid for group in sessions]
     deadline = time.monotonic() + grace
-    while groups and time.monotonic() < deadline:
-        time.sleep(0.1)
-        groups = [g for g in groups if _group_alive(g)]
-    for pgid in groups:
-        kill_group(pgid, signal.SIGKILL)
+
+    def await_exit() -> bool | None:
+        nonlocal groups
+        if groups and time.monotonic() < deadline:
+            time.sleep(0.1)
+            groups = [g for g in groups if _group_alive(g)]
+            return None
+        return True
+
+    kernel.unfold(await_exit)
+    kernel.each(lambda pgid: kill_group(pgid, signal.SIGKILL), groups)
 
 
 def reap_group(proc: subprocess.Popen) -> tuple[str, str]:
     """SIGTERM the child's whole process group, SIGKILL it after STOP_GRACE_S; the partial (stdout, stderr).
     Waits for the leader, then for the group, bounded by STOP_GRACE_S: members still alive at that bound are SIGKILLed."""
     deadline = time.monotonic() + STOP_GRACE_S
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    def signal_and_collect(sig: int) -> tuple[str, str] | None:
         kill_group(proc.pid, sig)
         try:
             out = proc.communicate(timeout=STOP_GRACE_S)
         except subprocess.TimeoutExpired:
-            continue
+            return None
         _end_group(proc.pid, deadline)
         return out
+
+    collected = kernel.first(signal_and_collect, (signal.SIGTERM, signal.SIGKILL))
+    if collected is not None:
+        return collected
     proc.kill()  # a descendant that left the group still holds the pipes
     try:
         proc.wait(timeout=KILL_SETTLE_S)
@@ -1250,14 +1274,17 @@ def _drain(stream, parts: list[str], scan: StderrScan | None, tap: OmpActivity |
             except Exception:  # noqa: BLE001
                 _LOG.warning("activity feed failed", exc_info=True)
 
+    def read_piece() -> bool | None:
+        chunk = stream.read(4096)
+        if not chunk:
+            return True
+        text = decoder.decode(chunk)
+        if text:
+            seen(text)
+        return None
+
     try:
-        while True:
-            chunk = stream.read(4096)
-            if not chunk:
-                break
-            text = decoder.decode(chunk)
-            if text:
-                seen(text)
+        kernel.unfold(read_piece)
         tail = decoder.decode(b"", final=True)
         if tail:
             seen(tail)
@@ -1338,34 +1365,40 @@ def run_agent_headless(agent: dict, prompt: str, repo: Path, args, *, on_session
         threading.Thread(target=_drain, args=(proc.stdout, out_parts, None, tap, read_faults), daemon=True),
         threading.Thread(target=_drain, args=(proc.stderr, err_parts, scan, None, read_faults), daemon=True),
     ]
-    timed_out = False
     drains = pumps[1:]  # stdout and stderr; the leader's exit does not finish either while a tool holds the pipe
+
+    def session_end() -> str | None:
+        """One look at the running session: how it ended, or None after a short wait while it has not."""
+        if scan is not None and scan.hit.is_set():
+            group.kill()  # not stop(): this is not a lost lease, and the result is refused as E-POLICY below
+            return "extension"
+        if group.stopped:  # the lease keeper already signalled the group
+            return "stopped"
+        leader_done = proc.poll() is not None
+        drains_done = not any(pump.is_alive() for pump in drains)
+        # A tool that outlived the leader still holds the pipes. Wait for both drains, and if the task deadline
+        # arrives first, kill the group so close() reaps it instead of forgetting a live child.
+        if time.monotonic() >= deadline and not (leader_done and drains_done):
+            group.kill()
+            return "timeout"
+        if leader_done and drains_done:
+            return "exited"
+        if scan is not None:
+            scan.hit.wait(0.05)
+        else:
+            time.sleep(0.05)
+        return None
+
+    def join_pump(pump: threading.Thread) -> None:
+        if pump.ident is not None:  # join() raises on a thread that was never started
+            pump.join(timeout=STOP_GRACE_S + 2)
+
     try:
         if on_session is not None:
             on_session(group.stop)
-        for pump in pumps:
-            pump.start()
+        kernel.each(lambda pump: pump.start(), pumps)
         deadline = time.monotonic() + args.task_timeout
-        while True:
-            if scan is not None and scan.hit.is_set():
-                group.kill()  # not stop(): this is not a lost lease, and the result is refused as E-POLICY below
-                break
-            if group.stopped:  # the lease keeper already signalled the group
-                break
-            leader_done = proc.poll() is not None
-            drains_done = not any(pump.is_alive() for pump in drains)
-            # A tool that outlived the leader still holds the pipes. Wait for both drains, and if the task deadline
-            # arrives first, kill the group so close() reaps it instead of forgetting a live child.
-            if time.monotonic() >= deadline and not (leader_done and drains_done):
-                timed_out = True
-                group.kill()
-                break
-            if leader_done and drains_done:
-                break
-            if scan is not None:
-                scan.hit.wait(0.05)
-            else:
-                time.sleep(0.05)
+        timed_out = kernel.unfold(session_end) == "timeout"
         try:
             proc.wait(timeout=STOP_GRACE_S + 2)
         except subprocess.TimeoutExpired:
@@ -1375,9 +1408,7 @@ def run_agent_headless(agent: dict, prompt: str, repo: Path, args, *, on_session
             except subprocess.TimeoutExpired:
                 _LOG.warning("child pid %s did not exit after SIGKILL; abandoned", proc.pid)
     finally:
-        for pump in pumps:
-            if pump.ident is not None:  # join() raises on a thread that was never started
-                pump.join(timeout=STOP_GRACE_S + 2)
+        kernel.each(join_pump, pumps)
         if on_session is not None:
             on_session(None)
         group.close()
@@ -1446,14 +1477,15 @@ def canned_result(task: dict, agent: dict) -> str:
     if notes.get("gate"):
         fails = simulated_failures()
         verdicts = {}
-        for t in notes["gate_for"]:
+        def verdict_for(t: str) -> dict:
             if f"{t}:{notes['gate']}" in fails:
-                verdicts[t] = {
+                return {
                     "verdict": "fail",
                     "findings": [{"id": "SIM-1", "severity": "major", "kind": "functional", "summary": "simulated gate failure"}],
                 }
-            else:
-                verdicts[t] = {"verdict": "pass", "findings": []}
+            return {"verdict": "pass", "findings": []}
+
+        verdicts = {t: verdict_for(t) for t in notes["gate_for"]}
         payload = {
             "gate": notes["gate"],
             "task_id": task["task_id"],
@@ -1477,13 +1509,13 @@ def canned_result(task: dict, agent: dict) -> str:
             }
     workbooks = notes.get("required_workbooks") or []
     if workbooks:
-        digests = {}
-        for path in workbooks:
+        def digest_of(path: str) -> str | None:
             try:
-                digests[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                return hashlib.sha256(Path(path).read_bytes()).hexdigest()
             except OSError:
-                continue
-        payload["workbook_digests"] = digests
+                return None
+
+        payload["workbook_digests"] = {path: found for path in workbooks if (found := digest_of(path)) is not None}
     return f"dry-run\n```json\n{json.dumps(payload)}\n```"
 
 
@@ -1507,10 +1539,12 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
         str(repo),
         "--json",
     ]
-    for path in task["notes_json"].get("subject_paths") or []:
+    def path_args(path: str) -> tuple[str, str]:
         if gate not in ("review", "security"):
             raise SwarmError(ErrorCode.E_CONTRACT, "subject_paths only apply to review and security", task_id=task["task_id"])
-        cmd += ["--path", path]
+        return "--path", path
+
+    cmd += [part for path in task["notes_json"].get("subject_paths") or [] for part in path_args(path)]
 
     if per_target_findings is not None:
         cmd += ["--per-target-findings", str(per_target_findings)]
@@ -1543,11 +1577,10 @@ FINDINGS_GATES = ("review", "quality", "security")
 
 def _evidence_candidates(results: Path, tid: str, attempt: int, suffix: str):
     """Candidate evidence paths in order: the canonical name first, then `.r<n>` suffixes."""
-    yield results / f"{tid}.a{attempt}{suffix}"
-    n = 1
-    while True:
-        yield results / f"{tid}.a{attempt}.r{n}{suffix}"
-        n += 1
+    return chain(
+        (results / f"{tid}.a{attempt}{suffix}",),
+        (results / f"{tid}.a{attempt}.r{n}{suffix}" for n in count(1)),
+    )
 
 
 def evidence_path(sdir, tid: str, attempt: int, suffix: str = ".md") -> Path:
@@ -1557,10 +1590,7 @@ def evidence_path(sdir, tid: str, attempt: int, suffix: str = ".md") -> Path:
     and debug tooling list the directory. Single-threaded probe only: concurrent writers MUST use
     write_evidence, which reserves the path with O_EXCL instead of check-then-write."""
     results = Path(sdir) / "results"
-    for path in _evidence_candidates(results, tid, attempt, suffix):
-        if not path.exists():
-            return path
-    raise AssertionError("unreachable")
+    return next(path for path in _evidence_candidates(results, tid, attempt, suffix) if not path.exists())
 
 
 def write_evidence(sdir, tid: str, attempt: int, text: str | None, suffix: str = ".md") -> Path:
@@ -1573,15 +1603,16 @@ def write_evidence(sdir, tid: str, attempt: int, text: str | None, suffix: str =
         text = redact_text(text or "")
     results = Path(sdir) / "results"
     results.mkdir(parents=True, exist_ok=True)
-    for path in _evidence_candidates(results, tid, attempt, suffix):
+    def reserve(path: Path) -> Path | None:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            continue
+            return None
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text or "")
         return path
-    raise AssertionError("unreachable")
+
+    return kernel.first(reserve, _evidence_candidates(results, tid, attempt, suffix))  # endless: it always answers
 
 
 def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
@@ -1633,15 +1664,15 @@ def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
 
     stray = sorted(k for k in verdicts if k not in gate_for)
     unattributed = [normalize(f, failed) for k in stray for f, failed in entries(k, gate_for)]
-    per_target = {}
-    for target in gate_for:
-        findings, seen = [], set()
-        for f in [normalize(f, failed) for f, failed in entries(target, [target])] + unattributed:
-            key = json.dumps(f, sort_keys=True, default=str)
-            if key not in seen:
-                seen.add(key)
-                findings.append(f)
-        per_target[target] = findings
+    def deduplicated(target: str) -> list[dict]:
+        unique: dict[str, dict] = {}  # the first of equal findings stands, in first-seen order
+        kernel.each(
+            lambda f: unique.setdefault(json.dumps(f, sort_keys=True, default=str), f),
+            [normalize(f, failed) for f, failed in entries(target, [target])] + unattributed,
+        )
+        return list(unique.values())
+
+    per_target = {target: deduplicated(target) for target in gate_for}
     if coerced:
         emit("gate.findings.coerced", {"task_id": task["task_id"], "coerced": coerced})
     if synthesized:
@@ -1667,42 +1698,56 @@ def dispatchable(
     dataplane.sweep(store)
     ready = [t for t in store.ready(corr) if t["task_id"] not in skip]
     # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
-    for t in store.list(correlation_id=corr, state=S.IN_PROGRESS.value):
-        if stop_requested is not None and stop_requested():
-            return ready
+    def stopping() -> bool:
+        return stop_requested is not None and stop_requested()
+
+    def admit_rework(t: dict) -> bool | None:
+        """True on a stop, which ends the whole admission; None to go on."""
+        if stopping():
+            return True
         if t["task_id"] not in skip and t["notes_json"].get("running") is None and store.deps_satisfied(t):
             ready.append(t)
-    for t in store.list(correlation_id=corr, state=S.FAILED.value):
-        if stop_requested is not None and stop_requested():
-            return ready
+        return None
+
+    def escalate(tid: str) -> None:
+        leases = handoffs.leases if handoffs is not None else None
+        # FAILED normally released the lease already. If one remains, keep it until the escalation packet lands.
+        with leases.transition(tid) if leases is not None else nullcontext():
+            store.transition(tid, S.ESCALATED, reason="max_attempts reached")
+            emit(
+                "escalation.request",
+                {
+                    "task_id": tid,
+                    "reason_code": "E-CONTRACT",
+                    "evidence": ["max_attempts reached"],
+                    "options": ["human review", "cancel", "re-plan"],
+                },
+            )
+            if handoffs is not None:
+                failed = [h["reason"] for h in store.history(tid) if h["to_state"] == S.FAILED.value]
+                handoffs.escalated(
+                    tid, reason="max_attempts reached" + (f"; last failure: {failed[-1]}" if failed and failed[-1] else "")
+                )
+            if leases is not None:
+                leases.settle(tid)
+
+    def admit_failed(t: dict) -> bool | None:
+        if stopping():
+            return True
         if t["task_id"] in skip or dataplane.holds_retry(store, t):
-            continue
+            return None
         t = store.get(t["task_id"])  # a released quarantine raises the ceiling
         if t["attempt"] < t["max_attempts"]:
             store.transition(t["task_id"], S.RETRY, reason="auto-retry")
             ready.append(store.get(t["task_id"]))
         else:
-            tid = t["task_id"]
-            leases = handoffs.leases if handoffs is not None else None
-            # FAILED normally released the lease already. If one remains, keep it until the escalation packet lands.
-            with leases.transition(tid) if leases is not None else nullcontext():
-                store.transition(tid, S.ESCALATED, reason="max_attempts reached")
-                emit(
-                    "escalation.request",
-                    {
-                        "task_id": tid,
-                        "reason_code": "E-CONTRACT",
-                        "evidence": ["max_attempts reached"],
-                        "options": ["human review", "cancel", "re-plan"],
-                    },
-                )
-                if handoffs is not None:
-                    failed = [h["reason"] for h in store.history(tid) if h["to_state"] == S.FAILED.value]
-                    handoffs.escalated(
-                        tid, reason="max_attempts reached" + (f"; last failure: {failed[-1]}" if failed and failed[-1] else "")
-                    )
-                if leases is not None:
-                    leases.settle(tid)
+            escalate(t["task_id"])
+        return None
+
+    # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
+    if kernel.first(admit_rework, store.list(correlation_id=corr, state=S.IN_PROGRESS.value)):
+        return ready
+    kernel.first(admit_failed, store.list(correlation_id=corr, state=S.FAILED.value))
     return ready
 
 
@@ -1749,16 +1794,18 @@ def _cost_samples(store) -> dict[str, list[float]]:
         rows = store.list()
     except Exception:
         return {}
-    for task in rows:
+    def sample(task) -> None:
         try:
             if task.get("state") not in _COST_TERMINAL_STATES:
-                continue
+                return
             duration = float(task.get("updated_at") or 0) - float(task.get("created_at") or 0)
             if duration < 0:
-                continue
+                return
             samples.setdefault(_cost_archetype(task), []).append(duration)
         except Exception:  # noqa: BLE001 - one bad row never poisons the distribution
-            continue
+            return
+
+    kernel.each(sample, rows)
     return samples
 
 
@@ -1766,9 +1813,8 @@ def _cost_is_thin(dists, needed: set[str], samples: dict[str, list[float]], min_
     """Thin-data reason, or None when every wave archetype has governing history."""
     if isinstance(dists, dict) and dists.get("thin"):
         return "thin-history"
-    for archetype in needed:
-        if len(samples.get(archetype) or []) < min_samples:
-            return "thin-history"
+    if any(len(samples.get(archetype) or []) < min_samples for archetype in needed):
+        return "thin-history"
     return None
 
 
@@ -1801,12 +1847,9 @@ def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], 
         return None, None, {"mode": "point", "reason": "distributions-failed",
                             "error": type(exc).__name__, "samples": counts}
     # by_id maps task_id -> (task, agent); the archetype comes from the task dict.
-    needed = set()
-    for task_id in ids:
-        pair = by_id.get(task_id)
-        task = pair[0] if isinstance(pair, (tuple, list)) else pair
-        if isinstance(task, dict):
-            needed.add(_cost_archetype(task))
+    pairs = (by_id.get(task_id) for task_id in ids)
+    tasks = (pair[0] if isinstance(pair, (tuple, list)) else pair for pair in pairs)
+    needed = {_cost_archetype(task) for task in tasks if isinstance(task, dict)}
     thin = _cost_is_thin(dists, needed, samples, int(policy.get("min_samples") or _COST_MIN_SAMPLES))
     if thin is not None:
         return None, None, {"mode": "point", "reason": thin, "policy": policy, "samples": counts}
@@ -1859,11 +1902,11 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]], store=None) -> list[tupl
         from swarm import fabric as _fabric
         from swarm import runlog as _runlog
 
-        estimates: dict[str, Any] = {}
-        for task, _agent in batch:
-            entry = (task.get("notes_json") or {}).get("cost_estimate")
-            if entry is not None:
-                estimates[task["task_id"]] = entry
+        estimates: dict[str, Any] = {
+            task["task_id"]: entry
+            for task, _agent in batch
+            if (entry := (task.get("notes_json") or {}).get("cost_estimate")) is not None
+        }
         ordered_ids, predicted = _fabric.order_wave([t["task_id"] for t, _a in batch], estimates)
         by_id = {t["task_id"]: pair for pair in batch for t in [pair[0]]}
         cost_info: dict[str, Any] | None = None
@@ -1930,80 +1973,87 @@ def select_batch(
     batch, waiting, slots, replicas = [], [], max_parallel, dict(running or {})
     skip = skipped if skipped is not None else {}
     open_tid: str | None = None  # the candidate holding a claim or lease that has not joined batch yet
-    try:
-        for t in ready:
-            if stop_requested is not None and stop_requested():
-                break
-            tid = t["task_id"]
-            if slots <= 0:
-                skip.setdefault(tid, "no-free-slot")
-                continue
+    def consider(t: dict) -> bool | None:
+        """Select `t`, or leave it waiting. True ends the selection (a stop); None goes on to the next candidate."""
+        nonlocal slots, open_tid
+        if stop_requested is not None and stop_requested():
+            return True
+        tid = t["task_id"]
+        if slots <= 0:
+            skip.setdefault(tid, "no-free-slot")
+            return None
+        try:
+            owner = dataplane.assignee(store, t)
             try:
-                owner = dataplane.assignee(store, t)
-                try:
-                    agent = get_agent(owner) if owner else resolve_agent(t)
-                except (KeyError, IndexError):
-                    agent = resolve_agent(t)  # stale award owner (agent left the manifest): static routing may still serve it
+                agent = get_agent(owner) if owner else resolve_agent(t)
             except (KeyError, IndexError):
-                store.transition(tid, S.BLOCKED, reason="no agent for capability")
-                slots -= 1
-                continue
-            ceiling = max(1, int(agent.get("max_parallel") or 1))
-            if replicas.get(agent["id"], 0) >= ceiling:
-                skip[tid] = f"class-ceiling:{agent['id']}"
-                continue  # a later task of another class can still take a free global slot
-            if claims is not None:
-                try:
-                    wanted = parse_claims(t["notes_json"])
-                except ValueError as e:
-                    store.transition(tid, S.BLOCKED, reason=f"E-INPUT: invalid notes.claims: {e}"[:500])
-                    slots -= 1
-                    continue
-                taken = claims.acquire(tid, wanted)
-                if not taken.ok:
-                    skip[tid] = f"claim-conflict:{taken.conflicts[0].owner}"
-                    continue
-            open_tid = tid
-            if stop_requested is not None and stop_requested():  # stopped before any lease: nothing of this one is held
-                if claims is not None:
-                    claims.release(tid)
-                break
-            if leases is not None:
-                claim = leases.acquire(t, agent["id"])
-                if not claim.dispatch:
-                    if claims is not None:
-                        claims.release(tid)
-                    holder = (claim.holder or {}).get("session_id")
-                    waiting.append(f"{tid}: {claim.status}" + (f" (held by {holder})" if holder else ""))
-                    skip[tid] = f"lease:{claim.status}"
-                    open_tid = None
-                    continue
-            deferred = dataplane.admit(store, t)
-            if deferred:
-                if claims is not None:
-                    claims.release(tid)
-                if leases is not None:
-                    leases.settle(tid)
-                skip[tid] = deferred
-                open_tid = None
-                continue
-            if not take_agent_slot(replicas, agent["id"], ceiling):
-                if claims is not None:
-                    claims.release(tid)
-                skip[tid] = f"class-ceiling:{agent['id']}"
-                open_tid = None
-                continue
-            batch.append((t, agent))
-            open_tid = None
+                agent = resolve_agent(t)  # stale award owner (agent left the manifest): static routing may still serve it
+        except (KeyError, IndexError):
+            store.transition(tid, S.BLOCKED, reason="no agent for capability")
             slots -= 1
+            return None
+        ceiling = max(1, int(agent.get("max_parallel") or 1))
+        if replicas.get(agent["id"], 0) >= ceiling:
+            skip[tid] = f"class-ceiling:{agent['id']}"
+            return None  # a later task of another class can still take a free global slot
+        if claims is not None:
+            try:
+                wanted = parse_claims(t["notes_json"])
+            except ValueError as e:
+                store.transition(tid, S.BLOCKED, reason=f"E-INPUT: invalid notes.claims: {e}"[:500])
+                slots -= 1
+                return None
+            taken = claims.acquire(tid, wanted)
+            if not taken.ok:
+                skip[tid] = f"claim-conflict:{taken.conflicts[0].owner}"
+                return None
+        open_tid = tid
+        if stop_requested is not None and stop_requested():  # stopped before any lease: nothing of this one is held
+            if claims is not None:
+                claims.release(tid)
+            return True
+        if leases is not None:
+            claim = leases.acquire(t, agent["id"])
+            if not claim.dispatch:
+                if claims is not None:
+                    claims.release(tid)
+                holder = (claim.holder or {}).get("session_id")
+                waiting.append(f"{tid}: {claim.status}" + (f" (held by {holder})" if holder else ""))
+                skip[tid] = f"lease:{claim.status}"
+                open_tid = None
+                return None
+        deferred = dataplane.admit(store, t)
+        if deferred:
+            if claims is not None:
+                claims.release(tid)
+            if leases is not None:
+                leases.settle(tid)
+            skip[tid] = deferred
+            open_tid = None
+            return None
+        if not take_agent_slot(replicas, agent["id"], ceiling):
+            if claims is not None:
+                claims.release(tid)
+            skip[tid] = f"class-ceiling:{agent['id']}"
+            open_tid = None
+            return None
+        batch.append((t, agent))
+        open_tid = None
+        slots -= 1
+        return None
+
+    def give_back(held: str) -> None:
+        if claims is not None:
+            claims.release(held)
+        if leases is not None:
+            leases.settle(held)
+
+    try:
+        kernel.first(consider, ready)
     except BaseException:
         # the batch is never handed back, so none of it is the caller's: give back what it and the candidate in progress
         # hold, then re-raise
-        for held in [t["task_id"] for t, _agent in batch] + ([open_tid] if open_tid is not None else []):
-            if claims is not None:
-                claims.release(held)
-            if leases is not None:
-                leases.settle(held)
+        kernel.each(give_back, [t["task_id"] for t, _agent in batch] + ([open_tid] if open_tid is not None else []))
         raise
     return _fabric_order_batch(batch, store), waiting
 
@@ -2058,13 +2108,17 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     wait_s = float(getattr(args, "foreign_wait_s", 0) or envelope["lease"]["ttl_s"])
     deadline = time.monotonic() + wait_s
     result = None
+    def poll_surface() -> bool | None:
+        nonlocal result
+        watch.check("", {})
+        result = surface.result_of(dispatch_id)
+        if result is not None or time.monotonic() >= deadline:
+            return True
+        time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+        return None
+
     try:
-        while True:
-            watch.check("", {})
-            result = surface.result_of(dispatch_id)
-            if result is not None or time.monotonic() >= deadline:
-                break
-            time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+        kernel.unfold(poll_surface)
     finally:
         if result is None:  # wait bound, cancel or lost lease: a later worker must not run this offer
             surface.withdraw(dispatch_id, now=datetime.now(timezone.utc))
@@ -2553,9 +2607,9 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
     skipped. A SwarmError from the transition skips that row and does not abort the run."""
     now = time.time() if now is None else now
     recovered: list[str] = []
-    for task in store.list(correlation_id=corr, state=S.IN_PROGRESS.value):
+    def recover(task: dict) -> None:
         if _expired_running(task["notes_json"], now, stale_s) is None:
-            continue
+            return
         tid = task["task_id"]
         attempt = task["attempt"]
         try:
@@ -2563,15 +2617,17 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
                 current = store.get(tid)
                 expired = _expired_running(current["notes_json"], now, stale_s)
                 if current["state"] != S.IN_PROGRESS.value or current["attempt"] != attempt or expired is None:
-                    continue
+                    return
                 running, deadline = expired
                 store.transition(tid, S.FAILED, reason="E-TIMEOUT: stranded, the runner left it IN_PROGRESS past its deadline")
                 store.set_notes(tid, running=None, running_deadline=None, running_token=None)
         except SwarmError:
-            continue
+            return
         if emit is not None:
             emit("task.stranded", {"task_id": tid, "running": running, "running_deadline": deadline})
         recovered.append(tid)
+
+    kernel.each(recover, store.list(correlation_id=corr, state=S.IN_PROGRESS.value))
     return recovered
 
 
@@ -2869,8 +2925,7 @@ class OmpActivity:
         *lines, self._buf = (self._buf + chunk).split("\n")
         if len(self._buf) > self.MAX_LINE:
             self._buf = ""  # a pathological line without a newline: drop it rather than grow
-        for line in lines:
-            self._line(line.strip())
+        kernel.each(lambda line: self._line(line.strip()), lines)
 
     def _line(self, line: str) -> None:
         if not line.startswith("{"):
@@ -2907,9 +2962,9 @@ class OmpActivity:
             return f"{name}: {intent.strip()}"
         args = ev.get("args")
         if isinstance(args, dict):
-            for key in self._ARG_KEYS:
-                if isinstance(args.get(key), str) and args[key].strip():
-                    return f"{name} {args[key].strip()}"
+            key = next((k for k in self._ARG_KEYS if isinstance(args.get(k), str) and args[k].strip()), None)
+            if key is not None:
+                return f"{name} {args[key].strip()}"
         return name
 
 
@@ -3077,10 +3132,10 @@ class WorkerPool:
         return future
 
     def _work(self) -> None:
-        while True:
+        def serve() -> bool | None:
             item = self._queue.get()
             if item is None:
-                return
+                return True
             with self._lock:
                 self._queued -= 1
             future, fn, args = item
@@ -3091,28 +3146,32 @@ class WorkerPool:
                     future.set_exception(exc)
             with self._lock:
                 self._idle += 1
+            return None
+
+        kernel.unfold(serve)
 
     def shutdown(self, wait: bool = True) -> None:
         """Stop the workers once the queue is empty. `wait=False` drops calls not yet started and returns at once."""
+        def drop_queued() -> bool | None:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return True
+            if item is not None:
+                self._queued -= 1
+                item[0].cancel()
+            return None
+
         with self._lock:
             first = not self._closed
             self._closed = True
             threads = list(self._threads)
             if not wait:
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is not None:
-                        self._queued -= 1
-                        item[0].cancel()
+                kernel.unfold(drop_queued)
             if first:
-                for _ in threads:
-                    self._queue.put(None)
+                kernel.each(lambda _thread: self._queue.put(None), threads)
         if wait:
-            for thread in threads:
-                thread.join()
+            kernel.each(lambda thread: thread.join(), threads)
 
 
 def _host_admission_enabled() -> bool:
@@ -3132,25 +3191,32 @@ def is_build_task(task: dict) -> bool:
     raw = notes.get("claims") if isinstance(notes, dict) else None
     if isinstance(raw, str):
         raw = [raw]
-    patterns: list[str] = []
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            if isinstance(item, str):
-                patterns.append(item)
-            elif isinstance(item, dict) and item.get("pattern"):
-                patterns.append(str(item["pattern"]))
-            elif getattr(item, "pattern", None):
-                patterns.append(str(item.pattern))
-    for pattern in patterns:
-        pat = pattern.replace("\\", "/").strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        if pat == "crates" or pat.startswith("crates/"):
-            return True
-        if pat.rsplit("/", 1)[-1] in ("Cargo.toml", "Cargo.lock"):
-            return True
+    def pattern_of(item) -> str | None:
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict) and item.get("pattern"):
+            return str(item["pattern"])
+        if getattr(item, "pattern", None):
+            return str(item.pattern)
+        return None
+
+    def is_cargo_path(pattern: str) -> bool:
+        pat = re.sub(r"^(?:\./)+", "", pattern.replace("\\", "/").strip())
+        return pat == "crates" or pat.startswith("crates/") or pat.rsplit("/", 1)[-1] in ("Cargo.toml", "Cargo.lock")
+
+    entries = raw if isinstance(raw, (list, tuple)) else ()
+    patterns = [found for item in entries if (found := pattern_of(item)) is not None]
+    if any(is_cargo_path(pattern) for pattern in patterns):
+        return True
     haystack = f"{task.get('capability') or ''} {task.get('title') or ''}".lower()
     return any(term in haystack for term in ("cargo", "rust", "build"))
+
+
+class _LoopState(NamedTuple):
+    """Scheduler.loop between turns."""
+
+    need_pass: bool  # a scheduling pass is due
+    idle: int  # passes in a row that left ready tasks undispatched with nothing in flight
 
 
 class Scheduler:
@@ -3260,15 +3326,20 @@ class Scheduler:
             self._monitor.join(timeout=5)
         if self.pool is not None:
             self.pool.shutdown(wait=not self.inflight)
-        for item in list(self.inflight.values()):  # abandoned after the kill: the lifecycle slot is not theirs any more
+        def release_abandoned(item: Inflight) -> None:  # abandoned after the kill: the lifecycle slot is not theirs any more
             if item.sid:
                 self.mgr.release(item.sid)
+
+        kernel.each(release_abandoned, list(self.inflight.values()))
         reason = self.cancel.reason
         outcome = "timeout" if reason == "swarm-timeout" else "cancelled"
         why = f"scheduler stopped ({reason})" if reason else "scheduler stopped before the run was dispatched"
-        for run_id in self.book.unsettled():
+
+        def settle_run(run_id: str) -> None:
             _safe(self.tel.finish, run_id, outcome, error=why)
             self.book.done(run_id)
+
+        kernel.each(settle_run, self.book.unsettled())
         _safe(self.tel.flush_live, True)
 
     def abort(self) -> None:
@@ -3283,25 +3354,28 @@ class Scheduler:
         ping_s = max(0.05, self.tel.stall_after_s / 3.0)
         tick = max(0.05, min(WAIT_TICK_S, heartbeat_s / 2.0))
         last_beat = last_ping = time.monotonic()
-        while not self._monitor_stop.wait(tick):
+        def monitor_tick() -> bool | None:
+            nonlocal last_beat, last_ping
+            if self._monitor_stop.wait(tick):
+                return True
             now = time.monotonic()
             try:
                 handles = [i.run for i in list(self.inflight.values()) if i.run.is_started]
                 if now - last_ping >= ping_s:
                     last_ping = now
-                    for handle in handles:
-                        if not handle.streams:
-                            handle.activity()
+                    kernel.each(lambda handle: handle.activity(), (handle for handle in handles if not handle.streams))
                 self.tel.stalled_runs()
                 if now - last_beat >= heartbeat_s:
                     last_beat = now
-                    for handle in handles:
-                        self.tel.heartbeat(handle.run_id)
+                    kernel.each(lambda handle: self.tel.heartbeat(handle.run_id), handles)
                 self.tel.flush_live()
                 if self.timeout_s > 0 and now - self.t0 >= self.timeout_s:
                     self.cancel.request("swarm-timeout")
             except Exception:  # noqa: BLE001 - the monitor must outlive a telemetry fault
                 _LOG.warning("swarm monitor tick failed", exc_info=True)
+            return None
+
+        kernel.unfold(monitor_tick)
 
     # ---- parallelism ---------------------------------------------------------------------------------------------
     def effective_parallel(self) -> int:
@@ -3339,10 +3413,7 @@ class Scheduler:
         try:
             counts = dict(queue_depth_by_reason([d for _t, d in decisions]))
         except Exception:  # noqa: BLE001 - fall back to counting the refused decisions directly
-            counts = {}
-            for _t, d in refused:
-                if d.reason_class:
-                    counts[d.reason_class] = counts.get(d.reason_class, 0) + 1
+            counts = dict(Counter(d.reason_class for _t, d in refused if d.reason_class))
         status: dict = dict(counts)
         if refused:
             status["detail"] = refused[-1][1].detail
@@ -3383,7 +3454,8 @@ class Scheduler:
         skipped: dict[str, str] = dict(admission_skipped)
         eligible: list[dict] = []
         backoff_wall: float | None = None
-        for t in order_ready(admitted):
+        def classify(t: dict) -> None:
+            nonlocal backoff_wall
             until = t["notes_json"].get("retry_after")
             if isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
                 skipped[t["task_id"]] = f"backoff:{until - now:.1f}s"
@@ -3392,18 +3464,26 @@ class Scheduler:
                 skipped[t["task_id"]] = "internal-failure"
             else:
                 eligible.append(t)
+
+        kernel.each(classify, order_ready(admitted))
         # telemetry: every task of the plan has a run; those past their dependencies are queued
         tasks = store.list(correlation_id=corr)
         ready_ids = {t["task_id"] for t in ready}
-        for t in tasks:
+
+        def register_run(t: dict) -> Pass | None:
             if stop():  # before each RunBook item: an unregistered task has no run, and close() settles the rest
                 return Pass(len(ready), 0, [], None)
             if t["task_id"] in self.inflight:
-                continue
+                return None
             if t["task_id"] in ready_ids:
                 self.book.seen(t, waiting=False, queue_depth=len(ready))
             elif t["state"] in (S.CREATED.value, S.VALIDATED.value, S.PLANNED.value, S.RETRY.value):
                 self.book.seen(t, waiting=True, queue_depth=len(ready))
+            return None
+
+        stopped_pass = kernel.first(register_run, tasks)
+        if stopped_pass is not None:
+            return stopped_pass
         if stop():
             return Pass(len(ready), 0, [], None)
         eff = self.effective_parallel()
@@ -3429,46 +3509,54 @@ class Scheduler:
         admitted: list[tuple[dict, dict]] = []
         if self.delegate is not None:
             pending = list(batch)
+            pending = list(batch)
+
+            def admit_next() -> bool | None:
+                """Ask the server about the next pair; True once none is left or a stop ends the admissions."""
+                if not pending:
+                    return True
+                t, a = pending[0]
+                if stop():  # before each admission: an unadmitted pair is never started; it is given back below
+                    return True
+                try:
+                    reason = scheduler_delegate.admit_dispatch(self.delegate, t, a)
+                except BaseException:
+                    # A fatal refusal (SwarmError: unreachable, unauthorized, malformed) or an unexpected failure (e.g.
+                    # a malformed task): give back every pair not submitted, the admitted ones included.
+                    self._release_unsubmitted(pending + admitted)
+                    pending.clear()
+                    admitted.clear()
+                    raise
+                pending.pop(0)
+                if reason is not None:
+                    skipped[t["task_id"]] = reason
+                    self._release_unsubmitted([(t, a)])
+                    self.ctx.emit(
+                        "scheduler.delegate.refused",
+                        {"task_id": t["task_id"], "agent": a["id"], "reason": reason},
+                    )
+                    return None
+                admitted.append((t, a))
+                return None
+
             try:
-                while pending:
-                    t, a = pending[0]
-                    if stop():  # before each admission: an unadmitted pair is never started; it is given back below
-                        break
-                    try:
-                        reason = scheduler_delegate.admit_dispatch(self.delegate, t, a)
-                    except SwarmError:
-                        # Fatal refusal (unreachable, unauthorized, malformed): give back every pair not submitted.
-                        self._release_unsubmitted(pending + admitted)
-                        pending = []
-                        admitted = []
-                        raise
-                    except BaseException:
-                        # Unexpected failure (e.g. malformed task): still give back admitted pairs.
-                        self._release_unsubmitted(pending + admitted)
-                        pending = []
-                        admitted = []
-                        raise
-                    pending.pop(0)
-                    if reason is not None:
-                        skipped[t["task_id"]] = reason
-                        self._release_unsubmitted([(t, a)])
-                        self.ctx.emit(
-                            "scheduler.delegate.refused",
-                            {"task_id": t["task_id"], "agent": a["id"], "reason": reason},
-                        )
-                        continue
-                    admitted.append((t, a))
+                kernel.unfold(admit_next)
             finally:
                 if pending:
                     self._release_unsubmitted(pending)
         else:
             admitted = list(batch)
+
+        def submit_next(t: dict, a: dict) -> bool | None:
+            nonlocal submitted
+            if stop():  # before each submission: a pair not yet admitted is never started; it is given back below
+                return True
+            self._submit(t, a)
+            submitted += 1
+            return None
+
         try:
-            for t, a in admitted:
-                if stop():  # before each submission: a pair not yet admitted is never started; it is given back below
-                    break
-                self._submit(t, a)
-                submitted += 1
+            kernel.first_star(submit_next, admitted)
         finally:
             self._release_unsubmitted(admitted[submitted:])
         self._tick(len(ready), submitted, eff, free, skipped)
@@ -3477,10 +3565,12 @@ class Scheduler:
 
     def _tick(self, ready: int, submitted: int, eff: int, free: int, skipped: dict) -> None:
         per_agent: dict[str, dict] = {}
-        for item in self.inflight.values():
+        def tally(item: Inflight) -> None:
             slug = item.agent["slug"]
             row = per_agent.setdefault(slug, {"running": 0, "limit": max(1, int(item.agent.get("max_parallel") or 1))})
             row["running"] += 1
+
+        kernel.each(tally, self.inflight.values())
         reported = dict(list(skipped.items())[:SKIPPED_REPORT_MAX])
         _safe(
             self.tel.scheduler_tick,
@@ -3558,16 +3648,18 @@ class Scheduler:
     def _release_unsubmitted(self, pairs: list[tuple[dict, dict]]) -> None:
         """Selected pairs this pass did not admit: give back their claims and settle their leases by the task's real
         state. A pair already admitted (in `inflight`) is the worker's: its claims, lease and session are its own."""
-        for t, _agent in pairs:
+        def give_back(t: dict, agent: dict) -> None:
             tid = t["task_id"]
             if tid in self.inflight:
-                continue
+                return
             self.claims.release(tid)
             if self.leases is not None:
                 self.leases.settle(tid)
             fleet = getattr(self.args, "_dataplane", None)
             if fleet is not None:
-                fleet.unsubmitted(tid, _agent["id"])
+                fleet.unsubmitted(tid, agent["id"])
+
+        kernel.each_star(give_back, pairs)
 
     # ---- the worker (runs on a pool thread) ------------------------------------------------------------------------
     def _worker(self, task: dict, agent: dict, sid: str, run: RunHandle) -> Done:
@@ -3809,17 +3901,18 @@ class Scheduler:
         return "retry"
 
     def loop(self) -> None:
-        need_pass, idle = True, 0
-        while True:
+        def advance(state: _LoopState) -> _LoopState | kernel.Land[None]:
+            """One turn of the control loop: drain on a cancel, make a scheduling pass if one is due, else collect."""
+            need_pass, idle = state
             if self.cancel.event.is_set():
                 self._cancel_drain()
-                return
+                return kernel.Land(None)
             if need_pass and not self.closed and not (self.barrier and self.inflight):
                 need_pass = False
                 res = self._schedule()
                 if self.cancel.event.is_set():  # a partial pass is not idle: no once/budget/idle verdict; drain once
                     self._cancel_drain()
-                    return
+                    return kernel.Land(None)
                 if (
                     self.once
                     or self.extension_down
@@ -3833,27 +3926,31 @@ class Scheduler:
                     if verdict == "stop" or idle >= INTERNAL_FAILURE_LIMIT:
                         if verdict == "retry":
                             self.log.append("stalled: ready tasks could not be dispatched")
-                        return
+                        return kernel.Land(None)
                     if verdict == "sleep":
                         self._sleep_until(res.backoff_wall)
-                    need_pass = True
-                    continue
+                    return _LoopState(True, idle)
             if not self.inflight:
                 if self.closed:
-                    return
-                need_pass = True
-                continue
+                    return kernel.Land(None)
+                return _LoopState(True, idle)
             done = self._wait()
-            for future in done:
-                self._complete(future)
+            kernel.each(self._complete, done)
+            if done or (self._wake_wall is not None and time.time() >= self._wake_wall):
                 need_pass = True
-            if not done and self._wake_wall is not None and time.time() >= self._wake_wall:
-                need_pass = True
+            return _LoopState(need_pass, idle)
+
+        kernel.drive(advance, _LoopState(True, 0))
 
     def _sleep_until(self, wall: float | None) -> None:
         """Wait for a retry's backoff to pass, waking early on a cancel."""
-        while wall is not None and time.time() < wall and not self.cancel.event.is_set():
-            time.sleep(min(WAIT_TICK_S, max(0.0, wall - time.time())))
+        def nap() -> bool | None:
+            if wall is not None and time.time() < wall and not self.cancel.event.is_set():
+                time.sleep(min(WAIT_TICK_S, max(0.0, wall - time.time())))
+                return None
+            return True
+
+        kernel.unfold(nap)
 
     def _cancel_drain(self) -> None:
         """4: write the cooperative flag, give sessions up to SWARM_CANCEL_GRACE_S to leave on their own, then kill the
@@ -3877,16 +3974,21 @@ class Scheduler:
             write_cancel_flag(self.sdir, self.corr, reason, grace)
         except OSError:
             _LOG.warning("cancel flag could not be written; sessions will only see the kill", exc_info=True)
-        deadline = requested + grace
-        while self.inflight and time.monotonic() < deadline and not self.cancel.force.is_set():
-            for future in self._wait():
-                self._complete(future)
+        def drain(until: float, forced: Callable[[], bool]) -> None:
+            """Complete what finishes until nothing is in flight, `until` (monotonic) passes, or `forced()`."""
+
+            def collect() -> bool | None:
+                if not (self.inflight and time.monotonic() < until and not forced()):
+                    return True
+                kernel.each(self._complete, self._wait())
+                return None
+
+            kernel.unfold(collect)
+
+        drain(requested + grace, self.cancel.force.is_set)
         if self.inflight:
             kill_sessions(grace=kill_grace, reason=self.kill_reason)
-            hard = time.monotonic() + kill_grace + KILL_SETTLE_S
-            while self.inflight and time.monotonic() < hard:
-                for future in self._wait():
-                    self._complete(future)
+            drain(time.monotonic() + kill_grace + KILL_SETTLE_S, lambda: False)
             if self.inflight:
                 self.log.append(f"abandoned after kill: {sorted(self.inflight)}")
 
@@ -4100,8 +4202,9 @@ def run(args, ctx) -> dict:
         finally:
             sched.close()
     finally:
-        for s, handler in previous.items():
-            signal.signal(s, signal.SIG_DFL if handler is None else handler)
+        kernel.each_star(
+            lambda s, handler: signal.signal(s, signal.SIG_DFL if handler is None else handler), previous.items()
+        )
         clear_cancel_flag(sdir, corr)
         if leases is not None:
             leases.close()
@@ -4113,9 +4216,7 @@ def run(args, ctx) -> dict:
         if handoffs is not None:  # the packets written so far reach the ledger even when the reconcile fails
             handoffs.flush()
     tasks = store.list(correlation_id=corr)
-    counts: dict[str, int] = {}
-    for t in tasks:
-        counts[t["state"]] = counts.get(t["state"], 0) + 1
+    counts: dict[str, int] = dict(Counter(t["state"] for t in tasks))
     complete = all(t["state"] in (S.DONE.value, S.CANCELLED.value) for t in tasks)
     if fleet is not None:
         log += [f"data plane {name}: {what}" for name, what in fleet.close(complete=complete).items()]

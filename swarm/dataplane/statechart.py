@@ -1,14 +1,16 @@
 """CF-SWARM-01: one statechart for a task and its run projection, shadowing the Task Store table.
 
-The chart is declared here independently of `LEGAL_TRANSITIONS` and also refuses combinations the table cannot see
-(a lease or a running session on a task whose dependencies are not satisfied). Shadow mode folds the store's
-transition ledger and only records; enforcement starts when a human moves the chart to `authoritative`.
+The chart's edges are read from `continuum/charts/task.chart.json`; this module names the events. It also refuses
+combinations the table cannot see (a lease or a running session on a task whose dependencies are not satisfied).
+Shadow mode folds the store's transition
+ledger and only records; enforcement starts when a human moves the chart to `authoritative`.
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..errors import ErrorCode, SwarmError
@@ -20,22 +22,28 @@ FEATURE = "CF-SWARM-01"
 CHART_KEY = "chart"
 DEFAULT_SOAK = 50
 
+_CHART_FILE = Path(__file__).parent.parent / "continuum" / "charts" / "task.chart.json"
+#: source state -> legal target states
+_EDGES: dict[str, list[str]] = json.loads(_CHART_FILE.read_text(encoding="utf-8"))["transitions"]
+
 #: event -> (target state, legal source states)
 CHART: dict[str, tuple[str, frozenset[str]]] = {
-    "VALIDATE": ("VALIDATED", frozenset({"CREATED"})),
-    "PLAN": ("PLANNED", frozenset({"VALIDATED", "BLOCKED", "RETRY", "ESCALATED"})),
-    "CLAIM": ("CLAIMED", frozenset({"PLANNED", "BLOCKED", "RETRY"})),
-    "START": ("IN_PROGRESS", frozenset({"CLAIMED", "CHANGES_REQUESTED"})),
-    "SUBMIT": ("IN_REVIEW", frozenset({"IN_PROGRESS"})),
-    "REQUEST_CHANGES": ("CHANGES_REQUESTED", frozenset({"IN_REVIEW"})),
-    "APPROVE": ("APPROVED", frozenset({"IN_REVIEW"})),
-    "COMPLETE": ("DONE", frozenset({"APPROVED"})),
-    "BLOCK": ("BLOCKED", frozenset({"VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS"})),
-    "FAIL": ("FAILED", frozenset({"PLANNED", "CLAIMED", "IN_PROGRESS", "IN_REVIEW"})),
-    "RETRY": ("RETRY", frozenset({"CLAIMED", "IN_PROGRESS", "FAILED"})),
-    "ESCALATE": ("ESCALATED", frozenset({"CHANGES_REQUESTED", "BLOCKED", "FAILED", "RETRY"})),
-    "CANCEL": ("CANCELLED", frozenset({"CREATED", "VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS", "IN_REVIEW",
-                                       "CHANGES_REQUESTED", "APPROVED", "BLOCKED", "FAILED", "ESCALATED"})),
+    event: (target, frozenset(source for source, targets in _EDGES.items() if target in targets))
+    for event, target in (
+        ("VALIDATE", "VALIDATED"),
+        ("PLAN", "PLANNED"),
+        ("CLAIM", "CLAIMED"),
+        ("START", "IN_PROGRESS"),
+        ("SUBMIT", "IN_REVIEW"),
+        ("REQUEST_CHANGES", "CHANGES_REQUESTED"),
+        ("APPROVE", "APPROVED"),
+        ("COMPLETE", "DONE"),
+        ("BLOCK", "BLOCKED"),
+        ("FAIL", "FAILED"),
+        ("RETRY", "RETRY"),
+        ("ESCALATE", "ESCALATED"),
+        ("CANCEL", "CANCELLED"),
+    )
 }
 _EVENT_OF_TARGET = {target: event for event, (target, _sources) in CHART.items()}
 _NEEDS_DEPS = frozenset({"CLAIMED", "IN_PROGRESS"})

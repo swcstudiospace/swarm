@@ -62,16 +62,16 @@ Charts are `swarm.chart.v1` JSON files under `swarm/continuum/charts/`. To chang
 
 | Chart | Describes | Read by |
 |---|---|---|
-| `task.chart.json` | task states | Rust (`gsd-route`, also used by `gsd-server`) and JavaScript (`swarm/continuum/task-state.machine.mjs`) |
+| `task.chart.json` | task states | Python (`swarm/taskstore.py`, `swarm/dataplane/statechart.py`), Rust (`gsd-route`, also used by `gsd-server`) and JavaScript (`swarm/continuum/task-state.machine.mjs`) |
 | `run.chart.json` | run lifecycle: events and wait kinds | Python (`swarm/lifecycle.py`) |
 | `stage.chart.json` | workflow stages, verdicts and holds | Python (`swarm/scheduler_ports.py`) |
 
-The Python task store keeps its own table, `LEGAL_TRANSITIONS` in `swarm/taskstore.py`; `tests/ts/task_statechart.test.ts` checks the task statechart against it. A change to task transitions must update both.
+The task store builds `LEGAL_TRANSITIONS` from `task.chart.json`, and the data-plane statechart builds its source sets from it; `tests/ts/task_statechart.test.ts` checks the XState chart against the store.
 
 ## Loop gate
 
 ```bash
-python3 scripts/_check_no_loops.py            # compare with the baseline
+python3 scripts/_check_no_loops.py            # compare with the baseline (CI runs this)
 python3 scripts/_check_no_loops.py --update   # lower the baseline to today's counts
 python3 scripts/_check_no_loops.py --list     # every loop statement as path:line: kind
 ```
@@ -84,4 +84,4 @@ python3 scripts/_check_no_loops.py --list     # every loop statement as path:lin
 |---|---|
 | 0 | clean (`--list` also exits 0) |
 | 1 | baseline violated, or `--update` refused |
-| 2 | a source file or the baseline could not be parsed, or the arguments are wrong |
+| 2 | a source file or the baseline could not be parsed, the baseline is missing, or the arguments are wrong |

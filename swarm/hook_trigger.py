@@ -94,10 +94,7 @@ def _spawn_refusal() -> tuple[str, str | None] | None:
         return ("no-signing-key", None)
     if os.environ.get("SWARM_ALLOW_AUTONOMOUS", "").strip() != "1":
         return ("autonomous-not-allowed", None)
-    for name in CLOUD_AGENT_MARKERS:
-        if os.environ.get(name, "").strip():
-            return ("cloud-agent", name)
-    return None
+    return next((("cloud-agent", name) for name in CLOUD_AGENT_MARKERS if os.environ.get(name, "").strip()), None)
 
 
 def compute_trigger_id(session_id: str, corr: str | None, event_type: str) -> str:

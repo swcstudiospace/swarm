@@ -169,6 +169,8 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: ruff
         run: ruff check .
+      - name: loop gate
+        run: python3 scripts/_check_no_loops.py
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
