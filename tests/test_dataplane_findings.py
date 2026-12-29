@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 
 import pytest
 
 from dataplane_harness import A01, CLAIMED, HUMAN, PLANNED, RUNNING, add_done, add_task, open_plane
 from swarm import substrate_tee
+from swarm.clock import FakeClock
 from swarm.dataplane import __main__ as cli, config, hedge, merge_queue, runner, statechart, subagents
 from swarm.dataplane.core import Actor, each
 from swarm.errors import SwarmError
@@ -71,7 +73,8 @@ def test_a_candidate_that_only_conflicted_with_the_breaking_one_is_still_merged(
 
 
 def _stalled(tmp_path):
-    plane = open_plane(tmp_path)
+    # the store stamps transitions with real time, so lateness is only measurable from a clock that starts there
+    plane = open_plane(tmp_path, FakeClock(start_wall=time.time()))
     add_task(plane.store, "work", *RUNNING, priority="P0", budget={"max_wall_s": 0.000001})
     plane.store.conn.execute("UPDATE transitions SET ts=ts-10000")
     plane.store.conn.commit()
