@@ -218,7 +218,8 @@ _HEADER_WORD = re.compile(r"(" + _IDENT + r")(\s*\()?")
 
 
 def _header_words(tail: str) -> Iterator[tuple[str, str]]:
-    """(identifier, text of the parentheses that follow it, or "") of each word of a function header's tail."""
+    """(identifier, text of the parentheses that follow it, or "") of each word of a function header's tail. A parenthesised
+    argument is consumed whole (the search resumes after its `)`), so words inside it are never yielded."""
 
     def word(pos: int) -> tuple[tuple[str, str], int] | None:
         m = _HEADER_WORD.search(tail, pos)

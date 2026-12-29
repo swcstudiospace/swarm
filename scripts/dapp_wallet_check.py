@@ -66,7 +66,7 @@ _HEX_SEGMENT = re.compile(r"(?:0x)?[0-9a-fA-F]{32,}")
 MIN_QUERY_SECRET_LEN = 8
 
 
-_WORD_RUN = re.compile(r"[\w$]*")  # isalnum(), "_" or "$"
+_WORD_RUN = re.compile(r"[\w$]*")  # str.isalnum(), "_" or "$": `\w` is exactly isalnum() or "_" for every code point
 _STRING_BODY = {quote: re.compile(rf"(?:[^\\{quote}]++|\\.)*+{quote}", re.S) for quote in "\"'`"}  # the rest of a literal, past its opening quote
 
 

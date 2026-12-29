@@ -444,7 +444,8 @@ def _read(path: Path, *, limit: int | None = None) -> str | None:
             return None
         data = bytearray()
         chunks = iter(lambda: os.read(fd, limit + 1 - len(data)), b"")
-        all(data.extend(chunk) or len(data) <= limit for chunk in chunks)  # stops at EOF or once over `limit`
+        # stops at EOF or once over `limit`; `os.read` returns at most the size asked, so `data` never holds more than limit + 1 bytes
+        all(data.extend(chunk) or len(data) <= limit for chunk in chunks)
     except OSError:
         return None
     finally:
