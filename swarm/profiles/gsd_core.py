@@ -115,7 +115,7 @@ def _derived_criteria(body: str) -> tuple[str, str]:
     Criteria lines (task boxes / AC markers) win; otherwise the section's
     own stated text is the guard. Returns ``(text, guard_basis)``.
     """
-    lines = list(filter(None, map(_criterion_line, body.splitlines())))
+    lines = [line for line in map(_criterion_line, body.splitlines()) if line is not None]
     if lines:
         return "\n".join(lines), "criteria-lines"
     text = "\n".join(line.strip() for line in body.splitlines() if line.strip())

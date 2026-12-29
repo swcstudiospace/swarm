@@ -94,7 +94,34 @@ class AwaitingKind(str, Enum):
 # runnable) are NOT enforced by these tables: the real gate is
 # swarm.phase_state_store (PhaseStateStore._check_guards and
 # PhaseStateStore.transition_phase).
-_CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "stage.chart.json").read_text(encoding="utf-8"))
+_CHART_FALLBACK: dict = {"transitions": {
+    "undiscussed": ["discussing", "gaps_found", "human_needed", "blocked_hold"],
+    "discussing": ["discussed", "gaps_found", "human_needed", "blocked_hold"],
+    "discussed": ["planning", "gaps_found", "human_needed", "blocked_hold"],
+    "planning": ["planned", "gaps_found", "human_needed", "blocked_hold"],
+    "planned": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "executing": ["verification", "gaps_found", "human_needed", "blocked_hold"],
+    "verification": ["passed", "passed_with_recorded_debt", "gaps_found", "human_needed", "blocked_hold"],
+    "done-hold": ["gaps_found", "human_needed", "blocked_hold"],
+    "passed": [], "passed_with_recorded_debt": [],
+    "gaps_found": ["verification", "human_needed", "blocked_hold"],
+    "human_needed": ["verification", "blocked_hold"],
+    "failed": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "blocked_hold": ["verification"],
+}}
+
+
+def _load_chart() -> dict:
+    try:
+        chart = json.loads((Path(__file__).parent / "continuum" / "charts" / "stage.chart.json").read_text(encoding="utf-8"))
+        if not isinstance(chart, dict) or not isinstance(chart.get("transitions"), dict):
+            raise ValueError("malformed stage chart")
+        return chart
+    except (OSError, ValueError):
+        return _CHART_FALLBACK
+
+
+_CHART = _load_chart()
 
 
 def _moves_into(namespace: type[Enum]) -> frozenset[tuple[str, str]]:

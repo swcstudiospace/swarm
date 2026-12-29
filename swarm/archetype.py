@@ -44,7 +44,7 @@ import argparse
 import json
 import sys
 from collections import Counter, deque
-from itertools import repeat, starmap, takewhile
+from itertools import repeat, takewhile
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
@@ -190,7 +190,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
 
-    deque(starmap(link, edges), maxlen=0)
+    deque((link(frm, to) for frm, to in edges), maxlen=0)
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
@@ -237,9 +237,9 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if root in index:
             return
         enter(root)
-        deque(starmap(search_step, takewhile(lambda _: work, repeat(()))), maxlen=0)
+        deque((search_step() for _ in takewhile(lambda _: work, repeat(()))), maxlen=0)
 
-    deque(map(explore, adjacency), maxlen=0)
+    deque((explore(root) for root in adjacency), maxlen=0)
     return cycles
 
 

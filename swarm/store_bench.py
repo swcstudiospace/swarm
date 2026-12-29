@@ -37,7 +37,6 @@ import random
 import sys
 import time
 from collections import deque
-from itertools import starmap
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -286,7 +285,7 @@ def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> di
         else:
             misses += 1
 
-    deque(map(replay, range(replays)), maxlen=0)
+    deque((replay(i) for i in range(replays)), maxlen=0)
     try:
         plane.delete(frontier_cache._frontier_key(graph))
     except Exception:
@@ -417,7 +416,7 @@ def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12, client: Any =
         else:
             misses += 1
 
-    deque(map(replay, range(replays)), maxlen=0)
+    deque((replay(i) for i in range(replays)), maxlen=0)
     frontier_cache.reset()
     hit_rate = hits / replays if replays else 0.0
     before_ms = replays * _SIM["index_ms"]
@@ -478,7 +477,7 @@ def bench_timescale_index(
     def post(token: str, doc_id: str) -> None:
         inverted.setdefault(token, []).append(doc_id)
 
-    deque(starmap(post, ((token, doc.doc_id) for doc in corpus for token in doc.template)), maxlen=0)
+    deque((post(token, doc.doc_id) for doc in corpus for token in doc.template), maxlen=0)
 
     def timed(fn: Any) -> float:
         def sample(_: int) -> float:
@@ -504,7 +503,7 @@ def bench_timescale_index(
         after_ms += timed(indexed)
         match_counts.append(len(_scan_query(corpus, template)))
 
-    deque(starmap(measure, queries), maxlen=0)
+    deque((measure(template_text, text) for template_text, text in queries), maxlen=0)
     return _lever(
         "timescale_index",
         before={"scan_ms_per_query_set": round(before_ms, 4), "queries": len(queries)},
@@ -663,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  after=%s" % lever["after"])
             print("  %s" % lever["methodology"])
 
-        deque(map(print_lever, report["levers"]), maxlen=0)
+        deque((print_lever(lever) for lever in report["levers"]), maxlen=0)
     return 0
 
 

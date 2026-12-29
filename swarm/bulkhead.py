@@ -95,7 +95,7 @@ class Bulkhead:
             raise ValueError(f"timeout_s must be a finite number >= 0, got {timeout_s!r}")
         deadline = time.monotonic() + float(timeout_s)
         with self._cond:
-            if self._in_flight >= self._limit:
+            while self._in_flight >= self._limit:
                 if timeout_s <= 0:
                     self._rejected += 1
                     raise BulkheadSaturated(self._name, self._limit)

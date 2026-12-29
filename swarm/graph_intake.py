@@ -73,8 +73,7 @@ def validate_graph(tasks: list[dict[str, Any]]) -> None:
             return
         color[node] = GREY
         stack.append(node)
-        # ``map`` keeps the recursion at one Python frame per dependency level.
-        deque(map(visit, deps_by_id[node]), maxlen=0)
+        kernel.each(visit, deps_by_id[node])
         stack.pop()
         color[node] = BLACK
 
