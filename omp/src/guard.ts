@@ -45,14 +45,16 @@ const ADVISOR_REVIEW_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "glob
 export function isAdvisorReviewSurface(tools: readonly string[] | undefined): boolean {
   if (tools === undefined || tools.length === 0) return false;
   const seen = new Set<string>();
-  const reviewOnly = tools.every((raw) => {
+  // `first` visits holes (as `undefined`, failing the typeof check) where `every` would skip them.
+  const bad = first(tools, (raw) => {
     if (typeof raw !== "string") return false;
     const name = raw.trim().toLowerCase();
-    if (name === "") return true;
+    if (name === "") return undefined;
     seen.add(name);
-    return ADVISOR_REVIEW_TOOLS.has(name);
+    if (!ADVISOR_REVIEW_TOOLS.has(name)) return false;
+    return undefined;
   });
-  return reviewOnly && (seen.has("grep") || seen.has("glob"));
+  return bad !== false && (seen.has("grep") || seen.has("glob"));
 }
 export const SWARM_STATE_REASON = "BLOCKED needs: human-approval (swarm-state)";
 export const SWARM_ASSIGNMENT_REASON = "BLOCKED needs: human-approval (swarm-assignment)";
@@ -1448,7 +1450,7 @@ export function parseSignerDenyPaths(value: string | undefined): readonly string
   }
   if (!Array.isArray(paths) || paths.length > 32) throw invalid();
   const normalized: string[] = [];
-  paths.forEach((path) => {
+  each(paths, (path) => {
     if (typeof path !== "string" || path.length > 4096 || !posix.isAbsolute(path) || path.includes("\0")) throw invalid();
     const source = posix.normalize(path);
     if (!normalized.includes(source)) normalized.push(source);
