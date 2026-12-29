@@ -101,9 +101,11 @@ def sweep(plane: Plane, *, cache: HeartbeatCache | None = None) -> list[str]:
                 return
             last, factor = _last_beat(record, cache)
             late = now - last
+            entered = record.state
             if record.state in ("owned", "adopted") and late > data["interval_s"] * factor:
+                data["suspect_at"] = now
                 plane.move(record, "suspect", actor="sweep")
-            if record.state == "suspect" and late > (data["interval_s"] + data["grace_s"]) * factor:
+            if entered == "suspect" and record.state == "suspect" and late > (data["interval_s"] + data["grace_s"]) * factor:
                 data["orphaned_at"] = now
                 plane.move(record, "orphaned", actor="sweep")
                 plane.emit("swarm.subagent.orphaned", {"subagent_id": record.key, "epoch": data["epoch"],

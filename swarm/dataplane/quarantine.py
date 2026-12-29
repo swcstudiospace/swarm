@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import sqlite3
 import json
 import logging
 import re
@@ -91,6 +92,9 @@ def holds(plane: Plane, task: dict[str, Any]) -> bool:
                                               "options": ["diagnose and release", "cancel", "re-plan"]},
                        correlation_id=task["correlation_id"], task_id=record.key)
         return True
+    except (SwarmError, sqlite3.OperationalError):
+        _LOG.warning("quarantine check failed for %s; refusing the retry", task["task_id"], exc_info=True)
+        raise  # a contract/lock failure is not evidence the task may retry
     except Exception:  # noqa: BLE001 - catalogue degradation: the existing retry ceiling still applies
         _LOG.warning("quarantine check failed for %s", task["task_id"], exc_info=True)
         return False

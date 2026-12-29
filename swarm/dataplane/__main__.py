@@ -40,10 +40,16 @@ def _operator() -> bool:
         return False
     path = Path(os.environ.get("SWARM_OPERATOR_DIGEST_FILE") or _OPERATOR_DIGEST)
     try:
-        info = path.stat()
-        if info.st_uid == os.getuid() or info.st_mode & 0o022:
-            return False
-        expected = path.read_text(encoding="ascii").strip()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid == os.getuid() or info.st_mode & 0o022:
+                return False
+            with os.fdopen(os.dup(fd), encoding="ascii") as handle:
+                expected = handle.read().strip()
+        finally:
+            os.close(fd)
     except (OSError, UnicodeDecodeError):
         return False
     return hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest().encode(), expected.encode())
@@ -126,13 +132,20 @@ def _answer(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     return client.record_answer(AnswerRequest(item_id, answer, config.hitl_approver, key, proof))
 
 
+def _controlled(fn: Callable[[Plane, dict[str, Any]], object]) -> Operation:
+    def run(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+        _controller(actor)
+        return fn(plane, a)
+    return run
+
+
 def _priors(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     return priorgraph.planning_priors(str(a["goal"]), str(a.get("repo", ".")))
 
 
 OPERATIONS: dict[str, Operation] = {
     "chart.start": lambda p, who, a: statechart.start(p, actor=who, **a),
-    "chart.fold": lambda p, who, a: statechart.fold(p),
+    "chart.fold": _controlled(lambda p, a: statechart.fold(p)),
     "chart.replay": lambda p, who, a: statechart.replay(p, actor=who),
     "chart.enable": lambda p, who, a: statechart.enable(p, actor=who),
     "chart.send": lambda p, who, a: statechart.send(p, actor=who, **a),
@@ -141,7 +154,8 @@ OPERATIONS: dict[str, Operation] = {
     "phase.release": lambda p, who, a: phase_regions.release(p, actor=who, **a),
     "phase.verdict": _verdict,
     "phase.regions": lambda p, who, a: phase_regions.regions(p, **a),
-    "pool.supervise": lambda p, who, a: supervision.supervise(p, actor=who, **a),
+    "pool.supervise": _controlled(lambda p, a: supervision.supervise(p, actor=current_actor(), **a)),
+    "pool.stand_down": lambda p, who, a: supervision.stand_down(p, actor=who, **a),
     "pool.exit": lambda p, who, a: supervision.child_exit(p, actor=who, **a),
     "pool.claim": lambda p, who, a: supervision.claim_replacement(p, actor=who, **a),
     "subagent.register": lambda p, who, a: subagents.register(p, actor=who, **a),
@@ -153,12 +167,12 @@ OPERATIONS: dict[str, Operation] = {
     "snapshot.save": _snapshot,
     "snapshot.restore": lambda p, who, a: snapshots.restore(p, actor=who, **a),
     "lane.report": lambda p, who, a: lanes.report_lane(p, actor=who, **a),
-    "lane.offer": lambda p, who, a: lanes.offer(p, **a),
+    "lane.offer": _controlled(lambda p, a: lanes.offer(p, **a)),
     "lane.accept": lambda p, who, a: lanes.accept(p, actor=who, **a),
     "lane.commit": lambda p, who, a: lanes.commit(p, actor=who, **a),
-    "bid.request": lambda p, who, a: bids.request(p, **a),
+    "bid.request": _controlled(lambda p, a: bids.request(p, **a)),
     "bid.submit": lambda p, who, a: bids.bid(p, actor=who, **a),
-    "bid.close": lambda p, who, a: bids.close(p, **a),
+    "bid.close": _controlled(lambda p, a: bids.close(p, **a)),
     "realm.announce": lambda p, who, a: realm.announce(p, **a),
     "realm.offer": _realm_offer,
     "realm.accept": lambda p, who, a: realm.accept(p, **a),
@@ -169,7 +183,7 @@ OPERATIONS: dict[str, Operation] = {
     "budget.set": lambda p, who, a: budget.set_limit(p, actor=who, **a),
     "budget.get": lambda p, who, a: budget.view(p, **a),
     "budget.settle": _settle,
-    "budget.release": lambda p, who, a: budget.release(p, **a),
+    "budget.release": _controlled(lambda p, a: budget.release(p, **a)),
     "plan.amend": _amend,
     "plan.rebase": lambda p, who, a: amendments.rebase(p, actor=who, **a),
     "plan.revision": lambda p, who, a: amendments.graph_revision(p, **a),

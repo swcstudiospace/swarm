@@ -101,6 +101,9 @@ def _apply(plane: Plane, amendment: SwarmAmendment, actor: Actor) -> None:
     store = plane.store
     each(lambda task_id: store.transition(task_id, "CANCELLED", actor=actor.principal,
                                           reason=f"amendment {amendment.amendment_id}"), amendment.remove)
+    from . import statechart as _statechart  # fold first, while depends_on still reads as written
+    if plane.get(_statechart.FEATURE, _statechart.CHART_KEY) is not None:
+        _statechart.fold(plane)
     each(lambda item: store.update(item[0], depends_on=list(item[1])), amendment.rewire.items())
     def create(node: SwarmNewNode) -> None:
         store.create(task_id=node.task_id, correlation_id=amendment.correlation_id, capability=node.capability,
@@ -129,21 +132,31 @@ def propose(plane: Plane, amendment: SwarmAmendment, *, actor: Actor) -> SwarmAm
     bounded(list(amendment.rewire), "rewire", 100)
     each(lambda deps: bounded(deps, "rewire dependencies", 100), amendment.rewire.values())
     with plane.tx():
-        _authorize(plane, amendment, actor)
         record = plane.create(FEATURE, amendment.amendment_id, {"author": actor.principal})
         if record.data["author"] != actor.principal:
             raise SwarmError(ErrorCode.E_POLICY, "only the author resubmits an amendment")
         if record.state != "proposed":
-            return _verdict(record)
+            return _verdict(record)  # idempotent replay: no re-authorization by current capabilities
+        _authorize(plane, amendment, actor)
         record.data["amendment"] = asdict(amendment)
         plane.move(record, "validating", actor=actor.principal)
         reason = _problem(plane, amendment)
         if reason is None:
-            _apply(plane, amendment, actor)
-            record.data["reason"] = ""
-            plane.move(record, "applied", actor=actor.principal)
-            plane.emit("swarm.plan.amended", {"amendment_id": record.key, "added": len(amendment.add),
-                                              "removed": len(amendment.remove)}, correlation_id=amendment.correlation_id)
+            try:
+                with plane.tx():  # a failed apply rolls back only itself, then records `rejected`
+                    _apply(plane, amendment, actor)
+            except Exception as exc:  # noqa: BLE001 - any apply failure is a rejected verdict, not an escape
+                reason = f"apply failed: {exc}"[:500]
+            if reason is None:
+                record.data["reason"] = ""
+                plane.move(record, "applied", actor=actor.principal)
+                plane.emit("swarm.plan.amended", {"amendment_id": record.key, "added": len(amendment.add),
+                                                  "removed": len(amendment.remove)}, correlation_id=amendment.correlation_id)
+            else:
+                record.data["reason"] = reason
+                plane.move(record, "rejected", actor=actor.principal)
+                plane.emit("swarm.plan.amend_rejected", {"amendment_id": record.key, "reason": reason},
+                           correlation_id=amendment.correlation_id)
         else:
             record.data["reason"] = reason
             plane.move(record, "rejected", actor=actor.principal)

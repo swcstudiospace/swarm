@@ -197,6 +197,9 @@ def fold(plane: Plane) -> Record:
                 data["dropped"] += 1
 
         each(take, rows)
+        if len(states) > MAX_ITEMS * 4:  # bound the persisted blob: forget non-satisfied terminal states
+            for tid in [t for t, s in list(states.items()) if s in ("CANCELLED", "FAILED", "ESCALATED")]:
+                del states[tid]
         return _settle_state(plane, plane.save(record))
 
 

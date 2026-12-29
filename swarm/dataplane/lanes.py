@@ -57,9 +57,9 @@ def report_lane(plane: Plane, correlation_id: str, *, actor: Actor, capabilities
 
 def load(plane: Plane, correlation_id: str, lane: str) -> SwarmLaneLoad:
     queued, running = plane.store.conn.execute(
-        f"SELECT COALESCE(SUM(state IN ({','.join('?' * len(_UNSTARTED))})),0), COALESCE(SUM(state='IN_PROGRESS'),0)"
+        f"SELECT COALESCE(SUM(state IN ({','.join('?' * len(_STEALABLE))})),0), COALESCE(SUM(state='IN_PROGRESS'),0)"
         " FROM tasks WHERE correlation_id=? AND COALESCE(assigned_to, agent_id)=?",
-        (*_UNSTARTED, correlation_id, lane)).fetchone()
+        (*_STEALABLE, correlation_id, lane)).fetchone()
     return SwarmLaneLoad(lane, int(queued), int(running))
 
 
@@ -110,11 +110,23 @@ def offer(plane: Plane, correlation_id: str, *, skew: int = 3, ttl_s: float = 60
             # (its transitions stay in dp_transitions) so create starts a new offered record.
             existing = plane.get(FEATURE, key)
             if existing is not None and existing.state == "declined":
-                plane.store.conn.execute("DELETE FROM dp_records WHERE feature=? AND key=?", (FEATURE, key))
-            record = plane.create(FEATURE, key, {
-                "kind": "offer", "task_id": task_id, "source": source, "target": target, "epoch": _epoch(plane, task_id),
-                "expires": now + ttl_s, "correlation_id": correlation_id})
-            plane.move(record, "offered", actor="stealer")
+                # Reuse the row (history and monotonic revision survive): reset to the initial
+                # state in place rather than DELETE+CREATE, which orphaned transitions and
+                # made cached records look fresh again at revision 0.
+                record = existing
+                record.data = {
+                    "kind": "offer", "task_id": task_id, "source": source, "target": target,
+                    "epoch": _epoch(plane, task_id), "expires": now + ttl_s, "correlation_id": correlation_id}
+                plane.store.conn.execute(
+                    "UPDATE dp_records SET state='balanced' WHERE feature=? AND key=? AND state='declined'",
+                    (FEATURE, key))
+                record.state = "balanced"
+            else:
+                record = plane.create(FEATURE, key, {
+                    "kind": "offer", "task_id": task_id, "source": source, "target": target, "epoch": _epoch(plane, task_id),
+                    "expires": now + ttl_s, "correlation_id": correlation_id})
+            if record.state == "balanced":
+                plane.move(record, "offered", actor="stealer")
             plane.emit("swarm.lane.offered", {"task_id": task_id, "source": source, "target": target},
                        correlation_id=correlation_id, task_id=task_id)
             taken.add(task_id)

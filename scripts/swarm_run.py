@@ -2151,17 +2151,23 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
         return _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs)
     finally:
         fleet = getattr(args, "_dataplane", None)
+        row = None
+        note = ""
         try:
             if fleet is not None:
                 with TaskStore(store_path) as done:
                     row = done.get(task["task_id"])
-                    note = str(row["notes_json"].get("feedback") or "") or last_failure(done, task["task_id"])
-                fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
+                    note = last_failure(done, task["task_id"]) or str(row["notes_json"].get("feedback") or "")
         except Exception:  # noqa: BLE001 - the handover hook is additive; it must not lose the attempt outcome
             _LOG.warning("data plane handover hook failed", exc_info=True)
         finally:
             if leases is not None:
-                leases.settle(task["task_id"])
+                leases.settle(task["task_id"])  # settle first: handover packaging may block on the network
+            if fleet is not None and row is not None:
+                try:
+                    fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
+                except Exception:  # noqa: BLE001
+                    _LOG.warning("data plane handover hook failed", exc_info=True)
 
 
 def _fail_attempt(store: TaskStore, tid: str, attempt: int, token: str, reason: str) -> str:
@@ -3565,6 +3571,7 @@ class Scheduler:
             self.claims.release(tid)
             if self.leases is not None:
                 self.leases.settle(tid)
+            dataplane.release_budget(self.store, t)
             fleet = getattr(self.args, "_dataplane", None)
             if fleet is not None:
                 fleet.unsubmitted(tid, _agent["id"])
@@ -3965,7 +3972,11 @@ def run(args, ctx) -> dict:
             f"GSD_ENGINE=rust does not implement {scheduler_delegate.ENV_FLAG}=gsd-server or SWARM_HOST_ADMISSION=1; "
             "use GSD_ENGINE=python or unset them",
         )
-    if engine == "rust" and (dataplane_settings() or dataplane_record_state(store.conn, "CF-SWARM-14", corr) is not None):
+    try:
+        _dataplane_on = bool(dataplane_settings())
+    except SwarmError as exc:
+        raise SwarmError(ErrorCode.E_POLICY, f"data plane settings are invalid ({exc}); fix SWARM_DATAPLANE_* or use GSD_ENGINE=python") from exc
+    if engine == "rust" and (_dataplane_on or dataplane_record_state(store.conn, "CF-SWARM-14", corr) is not None):
         # nor does it ask for budget, routing or fleet admission, or tick the triggers
         raise SwarmError(
             ErrorCode.E_POLICY,

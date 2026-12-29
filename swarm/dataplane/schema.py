@@ -28,7 +28,15 @@ CREATE TABLE IF NOT EXISTS dp_outbox (
 
 def installed(conn: sqlite3.Connection) -> bool:
     """True once any data plane feature has been used on this store; hot paths do nothing before that."""
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dp_records'").fetchone() is not None
+    cached = getattr(conn, "_dp_installed", None)
+    if cached is not None:
+        return bool(cached)
+    found = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dp_records'").fetchone() is not None
+    try:
+        conn._dp_installed = found  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - a connection that refuses attributes simply stays uncached
+        pass
+    return found
 
 
 def record_state(conn: sqlite3.Connection, feature: str, key: str) -> str | None:

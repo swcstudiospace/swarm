@@ -73,11 +73,12 @@ def _collect(plane: Plane, run_id: str) -> tuple[list[dict[str, Any]], int]:
     frames.extend({"ts": ts, "source": "tasks", "kind": "task", "task_id": task_id,
                    "detail": {"from": from_state, "to": to_state, "actor": actor, "reason": reason}}
                   for _id, task_id, from_state, to_state, actor, reason, ts in rows)
+    verdict_rows = conn.execute(
+        "SELECT v.task_id, v.gate, v.verdict, v.ts FROM verdicts v JOIN tasks k ON k.task_id=v.task_id"
+        " WHERE k.correlation_id=? ORDER BY v.id", (run_id,)).fetchall()
     frames.extend(
         {"ts": ts, "source": "verdicts", "kind": "gate", "task_id": task_id, "detail": {"gate": gate, "verdict": verdict}}
-        for task_id, gate, verdict, ts in conn.execute(
-            "SELECT v.task_id, v.gate, v.verdict, v.ts FROM verdicts v JOIN tasks k ON k.task_id=v.task_id"
-            " WHERE k.correlation_id=?", (run_id,)))
+        for task_id, gate, verdict, ts in verdict_rows)
     events = [e for e in runlog.read_events(correlation_id=run_id, state_dir=plane.store.path.parent)
               if e.get("source") != SOURCE]
     def event_frame(event: dict[str, Any]) -> dict[str, Any]:
@@ -92,20 +93,26 @@ def _collect(plane: Plane, run_id: str) -> tuple[list[dict[str, Any]], int]:
     frames.sort(key=lambda f: f["ts"])  # stable: the ledger keeps its own order within a tie
     if not events:
         frames.insert(0, _gap(frames[0]["ts"], "events", "no run log records for this run"))
-    return frames, len(events)
+    digest = hashlib.sha256(repr((rows, verdict_rows)).encode()).hexdigest()
+    return frames, len(events), digest
 
 
 def assemble(plane: Plane, run_id: str) -> SwarmReplaySession:
     """Merge the sources; idempotent per run and source watermark."""
     ident(run_id, "run_id")
     with plane.tx():
-        collected, events = _collect(plane, run_id)
+        collected, events, digest = _collect(plane, run_id)
         ledger = sum(1 for f in collected if f["source"] == "tasks")
         verdicts = sum(1 for f in collected if f["source"] == "verdicts")
         key = f"{run_id}:{ledger}.{events}.{verdicts}"
         existing = plane.get(FEATURE, key)
-        if existing is not None:
+        if existing is not None and existing.data.get("digest") == digest:
             return _session(existing)
+        if existing is not None:  # same counts, different content: rekey on the content digest
+            key = f"{key}.{digest[:12]}"
+            existing = plane.get(FEATURE, key)
+            if existing is not None:
+                return _session(existing)
         states: dict[str, str] = {}
         frames: list[dict[str, Any]] = []
         def fold(frame: dict[str, Any]) -> None:
@@ -121,7 +128,7 @@ def assemble(plane: Plane, run_id: str) -> SwarmReplaySession:
         if len(frames) > MAX_FRAMES:
             frames = [*frames[:MAX_FRAMES], {**_gap(frames[MAX_FRAMES]["ts"], "replay", "truncated"),
                                              "digest": frames[MAX_FRAMES - 1]["digest"]}]
-        record = plane.create(FEATURE, key, {"run_id": run_id, "frames": frames})
+        record = plane.create(FEATURE, key, {"run_id": run_id, "frames": frames, "digest": digest})
         plane.move(record, "ready", actor="replay")
         plane.emit("swarm.run.replayed", {"run_id": run_id, "session_id": key, "frames": len(frames)},
                    correlation_id=run_id)
@@ -190,6 +197,8 @@ def fork(plane: Plane, session_id: str, index: int, *, actor: Actor) -> str:
             kept = {k: v for k, v in notes.items() if k not in _RUNTIME_NOTES}
             if "gate_for" in kept:
                 kept["gate_for"] = [names[t] for t in kept["gate_for"] if t in names]
+                if not kept["gate_for"]:
+                    del kept["gate_for"]  # a gate over nothing would run vacuously or stick
             if "branch" in kept:
                 kept["branch"] = branches.get(kept["branch"], kept["branch"])
             if "merge_branches" in kept:
@@ -209,6 +218,11 @@ def fork(plane: Plane, session_id: str, index: int, *, actor: Actor) -> str:
             plane.store.transition(new, "PLANNED", actor=actor.principal)
 
         each(copy, names.items())
+        # Forked tasks name remapped branches; create them in the repo when it is a checkout.
+        import subprocess
+        repo = plane.store.path.parent.parent
+        for old_branch, new_branch in branches.items():
+            subprocess.run(["git", "-C", str(repo), "branch", new_branch, old_branch], capture_output=True, check=False)
         record.data["forked_run"] = run_id
         plane.move(record, "forked", actor=actor.principal)
         plane.emit("swarm.run.forked", {"session_id": session_id, "run_id": run_id, "frame": index}, correlation_id=run_id)

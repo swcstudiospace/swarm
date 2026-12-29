@@ -34,10 +34,13 @@ def store_id(plane: Plane) -> str:
     or in a recreated store."""
     conn = plane.store.conn
     with plane.tx():
+        legacy = conn.execute("SELECT data FROM dp_records WHERE feature='store' AND key='id'").fetchone()
+        if legacy is not None:
+            return str(json.loads(legacy[0])["id"])
         conn.execute(
             "INSERT OR IGNORE INTO dp_records (feature, key, state, revision, data, created_at, updated_at)"
-            " VALUES ('store','id','set',0,?,?,?)", (json.dumps({"id": uuid.uuid4().hex[:16]}), plane.now(), plane.now()))
-        row = conn.execute("SELECT data FROM dp_records WHERE feature='store' AND key='id'").fetchone()
+            " VALUES ('CF-SWARM-03','store:id','set',0,?,?,?)", (json.dumps({"id": uuid.uuid4().hex[:16]}), plane.now(), plane.now()))
+        row = conn.execute("SELECT data FROM dp_records WHERE feature='CF-SWARM-03' AND key='store:id'").fetchone()
     return str(json.loads(row[0])["id"])
 
 
@@ -51,8 +54,9 @@ def _save(plane: Plane, stream: str, cursor: int, attempt: int, retry_at: float,
     with plane.tx():
         plane.store.conn.execute(
             "INSERT INTO dp_outbox (stream, cursor, attempt, retry_at, overflow) VALUES (?,?,?,?,?) ON CONFLICT(stream)"
-            " DO UPDATE SET cursor=excluded.cursor, attempt=excluded.attempt, retry_at=excluded.retry_at,"
-            " overflow=excluded.overflow", (stream, cursor, attempt, retry_at, overflow))
+            " DO UPDATE SET cursor=MAX(dp_outbox.cursor, excluded.cursor), attempt=excluded.attempt,"
+            " retry_at=excluded.retry_at, overflow=MAX(dp_outbox.overflow, excluded.overflow)",
+            (stream, cursor, attempt, retry_at, overflow))
 
 
 def drain(plane: Plane, stream: str, source: str, params: tuple[Any, ...],
@@ -64,7 +68,10 @@ def drain(plane: Plane, stream: str, source: str, params: tuple[Any, ...],
     backlog = int(conn.execute(f"SELECT COUNT(*) FROM ({rows})", (*params, cursor)).fetchone()[0])
     if backlog > capacity:
         excess = backlog - capacity
-        cursor = int(conn.execute(f"{rows} ORDER BY s.id LIMIT 1 OFFSET ?", (*params, cursor, excess - 1)).fetchone()[0])
+        dropped = conn.execute(f"{rows} ORDER BY s.id LIMIT 1 OFFSET ?", (*params, cursor, excess - 1)).fetchone()
+        if dropped is None:
+            return SwarmExportStatus(0, 0, 0, overflow)  # a concurrent drain took the backlog first
+        cursor = int(dropped[0])
         overflow, backlog = overflow + excess, capacity
         _save(plane, stream, cursor, attempt, retry_at, overflow)
         plane.emit("swarm.transition.overflow", {"stream": stream, "dropped": excess, "total": overflow})

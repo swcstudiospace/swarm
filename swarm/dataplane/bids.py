@@ -119,9 +119,17 @@ def close(plane: Plane, task_id: str, *, static_router: Callable[[str], str] | N
                 f"{winner}: {warm} warm files, {successes} successes on them, {-load} open tasks, of {len(bids)} bids"))
             state = "awarded"
         else:
-            # None when no agent has the capability: dispatch then blocks the task, and the round still closes
-            winner = task["agent_id"] or (static_router(task["capability"]) if static_router else
-                                          next((a["id"] for a in by_capability(task["capability"])), None))
+            # None when no agent has the capability: dispatch then blocks the task, and the round still closes.
+            # The fallback must be manifest-eligible at close time, not merely the planned agent.
+            def eligible(agent_id: str | None) -> str | None:
+                if not agent_id:
+                    return None
+                try:
+                    return agent_id if task["capability"] in get_agent(agent_id)["capabilities"] else None
+                except KeyError:
+                    return None
+            winner = (eligible(task["agent_id"]) or eligible(static_router(task["capability"]) if static_router else None)
+                      or next((a["id"] for a in by_capability(task["capability"])), None))
             record.data.update(winner=winner, reason=f"no eligible bid; static routing chose {winner}" if winner
                                else f"no eligible bid and no agent has {task['capability']}")
             state = "fallback"
@@ -144,6 +152,18 @@ def sweep(plane: Plane) -> None:
                     plane.store.update(record.key, assigned_to=None)
                 plane.move(record, "open", actor="sweep")
 
-        each(reopen, plane.records(FEATURE, "awarded"))
-        each(lambda record: close(plane, record.key),
+        def reopen_safe(record: Record) -> None:
+            try:
+                reopen(record)
+            except Exception:  # noqa: BLE001 - one bad round must not roll back the whole sweep
+                pass
+
+        def close_safe(key: str) -> None:
+            try:
+                close(plane, key)
+            except Exception:  # noqa: BLE001 - a deadline raced past sweep's check: retry next pass
+                pass
+
+        each(reopen_safe, plane.records(FEATURE, "awarded"))
+        each(lambda record: close_safe(record.key),
              [r for r in plane.records(FEATURE, "bidding") if plane.now() > r.data.get("deadline", 0)])

@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import math
+import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -45,16 +46,17 @@ def _edges(*pairs: str) -> frozenset[tuple[str, str]]:
 CHARTS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
     "CF-SWARM-01": ("shadow", _edges("shadow>equivalent", "shadow>diverged", "diverged>shadow", "equivalent>authoritative")),
     "CF-SWARM-02": ("running", _edges("running>held", "held>resumed", "resumed>running", "running>verified")),
+    "CF-SWARM-03": ("set", frozenset()),
     "CF-SWARM-04": ("supervising", _edges("supervising>restarting", "restarting>supervising", "restarting>degraded",
-                                          "degraded>escalated", "restarting>escalated")),
+                                          "degraded>escalated", "restarting>escalated", "escalated>supervising")),
     "CF-SWARM-05": ("owned", _edges("owned>suspect", "adopted>suspect", "suspect>owned", "suspect>orphaned", "orphaned>adopted", "orphaned>cancelled")),
     "CF-SWARM-06": ("cold", _edges("cold>restoring", "restoring>live", "restoring>refused", "refused>cold")),
     "CF-SWARM-07": ("balanced", _edges("balanced>offered", "offered>migrating", "offered>declined", "migrating>migrated",
                                        "migrating>declined")),
     "CF-SWARM-08": ("open", _edges("open>bidding", "bidding>awarded", "bidding>fallback", "awarded>open")),
     "CF-SWARM-09": ("offered", _edges("offered>accepted", "accepted>running", "running>returned", "offered>expired", "accepted>expired", "running>expired")),
-    "CF-SWARM-14": ("within", _edges("within>warning", "warning>throttled", "throttled>within", "throttled>exhausted",
-                                     "exhausted>within")),
+    "CF-SWARM-14": ("within", _edges("within>warning", "warning>within", "warning>throttled", "throttled>within",
+                                     "throttled>exhausted", "exhausted>within")),
     "CF-SWARM-15": ("proposed", _edges("proposed>validating", "validating>applied", "validating>rejected", "rejected>proposed")),
     "CF-SWARM-16": ("single", _edges("single>racing", "racing>settled", "settled>cancelled", "racing>single",
                                      "cancelled>single")),
@@ -115,15 +117,35 @@ class Plane:
         self.clock = clock
         self.correlation_id = correlation_id  # of events that name neither a run nor a task
         self._pending: list[tuple[str, dict[str, Any], str | None, str | None]] = []
+        self._undo: list[tuple[Record, str, int, dict[str, Any], bool]] = []
         self._depth = 0
         self.dropped_events = 0
         if not installed(store.conn):
             if store.conn.in_transaction:
                 # executescript implicitly COMMITs first; a caller-held transaction must not be
                 # committed out from under its owner by constructing a Plane inside it.
-                each(lambda stmt: store.conn.execute(stmt), (s.strip() for s in SCHEMA.split(";") if s.strip()))
+                statements, buffer = [], ""
+                for line in SCHEMA.splitlines():
+                    buffer += line + "\n"
+                    if sqlite3.complete_statement(buffer):
+                        statements.append(buffer.strip())
+                        buffer = ""
+                if buffer.strip():
+                    statements.append(buffer.strip())
+                each(lambda stmt: store.conn.execute(stmt), statements)
             else:
                 store.conn.executescript(SCHEMA)
+
+    def _snapshot_record(self, record: Record, existed: bool = True) -> None:
+        if self._depth:
+            self._undo.append((record, record.state, record.revision, copy.deepcopy(record.data), existed))
+
+    def _restore(self, mark: int) -> None:
+        undone, self._undo = self._undo[mark:], self._undo[:mark]
+        for record, state, revision, data, existed in reversed(undone):
+            record.state, record.revision, record.data = state, revision, data
+            if not existed:
+                record.state, record.revision = "__rolled_back__", -1
 
     def now(self) -> float:
         return self.clock.wall()
@@ -131,11 +153,13 @@ class Plane:
     @contextmanager
     def tx(self) -> Iterator[None]:
         mark = len(self._pending)
+        undo_mark = len(self._undo)
         self._depth += 1
         try:
             with self.store.transaction():
                 yield
         except BaseException:
+            self._restore(undo_mark)
             del self._pending[mark:]
             raise
         finally:
@@ -171,7 +195,14 @@ class Plane:
     def get(self, feature: str, key: str) -> Record | None:
         row = self.store.conn.execute(
             "SELECT state, revision, data FROM dp_records WHERE feature=? AND key=?", (feature, key)).fetchone()
-        return None if row is None else Record(feature, key, row[0], row[1], json.loads(row[2]))
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[2])
+        except (TypeError, ValueError):
+            _LOG.warning("corrupt data plane record %s %s; treating data as empty", feature, key)
+            data = {}
+        return Record(feature, key, row[0], row[1], data if isinstance(data, dict) else {})
 
     def require(self, feature: str, key: str) -> Record:
         record = self.get(feature, key)
@@ -191,7 +222,14 @@ class Plane:
         if state is not None:
             sql, args = sql + " AND state=?", (feature, state)
         rows = self.store.conn.execute(sql + " ORDER BY created_at, key", args).fetchall()
-        return [Record(feature, r[0], r[1], r[2], json.loads(r[3])) for r in rows]
+        def parse(row: Any) -> Record:
+            try:
+                data = json.loads(row[3])
+            except (TypeError, ValueError):
+                _LOG.warning("corrupt data plane record %s %s; treating data as empty", feature, row[0])
+                data = {}
+            return Record(feature, row[0], row[1], row[2], data if isinstance(data, dict) else {})
+        return list(map(parse, rows))
 
     def create(self, feature: str, key: str, data: dict[str, Any]) -> Record:
         """Create in the chart's initial state; an existing record is returned unchanged (idempotent)."""
@@ -204,10 +242,14 @@ class Plane:
             self.store.conn.execute(
                 "INSERT INTO dp_records (feature, key, state, revision, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
                 (feature, key, initial, 0, json.dumps(data), now, now))
+            created = Record(feature, key, initial, 0, copy.deepcopy(data))
+            self._snapshot_record(created, existed=False)
+            return created
         return Record(feature, key, initial, 0, copy.deepcopy(data))
 
     def save(self, record: Record) -> Record:
         """Persist `record.data` (no state change), refusing a write over a newer revision."""
+        self._snapshot_record(record)
         with self.tx():
             cur = self.store.conn.execute(
                 "UPDATE dp_records SET data=?, revision=revision+1, updated_at=? WHERE feature=? AND key=? AND revision=?",
@@ -220,6 +262,7 @@ class Plane:
     def move(self, record: Record, to: str, *, actor: str) -> Record:
         if (record.state, to) not in CHARTS[record.feature][1]:
             raise SwarmError(ErrorCode.E_CONTRACT, f"{record.feature} {record.key}: illegal transition {record.state} -> {to}")
+        self._snapshot_record(record)
         with self.tx():
             cur = self.store.conn.execute(
                 "UPDATE dp_records SET state=?, data=?, revision=revision+1, updated_at=?"

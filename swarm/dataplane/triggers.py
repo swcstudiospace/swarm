@@ -72,9 +72,10 @@ def bid_rounds(plane: Plane, correlation_id: str, *, sleep: Callable[[float], No
          [r.key for r in plane.records(bids.FEATURE, "bidding") if plane.now() > r.data.get("deadline", 0)])
     fresh = [t for t in plane.store.list(correlation_id=correlation_id, state="PLANNED")
              if plane.get(bids.FEATURE, t["task_id"]) is None]
+    started_at = time.monotonic()
     open_rounds = [_call(plane, t) for t in fresh]
     if open_rounds:
-        sleep(BID_WINDOW_S + 0.01)
+        sleep(max(0.0, BID_WINDOW_S + 0.01 - (time.monotonic() - started_at)))
         each(lambda task_id: bids.close(plane, task_id), open_rounds)
 
 
