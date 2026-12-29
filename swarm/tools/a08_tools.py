@@ -11,9 +11,11 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Hashable, Iterable
+from itertools import starmap
 from typing import Any
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 FLAKE_WINDOW = 10
 FLAKE_QUARANTINE_FAILS = 3
@@ -31,11 +33,15 @@ def _invalid(field: str, message: str) -> dict[str, Any]:
 
 def _first_duplicate(values: Iterable[Hashable]) -> Hashable | None:
     seen: set[Hashable] = set()
-    for value in values:
+
+    def repeated(value: Hashable) -> tuple[Hashable] | None:  # boxed: a repeated None must end the search too
         if value in seen:
-            return value
+            return (value,)
         seen.add(value)
-    return None
+        return None
+
+    hit = kernel.first(repeated, values)
+    return hit[0] if hit else None
 
 
 def _pct(part: int, whole: int) -> float:
@@ -68,8 +74,11 @@ def flaky_classify(payload: dict[str, Any]) -> dict[str, Any]:
             "unobserved": [],
             "stable": [],
         }
-        for item in histories:
+
+        def bucket_history(item: dict[str, Any]) -> None:
             buckets[_flake_state(item["outcomes"])].append(item["test"])
+
+        kernel.each(bucket_history, histories)
         return {
             "state": "SUCCESS",
             "quarantine": buckets["quarantine"],
@@ -221,7 +230,8 @@ def name_convention(payload: dict[str, Any]) -> dict[str, Any]:
         limit = payload.get("max_length", NAME_MAX_LENGTH)
         violations: list[str] = []
         seen: set[str] = set()
-        for name in payload["names"]:
+
+        def check_name(name: str) -> None:
             if name in seen:
                 violations.append(f"{name}: duplicate name")
             seen.add(name)
@@ -231,6 +241,8 @@ def name_convention(payload: dict[str, Any]) -> dict[str, Any]:
                 violations.append(f"{name}: not snake_case")
             if len(name) > limit:
                 violations.append(f"{name}: longer than {limit}")
+
+        kernel.each(check_name, payload["names"])
         return {
             "state": "SUCCESS",
             "checked": len(payload["names"]),
@@ -305,10 +317,10 @@ def finding_shape_check(payload: dict[str, Any]) -> dict[str, Any]:
         def flag(index: int, fid: str, field: str, message: str) -> None:
             violations.append({"index": index, "id": fid, "field": field, "message": message})
 
-        for index, finding in enumerate(findings):
+        def check_finding(index: int, finding: object) -> None:
             if not isinstance(finding, dict):
                 flag(index, "", "finding", "finding must be an object")
-                continue
+                return
             fid = _text(finding.get("id"))
             if not _FINDING_ID.fullmatch(fid):
                 flag(index, fid, "id", "id must look like QF-<number>")
@@ -326,6 +338,8 @@ def finding_shape_check(payload: dict[str, Any]) -> dict[str, Any]:
                 flag(index, fid, "ac_ref", "a functional finding needs an ac_ref")
             if severity in BLOCKING_SEVERITIES and not _text(finding.get("evidence")):
                 flag(index, fid, "evidence", f"a {severity} finding needs evidence")
+
+        kernel.each_star(check_finding, enumerate(findings))
         return {
             "state": "SUCCESS",
             "checked": len(findings),
@@ -352,7 +366,8 @@ def defect_dedupe(payload: dict[str, Any]) -> dict[str, Any]:
         if duplicate is not None:
             return _invalid("defects", f"duplicate defect_id {duplicate}")
         groups: dict[str, list[dict[str, Any]]] = {}
-        for index, defect in enumerate(defects):
+
+        def group_defect(index: int, defect: dict[str, Any]) -> dict[str, Any] | None:
             if not _normalize_title(defect["title"]):
                 return _invalid("defects", f"defect {index} has no title text")
             given = defect.get("dedupe_key")
@@ -362,18 +377,24 @@ def defect_dedupe(payload: dict[str, Any]) -> dict[str, Any]:
                 defect["suspected_component"], defect["ac_ref"], defect["title"]
             )
             groups.setdefault(key, []).append(defect)
+            return None
+
+        if (problem := kernel.first_star(group_defect, enumerate(defects))) is not None:
+            return problem
         rank = {name: position for position, name in enumerate(FINDING_SEVERITIES)}
-        out_groups = []
         duplicate_ids: list[str] = []
-        for key, members in groups.items():
+
+        def summarize(key: str, members: list[dict[str, Any]]) -> dict[str, Any]:
             canonical = max(members, key=lambda item: rank[item["severity"]])  # ties keep the first reported
             duplicate_ids.extend(item["defect_id"] for item in members if item is not canonical)
-            out_groups.append({
+            return {
                 "key": key,
                 "canonical": canonical["defect_id"],
                 "members": [item["defect_id"] for item in members],
                 "max_severity": canonical["severity"],
-            })
+            }
+
+        out_groups = list(starmap(summarize, groups.items()))
         return {
             "state": "SUCCESS",
             "groups": out_groups,

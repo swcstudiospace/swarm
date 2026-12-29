@@ -16,11 +16,16 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from decimal import Decimal
+from functools import reduce
+from itertools import accumulate, pairwise, repeat, starmap
+from operator import itemgetter, xor
 from types import ModuleType
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.scan_status import incomplete_findings
 from swarm.tools.support import respond, script
 
@@ -37,26 +42,15 @@ _MASK64 = (1 << 64) - 1
 
 
 def _round_constants() -> list[int]:
-    constants, r = [], 1
-    for _ in range(24):
-        value = 0
-        for j in range(7):
-            if r & 1:
-                value ^= 1 << ((1 << j) - 1)
-            r <<= 1
-            if r & 0x100:
-                r ^= 0x171
-        constants.append(value)
-    return constants
+    # the degree-8 LFSR of the specification; bit 0 of state 7i+j sets bit 2^j-1 of round constant i
+    states = list(accumulate(range(167), lambda r, _: (r << 1) ^ 0x171 if r & 0x80 else r << 1, initial=1))
+    return [sum(1 << ((1 << j) - 1) for j in range(7) if states[7 * i + j] & 1) for i in range(24)]
 
 
 def _rotation_offsets() -> list[list[int]]:
-    rot = [[0] * 5 for _ in range(5)]
-    x, y = 1, 0
-    for t in range(24):
-        rot[x][y] = ((t + 1) * (t + 2) // 2) % 64
-        x, y = y, (2 * x + 3 * y) % 5
-    return rot
+    walk = accumulate(range(23), lambda at, _: (at[1], (2 * at[0] + 3 * at[1]) % 5), initial=(1, 0))
+    offsets = {at: ((t + 1) * (t + 2) // 2) % 64 for t, at in enumerate(walk)}
+    return [[offsets.get((x, y), 0) for y in range(5)] for x in range(5)]
 
 
 _RC = _round_constants()
@@ -67,33 +61,33 @@ def _rol(value: int, shift: int) -> int:
     return ((value << shift) | (value >> (64 - shift))) & _MASK64 if shift else value
 
 
-def _keccak_f(lanes: list[int]) -> None:
-    for rc in _RC:
-        c = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
-        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
-        b = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol(lanes[x + 5 * y] ^ d[x], _ROT[x][y])
-        for x in range(5):
-            for y in range(5):
-                lanes[x + 5 * y] = b[x + 5 * y] ^ (~b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y])
-        lanes[0] ^= rc
+# rho and pi as (source lane, rotation) in destination order, and the two chi operands of every lane
+_RHO_PI = tuple((source, rotation) for _, source, rotation in sorted(
+    (y + 5 * ((2 * x + 3 * y) % 5), x + 5 * y, _ROT[x][y]) for x in range(5) for y in range(5)))
+_CHI = tuple((5 * y + (x + 1) % 5, 5 * y + (x + 2) % 5) for y in range(5) for x in range(5))
+
+
+def _keccak_round(lanes: list[int], rc: int) -> list[int]:
+    c = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
+    d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
+    b = [_rol(lanes[source] ^ d[source % 5], rotation) for source, rotation in _RHO_PI]
+    mixed = [lane ^ (~b[j] & b[k]) for lane, (j, k) in zip(b, _CHI)]
+    mixed[0] ^= rc
+    return mixed
 
 
 def _keccak256(data: bytes) -> bytes:
     rate = 136
     padded = bytearray(data)
     padded.append(0x01)
-    while len(padded) % rate:
-        padded.append(0)
+    padded.extend(bytes(-len(padded) % rate))
     padded[-1] |= 0x80
-    lanes = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset:offset + rate]
-        for i in range(rate // 8):
-            lanes[i] ^= int.from_bytes(block[i * 8:i * 8 + 8], "little")
-        _keccak_f(lanes)
+
+    def absorb(lanes: list[int], offset: int) -> list[int]:
+        words = [int.from_bytes(padded[at:at + 8], "little") for at in range(offset, offset + rate, 8)]
+        return reduce(_keccak_round, _RC, [*map(xor, lanes, words), *lanes[len(words):]])
+
+    lanes = reduce(absorb, range(0, len(padded), rate), [0] * 25)
     return b"".join(lanes[i].to_bytes(8, "little") for i in range(4))
 
 
@@ -180,47 +174,30 @@ def _lint() -> ModuleType:
 
 
 def _split_top(text: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    cur: list[str] = []
-    for ch in text:
-        if ch in "([":
-            depth += 1
-        elif ch in ")]":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-    parts.append("".join(cur))
-    return parts if text else []
+    if not text:
+        return []
+    depths = accumulate((ch in "([") - (ch in ")]") for ch in text)
+    commas = [at for at, (ch, depth) in enumerate(zip(text, depths)) if ch == "," and depth == 0]
+    return [text[start + 1:end] for start, end in pairwise((-1, *commas, len(text)))]
 
 
 _ELEMENTARY = re.compile(r"(?:address|bool|string|bytes|bytes(?:[1-9]|[12]\d|3[0-2])|u?int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256))\Z")
 _IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*\Z")
+_ARRAY_SUFFIXES = re.compile(r"(?:\[\d*\])*\Z")
 _TYPE_ALIASES = {"uint": "uint256", "int": "int256", "byte": "bytes1"}
 
 
 def _type_error(text: str) -> str:
     """"" when `text` is a canonical ABI type (elementary, tuple, arrays), else why not."""
-    t = text
-    while True:
-        m = re.search(r"\[(\d*)\]\Z", t)
-        if not m:
-            break
-        if m.group(1) and (m.group(1).startswith("0") or int(m.group(1)) > 1 << 24):
-            return f"bad array length in {text!r}"
-        t = t[:m.start()]
+    t = _ARRAY_SUFFIXES.sub("", text)
+    lengths = reversed(re.findall(r"\[(\d*)\]", text[len(t):]))
+    if any(n and (n.startswith("0") or int(n) > 1 << 24) for n in lengths):
+        return f"bad array length in {text!r}"
     if t.startswith("(") and t.endswith(")"):
         inner = t[1:-1]
         if not inner:
             return f"empty tuple {text!r}"
-        for part in _split_top(inner):
-            err = _type_error(part)
-            if err:
-                return err
-        return ""
+        return next(filter(None, map(_type_error, _split_top(inner))), "")
     if t in _TYPE_ALIASES:
         return f"{t!r} is not canonical, write {_TYPE_ALIASES[t]!r} (selectors hash canonical types)"
     if _ELEMENTARY.match(t):
@@ -238,11 +215,7 @@ def _sig_error(signature: str) -> str:
         return ""
     if inner.startswith(",") or inner.endswith(",") or ",," in inner:
         return "empty parameter type"
-    for part in _split_top(inner):
-        err = _type_error(part)
-        if err:
-            return err
-    return ""
+    return next(filter(None, map(_type_error, _split_top(inner))), "")
 
 
 def _sig_name(signature: str) -> str:
@@ -253,11 +226,7 @@ def _types_error(text: str) -> str:
     """Comma-separated canonical types ('' = none)."""
     if text == "":
         return ""
-    for part in _split_top(text):
-        err = _type_error(part)
-        if err:
-            return err
-    return ""
+    return next(filter(None, map(_type_error, _split_top(text))), "")
 
 
 def _is_hex(text: str, nbytes: int | None = None) -> bool:
@@ -278,22 +247,27 @@ def _checksum_ok(address: str) -> bool:
 def _entries(field: str, items: list[dict[str, Any]]) -> dict[Any, Any]:
     """Validated ABI entries keyed by (kind, signature); an INVALID_INPUT dict on the first problem."""
     keyed: dict[tuple[str, str], dict[str, Any]] = {}
-    for i, item in enumerate(items):
+
+    def admit(i: int, item: dict[str, Any]) -> str | None:
         kind, signature = item["kind"], item["signature"]
         err = _sig_error(signature)
         if err:
-            return _invalid(field, f"{field}[{i}] {signature!r}: {err}")
+            return f"{field}[{i}] {signature!r}: {err}"
         entry = {"kind": kind, "signature": signature, "mutability": item.get("mutability", "nonpayable"),
                  "returns": item.get("returns"), "indexed": item.get("indexed")}
-        if entry["returns"] is not None and _types_error(entry["returns"]):
-            return _invalid(field, f"{field}[{i}] returns: {_types_error(entry['returns'])}")
+        if entry["returns"] is not None and (returns_error := _types_error(entry["returns"])):
+            return f"{field}[{i}] returns: {returns_error}"
         if entry["indexed"] is not None:
             count = len(_split_top(signature[signature.index("(") + 1:-1]))
             if kind != "event" or len(entry["indexed"]) != count:
-                return _invalid(field, f"{field}[{i}] indexed must list one flag per event parameter ({count}) and only for events")
+                return f"{field}[{i}] indexed must list one flag per event parameter ({count}) and only for events"
         if (kind, signature) in keyed:
-            return _invalid(field, f"{field}[{i}] duplicates {kind} {signature!r}")
+            return f"{field}[{i}] duplicates {kind} {signature!r}"
         keyed[(kind, signature)] = entry
+        return None
+
+    if (message := kernel.first_star(admit, enumerate(items))) is not None:
+        return _invalid(field, message)
     return keyed
 
 
@@ -312,46 +286,57 @@ def selector_check(payload: dict[str, Any]) -> dict[str, Any]:
         events = payload.get("events", [])
         others = payload.get("other_functions", [])
         expected = payload.get("expected_selectors", [])
-        for field, items in (("functions", functions), ("events", events), ("other_functions", others)):
-            for i, signature in enumerate(items):
-                err = _sig_error(signature)
-                if err:
-                    return _invalid(field, f"{field}[{i}] {signature!r}: {err}")
-        for i, item in enumerate(expected):
+        invalid = next((_invalid(field, f"{field}[{i}] {signature!r}: {err}")
+                        for field, items in (("functions", functions), ("events", events), ("other_functions", others))
+                        for i, signature in enumerate(items) if (err := _sig_error(signature))), None)
+        if invalid is not None:
+            return invalid
+
+        def reject_expected(i: int, item: dict[str, Any]) -> dict[str, Any] | None:
             err = _sig_error(item["signature"])
             if err:
                 return _invalid("expected_selectors", f"expected_selectors[{i}] {item['signature']!r}: {err}")
             if not _is_hex(item["selector"], 4):
                 return _invalid("expected_selectors", f"expected_selectors[{i}].selector must be 0x followed by 8 hex digits")
-        findings: list[dict[str, Any]] = []
+            return None
+
+        if (invalid := kernel.first_star(reject_expected, enumerate(expected))) is not None:
+            return invalid
         unique = sorted(set(functions))
-        for signature in sorted({s for s in functions if functions.count(s) > 1}):
-            findings.append(_finding("SEL-DUPLICATE", "minor", f"{signature} is listed {functions.count(signature)} times"))
+        findings: list[dict[str, Any]] = [
+            _finding("SEL-DUPLICATE", "minor", f"{signature} is listed {times} times")
+            for signature, times in sorted(Counter(functions).items()) if times > 1]
         selector_of = {s: _keccak256(s.encode())[:4].hex() for s in unique}
         by_selector: dict[str, list[str]] = {}
-        for signature, sel in selector_of.items():
+
+        def index_selector(signature: str, sel: str) -> None:
             by_selector.setdefault(sel, []).append(signature)
-        for sel in sorted(by_selector):
-            if len(by_selector[sel]) > 1:
-                findings.append(_finding("SEL-COLLISION", "blocker",
-                                         f"0x{sel} is the selector of {' and '.join(sorted(by_selector[sel]))}: the dispatcher cannot tell them apart"))
-        for signature in sorted(set(others)):
-            sel = _keccak256(signature.encode())[:4].hex()
-            for clash in by_selector.get(sel, []):
-                if clash == signature:
-                    findings.append(_finding("SEL-PROXY-SHADOW", "major",
-                                             f"{signature} exists on both the proxy and the implementation: the proxy answers and the implementation is unreachable"))
-                else:
-                    findings.append(_finding("SEL-PROXY-CLASH", "blocker",
-                                             f"proxy function {signature} and implementation function {clash} share selector 0x{sel}"))
-        for item in expected:
-            actual = _keccak256(item["signature"].encode())[:4].hex()
-            if actual != item["selector"][2:].lower():
-                findings.append(_finding("SEL-CONSTANT-MISMATCH", "blocker",
-                                         f"declared selector {item['selector'].lower()} for {item['signature']} is wrong, the real selector is 0x{actual}"))
-        interface_id = 0
-        for sel in selector_of.values():  # one term per unique signature: two signatures that share a selector both count
-            interface_id ^= int(sel, 16)
+
+        kernel.each_star(index_selector, selector_of.items())
+        findings.extend(
+            _finding("SEL-COLLISION", "blocker",
+                     f"0x{sel} is the selector of {' and '.join(sorted(by_selector[sel]))}: the dispatcher cannot tell them apart")
+            for sel in sorted(by_selector) if len(by_selector[sel]) > 1)
+
+        def proxy_finding(signature: str, sel: str, clash: str) -> dict[str, Any]:
+            if clash == signature:
+                return _finding("SEL-PROXY-SHADOW", "major",
+                                f"{signature} exists on both the proxy and the implementation: the proxy answers and the implementation is unreachable")
+            return _finding("SEL-PROXY-CLASH", "blocker",
+                            f"proxy function {signature} and implementation function {clash} share selector 0x{sel}")
+
+        findings.extend(
+            proxy_finding(signature, sel, clash)
+            for signature in sorted(set(others))
+            for sel in (_keccak256(signature.encode())[:4].hex(),)
+            for clash in by_selector.get(sel, []))
+        findings.extend(
+            _finding("SEL-CONSTANT-MISMATCH", "blocker",
+                     f"declared selector {item['selector'].lower()} for {item['signature']} is wrong, the real selector is 0x{actual}")
+            for item in expected
+            if (actual := _keccak256(item["signature"].encode())[:4].hex()) != item["selector"][2:].lower())
+        # one term per unique signature: two signatures that share a selector both count
+        interface_id = reduce(xor, (int(sel, 16) for sel in selector_of.values()), 0)
         unique_events = sorted(set(events))
         listed, total = _finish(findings)
         return {
@@ -398,50 +383,55 @@ def abi_diff(payload: dict[str, Any]) -> dict[str, Any]:
         if "state" in new:
             return new
         findings: list[dict[str, Any]] = []
-        added = removed = changed = 0
         labels = {"function": ("FN", "function", "blocker"), "event": ("EVENT", "event", "major"), "error": ("ERROR", "error", "minor")}
-        for kind, (prefix, noun, gone_severity) in labels.items():
+
+        def diff_kind(kind: str, prefix: str, noun: str, gone_severity: str) -> tuple[int, int, int]:
+            """Findings for signatures of one kind that disappeared, appeared or were re-typed; returns (added, removed, changed)."""
             old_sigs = sorted(s for k, s in old if k == kind)
             new_sigs = sorted(s for k, s in new if k == kind)
             gone = [s for s in old_sigs if s not in new_sigs]
             fresh = [s for s in new_sigs if s not in old_sigs]
             rule_changed = {"function": "FN-SELECTOR-CHANGED", "event": "EVENT-SIGNATURE-CHANGED", "error": "ERROR-SIGNATURE-CHANGED"}[kind]
-            for name in sorted({_sig_name(s) for s in gone} & {_sig_name(s) for s in fresh}):
-                pairs = list(zip([s for s in gone if _sig_name(s) == name], [s for s in fresh if _sig_name(s) == name]))
-                for before, after in pairs:
-                    gone.remove(before)
-                    fresh.remove(after)
-                    changed += 1
-                    if kind == "event":
-                        detail = f"topic0 0x{_keccak_hex(before)[:8]}.. -> 0x{_keccak_hex(after)[:8]}.."
-                    else:
-                        detail = f"selector 0x{_keccak256(before.encode())[:4].hex()} -> 0x{_keccak256(after.encode())[:4].hex()}"
-                    findings.append(_finding(rule_changed, gone_severity,
-                                             f"{noun} {before} became {after} ({detail}): existing {'callers' if kind == 'function' else 'consumers'} no longer match"))
-            for s in gone:
-                removed += 1
-                findings.append(_finding(f"{prefix}-REMOVED", gone_severity, f"{noun} {s} was removed"))
-            for s in fresh:
-                added += 1
-                findings.append(_finding(f"{prefix}-ADDED", "info", f"{noun} {s} was added"))
-        for (kind, signature), before in sorted(old.items()):
-            after = new.get((kind, signature))
-            if after is None:
-                continue
+            pairs = [pair
+                     for name in sorted({_sig_name(s) for s in gone} & {_sig_name(s) for s in fresh})
+                     for pair in zip([s for s in gone if _sig_name(s) == name], [s for s in fresh if _sig_name(s) == name])]
+
+            def retyped(before: str, after: str) -> None:
+                gone.remove(before)
+                fresh.remove(after)
+                if kind == "event":
+                    detail = f"topic0 0x{_keccak_hex(before)[:8]}.. -> 0x{_keccak_hex(after)[:8]}.."
+                else:
+                    detail = f"selector 0x{_keccak256(before.encode())[:4].hex()} -> 0x{_keccak256(after.encode())[:4].hex()}"
+                findings.append(_finding(rule_changed, gone_severity,
+                                         f"{noun} {before} became {after} ({detail}): existing {'callers' if kind == 'function' else 'consumers'} no longer match"))
+
+            kernel.each_star(retyped, pairs)
+            findings.extend(_finding(f"{prefix}-REMOVED", gone_severity, f"{noun} {s} was removed") for s in gone)
+            findings.extend(_finding(f"{prefix}-ADDED", "info", f"{noun} {s} was added") for s in fresh)
+            return len(fresh), len(gone), len(pairs)
+
+        added, removed, retyped_count = map(sum, zip(*(diff_kind(kind, *label) for kind, label in labels.items())))
+
+        def modifications(kind: str, signature: str, before: dict[str, Any], after: dict[str, Any]) -> Iterator[dict[str, Any]]:
             if kind == "function":
                 severity = _mutability_change(before["mutability"], after["mutability"])
                 if severity:
-                    changed += 1
-                    findings.append(_finding("FN-MUTABILITY-CHANGED", severity,
-                                             f"{signature} changed stateMutability {before['mutability']} -> {after['mutability']}"))
+                    yield _finding("FN-MUTABILITY-CHANGED", severity,
+                                   f"{signature} changed stateMutability {before['mutability']} -> {after['mutability']}")
                 if before["returns"] is not None and after["returns"] is not None and before["returns"] != after["returns"]:
-                    changed += 1
-                    findings.append(_finding("FN-RETURNS-CHANGED", "major",
-                                             f"{signature} returns ({after['returns']}) instead of ({before['returns']}): callers decode the wrong data"))
+                    yield _finding("FN-RETURNS-CHANGED", "major",
+                                   f"{signature} returns ({after['returns']}) instead of ({before['returns']}): callers decode the wrong data")
             elif kind == "event" and before["indexed"] is not None and after["indexed"] is not None and before["indexed"] != after["indexed"]:
-                changed += 1
-                findings.append(_finding("EVENT-INDEXED-CHANGED", "major",
-                                         f"event {signature} changed which parameters are indexed: the log topic layout differs and indexers misdecode"))
+                yield _finding("EVENT-INDEXED-CHANGED", "major",
+                               f"event {signature} changed which parameters are indexed: the log topic layout differs and indexers misdecode")
+
+        modified = [finding
+                    for (kind, signature), before in sorted(old.items())
+                    if (after := new.get((kind, signature))) is not None
+                    for finding in modifications(kind, signature, before, after)]
+        findings += modified
+        changed = retyped_count + len(modified)
         listed, total = _finish(findings)
         breaking = sum(1 for f in findings if SEVERITY_RANK[f["severity"]] >= SEVERITY_RANK["major"])
         return {"state": "SUCCESS", "added": added, "removed": removed, "changed": changed, "breaking": breaking,
@@ -473,27 +463,34 @@ _TOKEN = re.compile(r"[\w$.:()<>,\[\]/#@~+-]*\Z")
 
 def _layout(field: str, items: list[dict[str, Any]]) -> list[dict[str, Any]] | dict[str, Any]:
     """Validated variables of a solc storageLayout (label, slot, offset, type, numberOfBytes) or an INVALID_INPUT dict."""
-    variables, seen = [], set()
-    for i, item in enumerate(items):
+    variables: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def admit(i: int, item: dict[str, Any]) -> str | None:
         if not all(_TOKEN.match(item.get(part, "x")) for part in ("label", "type", "contract")):
-            return _invalid(field, f"{field}[{i}] label, type and contract must be identifier-like tokens without spaces")
+            return f"{field}[{i}] label, type and contract must be identifier-like tokens without spaces"
         slot, offset, size = item["slot"], item["offset"], item["bytes"]
         key = (item.get("contract", ""), item["label"])
         if key in seen:
-            return _invalid(field, f"{field}[{i}] repeats variable {item['label']!r}")
+            return f"{field}[{i}] repeats variable {item['label']!r}"
         seen.add(key)
         if size <= 32 and offset + size > 32:
-            return _invalid(field, f"{field}[{i}] {item['label']!r}: offset {offset} + {size} bytes crosses the end of its slot")
+            return f"{field}[{i}] {item['label']!r}: offset {offset} + {size} bytes crosses the end of its slot"
         if size > 32 and (offset != 0 or size % 32):
-            return _invalid(field, f"{field}[{i}] {item['label']!r}: a multi-slot variable starts at offset 0 and spans whole slots")
+            return f"{field}[{i}] {item['label']!r}: a multi-slot variable starts at offset 0 and spans whole slots"
         start = slot * 32 + offset
         variables.append({"key": key, "label": item["label"], "slot": slot, "offset": offset, "start": start, "end": start + size,
                           "bytes": size, "type": _comparable_type(item["type"]),
                           "gap": bool(_GAP.match(item["label"])) and item["type"].startswith("t_array")})
+        return None
+
+    if (message := kernel.first_star(admit, enumerate(items))) is not None:
+        return _invalid(field, message)
     ordered = sorted(variables, key=lambda v: (v["start"], v["end"]))
-    for a, b in zip(ordered, ordered[1:]):
-        if b["start"] < a["end"]:
-            return _invalid(field, f"{field}: {a['label']!r} and {b['label']!r} overlap in slot {b['slot']}")
+    overlap = next(((a, b) for a, b in pairwise(ordered) if b["start"] < a["end"]), None)
+    if overlap is not None:
+        a, b = overlap
+        return _invalid(field, f"{field}: {a['label']!r} and {b['label']!r} overlap in slot {b['slot']}")
     return ordered
 
 
@@ -515,79 +512,78 @@ def storage_layout(payload: dict[str, Any]) -> dict[str, Any]:
         new = _layout("new_layout", payload["new_layout"])
         if isinstance(new, dict):
             return new
-        findings: list[dict[str, Any]] = []
         new_by_key = {v["key"]: v for v in new}
         new_by_start = {v["start"]: v for v in new}
         old_keys = {v["key"] for v in old}
         old_end = max(v["end"] for v in old)
         matched: set[tuple[str, str]] = set()
-        for o in old:
-            if o["gap"]:
-                continue
+
+        def old_variable_finding(o: dict[str, Any]) -> dict[str, Any] | None:
             n = new_by_key.get(o["key"])
             if n is not None:
                 matched.add(n["key"])
                 if n["start"] != o["start"]:
-                    findings.append(_finding("STORAGE-MOVED", "blocker",
-                                             f"{o['label']} moved from {_where(o)} to {_where(n)}: every later read returns another variable's data"))
-                elif n["type"] != o["type"] or n["bytes"] != o["bytes"]:
+                    return _finding("STORAGE-MOVED", "blocker",
+                                    f"{o['label']} moved from {_where(o)} to {_where(n)}: every later read returns another variable's data")
+                if n["type"] != o["type"] or n["bytes"] != o["bytes"]:
                     same_size = n["bytes"] == o["bytes"]
                     change = f"changed type {o['type']} -> {n['type']}" if n["type"] != o["type"] else "changed size"
-                    findings.append(_finding("STORAGE-TYPE-CHANGED", "major" if same_size else "blocker",
-                                             f"{o['label']} {change} ({o['bytes']} -> {n['bytes']} bytes): "
-                                             + ("stored bits are reinterpreted" if same_size else "the variable no longer fits its old footprint")))
-                continue
+                    return _finding("STORAGE-TYPE-CHANGED", "major" if same_size else "blocker",
+                                    f"{o['label']} {change} ({o['bytes']} -> {n['bytes']} bytes): "
+                                    + ("stored bits are reinterpreted" if same_size else "the variable no longer fits its old footprint"))
+                return None
             at = new_by_start.get(o["start"])
             if at is not None and at["key"] not in old_keys:
                 matched.add(at["key"])
                 if at["type"] == o["type"] and at["bytes"] == o["bytes"]:
-                    findings.append(_finding("STORAGE-RENAMED", "minor", f"{o['label']} at {_where(o)} is now called {at['label']} with the same type"))
-                else:
-                    detail = at["type"] if at["type"] != o["type"] else f"same type, {o['bytes']} -> {at['bytes']} bytes"
-                    findings.append(_finding("STORAGE-REPLACED", "blocker",
-                                             f"{o['label']} ({o['type']}) at {_where(o)} was replaced by {at['label']} ({detail})"))
-                continue
+                    return _finding("STORAGE-RENAMED", "minor", f"{o['label']} at {_where(o)} is now called {at['label']} with the same type")
+                detail = at["type"] if at["type"] != o["type"] else f"same type, {o['bytes']} -> {at['bytes']} bytes"
+                return _finding("STORAGE-REPLACED", "blocker",
+                                f"{o['label']} ({o['type']}) at {_where(o)} was replaced by {at['label']} ({detail})")
             hit_vars = [v for v in new if not v["gap"] and v["start"] < o["end"] and o["start"] < v["end"]]
             if hit_vars:
                 matched.update(v["key"] for v in hit_vars)  # reported once, here, not again as new variables
-                findings.append(_finding("STORAGE-COLLISION", "blocker",
-                                         f"{o['label']} at {_where(o)} was dropped and {', '.join(sorted(v['label'] for v in hit_vars))} now occupies its bytes"))
-            else:
-                findings.append(_finding("STORAGE-REMOVED", "major", f"{o['label']} at {_where(o)} was deleted: its data stays in storage and the slot may be reused later"))
-        appended = 0
+                return _finding("STORAGE-COLLISION", "blocker",
+                                f"{o['label']} at {_where(o)} was dropped and {', '.join(sorted(v['label'] for v in hit_vars))} now occupies its bytes")
+            return _finding("STORAGE-REMOVED", "major", f"{o['label']} at {_where(o)} was deleted: its data stays in storage and the slot may be reused later")
+
+        findings: list[dict[str, Any]] = list(filter(None, map(old_variable_finding, (v for v in old if not v["gap"]))))
         old_gaps = [v for v in old if v["gap"]]
-        for g in old_gaps:
+
+        def gap_finding(g: dict[str, Any]) -> dict[str, Any] | None:
             ng = new_by_key.get(g["key"]) or next((v for v in new if v["gap"]), None)
             if ng is None:
-                findings.append(_finding("STORAGE-GAP-REMOVED", "major", f"{g['label']} ({g['bytes'] // 32} slots) was removed: no headroom is left for later upgrades"))
-            elif ng["end"] > g["end"]:
-                findings.append(_finding("STORAGE-GAP-GREW", "blocker", f"{g['label']} now ends at byte {ng['end']} instead of {g['end']}: inheriting contracts shift"))
-            elif ng["end"] < g["end"]:
-                findings.append(_finding("STORAGE-GAP-SHRUNK", "blocker", f"{g['label']} now ends {(g['end'] - ng['end'])} bytes earlier than before: inheriting contracts shift"))
-            elif ng["start"] > g["start"]:
-                findings.append(_finding("STORAGE-GAP-CONSUMED", "info", f"{(ng['start'] - g['start'])} bytes of {g['label']} were used by new variables, its end is unchanged"))
-        for n in new:
-            if n["key"] in matched or n["key"] in old_keys or n["gap"]:
-                continue
+                return _finding("STORAGE-GAP-REMOVED", "major", f"{g['label']} ({g['bytes'] // 32} slots) was removed: no headroom is left for later upgrades")
+            if ng["end"] > g["end"]:
+                return _finding("STORAGE-GAP-GREW", "blocker", f"{g['label']} now ends at byte {ng['end']} instead of {g['end']}: inheriting contracts shift")
+            if ng["end"] < g["end"]:
+                return _finding("STORAGE-GAP-SHRUNK", "blocker", f"{g['label']} now ends {(g['end'] - ng['end'])} bytes earlier than before: inheriting contracts shift")
+            if ng["start"] > g["start"]:
+                return _finding("STORAGE-GAP-CONSUMED", "info", f"{(ng['start'] - g['start'])} bytes of {g['label']} were used by new variables, its end is unchanged")
+            return None
+
+        findings.extend(filter(None, map(gap_finding, old_gaps)))
+        introduced = [n for n in new if not (n["key"] in matched or n["key"] in old_keys or n["gap"])]
+        appended = sum(n["start"] >= old_end for n in introduced)
+
+        def introduced_finding(n: dict[str, Any]) -> dict[str, Any] | None:
             if n["start"] >= old_end:
-                appended += 1
                 # a gap only protects the contract that declares it: a variable of another declaring contract (when both name theirs) is no shift
                 if any(g["end"] == old_end and not (g["key"][0] and n["key"][0] and g["key"][0] != n["key"][0]) for g in old_gaps):
-                    findings.append(_finding("STORAGE-APPENDED-AFTER-GAP", "major",
-                                             f"{n['label']} was appended at {_where(n)} after the trailing gap: inheriting contracts shift, consume the gap instead"))
-                else:
-                    findings.append(_finding("STORAGE-APPENDED", "info", f"{n['label']} was appended at {_where(n)} after the old layout"))
-                continue
+                    return _finding("STORAGE-APPENDED-AFTER-GAP", "major",
+                                    f"{n['label']} was appended at {_where(n)} after the trailing gap: inheriting contracts shift, consume the gap instead")
+                return _finding("STORAGE-APPENDED", "info", f"{n['label']} was appended at {_where(n)} after the old layout")
             if any(g["start"] <= n["start"] and n["end"] <= g["end"] for g in old_gaps):
-                continue
+                return None
             hits = sorted(o["label"] for o in old if not o["gap"] and o["start"] < n["end"] and n["start"] < o["end"])
             if hits:
-                findings.append(_finding("STORAGE-COLLISION", "blocker", f"{n['label']} at {_where(n)} overlaps existing variable(s) {', '.join(hits)}"))
-            elif n["end"] > old_end:  # it begins inside the old layout and ends past its end: inheriting contracts shift
-                findings.append(_finding("STORAGE-PAST-OLD-END", "blocker", f"{n['label']} at {_where(n)} runs past the old layout end (byte {old_end}): inheriting contracts shift"))
-            else:
-                findings.append(_finding("STORAGE-FILLED-FREE-SPACE", "minor",
-                                         f"{n['label']} was placed in unused space inside the old layout at {_where(n)}: contracts inheriting this one may already use it"))
+                return _finding("STORAGE-COLLISION", "blocker", f"{n['label']} at {_where(n)} overlaps existing variable(s) {', '.join(hits)}")
+            if n["end"] > old_end:  # it begins inside the old layout and ends past its end: inheriting contracts shift
+                return _finding("STORAGE-PAST-OLD-END", "blocker", f"{n['label']} at {_where(n)} runs past the old layout end (byte {old_end}): inheriting contracts shift")
+            return _finding("STORAGE-FILLED-FREE-SPACE", "minor",
+                            f"{n['label']} was placed in unused space inside the old layout at {_where(n)}: contracts inheriting this one may already use it")
+
+        findings.extend(filter(None, map(introduced_finding, introduced)))
         listed, total = _finish(findings)
         breaking = sum(1 for f in findings if SEVERITY_RANK[f["severity"]] >= SEVERITY_RANK["major"])
         return {"state": "SUCCESS", "old_variables": len(old), "new_variables": len(new), "appended": appended, "breaking": breaking,
@@ -713,59 +709,64 @@ def erc_conformance(payload: dict[str, Any]) -> dict[str, Any]:
             return abi
         ids = payload.get("erc165_ids")
         if ids is not None:
-            for i, value in enumerate(ids):
-                if not _is_hex(value, 4):
-                    return _invalid("erc165_ids", f"erc165_ids[{i}] must be 0x followed by 8 hex digits")
+            bad = next((i for i, value in enumerate(ids) if not _is_hex(value, 4)), None)
+            if bad is not None:
+                return _invalid("erc165_ids", f"erc165_ids[{bad}] must be 0x followed by 8 hex digits")
         functions, events = _ERC_TABLE[standard]
-        findings: list[dict[str, Any]] = []
-        missing = 0
-        interface_id = 0
-        for row in functions:
-            if row[3] and (standard != "erc4626" or row not in _ERC20_FUNCTIONS):
-                interface_id ^= int.from_bytes(_keccak256(row[0].encode())[:4], "big")
-        for signature, mutability_class, returns, in_id, required in functions:
+        interface_id = reduce(xor, (int.from_bytes(_keccak256(row[0].encode())[:4], "big")
+                                    for row in functions if row[3] and (standard != "erc4626" or row not in _ERC20_FUNCTIONS)), 0)
+
+        def function_findings(signature: str, mutability_class: str, returns: str, required: bool) -> Iterator[dict[str, Any]]:
             entry = abi.get(("function", signature))
             if entry is None:
                 if required:
-                    missing += 1
-                    findings.append(_finding("ERC-MISSING-FN", "blocker", f"{standard.upper()} requires function {signature}"))
+                    yield _finding("ERC-MISSING-FN", "blocker", f"{standard.upper()} requires function {signature}")
                 else:
-                    findings.append(_finding("ERC-OPTIONAL-FN-MISSING", "info", f"optional function {signature} is not implemented (wallets and explorers read it)"))
-                continue
+                    yield _finding("ERC-OPTIONAL-FN-MISSING", "info", f"optional function {signature} is not implemented (wallets and explorers read it)")
+                return
             if entry["mutability"] not in _MUTABILITY_OK[mutability_class]:
-                findings.append(_finding("ERC-MUTABILITY", "major",
-                                         f"{signature} is {entry['mutability']}, the standard declares it {' or '.join(_MUTABILITY_OK[mutability_class])}"))
+                yield _finding("ERC-MUTABILITY", "major",
+                               f"{signature} is {entry['mutability']}, the standard declares it {' or '.join(_MUTABILITY_OK[mutability_class])}")
             if entry["returns"] is not None and entry["returns"] != returns:
-                findings.append(_finding("ERC-RETURNS", "major", f"{signature} returns ({entry['returns']}), the standard returns ({returns})"))
-        for signature, indexed, required in events:
+                yield _finding("ERC-RETURNS", "major", f"{signature} returns ({entry['returns']}), the standard returns ({returns})")
+
+        findings: list[dict[str, Any]] = [
+            finding
+            for signature, mutability_class, returns, _, required in functions
+            for finding in function_findings(signature, mutability_class, returns, required)]
+
+        def event_finding(signature: str, indexed: tuple[bool, ...], required: bool) -> dict[str, Any] | None:
             entry = abi.get(("event", signature))
             if entry is None:
                 if required:
-                    missing += 1
-                    findings.append(_finding("ERC-MISSING-EVENT", "blocker", f"{standard.upper()} requires event {signature}"))
-                else:
-                    findings.append(_finding("ERC-OPTIONAL-EVENT-MISSING", "info", f"optional event {signature} is not declared"))
-            elif entry["indexed"] is not None and tuple(entry["indexed"]) != indexed:
-                findings.append(_finding("ERC-EVENT-INDEXED", "major",
-                                         f"event {signature} must index parameters {[i + 1 for i, flag in enumerate(indexed) if flag]} "
-                                         f"but indexes {[i + 1 for i, flag in enumerate(entry['indexed']) if flag]}"))
+                    return _finding("ERC-MISSING-EVENT", "blocker", f"{standard.upper()} requires event {signature}")
+                return _finding("ERC-OPTIONAL-EVENT-MISSING", "info", f"optional event {signature} is not declared")
+            if entry["indexed"] is not None and tuple(entry["indexed"]) != indexed:
+                return _finding("ERC-EVENT-INDEXED", "major",
+                                f"event {signature} must index parameters {[i + 1 for i, flag in enumerate(indexed) if flag]} "
+                                f"but indexes {[i + 1 for i, flag in enumerate(entry['indexed']) if flag]}")
+            return None
+
+        findings.extend(filter(None, starmap(event_finding, events)))
+        missing = (sum(1 for signature, _, _, _, required in functions if required and ("function", signature) not in abi)
+                   + sum(1 for signature, _, required in events if required and ("event", signature) not in abi))
         required_ids = _ERC165_REQUIRED.get(standard)
         if required_ids:
             if ids is None:
                 findings.append(_finding("ERC165-UNCHECKED", "info", "erc165_ids was not supplied: the supportsInterface answers were not verified"))
             else:
                 claimed = {value.lower() for value in ids}
-                for needed in ("0x01ffc9a7",) + required_ids:
-                    if needed not in claimed:
-                        findings.append(_finding("ERC165-ID-MISSING", "major", f"supportsInterface must return true for {needed}"))
+                findings.extend(_finding("ERC165-ID-MISSING", "major", f"supportsInterface must return true for {needed}")
+                                for needed in ("0x01ffc9a7",) + required_ids if needed not in claimed)
                 if "0xffffffff" in claimed:
                     findings.append(_finding("ERC165-INVALID-ID", "blocker", "supportsInterface(0xffffffff) must return false (EIP-165)"))
-        for claimed_id in sorted({value.lower() for value in (ids or [])} & set(_ERC165_EXTENSIONS)):
-            label, promised = _ERC165_EXTENSIONS[claimed_id]
-            for signature, returns in promised:
-                entry = abi.get(("function", signature))
-                if entry is None or (entry["returns"] is not None and entry["returns"] != returns):
-                    findings.append(_finding("ERC165-EXTENSION-INCOMPLETE", "major", f"{claimed_id} ({label}) is claimed but {signature} returning ({returns}) is not exposed"))
+        findings.extend(
+            _finding("ERC165-EXTENSION-INCOMPLETE", "major", f"{claimed_id} ({label}) is claimed but {signature} returning ({returns}) is not exposed")
+            for claimed_id in sorted({value.lower() for value in (ids or [])} & set(_ERC165_EXTENSIONS))
+            for label, promised in (_ERC165_EXTENSIONS[claimed_id],)
+            for signature, returns in promised
+            for entry in (abi.get(("function", signature)),)
+            if entry is None or (entry["returns"] is not None and entry["returns"] != returns))
         listed, total = _finish(findings)
         return {"state": "SUCCESS", "standard": standard,
                 "required_functions": sum(1 for row in functions if row[4]), "required_events": sum(1 for row in events if row[2]),
@@ -810,28 +811,37 @@ def _walk_bases(contract: dict[str, Any], by_name: dict[str, dict[str, Any]], ma
     """`_inherits` with its walk state: (found, unresolved, cut), where cut is True when a base already on the walk path (`seen`)
     was named. A base walked without a cut has no cycle below it, so its result does not depend on the path that reached it and
     is kept in `done`: a diamond of inheritance is walked once, not once per path."""
-    steps[0] -= 1
-    if steps[0] < 0:
-        raise _BaseWalkTooLarge()
-    unresolved = cut = False
-    for base in contract["bases"]:
+
+    def enter() -> None:
+        steps[0] -= 1
+        if steps[0] < 0:
+            raise _BaseWalkTooLarge()
+
+    # `walked` collects (unresolved, cut) of every base that did not reach the marker
+    def reaches_marker(base: str, owner: str, path: frozenset[str], walked: list[tuple[bool, bool]]) -> bool:
         if marker in base:
-            return True, False, False
-        if base in by_name and base not in seen:
-            if base in done:
-                unresolved = unresolved or done[base]
-                continue
-            found, unknown, inner_cut = _walk_bases(by_name[base], by_name, marker, seen | {contract["name"]}, done, steps)
-            if found:
-                return True, False, False
-            unresolved = unresolved or unknown
-            cut = cut or inner_cut
+            return True
+        if base not in by_name or base in path:
+            walked.append((True, base in path))
+        elif base in done:
+            walked.append((done[base], False))
+        else:
+            enter()
+            target, below = by_name[base], list[tuple[bool, bool]]()
+            # any(map(...)) adds no generator frame: one Python frame per inheritance level
+            if any(map(reaches_marker, target["bases"], repeat(target["name"]), repeat(path | {owner}), repeat(below))):
+                return True
+            unknown, inner_cut = any(u for u, _ in below), any(c for _, c in below)
+            walked.append((unknown, inner_cut))
             if not inner_cut:
                 done[base] = unknown
-        else:
-            unresolved = True
-            cut = cut or base in seen
-    return False, unresolved, cut
+        return False
+
+    enter()
+    walked: list[tuple[bool, bool]] = []
+    if any(map(reaches_marker, contract["bases"], repeat(contract["name"]), repeat(seen), repeat(walked))):
+        return True, False, False
+    return False, any(unresolved for unresolved, _ in walked), any(cut for _, cut in walked)
 
 
 def upgrade_safety(payload: dict[str, Any]) -> dict[str, Any]:
@@ -852,52 +862,59 @@ def upgrade_safety(payload: dict[str, Any]) -> dict[str, Any]:
         by_name = {c["name"]: c for c in parsed}
         immutable_allowed = bool(re.search(r"@custom:oz-upgrades-unsafe-allow[^\n]*state-variable-immutable", payload["source"]))
         findings: list[dict[str, Any]] = []
-        for contract in chosen:
+        initializer_mods = ("initializer", "reinitializer", "onlyInitializing")
+
+        def review(contract: dict[str, Any]) -> dict[str, Any] | None:
             index = L.visible_index(contract, parsed)
             name = contract["name"]
             fns = contract["functions"]
             state_vars = [v for v in contract["state_vars"] if not v["constant"] and not v["immutable"]]
             immutables = {v["name"] for v in contract["state_vars"] if v["immutable"]}
             concrete = not contract["abstract"]
-            for ctor in (f for f in fns if f["kind"] == "constructor"):
-                statements = [s.strip() for s in ctor["body"].split(";") if s.strip()]
-                rest = [s for s in statements if re.sub(r"\s+", "", s) != "_disableInitializers()"
-                        and re.split(r"[^\w$]", s.strip(), maxsplit=1)[0] not in immutables]
-                if rest:
-                    findings.append(_finding("UPG-CONSTRUCTOR-STATE", "major",
-                                             f"{name}: the constructor runs only for the implementation, state it sets is invisible to the proxy; move it to an initializer"))
+
+            def sets_state(ctor: dict[str, Any]) -> bool:
+                statements = (s.strip() for s in ctor["body"].split(";"))
+                return any(re.sub(r"\s+", "", s) != "_disableInitializers()"
+                           and re.split(r"[^\w$]", s, maxsplit=1)[0] not in immutables for s in statements if s)
+
+            findings.extend(
+                _finding("UPG-CONSTRUCTOR-STATE", "major",
+                         f"{name}: the constructor runs only for the implementation, state it sets is invisible to the proxy; move it to an initializer")
+                for ctor in fns if ctor["kind"] == "constructor" and sets_state(ctor))
             if concrete and not any("_disableInitializers" in f["body"] for f in fns if f["kind"] == "constructor"):
                 findings.append(_finding("UPG-NO-DISABLE-INITIALIZERS", "major" if pattern == "uups" else "minor",
                                          f"{name}: no constructor calls _disableInitializers(): anyone can initialize the bare implementation"
                                          + (" and, through UUPS, upgrade it to a contract that selfdestructs (before EIP-6780 that bricks every proxy)" if pattern == "uups" else "")))
-            initializer_mods = ("initializer", "reinitializer", "onlyInitializing")
             has_initializer = any(m in initializer_mods for f in fns for m, _ in f["modifiers"]) or any(re.match(r"initialize\w*$", f["name"]) for f in fns)
             if concrete and not has_initializer and (state_vars or any(b.endswith("Upgradeable") for b in contract["bases"])):
                 findings.append(_finding("UPG-NO-INITIALIZER", "minor", f"{name}: has state or upgradeable bases but no initializer"))
-            for fn in fns:
-                if fn["kind"] != "function":
-                    continue
+
+            def function_hazards(fn: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 if re.match(r"(initialize\w*|init)$", fn["name"]) and fn["visibility"] in ("public", "external") and fn["has_body"]:
                     if not any(m in initializer_mods for m, _ in fn["modifiers"]) and not L.guards(fn, index):
-                        findings.append(_finding("UPG-INIT-UNGUARDED", "blocker", f"{name}.{fn['signature']} has no initializer modifier and no access control: it can be re-run by anyone"))
+                        yield _finding("UPG-INIT-UNGUARDED", "blocker", f"{name}.{fn['signature']} has no initializer modifier and no access control: it can be re-run by anyone")
                 if re.match(r"__\w+_init(_unchained)?$", fn["name"]) and fn["visibility"] == "internal" and not any(m == "onlyInitializing" for m, _ in fn["modifiers"]):
-                    findings.append(_finding("UPG-INIT-HELPER-UNGUARDED", "minor", f"{name}.{fn['signature']} is an init helper without onlyInitializing"))
+                    yield _finding("UPG-INIT-HELPER-UNGUARDED", "minor", f"{name}.{fn['signature']} is an init helper without onlyInitializing")
                 if re.search(r"\b(selfdestruct|suicide)\s*\(", fn["body"]):
-                    findings.append(_finding("UPG-SELFDESTRUCT", "blocker", f"{name}.{fn['signature']} can selfdestruct: before EIP-6780 (Cancun) a destroyed implementation bricks every proxy, since Cancun it only deletes code created in the same transaction; the OpenZeppelin Upgrades plugin still rejects it"))
+                    yield _finding("UPG-SELFDESTRUCT", "blocker", f"{name}.{fn['signature']} can selfdestruct: before EIP-6780 (Cancun) a destroyed implementation bricks every proxy, since Cancun it only deletes code created in the same transaction; the OpenZeppelin Upgrades plugin still rejects it")
                 if re.search(r"(?<![\w$])delegatecall\s*\(|\bfunctionDelegateCall\s*\(", fn["body"]):
-                    findings.append(_finding("UPG-DELEGATECALL", "major", f"{name}.{fn['signature']} delegatecalls: a malicious target can selfdestruct or overwrite proxy storage"))
-            for var in contract["state_vars"]:
+                    yield _finding("UPG-DELEGATECALL", "major", f"{name}.{fn['signature']} delegatecalls: a malicious target can selfdestruct or overwrite proxy storage")
+
+            findings.extend(finding for fn in fns if fn["kind"] == "function" for finding in function_hazards(fn))
+
+            def state_hazards(var: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 if var["initial_value"] and not var["constant"] and not var["immutable"]:
-                    findings.append(_finding("UPG-INLINE-INIT", "major", f"{name}.{var['name']} has an initial value that the proxy never sees; assign it in the initializer"))
+                    yield _finding("UPG-INLINE-INIT", "major", f"{name}.{var['name']} has an initial value that the proxy never sees; assign it in the initializer")
                 if var["immutable"]:
-                    findings.append(_finding("UPG-IMMUTABLE", "info" if immutable_allowed else "major",
-                                             f"{name}.{var['name']} is immutable: its value lives in the implementation code" + ("" if immutable_allowed else " (annotate with @custom:oz-upgrades-unsafe-allow state-variable-immutable once reviewed)")))
+                    yield _finding("UPG-IMMUTABLE", "info" if immutable_allowed else "major",
+                                   f"{name}.{var['name']} is immutable: its value lives in the implementation code" + ("" if immutable_allowed else " (annotate with @custom:oz-upgrades-unsafe-allow state-variable-immutable once reviewed)"))
+
+            findings.extend(finding for var in contract["state_vars"] for finding in state_hazards(var))
             gaps = [v for v in contract["state_vars"] if _GAP.match(v["name"])]
             if contract["abstract"] and state_vars and not gaps:
                 findings.append(_finding("UPG-NO-GAP", "minor", f"{name}: abstract base with state but no __gap: adding a variable later shifts every inheriting contract"))
-            for gap in gaps:
-                if not re.search(r"\[\d+\]$", gap["type"]):
-                    findings.append(_finding("UPG-GAP-TYPE", "minor", f"{name}.{gap['name']} should be a fixed-size array such as uint256[50]"))
+            findings.extend(_finding("UPG-GAP-TYPE", "minor", f"{name}.{gap['name']} should be a fixed-size array such as uint256[50]")
+                            for gap in gaps if not re.search(r"\[\d+\]$", gap["type"]))
             try:
                 inherits_uups, unresolved = _inherits(contract, by_name, "UUPS")
             except _BaseWalkTooLarge:
@@ -909,9 +926,13 @@ def upgrade_safety(payload: dict[str, Any]) -> dict[str, Any]:
                                                             if unresolved else "pattern is uups but the implementation has no upgrade function: the proxy can never be upgraded")))
             if pattern != "uups" and inherits_uups:
                 findings.append(_finding("UPG-UUPS-IN-NON-UUPS", "minor", f"{name}: inherits UUPS upgrade logic although the pattern is {pattern}; remove it or the upgrade path is duplicated"))
-            for fn in (f for f in fns if f["name"] == "_authorizeUpgrade"):
-                if not L.guards(fn, index):
-                    findings.append(_finding("UPG-UUPS-UNPROTECTED", "blocker", f"{name}._authorizeUpgrade has no access control: anyone can replace the implementation"))
+            findings.extend(
+                _finding("UPG-UUPS-UNPROTECTED", "blocker", f"{name}._authorizeUpgrade has no access control: anyone can replace the implementation")
+                for fn in fns if fn["name"] == "_authorizeUpgrade" and not L.guards(fn, index))
+            return None
+
+        if (invalid := kernel.first(review, chosen)) is not None:
+            return invalid
         findings += _incomplete_source(payload["source"], len(chosen))
         listed, total = _finish(findings)
         return {"state": "SUCCESS", "pattern": pattern, "contracts_checked": len(chosen),
@@ -987,47 +1008,51 @@ def access_matrix(payload: dict[str, Any]) -> dict[str, Any]:
         by_design = set(payload.get("public_by_design", []))
         findings: list[dict[str, Any]] = []
         roles: dict[str, list[str]] = {}
-        state_changing = guarded = unprotected = 0
-        for contract in chosen:
-            index = L.visible_index(contract, parsed)
-            for fn in contract["functions"]:
-                if not (fn["kind"] in L.ENTRY_KINDS and fn["visibility"] in ("public", "external") and fn["mutability"] in ("nonpayable", "payable") and fn["has_body"]):
-                    continue
-                label = _short(f"{contract['name']}.{fn['signature']}")
-                state_changing += 1
-                found = L.guards(fn, index)
-                if fn["name"] not in by_design:
-                    unverified = L.unverified_calls(fn, index)
-                    if unverified:
-                        callees = ", ".join(_short(name) for name in unverified)
-                        findings.append(_finding("ACCESS-UNVERIFIED-CALL-BEFORE-GUARD", "major",
-                                                 f"{label} calls {callees} before its access guard, and no function of that name is defined in this source: unverified call before guard"))
-                if found:
-                    guarded += 1
-                    for role in found:
-                        roles.setdefault(_short(role), []).append(label)
-                    continue
-                if fn["name"] in by_design:
-                    continue
-                unprotected += 1
-                if any(m in ("initializer", "reinitializer") for m, _ in fn["modifiers"]):
-                    findings.append(_finding("ACCESS-INITIALIZER-OPEN", "minor", f"{label} can be called by anyone once (initializer): deploy and initialize atomically"))
-                elif fn["kind"] in ("fallback", "receive") and _ROLE_WRITE.search(fn["body"]):
-                    findings.append(_finding("ACCESS-UNPROTECTED-FALLBACK", "blocker", f"{label} writes an owner or role variable with no access control: any caller can take over the contract"))
-                elif _is_privileged(fn["name"]):
-                    findings.append(_finding("ACCESS-UNPROTECTED-PRIVILEGED", "blocker", f"{label} is a privileged operation with no access control"))
-                elif _is_admin_verb(fn["name"]):
-                    findings.append(_finding("ACCESS-UNPROTECTED-ADMIN", "major", f"{label} looks like an admin operation and has no access control"))
-                else:
-                    findings.append(_finding("ACCESS-UNPROTECTED-WRITER", "minor", f"{label} changes state and is callable by anyone; list it in public_by_design if intended"))
+
+        def judge(contract: dict[str, Any], index: Any, fn: dict[str, Any]) -> str:
+            """Findings for one entry point; returns "guarded", "by_design" or "unprotected"."""
+            label = _short(f"{contract['name']}.{fn['signature']}")
+            found = L.guards(fn, index)
+            if fn["name"] not in by_design:
+                unverified = L.unverified_calls(fn, index)
+                if unverified:
+                    callees = ", ".join(_short(name) for name in unverified)
+                    findings.append(_finding("ACCESS-UNVERIFIED-CALL-BEFORE-GUARD", "major",
+                                             f"{label} calls {callees} before its access guard, and no function of that name is defined in this source: unverified call before guard"))
+            if found:
+
+                def grant(role: str) -> None:
+                    roles.setdefault(_short(role), []).append(label)
+
+                kernel.each(grant, found)
+                return "guarded"
+            if fn["name"] in by_design:
+                return "by_design"
+            if any(m in ("initializer", "reinitializer") for m, _ in fn["modifiers"]):
+                findings.append(_finding("ACCESS-INITIALIZER-OPEN", "minor", f"{label} can be called by anyone once (initializer): deploy and initialize atomically"))
+            elif fn["kind"] in ("fallback", "receive") and _ROLE_WRITE.search(fn["body"]):
+                findings.append(_finding("ACCESS-UNPROTECTED-FALLBACK", "blocker", f"{label} writes an owner or role variable with no access control: any caller can take over the contract"))
+            elif _is_privileged(fn["name"]):
+                findings.append(_finding("ACCESS-UNPROTECTED-PRIVILEGED", "blocker", f"{label} is a privileged operation with no access control"))
+            elif _is_admin_verb(fn["name"]):
+                findings.append(_finding("ACCESS-UNPROTECTED-ADMIN", "major", f"{label} looks like an admin operation and has no access control"))
+            else:
+                findings.append(_finding("ACCESS-UNPROTECTED-WRITER", "minor", f"{label} changes state and is callable by anyone; list it in public_by_design if intended"))
+            return "unprotected"
+
+        outcomes = Counter(
+            judge(contract, index, fn)
+            for contract in chosen
+            for index in (L.visible_index(contract, parsed),)
+            for fn in contract["functions"]
+            if fn["kind"] in L.ENTRY_KINDS and fn["visibility"] in ("public", "external") and fn["mutability"] in ("nonpayable", "payable") and fn["has_body"])
+        state_changing, guarded, unprotected = outcomes.total(), outcomes["guarded"], outcomes["unprotected"]
         findings += _incomplete_source(payload["source"], len(chosen))
         listed, total = _finish(findings)
-        matrix, budget = [], 300
-        for role in sorted(roles):
-            members = sorted(roles[role])[:max(budget, 0)]
-            budget -= len(members)
-            if members:
-                matrix.append({"role": role, "functions": members})
+        ordered = sorted(roles)
+        used_before = accumulate((len(roles[role]) for role in ordered), initial=0)
+        matrix = [{"role": role, "functions": members}  # at most 300 function names over all roles
+                  for role, used in zip(ordered, used_before) if (members := sorted(roles[role])[:max(300 - used, 0)])]
         return {"state": "SUCCESS", "contracts_checked": len(chosen), "state_changing": state_changing, "guarded": guarded,
                 "unprotected": unprotected, "roles": matrix,
                 "verdict": "fail" if _worst(findings) >= SEVERITY_RANK["major"] else "pass", "findings": listed, "findings_total": total}
@@ -1049,20 +1074,16 @@ def event_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         parsed, chosen = picked
         status = _lint().emission_status(parsed)
         exempt = set(payload.get("exempt", []))
-        findings: list[dict[str, Any]] = []
-        emits = delegated = missing = 0
-        for contract in chosen:
-            for fn in contract["functions"]:
-                outcome = status.get(id(fn))
-                if outcome is None or fn["name"] in exempt:
-                    continue
-                if outcome == "emits":
-                    emits += 1
-                elif outcome == "delegated":
-                    delegated += 1
-                else:
-                    missing += 1
-                    findings.append(_finding("EVENT-MISSING", "minor", f"{contract['name']}.{fn['signature']} changes state and emits no event: off-chain indexers cannot observe it"))
+        judged_fns = [(contract, fn, outcome)
+                      for contract in chosen
+                      for fn in contract["functions"]
+                      if (outcome := status.get(id(fn))) is not None and fn["name"] not in exempt]
+        emits = sum(outcome == "emits" for _, _, outcome in judged_fns)
+        delegated = sum(outcome == "delegated" for _, _, outcome in judged_fns)
+        findings: list[dict[str, Any]] = [
+            _finding("EVENT-MISSING", "minor", f"{contract['name']}.{fn['signature']} changes state and emits no event: off-chain indexers cannot observe it")
+            for contract, fn, outcome in judged_fns if outcome not in ("emits", "delegated")]
+        missing = len(findings)
         judged = emits + missing
         coverage = Decimal(100) if judged == 0 else Decimal(emits) * 100 / Decimal(judged)
         below = coverage < _dec(payload["min_coverage_pct"])
@@ -1085,39 +1106,35 @@ def natspec_coverage(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         parsed = _lint().parse_source(payload["source"])
-        total_items = documented = 0
-        findings: list[dict[str, Any]] = []
-        for contract in parsed:
+        def doc_findings(contract: dict[str, Any], kind: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+            label = _short(f"{contract['name']}.{item['signature']}")
+            doc = item["doc"]
+            problems: list[dict[str, Any]] = []
+            if doc is None or not (doc["notice"] or doc["inheritdoc"]):
+                problems.append(_finding("NATSPEC-NOTICE-MISSING", "minor", f"{kind} {label} has no @notice"))
+            if doc is not None and not doc["inheritdoc"]:
+                named = [name for _, name in item["params"] if name]
+                problems.extend(_finding("NATSPEC-PARAM-MISSING", "minor", f"{kind} {label} lacks @param {name}")
+                                for name in named if name not in doc["params"])
+                problems.extend(_finding("NATSPEC-PARAM-UNKNOWN", "major", f"{kind} {label} documents @param {name or '?'} which is not a parameter")
+                                for name in doc["params"] if name not in named)
+                if kind == "function":
+                    want = len(item["returns"])
+                    if doc["returns"] < want:
+                        problems.append(_finding("NATSPEC-RETURN-MISSING", "minor", f"{kind} {label} documents {doc['returns']} of {want} return value(s)"))
+                    elif doc["returns"] > want:
+                        problems.append(_finding("NATSPEC-RETURN-EXTRA", "major", f"{kind} {label} documents {doc['returns']} @return tags for {want} return value(s)"))
+            return problems
+
+        def documentable(contract: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             items = [("function", f) for f in contract["functions"] if f["kind"] == "function" and f["visibility"] in ("public", "external")]
             items += [("event", e) for e in contract["events"]] + [("error", e) for e in contract["errors"]]
-            for kind, item in items:
-                total_items += 1
-                label = _short(f"{contract['name']}.{item['signature']}")
-                doc = item["doc"]
-                problems = 0
-                if doc is None or not (doc["notice"] or doc["inheritdoc"]):
-                    findings.append(_finding("NATSPEC-NOTICE-MISSING", "minor", f"{kind} {label} has no @notice"))
-                    problems += 1
-                if doc is not None and not doc["inheritdoc"]:
-                    named = [name for _, name in item["params"] if name]
-                    for name in named:
-                        if name not in doc["params"]:
-                            findings.append(_finding("NATSPEC-PARAM-MISSING", "minor", f"{kind} {label} lacks @param {name}"))
-                            problems += 1
-                    for name in doc["params"]:
-                        if name not in named:
-                            findings.append(_finding("NATSPEC-PARAM-UNKNOWN", "major", f"{kind} {label} documents @param {name or '?'} which is not a parameter"))
-                            problems += 1
-                    if kind == "function":
-                        want = len(item["returns"])
-                        if doc["returns"] < want:
-                            findings.append(_finding("NATSPEC-RETURN-MISSING", "minor", f"{kind} {label} documents {doc['returns']} of {want} return value(s)"))
-                            problems += 1
-                        elif doc["returns"] > want:
-                            findings.append(_finding("NATSPEC-RETURN-EXTRA", "major", f"{kind} {label} documents {doc['returns']} @return tags for {want} return value(s)"))
-                            problems += 1
-                if problems == 0:
-                    documented += 1
+            return items
+
+        reviews = [doc_findings(contract, kind, item) for contract in parsed for kind, item in documentable(contract)]
+        total_items = len(reviews)
+        documented = sum(not problems for problems in reviews)
+        findings: list[dict[str, Any]] = [finding for problems in reviews for finding in problems]
         if total_items == 0:
             return _invalid("source", "source declares no public/external function, event or error")
         coverage = Decimal(documented) * 100 / Decimal(total_items)
@@ -1139,12 +1156,17 @@ def natspec_coverage(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _gas_map(field: str, items: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, int] = {}
-    for i, item in enumerate(items):
+
+    def admit(i: int, item: dict[str, Any]) -> str | None:
         if not _TOKEN.match(item["name"]):
-            return _invalid(field, f"{field}[{i}].name must be one identifier-like token without spaces, such as Vault.deposit")
+            return f"{field}[{i}].name must be one identifier-like token without spaces, such as Vault.deposit"
         if item["name"] in out:
-            return _invalid(field, f"{field}[{i}] repeats function {item['name']!r}")
+            return f"{field}[{i}] repeats function {item['name']!r}"
         out[item["name"]] = item["gas"]
+        return None
+
+    if (message := kernel.first_star(admit, enumerate(items))) is not None:
+        return _invalid(field, message)
     return out
 
 
@@ -1164,29 +1186,28 @@ def gas_regression(payload: dict[str, Any]) -> dict[str, Any]:
         budget = _dec(payload["max_regression_pct"])
         min_delta = payload.get("min_delta_gas", 0)
         ceiling = payload.get("max_function_gas")
-        findings: list[dict[str, Any]] = []
         compared = sorted(set(baseline) & set(current))
-        regressions = improved = 0
-        worst_name, worst_pct = "", Decimal(0)
-        for name in compared:
+
+        def change_of(name: str) -> tuple[str, int, int, int, Decimal]:
             before, after = baseline[name], current[name]
             delta = after - before
-            pct = Decimal(delta) * 100 / Decimal(before)
-            if delta > 0 and pct > worst_pct:
-                worst_name, worst_pct = name, pct
-            if delta > min_delta and pct > budget:
-                regressions += 1
-                findings.append(_finding("GAS-REGRESSION", "major", f"{name}: {before} -> {after} gas (+{round(float(pct), 2)}%), budget is +{payload['max_regression_pct']}%"))
-            elif delta < 0:
-                improved += 1
-        for name in sorted(set(current) - set(baseline)):
-            findings.append(_finding("GAS-NEW-FUNCTION", "info", f"{name} has no baseline ({current[name]} gas)"))
-        for name in sorted(set(baseline) - set(current)):
-            findings.append(_finding("GAS-MISSING-FUNCTION", "minor", f"{name} is in the baseline but not in the current run: its gas could not be compared"))
+            return name, before, after, delta, Decimal(delta) * 100 / Decimal(before)
+
+        changes = [change_of(name) for name in compared]
+        worst_name, worst_pct = max(((name, pct) for name, _, _, delta, pct in changes if delta > 0 and pct > 0),
+                                    key=itemgetter(1), default=("", Decimal(0)))
+        findings: list[dict[str, Any]] = [
+            _finding("GAS-REGRESSION", "major", f"{name}: {before} -> {after} gas (+{round(float(pct), 2)}%), budget is +{payload['max_regression_pct']}%")
+            for name, before, after, delta, pct in changes if delta > min_delta and pct > budget]
+        regressions = len(findings)
+        improved = sum(delta < 0 and not (delta > min_delta and pct > budget) for _, _, _, delta, pct in changes)
+        findings.extend(_finding("GAS-NEW-FUNCTION", "info", f"{name} has no baseline ({current[name]} gas)")
+                        for name in sorted(set(current) - set(baseline)))
+        findings.extend(_finding("GAS-MISSING-FUNCTION", "minor", f"{name} is in the baseline but not in the current run: its gas could not be compared")
+                        for name in sorted(set(baseline) - set(current)))
         if ceiling is not None:
-            for name in sorted(current):
-                if current[name] > ceiling:
-                    findings.append(_finding("GAS-OVER-CEILING", "major", f"{name} uses {current[name]} gas, above the ceiling {ceiling}"))
+            findings.extend(_finding("GAS-OVER-CEILING", "major", f"{name} uses {current[name]} gas, above the ceiling {ceiling}")
+                            for name in sorted(current) if current[name] > ceiling)
         total_before = sum(baseline[n] for n in compared)
         total_after = sum(current[n] for n in compared)
         change = Decimal(0) if not compared else Decimal(total_after - total_before) * 100 / Decimal(total_before)
@@ -1271,9 +1292,10 @@ def deploy_plan_check(payload: dict[str, Any]) -> dict[str, Any]:
         chain_id, expected = payload["chain_id"], payload["expected_chain_id"]
         kind = payload["network_kind"]
         types, args = payload["constructor_types"], payload["constructor_args"]
-        for i, t in enumerate(types):
-            if _type_error(t) or t.endswith("]") or t.startswith("("):
-                return _invalid("constructor_types", f"constructor_types[{i}] {t!r} must be a scalar canonical type (arrays and tuples are not supported)")
+        unsupported = next(((i, t) for i, t in enumerate(types) if _type_error(t) or t.endswith("]") or t.startswith("(")), None)
+        if unsupported is not None:
+            i, t = unsupported
+            return _invalid("constructor_types", f"constructor_types[{i}] {t!r} must be a scalar canonical type (arrays and tuples are not supported)")
         owner = payload.get("owner_address", "")
         if owner and not _is_hex(owner, 20):
             return _invalid("owner_address", "owner_address must be 0x followed by 40 hex digits")
@@ -1303,13 +1325,18 @@ def deploy_plan_check(payload: dict[str, Any]) -> dict[str, Any]:
             args_ok = False
             findings.append(_finding("DEPLOY-CTOR-ARITY", "blocker", f"constructor takes {len(types)} argument(s) but the plan supplies {len(args)}"))
         else:
-            for i, (t, value) in enumerate(zip(types, args)):
+
+            def argument_finding(i: int, t: str, value: Any) -> dict[str, Any] | None:
+                nonlocal args_ok
                 err = _arg_error(t, value)
                 if err:
                     args_ok = False
-                    findings.append(_finding("DEPLOY-CTOR-ARG", "blocker", f"constructor argument {i} ({t}): {err}"))
-                elif t == "address" and value.lower() == _ZERO_ADDRESS:
-                    findings.append(_finding("DEPLOY-CTOR-ZERO-ADDRESS", "major", f"constructor argument {i} is the zero address"))
+                    return _finding("DEPLOY-CTOR-ARG", "blocker", f"constructor argument {i} ({t}): {err}")
+                if t == "address" and value.lower() == _ZERO_ADDRESS:
+                    return _finding("DEPLOY-CTOR-ZERO-ADDRESS", "major", f"constructor argument {i} is the zero address")
+                return None
+
+            findings.extend(filter(None, map(argument_finding, range(len(types)), types, args)))
         if owner and owner.lower() == _ZERO_ADDRESS:
             findings.append(_finding("DEPLOY-OWNER-ZERO", "blocker", "the owner is the zero address: administration is permanently lost"))
         elif owner and not _checksum_ok(owner):
@@ -1335,18 +1362,22 @@ def deploy_plan_check(payload: dict[str, Any]) -> dict[str, Any]:
             host_only = re.sub(r":\d+\Z", "", host)
             if "@" in rest:
                 findings.append(_finding("DEPLOY-RPC-CREDENTIAL", "blocker", "rpc_url embeds user:password in its authority"))
-            for position, pair in enumerate(query.split("&") if query else [], 1):
+            def query_finding(position: int, pair: str) -> dict[str, Any] | None:
                 key, equals, value = pair.partition("=")
                 # the parameter name is quoted only when it is a plain short identifier; otherwise the report gives its position
                 where = f"query parameter {key!r}" if equals and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", key) else f"query parameter #{position}"
                 carried = value if equals else pair  # `?v=<key>` carries the key in its value, `?<key>` is the key
                 if _is_secret_name(key):
-                    findings.append(_finding("DEPLOY-RPC-CREDENTIAL", "blocker", f"rpc_url {where} looks like a credential"))
-                elif len(carried) >= 24 and re.fullmatch(r"[A-Za-z0-9_.~%-]+", carried) and re.search(r"\d", carried):
-                    findings.append(_finding("DEPLOY-RPC-PATH-KEY", "major", f"rpc_url {where} carries {len(carried)} characters that look like an API key: use a keyless endpoint or inject it at runtime"))
-            for segment in path.split("/"):
-                if len(segment) >= 24 and re.fullmatch(r"[A-Za-z0-9_-]+", segment) and re.search(r"\d", segment):
-                    findings.append(_finding("DEPLOY-RPC-PATH-KEY", "major", f"rpc_url path segment of {len(segment)} characters looks like an API key: use a keyless endpoint or inject it at runtime"))
+                    return _finding("DEPLOY-RPC-CREDENTIAL", "blocker", f"rpc_url {where} looks like a credential")
+                if len(carried) >= 24 and re.fullmatch(r"[A-Za-z0-9_.~%-]+", carried) and re.search(r"\d", carried):
+                    return _finding("DEPLOY-RPC-PATH-KEY", "major", f"rpc_url {where} carries {len(carried)} characters that look like an API key: use a keyless endpoint or inject it at runtime")
+                return None
+
+            findings.extend(filter(None, starmap(query_finding, enumerate(query.split("&") if query else [], 1))))
+            findings.extend(
+                _finding("DEPLOY-RPC-PATH-KEY", "major", f"rpc_url path segment of {len(segment)} characters looks like an API key: use a keyless endpoint or inject it at runtime")
+                for segment in path.split("/")
+                if len(segment) >= 24 and re.fullmatch(r"[A-Za-z0-9_-]+", segment) and re.search(r"\d", segment))
             if scheme != "https" and host_only not in ("localhost", "127.0.0.1", "[::1]"):
                 findings.append(_finding("DEPLOY-RPC-INSECURE", "major", "rpc_url is not https and not a loopback address"))
         if mainnet and not payload["human_approval"]:
@@ -1379,21 +1410,26 @@ def pragma_policy(payload: dict[str, Any]) -> dict[str, Any]:
             minimum = L.parse_version(payload["min_version"])
         except ValueError:
             return _invalid("min_version", "min_version must be X.Y.Z, for example 0.8.20")
-        findings: list[dict[str, Any]] = []
-        pinned = floating = buggy = 0
+        reviews: list[dict[str, Any]] = []
         lowest: list[Any] = []
-        for i, expr in enumerate(payload["pragmas"]):
+
+        def review_pragma(i: int, expr: str) -> dict[str, Any] | None:
             try:
                 review = L.pragma_findings(expr, min_version=minimum, floating_severity="major" if payload["require_pinned"] else "info",
                                            via_ir=payload["via_ir"], optimizer=payload["optimizer_enabled"])
             except ValueError as exc:
                 return _invalid("pragmas", f"pragmas[{i}]: {exc}")
-            pinned += review["pinned"]
-            floating += review["floating"]
-            buggy += bool(review["buggy"])
+            reviews.append(review)
             if review["lowest"]:
                 lowest.append(L.parse_version(review["lowest"]))
-            findings.extend(review["findings"])
+            return None
+
+        if (invalid := kernel.first_star(review_pragma, enumerate(payload["pragmas"]))) is not None:
+            return invalid
+        pinned = sum(review["pinned"] for review in reviews)
+        floating = sum(review["floating"] for review in reviews)
+        buggy = sum(bool(review["buggy"]) for review in reviews)
+        findings: list[dict[str, Any]] = [finding for review in reviews for finding in review["findings"]]
         listed, total = _finish(findings)
         return {"state": "SUCCESS", "pragmas_checked": len(payload["pragmas"]), "pinned": pinned, "floating": floating, "buggy": buggy,
                 "lowest_admitted": "" if not lowest else "{}.{}.{}".format(*min(lowest)),
@@ -1423,19 +1459,22 @@ def test_gate(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         files = payload["files"]
         paths: set[str] = set()
-        for i, f in enumerate(files):
+
+        def reject_file(i: int, f: dict[str, Any]) -> str | None:
             if f["path"] in paths:
-                return _invalid("files", f"files[{i}] repeats {f['path']!r}")
+                return f"files[{i}] repeats {f['path']!r}"
             paths.add(f["path"])
-            for kind in ("lines", "branches", "functions"):
-                if f[f"{kind}_hit"] > f[f"{kind}_found"]:
-                    return _invalid("files", f"files[{i}] {f['path']!r}: {kind}_hit exceeds {kind}_found")
+            return next((f"files[{i}] {f['path']!r}: {kind}_hit exceeds {kind}_found"
+                         for kind in ("lines", "branches", "functions") if f[f"{kind}_hit"] > f[f"{kind}_found"]), None)
+
+        if (message := kernel.first_star(reject_file, enumerate(files))) is not None:
+            return _invalid("files", message)
         total, failed, skipped = payload["tests_total"], payload["tests_failed"], payload["tests_skipped"]
         if failed + skipped > total:
             return _invalid("tests_failed", "tests_failed + tests_skipped exceeds tests_total")
-        for field in ("fuzz_tests", "invariant_tests"):
-            if payload[field] > total:
-                return _invalid(field, f"{field} exceeds tests_total")
+        excess = next((field for field in ("fuzz_tests", "invariant_tests") if payload[field] > total), None)
+        if excess is not None:
+            return _invalid(excess, f"{excess} exceeds tests_total")
         sums = {kind: (sum(f[f"{kind}_hit"] for f in files), sum(f[f"{kind}_found"] for f in files)) for kind in ("lines", "branches", "functions")}
         line, branch, function = (_pct(*sums[k]) for k in ("lines", "branches", "functions"))
         findings: list[dict[str, Any]] = []
@@ -1451,10 +1490,11 @@ def test_gate(payload: dict[str, Any]) -> dict[str, Any]:
         below = 0
         floor = payload.get("min_file_line_pct")
         if floor is not None:
-            for f in sorted(files, key=lambda x: x["path"]):
-                if f["lines_found"] and f["lines_hit"] * 100 < _dec(floor) * f["lines_found"]:
-                    below += 1
-                    findings.append(_finding("TEST-FILE-LINES", "minor", f"{f['path']}: line coverage {round(float(_pct(f['lines_hit'], f['lines_found'])), 2)}% is below {floor}%"))
+            thin = [_finding("TEST-FILE-LINES", "minor", f"{f['path']}: line coverage {round(float(_pct(f['lines_hit'], f['lines_found'])), 2)}% is below {floor}%")
+                    for f in sorted(files, key=itemgetter("path"))
+                    if f["lines_found"] and f["lines_hit"] * 100 < _dec(floor) * f["lines_found"]]
+            below = len(thin)
+            findings += thin
         if total == 0:
             findings.append(_finding("TEST-NONE", "blocker", "the suite contains no tests"))
         if failed:
@@ -1487,20 +1527,27 @@ _STRUCT_DEF = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(([^()]*)\)")
 
 def _parse_encode_type(text: str) -> list[tuple[str, list[tuple[str, str]]]] | str:
     """[(name, [(type, field)])] in written order, or an error string."""
-    defs, pos = [], 0
-    while pos < len(text):
+    defs: list[tuple[str, list[tuple[str, str]]]] = []
+
+    def define(pos: int) -> int | kernel.Land[str | None]:
+        if pos >= len(text):
+            return kernel.Land(None)
         m = _STRUCT_DEF.match(text, pos)
         if not m:
-            return f"cannot parse a struct definition at offset {pos}"
-        fields = []
+            return kernel.Land(f"cannot parse a struct definition at offset {pos}")
+        fields: list[tuple[str, str]] = []
         if m.group(2).strip():
-            for part in m.group(2).split(","):
-                tokens = part.split()
-                if len(tokens) != 2 or not _IDENT.match(tokens[1]):
-                    return f"field {part.strip()!r} of {m.group(1)} must be 'type name'"
-                fields.append((tokens[0], tokens[1]))
+            parts = [(part, part.split()) for part in m.group(2).split(",")]
+            bad = next((part for part, tokens in parts if len(tokens) != 2 or not _IDENT.match(tokens[1])), None)
+            if bad is not None:
+                return kernel.Land(f"field {bad.strip()!r} of {m.group(1)} must be 'type name'")
+            fields = [(tokens[0], tokens[1]) for _, tokens in parts]
         defs.append((m.group(1), fields))
-        pos = m.end()
+        return m.end()
+
+    error = kernel.drive(define, 0)
+    if error is not None:
+        return error
     if not defs:
         return "encode_type is empty"
     return defs
@@ -1528,30 +1575,32 @@ def eip712_typehash(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("encode_type", "a struct type is defined twice")
         defs = dict(parsed)
         findings: list[dict[str, Any]] = []
-        for name, fields in parsed:
-            field_names = [f for _, f in fields]
-            if len(set(field_names)) != len(field_names):
-                findings.append(_finding("EIP712-DUPLICATE-FIELD", "major", f"{name} declares a field name twice"))
+        findings.extend(_finding("EIP712-DUPLICATE-FIELD", "major", f"{name} declares a field name twice")
+                        for name, fields in parsed if len({f for _, f in fields}) != len(fields))
         primary = names[0]
-        reachable, queue = {primary}, [primary]
-        while queue:
-            for type_name, _ in defs.get(queue.pop(), []):
-                base = re.sub(r"(\[\d*\])+\Z", "", type_name)
-                if base in defs and base not in reachable:
-                    reachable.add(base)
-                    queue.append(base)
-        for name, fields in parsed:
-            for type_name, _ in fields:
-                base = re.sub(r"(\[\d*\])+\Z", "", type_name)
-                if base not in defs and not _EIP712_ATOMIC.match(base):
-                    findings.append(_finding("EIP712-UNDEFINED-TYPE", "blocker", f"{name} uses type {base!r} which is neither atomic nor defined in encode_type"))
+
+        def element_type(type_name: str) -> str:
+            return re.sub(r"(\[\d*\])+\Z", "", type_name)
+
+        def reach(walk: tuple[frozenset[str], frozenset[str]]) -> tuple[frozenset[str], frozenset[str]] | kernel.Land[frozenset[str]]:
+            reached, frontier = walk
+            found = frozenset(base for name in frontier for type_name, _ in defs.get(name, [])
+                              if (base := element_type(type_name)) in defs and base not in reached)
+            return (reached | found, found) if found else kernel.Land(reached)
+
+        reachable = kernel.drive(reach, (frozenset((primary,)), frozenset((primary,))))
+        findings.extend(
+            _finding("EIP712-UNDEFINED-TYPE", "blocker", f"{name} uses type {base!r} which is neither atomic nor defined in encode_type")
+            for name, fields in parsed
+            for type_name, _ in fields
+            if (base := element_type(type_name)) not in defs and not _EIP712_ATOMIC.match(base))
 
         def render(order: list[str]) -> str:
             return "".join(f"{n}({','.join(f'{t} {f}' for t, f in defs[n])})" for n in order)
 
-        for name in names:
-            if name not in reachable:
-                findings.append(_finding("EIP712-UNREFERENCED-TYPE", "blocker", f"struct {name} is defined but not referenced from {primary}: it must not appear in encodeType"))
+        findings.extend(
+            _finding("EIP712-UNREFERENCED-TYPE", "blocker", f"struct {name} is defined but not referenced from {primary}: it must not appear in encodeType")
+            for name in names if name not in reachable)
         canonical_order = [primary] + sorted(n for n in reachable if n != primary)
         canonical = render(canonical_order)
         written_normalized = render(names)
@@ -1571,11 +1620,15 @@ def eip712_typehash(payload: dict[str, Any]) -> dict[str, Any]:
             if type_status == "mismatch":
                 findings.append(_finding("EIP712-TYPEHASH-MISMATCH", "blocker", "declared_type_hash is not keccak256 of encode_type exactly as written (the recomputed value is type_hash)"))
         domain_parts: list[tuple[str, str, bytes]] = []
-        for field in ("domain_name", "domain_version"):
+        def reject_unencodable(field: str) -> dict[str, Any] | None:
             try:
                 payload.get(field, "").encode("utf-8")
             except UnicodeEncodeError:
                 return _invalid(field, f"{field} must be valid Unicode text (EIP-712 hashes its UTF-8 bytes)")
+            return None
+
+        if (invalid := kernel.first(reject_unencodable, ("domain_name", "domain_version"))) is not None:
+            return invalid
         if "domain_name" in payload:
             domain_parts.append(("string name", "name", _keccak256(payload["domain_name"].encode())))
         if "domain_version" in payload:

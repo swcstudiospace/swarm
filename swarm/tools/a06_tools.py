@@ -17,9 +17,13 @@ Tools:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable
+from functools import reduce
+from itertools import accumulate, chain
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 GENERIC_ALT = frozenset({"image", "img", "photo", "picture", "icon", "graphic", "untitled"})
@@ -34,11 +38,14 @@ def _invalid(field: str, message: str) -> dict[str, Any]:
 def _duplicate(values: Iterable[object]) -> object:
     """Return the first value that appears twice, or None."""
     seen: set[object] = set()
-    for value in values:
+
+    def repeats(value: object) -> bool:
         if value in seen:
-            return value
+            return True
         seen.add(value)
-    return None
+        return False
+
+    return next(filter(repeats, values), None)
 
 
 def fe_heading_sequence_check(payload: dict[str, Any]) -> dict[str, Any]:
@@ -60,6 +67,20 @@ def fe_heading_sequence_check(payload: dict[str, Any]) -> dict[str, Any]:
     return respond(payload, work)
 
 
+def _alt_fault(image: dict[str, Any]) -> str | None:
+    """What is wrong with one image's alt text: decorative_conflict, missing, empty, generic, or None."""
+    alt = image["alt"].strip()
+    if image["decorative"]:
+        return "decorative_conflict" if image["has_alt"] and alt else None
+    if not image["has_alt"]:
+        return "missing"
+    if not alt:
+        return "empty"
+    if alt.lower() in GENERIC_ALT or alt.lower().endswith(IMAGE_SUFFIXES):
+        return "generic"
+    return None
+
+
 def fe_alt_text_check(payload: dict[str, Any]) -> dict[str, Any]:
     """Non-decorative images need meaningful alt text; decorative images must not carry any."""
 
@@ -68,33 +89,17 @@ def fe_alt_text_check(payload: dict[str, Any]) -> dict[str, Any]:
         dup = _duplicate(image["id"] for image in images)
         if dup is not None:
             return _invalid("images", f"duplicate image id {dup!r}")
-        checked = missing = empty = generic = conflicts = 0
-        flagged: list[str] = []
-        for image in images:
-            alt = image["alt"].strip()
-            if image["decorative"]:
-                if image["has_alt"] and alt:
-                    conflicts += 1
-                    flagged.append(image["id"])
-                continue
-            checked += 1
-            if not image["has_alt"]:
-                missing += 1
-            elif not alt:
-                empty += 1
-            elif alt.lower() in GENERIC_ALT or alt.lower().endswith(IMAGE_SUFFIXES):
-                generic += 1
-            else:
-                continue
-            flagged.append(image["id"])
+        faults = [(image["id"], fault) for image in images if (fault := _alt_fault(image)) is not None]
+        counts = Counter(fault for _, fault in faults)
+        flagged = [image_id for image_id, _ in faults]
         return {
             "state": "SUCCESS",
             "image_count": len(images),
-            "checked_count": checked,
-            "missing_count": missing,
-            "empty_count": empty,
-            "generic_count": generic,
-            "decorative_conflict_count": conflicts,
+            "checked_count": sum(1 for image in images if not image["decorative"]),
+            "missing_count": counts["missing"],
+            "empty_count": counts["empty"],
+            "generic_count": counts["generic"],
+            "decorative_conflict_count": counts["decorative_conflict"],
             "flagged_ids": flagged,
             "alt_ok": not flagged,
         }
@@ -195,19 +200,24 @@ def fe_prop_type_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         if dup is not None:
             return _invalid("components", f"duplicate component name {dup!r}")
         min_ratio = payload.get("min_ratio", 1.0)
-        total = typed = 0
-        failing: list[str] = []
-        for component in components:
-            props = component["props"]
-            dup_prop = _duplicate(prop["name"] for prop in props)
-            if dup_prop is not None:
-                return _invalid("components", f"{component['name']} repeats prop {dup_prop!r}")
-            good = sum(1 for prop in props if prop["declared_type"].strip() not in UNTYPED)
-            total += len(props)
-            typed += good
-            ratio = good / len(props) if props else 1.0
-            if ratio < min_ratio:
-                failing.append(component["name"])
+        repeated_prop = next(
+            (
+                (component["name"], dup_prop)
+                for component in components
+                if (dup_prop := _duplicate(prop["name"] for prop in component["props"])) is not None
+            ),
+            None,
+        )
+        if repeated_prop is not None:
+            name, dup_prop = repeated_prop
+            return _invalid("components", f"{name} repeats prop {dup_prop!r}")
+        tallies = [
+            (component["name"], len(component["props"]), sum(1 for prop in component["props"] if prop["declared_type"].strip() not in UNTYPED))
+            for component in components
+        ]
+        total = sum(count for _, count, _ in tallies)
+        typed = sum(good for _, _, good in tallies)
+        failing = [name for name, count, good in tallies if (good / count if count else 1.0) < min_ratio]
         return {
             "state": "SUCCESS",
             "component_count": len(components),
@@ -262,40 +272,43 @@ _WORD_RE = re.compile(r"(?<![\w$#-])([a-zA-Z]+)(?![\w(-])")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
 
 
+def _group_end(value: str, start: int) -> int:
+    """Index just past the ")" closing a group opened right before ``start``; the end of the value if it never closes."""
+    depths = accumulate(((value[j] == "(") - (value[j] == ")") for j in range(start, len(value))), initial=1)
+    return next((end for end, depth in enumerate(depths, start) if depth == 0), len(value))
+
+
 def _strip_function_calls(value: str, prefix: str) -> str:
     """Remove every balanced ``prefix ... )`` group (an unbalanced group runs to the end of the value)."""
     lowered = value.lower()
     needle = prefix.lower()
     out: list[str] = []
-    i = 0
-    while i < len(value):
+
+    def scan(i: int) -> int | kernel.Land[str]:
+        if i >= len(value):
+            return kernel.Land("".join(out))
         at = lowered.find(needle, i)
         if at == -1:
             out.append(value[i:])
-            break
+            return len(value)
+        opened = at + len(needle)
         if at > 0 and (value[at - 1].isalnum() or value[at - 1] in "_-"):
-            out.append(value[i : at + len(needle)])
-            i = at + len(needle)
-            continue
-        out.append(value[i:at])
-        depth = 1
-        j = at + len(needle)
-        while j < len(value) and depth:
-            depth += (value[j] == "(") - (value[j] == ")")
-            j += 1
-        out.append(" ")
-        i = j
-    return "".join(out)
+            out.append(value[i:opened])
+            return opened
+        out.extend((value[i:at], " "))
+        return _group_end(value, opened)
+
+    return kernel.drive(scan, 0)
+
+
+def _strip_token_ref(value: str, pattern: str) -> str:
+    if pattern.endswith("("):
+        return _strip_function_calls(value, pattern)
+    return re.sub(re.escape(pattern) + r"[A-Za-z_][\w.-]*", " ", value)
 
 
 def _strip_token_refs(value: str, patterns: Iterable[str]) -> str:
-    value = _QUOTED_RE.sub(" ", _strip_function_calls(value, "url("))
-    for pattern in patterns:
-        if pattern.endswith("("):
-            value = _strip_function_calls(value, pattern)
-        else:
-            value = re.sub(re.escape(pattern) + r"[A-Za-z_][\w.-]*", " ", value)
-    return value
+    return reduce(_strip_token_ref, patterns, _QUOTED_RE.sub(" ", _strip_function_calls(value, "url(")))
 
 
 def _literals(prop: str, value: str) -> tuple[int, int]:
@@ -319,17 +332,16 @@ def fe_token_literal_scan(payload: dict[str, Any]) -> dict[str, Any]:
         blank = next((p for p in patterns if not p.strip()), None)
         if blank is not None:
             return _invalid("token_ref_patterns", "a token reference pattern must not be blank")
-        flagged: list[str] = []
-        color_total = spacing_total = 0
-        for item in declarations:
-            if not item["property"].strip() or not item["value"].strip():
-                return _invalid("declarations", f"declaration {item['id']!r} needs a property and a value")
-            bare = _strip_token_refs(item["value"], patterns)
-            colors, spacing = _literals(item["property"].strip().lower(), bare)
-            if colors or spacing:
-                flagged.append(item["id"])
-            color_total += colors
-            spacing_total += spacing
+        incomplete = next((item for item in declarations if not item["property"].strip() or not item["value"].strip()), None)
+        if incomplete is not None:
+            return _invalid("declarations", f"declaration {incomplete['id']!r} needs a property and a value")
+        literals = [
+            (item["id"], *_literals(item["property"].strip().lower(), _strip_token_refs(item["value"], patterns)))
+            for item in declarations
+        ]
+        flagged = [declaration_id for declaration_id, colors, spacing in literals if colors or spacing]
+        color_total = sum(colors for _, colors, _ in literals)
+        spacing_total = sum(spacing for _, _, spacing in literals)
         return {
             "state": "SUCCESS",
             "declaration_count": len(declarations),
@@ -345,6 +357,20 @@ def fe_token_literal_scan(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------- fe_state_parity_check
 
 
+def _state_list_fault(screen: dict[str, Any]) -> str | None:
+    """Why a screen's spec or implemented state list is unusable, or None."""
+
+    def fault(key: str) -> str | None:
+        if any(not state.strip() for state in screen[key]):
+            return f"{screen['id']} has a blank state in {key}"
+        repeated = _duplicate(screen[key])
+        if repeated is not None:
+            return f"{screen['id']} repeats state {repeated!r} in {key}"
+        return None
+
+    return kernel.first(fault, ("spec_states", "implemented_states"))
+
+
 def fe_state_parity_check(payload: dict[str, Any]) -> dict[str, Any]:
     """Implemented states must equal ux.spec states exactly; dotted sub-states such as form.error are distinct states."""
 
@@ -353,21 +379,12 @@ def fe_state_parity_check(payload: dict[str, Any]) -> dict[str, Any]:
         dup = _duplicate(screen["id"] for screen in screens)
         if dup is not None:
             return _invalid("screens", f"duplicate screen id {dup!r}")
-        missing: dict[str, list[str]] = {}
-        extra: dict[str, list[str]] = {}
-        for screen in screens:
-            for key in ("spec_states", "implemented_states"):
-                if any(not state.strip() for state in screen[key]):
-                    return _invalid("screens", f"{screen['id']} has a blank state in {key}")
-                repeated = _duplicate(screen[key])
-                if repeated is not None:
-                    return _invalid("screens", f"{screen['id']} repeats state {repeated!r} in {key}")
-            spec = set(screen["spec_states"])
-            built = set(screen["implemented_states"])
-            if spec - built:
-                missing[screen["id"]] = sorted(spec - built)
-            if built - spec:
-                extra[screen["id"]] = sorted(built - spec)
+        fault = kernel.first(_state_list_fault, screens)
+        if fault is not None:
+            return _invalid("screens", fault)
+        states = [(screen["id"], set(screen["spec_states"]), set(screen["implemented_states"])) for screen in screens]
+        missing = {screen_id: sorted(spec - built) for screen_id, spec, built in states if spec - built}
+        extra = {screen_id: sorted(built - spec) for screen_id, spec, built in states if built - spec}
         return {
             "state": "SUCCESS",
             "screen_count": len(screens),
@@ -394,21 +411,21 @@ def fe_cwv_budget_check(payload: dict[str, Any]) -> dict[str, Any]:
         overrides = payload.get("thresholds", {})
         limits = {**CWV_LIMITS, **{k: overrides[k] for k in CWV_LIMITS if k in overrides}}
         minimums = dict(LIGHTHOUSE_MINIMUMS)
-        for key in ("perf", "a11y", "bp", "seo"):
-            if f"{key}_min" in overrides:
-                minimums[key] = overrides[f"{key}_min"]
-        for key in ("bp", "seo"):
-            if key in minimums and key not in lighthouse:
-                return _invalid("lighthouse", f"thresholds.{key}_min needs a lighthouse.{key} score")
-        breaches: list[dict[str, Any]] = []
-        cwv_breaches = 0
-        for metric in ("lcp_s", "inp_ms", "cls"):
-            if cwv[metric] > limits[metric]:
-                breaches.append({"metric": metric, "value": cwv[metric], "limit": limits[metric]})
-                cwv_breaches += 1
-        for metric in ("perf", "a11y", "bp", "seo"):
-            if metric in minimums and lighthouse[metric] < minimums[metric]:
-                breaches.append({"metric": metric, "value": lighthouse[metric], "limit": minimums[metric]})
+        minimums.update({key: overrides[f"{key}_min"] for key in ("perf", "a11y", "bp", "seo") if f"{key}_min" in overrides})
+        unscored = next((key for key in ("bp", "seo") if key in minimums and key not in lighthouse), None)
+        if unscored is not None:
+            return _invalid("lighthouse", f"thresholds.{unscored}_min needs a lighthouse.{unscored} score")
+        breaches: list[dict[str, Any]] = [
+            {"metric": metric, "value": cwv[metric], "limit": limits[metric]}
+            for metric in ("lcp_s", "inp_ms", "cls")
+            if cwv[metric] > limits[metric]
+        ]
+        cwv_breaches = len(breaches)
+        breaches.extend(
+            {"metric": metric, "value": lighthouse[metric], "limit": minimums[metric]}
+            for metric in ("perf", "a11y", "bp", "seo")
+            if metric in minimums and lighthouse[metric] < minimums[metric]
+        )
         return {
             "state": "SUCCESS",
             "breaches": breaches,
@@ -456,61 +473,86 @@ def _attributes(tag: str) -> dict[str, str]:
     return {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None) for m in _ATTR_RE.finditer(tag)}
 
 
+def _skip_comment(rest: str) -> str | kernel.Land[str]:
+    """Drop one leading comment of a left-stripped line; land once none is left or the rest is all comment."""
+    if not rest.startswith(_COMMENT_STARTS):
+        return kernel.Land(rest)
+    if rest.startswith("//"):
+        return kernel.Land("")
+    closer = _HTML_COMMENT_END if rest.startswith("<!--") else _BLOCK_COMMENT_END
+    end = closer.search(rest, 2 if rest.startswith(("/*", "<!--")) else 0)
+    if end is None:
+        return kernel.Land("")
+    return rest[end.end() :].lstrip()
+
+
 def _code_part(line: str) -> str:
     """The part of a line after its leading comments: empty for a // line or a comment that does not close."""
-    rest = line.lstrip()
-    while rest.startswith(_COMMENT_STARTS):
-        if rest.startswith("//"):
-            return ""
-        closer = _HTML_COMMENT_END if rest.startswith("<!--") else _BLOCK_COMMENT_END
-        end = closer.search(rest, 2 if rest.startswith(("/*", "<!--")) else 0)
-        if end is None:
-            return ""
-        rest = rest[end.end() :].lstrip()
-    return rest
+    return kernel.drive(_skip_comment, line.lstrip())
+
+
+def _line_kinds(code: str, window: str, sanitizers: tuple[str, ...]) -> list[str]:
+    """Finding kinds of one line of code; ``window`` is the text searched for a sanitizer name."""
+    kinds = [
+        kind
+        for kind, rule, sanitizable in _LINE_RULES
+        if rule.search(code) and not (sanitizable and any(name in window for name in sanitizers))
+    ]
+    keys = chain(
+        (m.group(2) for m in _STORAGE_SETITEM_RE.finditer(code)),
+        (m.group(2) for m in _STORAGE_INDEX_RE.finditer(code)),
+        (m.group(1) for m in _STORAGE_PROP_RE.finditer(code)),
+    )
+    if any(_pii_key(key) for key in keys):
+        kinds.append("pii_storage")
+    return kinds
+
+
+def _inline_handler_line(text: str, lines: list[str], tag: re.Match[str]) -> int | None:
+    """Line number of the tag's inline event handler, unless there is none or it sits in a leading comment."""
+    handler = _INLINE_HANDLER_RE.search(tag.group(0))
+    if handler is None:
+        return None
+    position = tag.start() + handler.start() + 1  # the "on" itself, not the whitespace before it
+    number = text.count("\n", 0, position) + 1
+    line = lines[number - 1]
+    column = position - (text.rfind("\n", 0, position) + 1)
+    return number if column >= len(line) - len(_code_part(line)) else None
+
+
+def _asset_kind(tag: re.Match[str]) -> str | None:
+    """Finding kind of a <script> or <link> tag, or None."""
+    attrs = _attributes(tag.group(0))
+    if tag.group(1).lower() == "script":
+        source = attrs.get("src")
+        if source is None:
+            return "inline_script" if attrs.get("type", "").strip().lower() in _EXECUTABLE_TYPES else None
+    else:
+        source = attrs.get("href")
+        if "stylesheet" not in attrs.get("rel", "").lower().split():
+            return None
+    external = source is not None and source.strip().lower().startswith(("http://", "https://", "//"))
+    return "external_no_sri" if external and not attrs.get("integrity", "").strip() else None
 
 
 def _scan_text(text: str, sanitizers: tuple[str, ...]) -> set[tuple[int, str]]:
     lines = text.splitlines()
-    hits: set[tuple[int, str]] = set()
-    for number, line in enumerate(lines, 1):
-        code = _code_part(line)
-        if not code:
-            continue
-        window = " ".join(lines[number - 1 : number + 2])
-        for kind, rule, sanitizable in _LINE_RULES:
-            if rule.search(code) and not (sanitizable and any(name in window for name in sanitizers)):
-                hits.add((number, kind))
-        keys = [m.group(2) for m in _STORAGE_SETITEM_RE.finditer(code)]
-        keys += [m.group(2) for m in _STORAGE_INDEX_RE.finditer(code)]
-        keys += [m.group(1) for m in _STORAGE_PROP_RE.finditer(code)]
-        if any(_pii_key(key) for key in keys):
-            hits.add((number, "pii_storage"))
-    for tag in _OPEN_TAG_RE.finditer(text):
-        handler = _INLINE_HANDLER_RE.search(tag.group(0))
-        if handler:
-            position = tag.start() + handler.start() + 1  # the "on" itself, not the whitespace before it
-            number = text.count("\n", 0, position) + 1
-            line = lines[number - 1]
-            column = position - (text.rfind("\n", 0, position) + 1)
-            if column >= len(line) - len(_code_part(line)):
-                hits.add((number, "inline_handler"))
-    for match in _TAG_RE.finditer(text):
-        attrs = _attributes(match.group(0))
-        number = text.count("\n", 0, match.start()) + 1
-        if match.group(1).lower() == "script":
-            source = attrs.get("src")
-            if source is None:
-                if attrs.get("type", "").strip().lower() in _EXECUTABLE_TYPES:
-                    hits.add((number, "inline_script"))
-                continue
-        else:
-            source = attrs.get("href")
-            if "stylesheet" not in attrs.get("rel", "").lower().split():
-                continue
-        external = source is not None and source.strip().lower().startswith(("http://", "https://", "//"))
-        if external and not attrs.get("integrity", "").strip():
-            hits.add((number, "external_no_sri"))
+    hits = {
+        (number, kind)
+        for number, line in enumerate(lines, 1)
+        if (code := _code_part(line))
+        for kind in _line_kinds(code, " ".join(lines[number - 1 : number + 2]), sanitizers)
+    }
+    hits.update(
+        (number, "inline_handler")
+        for tag in _OPEN_TAG_RE.finditer(text)
+        if (number := _inline_handler_line(text, lines, tag)) is not None
+    )
+    hits.update(
+        (text.count("\n", 0, tag.start()) + 1, kind)
+        for tag in _TAG_RE.finditer(text)
+        if (kind := _asset_kind(tag)) is not None
+    )
     return hits
 
 
@@ -525,12 +567,12 @@ def fe_client_security_scan(payload: dict[str, Any]) -> dict[str, Any]:
         names = tuple(payload.get("sanitizer_names", ()))
         if any(not name.strip() for name in names):
             return _invalid("sanitizer_names", "a sanitizer name must not be blank")
-        findings: list[dict[str, Any]] = []
-        by_kind: dict[str, int] = {}
-        for item in files:
-            for number, kind in sorted(_scan_text(item["text"], names)):
-                by_kind[kind] = by_kind.get(kind, 0) + 1
-                findings.append({"id": item["id"], "kind": kind, "line": number})
+        findings: list[dict[str, Any]] = [
+            {"id": item["id"], "kind": kind, "line": number}
+            for item in files
+            for number, kind in sorted(_scan_text(item["text"], names))
+        ]
+        by_kind = Counter(finding["kind"] for finding in findings)
         return {
             "state": "SUCCESS",
             "file_count": len(files),

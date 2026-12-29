@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from itertools import chain, pairwise, starmap
 from typing import Any, TypeGuard, cast
 
 from swarm.tools.support import respond
@@ -56,9 +57,10 @@ def _token_problem(name: str, max_depth: int, roots: list[str] | None) -> str | 
     segments = name.split(".")
     if len(segments) > max_depth:
         return f"depth {len(segments)} exceeds max_depth {max_depth}"
-    for segment in segments:
-        if not _SEGMENT.match(segment):
-            return f"segment {segment!r} is not kebab-case"
+
+    bad = next((segment for segment in segments if not _SEGMENT.match(segment)), None)
+    if bad is not None:
+        return f"segment {bad!r} is not kebab-case"
     if roots and segments[0] not in roots:
         return f"root {segments[0]!r} is not in roots"
     return None
@@ -69,11 +71,7 @@ def token_name_check(payload: dict[str, Any]) -> dict[str, Any]:
         names = payload["names"]
         max_depth = payload["max_depth"]
         roots = payload.get("roots")
-        invalid = []
-        for name in names:
-            problem = _token_problem(name, max_depth, roots)
-            if problem:
-                invalid.append(f"{name}: {problem}")
+        invalid = [f"{name}: {problem}" for name in names if (problem := _token_problem(name, max_depth, roots))]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         return {
             "state": "SUCCESS",
@@ -92,18 +90,14 @@ def target_size_check(payload: dict[str, Any]) -> dict[str, Any]:
         repeated = sorted(tid for tid, count in Counter(t["id"] for t in targets).items() if count > 1)
         if repeated:
             return {"state": "INVALID_INPUT", "field": "targets", "message": f"duplicate ids: {', '.join(repeated)}"}
-        meets, exception, failing = 0, [], []
-        for target in targets:
-            if target["width_px"] >= _TARGET_PX and target["height_px"] >= _TARGET_PX:
-                meets += 1
-            elif target["center_to_nearest_edge_px"] >= _CLEARANCE_PX:
-                exception.append(target["id"])
-            else:
-                failing.append(target["id"])
+        undersized = [t for t in targets if not (t["width_px"] >= _TARGET_PX and t["height_px"] >= _TARGET_PX)]
+        cleared = [(t["id"], t["center_to_nearest_edge_px"] >= _CLEARANCE_PX) for t in undersized]
+        exception = [tid for tid, spaced in cleared if spaced]
+        failing = [tid for tid, spaced in cleared if not spaced]
         return {
             "state": "SUCCESS",
             "total": len(targets),
-            "meets_minimum": meets,
+            "meets_minimum": len(targets) - len(undersized),
             "spacing_exception": exception,
             "failing": failing,
             "compliant": not failing,
@@ -112,22 +106,26 @@ def target_size_check(payload: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], respond(payload, work))  # respond() is untyped in support.py; work() returns a result dict
 
 
+def _step_luminance(step: dict[str, Any]) -> float:
+    try:
+        return _luminance(step["hex"])
+    except ValueError as exc:
+        raise ValueError(f"step {step['step']!r}: {exc}") from exc
+
+
 def scale_monotonic_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         steps = payload["steps"]
-        luminances = []
-        for step in steps:
-            try:
-                luminances.append(_luminance(step["hex"]))
-            except ValueError as exc:
-                return {"state": "INVALID_INPUT", "field": "steps", "message": f"step {step['step']!r}: {exc}"}
+        try:
+            luminances = [_step_luminance(step) for step in steps]
+        except ValueError as exc:
+            return {"state": "INVALID_INPUT", "field": "steps", "message": str(exc)}
         falling = payload["order"] == "light_to_dark"
-        violations = []
-        for i in range(1, len(steps)):
-            before, after = luminances[i - 1], luminances[i]
-            ok = before > after if falling else before < after
-            if not ok:
-                violations.append(f"{steps[i - 1]['step']}->{steps[i]['step']}")
+        violations = [
+            f"{previous['step']}->{step['step']}"
+            for (previous, before), (step, after) in pairwise(zip(steps, luminances))
+            if not (before > after if falling else before < after)
+        ]
         return {
             "state": "SUCCESS",
             "checked": len(steps),
@@ -139,20 +137,23 @@ def scale_monotonic_check(payload: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], respond(payload, work))  # respond() is untyped in support.py; work() returns a result dict
 
 
+def _scale_multiple(value: float, base: float) -> int | None:
+    """value as a whole number of base units, or None when it is off the scale."""
+    units = value / base
+    nearest = round(units)
+    return nearest if abs(units - nearest) <= _SCALE_EPS else None
+
+
 def spacing_scale_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         base = payload["base_px"]
-        multiples, off_scale = [], []
-        for value in payload["values_px"]:
-            units = value / base
-            nearest = round(units)
-            if abs(units - nearest) <= _SCALE_EPS:
-                multiples.append(nearest)
-            else:
-                off_scale.append(value)
+        values = payload["values_px"]
+        nearest = [_scale_multiple(value, base) for value in values]
+        multiples = [units for units in nearest if units is not None]
+        off_scale = [value for value, units in zip(values, nearest) if units is None]
         return {
             "state": "SUCCESS",
-            "checked": len(payload["values_px"]),
+            "checked": len(values),
             "multiples": multiples,
             "off_scale": off_scale,
             "on_scale": not off_scale,
@@ -264,16 +265,20 @@ def _invalid(field: str, message: str) -> dict[str, Any]:
     return {"state": "INVALID_INPUT", "field": field, "message": message}
 
 
+def _token_entry_problem(name: str, value: object) -> str | None:
+    if not name.strip():
+        return "token names must not be blank"
+    if value is None or not isinstance(value, (str, int, float, bool)):
+        return f"{name}: value must be a string, number or boolean (flatten composite tokens to dotted paths)"
+    return None
+
+
 def _flat_map_problem(field: str, tokens: dict[str, Any]) -> dict[str, Any] | None:
     """INVALID_INPUT for a token map that is too large, has blank names or non-scalar values; else None."""
     if len(tokens) > _MAX_TOKENS:
         return _invalid(field, f"more than {_MAX_TOKENS} tokens")
-    for name, value in tokens.items():
-        if not name.strip():
-            return _invalid(field, "token names must not be blank")
-        if value is None or not isinstance(value, (str, int, float, bool)):
-            return _invalid(field, f"{name}: value must be a string, number or boolean (flatten composite tokens to dotted paths)")
-    return None
+    problem = next(filter(None, starmap(_token_entry_problem, tokens.items())), None)
+    return _invalid(field, problem) if problem else None
 
 
 def _token_differs(before: object, after: object) -> bool:
@@ -283,15 +288,22 @@ def _token_differs(before: object, after: object) -> bool:
 def token_semver_impact(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         old, new, aliases = payload["old"], payload["new"], payload.get("aliases") or {}
-        for field, tokens in (("old", old), ("new", new)):
-            problem = _flat_map_problem(field, tokens)
-            if problem:
-                return problem
+
+        problem = _flat_map_problem("old", old) or _flat_map_problem("new", new)
+        if problem:
+            return problem
         if len(aliases) > _MAX_TOKENS:
             return _invalid("aliases", f"more than {_MAX_TOKENS} aliases")
-        for old_name, target in aliases.items():
-            if not isinstance(target, str) or not target.strip():
-                return _invalid("aliases", f"{old_name}: alias target must be a non-blank token name")
+        unresolvable = next(
+            (
+                f"{name}: alias target must be a non-blank token name"
+                for name, target in aliases.items()
+                if not isinstance(target, str) or not target.strip()
+            ),
+            None,
+        )
+        if unresolvable is not None:
+            return _invalid("aliases", unresolvable)
         match = _SEMVER.match(payload["current_version"])
         if not match:
             return _invalid("current_version", "must be MAJOR.MINOR.PATCH with numeric parts and no leading zeros")
@@ -331,25 +343,32 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _component_gap(index: int, item: object) -> str | None:
+    """The missing field of one ux.spec component entry, or None when it is well formed."""
+    if not (isinstance(item, dict) and _nonblank(item.get("ref"))):
+        return f"components[{index}].ref"
+    if "props" in item and not isinstance(item["props"], dict):
+        return f"components[{index}].props"
+    return None
+
+
 def _spec_findings(spec: dict[str, Any]) -> tuple[list[str], list[str], bool]:
     """(missing_fields, bad_enums, empty_acceptance_refs) for the output_format shape of one ux.spec."""
     missing: list[str] = []
     bad: list[str] = []
     if not _nonblank(spec.get("screen_id")):
         missing.append("screen_id")
-    for key in ("flows", "states"):
-        value = spec.get(key)
-        if not (isinstance(value, list) and value and all(_nonblank(v) for v in value)):
-            missing.append(key)
+
+    missing.extend(
+        key
+        for key in ("flows", "states")
+        if not (isinstance(value := spec.get(key), list) and value and all(_nonblank(v) for v in value))
+    )
     components = spec.get("components")
     if not (isinstance(components, list) and components):
         missing.append("components")
     else:
-        for index, item in enumerate(components):
-            if not (isinstance(item, dict) and _nonblank(item.get("ref"))):
-                missing.append(f"components[{index}].ref")
-            elif "props" in item and not isinstance(item["props"], dict):
-                missing.append(f"components[{index}].props")
+        missing.extend(filter(None, starmap(_component_gap, enumerate(components))))
     a11y = spec.get("a11y")
     if not isinstance(a11y, dict):
         missing.append("a11y")
@@ -444,20 +463,25 @@ def ac_trace_check(payload: dict[str, Any]) -> dict[str, Any]:
         if repeated:
             return _invalid("screens", f"duplicate ids: {', '.join(repeated)}")
         known = set(ids)
-        cited: set[str] = set()
-        unknown: list[str] = []
-        without: list[str] = []
-        for screen_id, screen in zip(screen_ids, screens):
-            refs = [r.strip() for r in screen["acceptance_refs"]]
-            if "" in refs:
-                return _invalid("screens", f"{screen_id}: acceptance refs must not be blank")
-            if not refs:
-                without.append(screen_id)
-            for ref in dict.fromkeys(refs):
-                if ref in known:
-                    cited.add(ref)
-                else:
-                    unknown.append(f"{screen_id}: {ref}")
+        screen_refs: dict[str, list[str]] = {}  # filled in screen order, up to the first screen with a blank ref
+        blank = next(
+            (
+                screen_id
+                for screen_id, screen in zip(screen_ids, screens)
+                if "" in screen_refs.setdefault(screen_id, [r.strip() for r in screen["acceptance_refs"]])
+            ),
+            None,
+        )
+        if blank is not None:
+            return _invalid("screens", f"{blank}: acceptance refs must not be blank")
+        cited = known.intersection(chain.from_iterable(screen_refs.values()))
+        unknown = [
+            f"{screen_id}: {ref}"
+            for screen_id, refs in screen_refs.items()
+            for ref in dict.fromkeys(refs)
+            if ref not in known
+        ]
+        without = [screen_id for screen_id, refs in screen_refs.items() if not refs]
         uncovered = [i for i in ids if i not in cited]
         return {
             "state": "SUCCESS",

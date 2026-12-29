@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import re
 from fractions import Fraction
+from functools import reduce
+from itertools import accumulate, chain, compress, islice, pairwise, starmap
+from operator import not_
 from typing import Any, NamedTuple, cast
 
-from swarm.errors import ErrorCode, SwarmError
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
@@ -46,23 +49,23 @@ def _no_statements() -> dict[str, Any]:
     return {"state": "INVALID_INPUT", "field": "sql", "message": "no SQL statements after removing comments"}
 
 
+_PART_MARK = re.compile(r"[(),]")
+_PART_STEP = {"(": 1, ")": -1, ",": 0}
+
+
 def _top_level_parts(body: str) -> list[str]:
     """Split on commas that sit outside parentheses."""
-    parts: list[str] = []
-    depth = 0
-    current: list[str] = []
-    for ch in body:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(depth - 1, 0)
-        if ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    parts.append("".join(current).strip())
-    return [part for part in parts if part]
+    pieces = body.split(",")
+    if "(" in body:  # otherwise every comma is at depth 0
+        marks = _PART_MARK.findall(body)
+        depths = list(accumulate(map(_PART_STEP.__getitem__, marks)))
+        if min(depths) < 0:  # a stray ')' does not go below depth 0: clamp at every step instead
+            steps = map(_PART_STEP.__getitem__, marks)
+            depths = list(islice(accumulate(steps, lambda depth, step: max(depth + step, 0), initial=0), 1, None))
+        commas = accumulate(len(piece) + 1 for piece in pieces[:-1])  # one past each comma
+        at_top = compress(commas, map(not_, compress(depths, map(",".__eq__, marks))))
+        pieces = [body[start : end - 1] for start, end in pairwise([0, *at_top, len(body) + 1])]
+    return [part for piece in pieces if (part := piece.strip())]
 
 
 # --- data_destructive_ddl_scan -------------------------------------------------------
@@ -96,19 +99,13 @@ def data_destructive_ddl_scan(payload: dict[str, Any]) -> dict[str, Any]:
         statements = _statements(payload["sql"])
         if not statements:
             return _no_statements()
-        kinds: set[str] = set()
-        flagged = 0
-        for statement in statements:
-            found = _destructive_kinds(statement)
-            if found:
-                flagged += 1
-                kinds.update(found)
+        flagged = [found for statement in statements if (found := _destructive_kinds(statement))]
         return {
             "state": "SUCCESS",
-            "destructive": flagged > 0,
+            "destructive": bool(flagged),
             "statement_count": len(statements),
-            "destructive_count": flagged,
-            "kinds": sorted(kinds),
+            "destructive_count": len(flagged),
+            "kinds": sorted(set().union(*flagged)),
         }
 
     return cast(dict[str, Any], respond(payload, work))  # respond() is untyped in support.py; work() returns a result dict
@@ -141,27 +138,20 @@ def data_not_null_default_check(payload: dict[str, Any]) -> dict[str, Any]:
         statements = _statements(payload["sql"])
         if not statements:
             return _no_statements()
-        checked = 0
-        unsafe: list[str] = []
-        for statement in statements:
-            alter = _ALTER_TABLE.match(statement)
-            if not alter:
-                continue
-            table = _unquote(alter.group(1))
-            for part in _top_level_parts(alter.group(2)):
-                add = _ADD_COLUMN.match(part)
-                if not add:
-                    continue
-                if add.group(1).upper() in _NOT_COLUMN_WORDS:  # a quoted "key" is a column, a bare KEY is not
-                    continue
-                column = _unquote(add.group(1))
-                checked += 1
-                definition = add.group(2)
-                if _NEEDS_VALUE.search(definition) and not _HAS_DEFAULT.search(definition):
-                    unsafe.append(f"{table}.{column}")
+        added = [
+            (f"{_unquote(alter.group(1))}.{_unquote(add.group(1))}", add.group(2))
+            for statement in statements
+            if (alter := _ALTER_TABLE.match(statement))
+            for part in _top_level_parts(alter.group(2))
+            # a quoted "key" is a column, a bare KEY is not
+            if (add := _ADD_COLUMN.match(part)) and add.group(1).upper() not in _NOT_COLUMN_WORDS
+        ]
+        unsafe = [
+            column for column, definition in added if _NEEDS_VALUE.search(definition) and not _HAS_DEFAULT.search(definition)
+        ]
         return {
             "state": "SUCCESS",
-            "checked_columns": checked,
+            "checked_columns": len(added),
             "unsafe_columns": unsafe,
             "unsafe_count": len(unsafe),
             "safe": not unsafe,
@@ -183,6 +173,23 @@ _SNAKE = re.compile(r"[a-z0-9_]+")
 _MAX_IDENTIFIER = 63
 
 
+def _index_violation(statement: str, prefix: str) -> str | None:
+    named = _CREATE_INDEX.match(statement)
+    if not named or named.group(1).upper() in _NOT_INDEX_NAMES:
+        return "unnamed index: a name is required"
+    name = named.group(1).replace('"', "")
+    table = named.group(2).replace('"', "").rsplit(".", 1)[-1]
+    reasons: list[str] = []
+    if not _SNAKE.fullmatch(name):
+        reasons.append("must be lowercase letters, digits and underscores")
+    if len(name) > _MAX_IDENTIFIER:
+        reasons.append(f"longer than {_MAX_IDENTIFIER} characters")
+    stem = f"{prefix}_{table}_"
+    if not name.startswith(stem) or len(name) == len(stem):
+        reasons.append(f"must start with {stem}")
+    return f"{name}: {'; '.join(reasons)}" if reasons else None
+
+
 def data_index_name_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         prefix = payload["prefix"]
@@ -196,24 +203,7 @@ def data_index_name_check(payload: dict[str, Any]) -> dict[str, Any]:
         if not statements:
             return _no_statements()
         indexes = [statement for statement in statements if _ANY_INDEX.match(statement)]
-        violations: list[str] = []
-        for statement in indexes:
-            named = _CREATE_INDEX.match(statement)
-            if not named or named.group(1).upper() in _NOT_INDEX_NAMES:
-                violations.append("unnamed index: a name is required")
-                continue
-            name = named.group(1).replace('"', "")
-            table = named.group(2).replace('"', "").rsplit(".", 1)[-1]
-            reasons: list[str] = []
-            if not _SNAKE.fullmatch(name):
-                reasons.append("must be lowercase letters, digits and underscores")
-            if len(name) > _MAX_IDENTIFIER:
-                reasons.append(f"longer than {_MAX_IDENTIFIER} characters")
-            stem = f"{prefix}_{table}_"
-            if not name.startswith(stem) or len(name) == len(stem):
-                reasons.append(f"must start with {stem}")
-            if reasons:
-                violations.append(f"{name}: {'; '.join(reasons)}")
+        violations = [found for statement in indexes if (found := _index_violation(statement, prefix)) is not None]
         return {
             "state": "SUCCESS",
             "index_count": len(indexes),
@@ -230,31 +220,26 @@ def data_index_name_check(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _find_cycle(graph: dict[str, set[str]]) -> list[str]:
     """Depth-first search over sorted nodes. Returns one cycle with its start repeated at the end, or []."""
-    unseen, active, done = 0, 1, 2
+    active, done = 1, 2
     state: dict[str, int] = {}
     path: list[str] = []
 
     def visit(node: str) -> list[str]:
+        seen = state.get(node)
+        if seen == active:
+            return path[path.index(node) :] + [node]
+        if seen == done:
+            return []
         state[node] = active
         path.append(node)
-        for nxt in sorted(graph[node]):
-            seen = state.get(nxt, unseen)
-            if seen == active:
-                return path[path.index(nxt):] + [nxt]
-            if seen == unseen:
-                found = visit(nxt)
-                if found:
-                    return found
-        path.pop()
-        state[node] = done
-        return []
+        # map() calls visit() straight from C, so each node costs exactly one Python frame
+        found = next(filter(None, map(visit, sorted(graph[node]))), [])
+        if not found:
+            path.pop()
+            state[node] = done
+        return found
 
-    for node in sorted(graph):
-        if state.get(node, unseen) == unseen:
-            found = visit(node)
-            if found:
-                return found
-    return []
+    return next(filter(None, map(visit, sorted(graph))), [])
 
 
 def data_fk_cycle_check(payload: dict[str, Any]) -> dict[str, Any]:
@@ -263,9 +248,12 @@ def data_fk_cycle_check(payload: dict[str, Any]) -> dict[str, Any]:
         allow_self = payload.get("allow_self_reference", False)
         nodes = {edge["from"] for edge in edges} | {edge["to"] for edge in edges}
         graph: dict[str, set[str]] = {node: set() for node in nodes}
-        for edge in edges:
+
+        def link(edge: Any) -> None:
             if edge["from"] != edge["to"]:
                 graph[edge["from"]].add(edge["to"])
+
+        kernel.each(link, edges)
         self_refs = sorted({edge["from"] for edge in edges if edge["from"] == edge["to"]})
         if self_refs and not allow_self:
             cycle = [self_refs[0], self_refs[0]]
@@ -314,15 +302,21 @@ def data_pii_tag_coverage(payload: dict[str, Any]) -> dict[str, Any]:
 def data_contract_field_compat(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         indexes: dict[str, dict[str, dict[str, Any]]] = {}
-        for label in ("before", "after"):
+
+        def index_fields(label: str) -> dict[str, Any] | None:
             index = {field["name"]: field for field in payload[label]}
             if len(index) != len(payload[label]):
                 return {"state": "INVALID_INPUT", "field": label, "message": "field names must be unique"}
             indexes[label] = index
+            return None
+
+        if (error := kernel.first(index_fields, ("before", "after"))) is not None:
+            return error
         old, new = indexes["before"], indexes["after"]
         breaking: list[str] = []
         additive: list[str] = []
-        for name in sorted(old.keys() | new.keys()):
+
+        def compare(name: str) -> None:
             if name not in new:
                 breaking.append(f"{name}: removed")
             elif name not in old:
@@ -338,6 +332,8 @@ def data_contract_field_compat(payload: dict[str, Any]) -> dict[str, Any]:
                     breaking.append(f"{name}: became required")
                 elif was["required"] and not now["required"]:
                     additive.append(f"{name}: relaxed to optional")
+
+        kernel.each(compare, sorted(old.keys() | new.keys()))
         return {
             "state": "SUCCESS",
             "compatible": not breaking,
@@ -399,25 +395,22 @@ def _version_key(version: str) -> _VersionKey:
 def data_migration_version_order(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         versions = payload["versions"]
-        for version in versions:
-            if not _VERSION.fullmatch(version):
-                return {
-                    "state": "INVALID_INPUT",
-                    "field": "versions",
-                    "message": f"invalid version id {version!r}; use letters, digits, '.', '_' or '-'",
-                }
-        duplicates: list[str] = []
-        out_of_order: list[str] = []
-        seen: set[_VersionKey] = set()
-        highest: _VersionKey | None = None
-        for version in versions:
-            key = _version_key(version)
-            if key in seen:
-                duplicates.append(version)
-            elif highest is not None and key < highest:
-                out_of_order.append(version)
-            seen.add(key)
-            highest = key if highest is None else max(highest, key)
+
+        invalid = next((version for version in versions if not _VERSION.fullmatch(version)), None)
+        if invalid is not None:
+            return {
+                "state": "INVALID_INPUT",
+                "field": "versions",
+                "message": f"invalid version id {invalid!r}; use letters, digits, '.', '_' or '-'",
+            }
+        keys = [_version_key(version) for version in versions]
+        first_at = {key: position for position, key in reversed(list(enumerate(keys)))}
+        duplicates = [version for position, version in enumerate(versions) if first_at[keys[position]] != position]
+        out_of_order = [
+            versions[position]
+            for position, (key, highest) in enumerate(zip(keys[1:], accumulate(keys, max)), 1)
+            if first_at[key] == position and key < highest
+        ]
         return {
             "state": "SUCCESS",
             "count": len(versions),
@@ -460,16 +453,10 @@ def _pair_key(filename: str) -> tuple[str, str, str] | None:
 def data_reversible_pair_check(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         filenames = payload["filenames"]
-        forward: set[tuple[str, str]] = set()
-        reverse: set[tuple[str, str]] = set()
-        unrecognized: list[str] = []
-        for filename in filenames:
-            parsed = _pair_key(filename)
-            if parsed is None:
-                unrecognized.append(filename)
-                continue
-            direction, family, display = parsed
-            (forward if direction == "forward" else reverse).add((family, display))
+        parsed = [(filename, _pair_key(filename)) for filename in filenames]
+        unrecognized = [filename for filename, key in parsed if key is None]
+        forward = {(key[1], key[2]) for _, key in parsed if key is not None and key[0] == "forward"}
+        reverse = {(key[1], key[2]) for _, key in parsed if key is not None and key[0] != "forward"}
         return {
             "state": "SUCCESS",
             "file_count": len(filenames),
@@ -522,6 +509,16 @@ class _Stmt(NamedTuple):
     literals: tuple[str, ...]
 
 
+def _comment_end(sql: str, position: int) -> int:
+    """End of the (nested) block comment whose '/*' ends at `position`; the end of `sql` when it never closes."""
+    nesting = accumulate(
+        _BLOCK_COMMENT_EDGE.finditer(sql, position),
+        lambda state, edge: (state[0] + (1 if edge[0] == "/*" else -1), edge.end()),
+        initial=(1, position),
+    )
+    return next((end for depth, end in nesting if depth == 0), len(sql))
+
+
 def _split_sql(sql: str) -> list[_Stmt]:
     """Split on top-level ';' like Postgres: comments (nested), '..', E'..', "..", and $tag$..$tag$ never split or match keywords."""
     statements: list[_Stmt] = []
@@ -552,26 +549,17 @@ def _split_sql(sql: str) -> list[_Stmt]:
             raw.append(" ")
             last_space = True
 
-    position, size = 0, len(sql)
-    while position < size:
-        token = _SQL_TOKEN.match(sql, position)
-        if token is None:  # _SQL_TOKEN ends in '.', which matches any character under re.S, so this cannot happen
-            raise SwarmError(ErrorCode.E_INTERNAL, "SQL tokenizer produced no token")
-        text = token.group(0)
-        position = token.end()
+    size = len(sql)
+
+    def consume(token: re.Match[str]) -> int | None:
+        """Take one token; answer where to resume when it swallowed text beyond its own match."""
+        text = token[0]
         head = text[0]
         if text == ";":
             flush()
         elif text == "/*":
-            depth = 1
-            while depth and position < size:
-                edge = _BLOCK_COMMENT_EDGE.search(sql, position)
-                if edge is None:
-                    position = size
-                    break
-                depth += 1 if edge.group(0) == "/*" else -1
-                position = edge.end()
             space()
+            return _comment_end(sql, token.end())
         elif text.startswith("--") or text.isspace():
             space()
         elif head == '"':
@@ -583,15 +571,24 @@ def _split_sql(sql: str) -> list[_Stmt]:
             literals.append(inner if escaped else inner.replace("''", "'"))
             put(text[:start] + "_" * (len(text) - start - 1) + "'", text)
         elif head == "$" and len(text) >= 2 and text.endswith("$"):
+            position = token.end()
             end = sql.find(text, position)
             body_end = size if end < 0 else end
             literals.append(sql[position:body_end])
             closing = "" if end < 0 else text
             whole = text + sql[position:body_end] + closing
-            position = size if end < 0 else end + len(text)
             put("'" + "_" * (len(whole) - 2) + "'", whole)
+            return size if end < 0 else end + len(text)
         else:
             put(text, text)
+        return None
+
+    def scan(position: int) -> int | kernel.Land[None]:
+        # _SQL_TOKEN ends in '.', which matches any character under re.S, so finditer skips nothing
+        resume = next(filter(None, map(consume, _SQL_TOKEN.finditer(sql, position))), None)
+        return kernel.Land(None) if resume is None else resume
+
+    kernel.drive(scan, 0)
     flush()
     return statements
 
@@ -607,15 +604,16 @@ _PLPGSQL_PREFIXES = (
 
 def _strip_plpgsql_prefix(statement: _Stmt) -> _Stmt:
     """Drop block keywords before the real statement of a DO body: BEGIN, IF .. THEN, ELSE, LOOP, EXCEPTION WHEN .. THEN."""
-    offset = 0
-    changed = True
-    while changed:
-        changed = False
-        for prefix in _PLPGSQL_PREFIXES:
-            match = prefix.match(statement.masked, offset)
-            if match and match.end() > offset:
-                offset = match.end()
-                changed = True
+
+    def past(at: int, prefix: re.Pattern[str]) -> int:
+        found = prefix.match(statement.masked, at)
+        return found.end() if found else at
+
+    def strip_round(start: int) -> int | kernel.Land[int]:
+        end = reduce(past, _PLPGSQL_PREFIXES, start)
+        return kernel.Land(end) if end == start else end
+
+    offset = kernel.drive(strip_round, 0)
     return statement if offset == 0 else _Stmt(statement.masked[offset:], statement.raw[offset:], statement.literals)
 
 
@@ -632,9 +630,9 @@ def _expand(index: int, statement: _Stmt, inner: bool, depth: int, out: list[tup
         bodies = [_FORMAT_SPECIFIER.sub("x", literal) for literal in statement.literals]
     else:
         return
-    for body in bodies:
-        for nested in _split_sql(body):
-            _expand(index, nested, True, depth + 1, out)
+
+    nested = chain.from_iterable(map(_split_sql, bodies))
+    kernel.each_star(_expand, ((index, child, True, depth + 1, out) for child in nested))
 
 
 _SET_LOCK_TIMEOUT = re.compile(r"^SET\s+(?:(SESSION|LOCAL)\s+)?lock_timeout\b\s*(?:=|\bTO\b)\s*(.*)$", re.I | re.S)
@@ -711,39 +709,41 @@ class _TimeoutState:
             self.in_transaction, self.local = False, None
 
 
+def _part_lock_risks(part: str) -> list[str]:
+    """Blocking-lock kinds of one ALTER TABLE action."""
+    kinds: list[str] = []
+    constraint = _ADD_CONSTRAINT.match(part)
+    if constraint:
+        family = " ".join(constraint.group(1).upper().split())
+        rest = constraint.group("rest")
+        if family == "FOREIGN KEY" and not _NOT_VALID.search(rest):
+            kinds.append("add-foreign-key-validating")
+        elif family == "CHECK" and not _NOT_VALID.search(rest):
+            kinds.append("add-check-validating")
+        elif family in ("UNIQUE", "PRIMARY KEY") and not _USING_INDEX.search(rest):
+            kinds.append("add-unique-index-build")
+        return kinds
+    column = _ADD_COLUMN.match(part)
+    if column and column.group(1).upper() not in _NOT_COLUMN_WORDS:
+        definition = column.group(2)
+        if _COLUMN_UNIQUE.search(definition):
+            kinds.append("add-unique-index-build")
+        if _COLUMN_REFERENCES.search(definition) and not _NOT_VALID.search(definition):
+            kinds.append("add-foreign-key-validating")
+    elif _SET_NOT_NULL.match(part):
+        kinds.append("set-not-null-scan")
+    return kinds
+
+
 def _lock_risks(statement: str) -> list[str]:
     """Blocking-lock kinds in one masked statement, each at most once, in a stable order."""
-    kinds: list[str] = []
     index = _CREATE_ANY_INDEX.match(statement)
     if index:
-        if not _CONCURRENTLY.match(index.group("rest")):
-            kinds.append("create-index-blocking")
-        return kinds
+        return [] if _CONCURRENTLY.match(index.group("rest")) else ["create-index-blocking"]
     alter = _ALTER_TABLE.match(statement)
     if not alter:
-        return kinds
-    for part in _top_level_parts(alter.group(2)):
-        constraint = _ADD_CONSTRAINT.match(part)
-        if constraint:
-            family = " ".join(constraint.group(1).upper().split())
-            rest = constraint.group("rest")
-            if family == "FOREIGN KEY" and not _NOT_VALID.search(rest):
-                kinds.append("add-foreign-key-validating")
-            elif family == "CHECK" and not _NOT_VALID.search(rest):
-                kinds.append("add-check-validating")
-            elif family in ("UNIQUE", "PRIMARY KEY") and not _USING_INDEX.search(rest):
-                kinds.append("add-unique-index-build")
-            continue
-        column = _ADD_COLUMN.match(part)
-        if column and column.group(1).upper() not in _NOT_COLUMN_WORDS:
-            definition = column.group(2)
-            if _COLUMN_UNIQUE.search(definition):
-                kinds.append("add-unique-index-build")
-            if _COLUMN_REFERENCES.search(definition) and not _NOT_VALID.search(definition):
-                kinds.append("add-foreign-key-validating")
-        elif _SET_NOT_NULL.match(part):
-            kinds.append("set-not-null-scan")
-    return sorted(set(kinds), key=kinds.index)
+        return []
+    return list(dict.fromkeys(chain.from_iterable(map(_part_lock_risks, _top_level_parts(alter.group(2))))))
 
 
 def data_lock_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
@@ -752,17 +752,21 @@ def data_lock_risk_scan(payload: dict[str, Any]) -> dict[str, Any]:
         if not top_level:
             return _no_statements()
         flat: list[tuple[int, _Stmt, bool]] = []
-        for position, statement in enumerate(top_level, 1):
+
+        def expand_top(position: int, statement: _Stmt) -> None:
             _expand(position, statement, False, 0, flat)
-        risks: list[dict[str, Any]] = []
+
+        kernel.each_star(expand_top, enumerate(top_level, 1))
         state = _TimeoutState()
-        unprotected = False
-        for position, statement, inner in flat:
+
+        def statement_risks(position: int, statement: _Stmt, inner: bool) -> list[tuple[dict[str, Any], bool]]:
+            """Each risk of the statement with whether lock_timeout was on when it ran."""
             state.apply(statement, inner)
-            for kind in _lock_risks(statement.masked):
-                risks.append({"kind": kind, "statement_index": position})
-                unprotected = unprotected or not state.effective
-        in_sql = not unprotected if risks else state.ever_enabled
+            return [({"kind": kind, "statement_index": position}, state.effective) for kind in _lock_risks(statement.masked)]
+
+        found = list(chain.from_iterable(starmap(statement_risks, flat)))
+        risks = [risk for risk, _ in found]
+        in_sql = all(protected for _, protected in found) if risks else state.ever_enabled
         return {
             "state": "SUCCESS",
             "statement_count": len(top_level),
@@ -792,9 +796,10 @@ def data_explain_regression_check(payload: dict[str, Any]) -> dict[str, Any]:
             return {"state": "INVALID_INPUT", "field": "queries", "message": "queries must not be empty"}
         threshold = _exact(payload.get("threshold_pct", _DEFAULT_THRESHOLD_PCT))
         seen: set[str] = set()
-        regressions: list[dict[str, Any]] = []
-        worst: Fraction | None = None
-        for position, query in enumerate(queries):
+        changes: list[tuple[str, Fraction, float]] = []
+
+        def measure(position: int, query: Any) -> dict[str, Any] | None:
+            """Record the query's percentage change, or answer why the input is unusable."""
             qid = query["id"]
             if qid in seen:
                 return {"state": "INVALID_INPUT", "field": f"queries[{position}].id", "message": f"duplicate query id {qid!r}"}
@@ -808,23 +813,23 @@ def data_explain_regression_check(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             try:
                 pct = (_exact(query["shadow"]) - baseline) * 100 / baseline
-                pct_value = round(float(pct), 2)
+                changes.append((qid, pct, round(float(pct), 2)))
             except (OverflowError, ValueError):
                 return {
                     "state": "INVALID_INPUT",
                     "field": f"queries[{position}].shadow",
                     "message": "shadow is out of range for a percentage change",
                 }
-            worst = pct if worst is None or pct > worst else worst
-            if pct > threshold:
-                regressions.append({"id": qid, "pct": pct_value})
-        if worst is None:  # queries is non-empty (checked above), so the loop always sets worst
-            raise SwarmError(ErrorCode.E_INTERNAL, "explain regression loop set no worst case")
+            return None
+
+        if (error := kernel.first_star(measure, enumerate(queries))) is not None:
+            return error
+        regressions = [{"id": qid, "pct": rounded} for qid, pct, rounded in changes if pct > threshold]
         return {
             "state": "SUCCESS",
             "checked": len(queries),
             "regressions": regressions,
-            "max_pct": round(float(worst), 2),
+            "max_pct": round(float(max(pct for _, pct, _ in changes)), 2),
             "within_budget": not regressions,
         }
 

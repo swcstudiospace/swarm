@@ -33,6 +33,7 @@ from swarm.limiter import env_seconds
 from swarm.paths import latest_correlation, swarm_dir
 from swarm.redact import redact, redact_text
 from swarm.tools.support import current_caller, respond
+from swarm.continuum import kernel
 
 if TYPE_CHECKING:
     from swarm.taskstore import TaskStore
@@ -248,11 +249,12 @@ def _carried_calls(run_id: str) -> int:
     """tool_calls the live snapshot already shows for this run, so a status report does not zero the counter."""
     from swarm.telemetry import read_live
 
-    for row in (read_live() or {}).get("runs") or []:
-        if isinstance(row, dict) and row.get("run_id") == run_id:
-            calls = row.get("tool_calls")
-            return calls if isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0 else 0
-    return 0
+    rows = (read_live() or {}).get("runs") or []
+    row = next((row for row in rows if isinstance(row, dict) and row.get("run_id") == run_id), None)
+    if row is None:
+        return 0
+    calls = row.get("tool_calls")
+    return calls if isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0 else 0
 
 
 def _emit_activity(task: dict[str, Any], caller: str, text: str) -> None:
@@ -342,14 +344,18 @@ def _scratch_lock(directory: Path, *, clock: Clock | None = None, sleep: Callabl
     try:
         source = SYSTEM_CLOCK if clock is None else clock
         deadline = source.monotonic() + SCRATCH_LOCK_WAIT_S
-        while True:
+
+        def acquire(attempt: int) -> int | kernel.Land[None]:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                return kernel.Land(None)
             except BlockingIOError:
                 if source.monotonic() >= deadline:
                     raise OSError("scratchpad is busy: lock not acquired in time") from None
                 sleep(0.005)
+                return attempt + 1
+
+        kernel.drive(acquire, 0)
         try:
             yield
         finally:
@@ -437,12 +443,15 @@ def scratchpad_get(payload: dict[str, Any]) -> dict[str, Any]:
                 return {"state": "SUCCESS", "correlation_id": correlation_id, "found": False}
             return {"state": "SUCCESS", "correlation_id": correlation_id, "found": True, "key": key,
                     "value": entry.get("value"), "meta": _meta(entry)}
-        keys = []
-        for path in _entry_files(directory):
+
+        def listed(path: Path) -> dict[str, Any] | None:
             with contextlib.suppress(OSError):  # a file replaced or removed under us is simply not listed
                 entry = _read_json(path)
                 if entry is not None:
-                    keys.append(_meta(entry))
+                    return _meta(entry)
+            return None
+
+        keys = [meta for path in _entry_files(directory) if (meta := listed(path)) is not None]
         return {"state": "SUCCESS", "correlation_id": correlation_id, "found": bool(keys), "keys": keys}
 
     return _guarded(payload, run)
@@ -589,9 +598,11 @@ def log_emit(payload: dict[str, Any]) -> dict[str, Any]:
         fields = payload.get("fields", {})
         if not isinstance(fields, dict) or len(fields) > LOG_FIELDS_MAX:
             raise _invalid("fields", f"fields must be an object of at most {LOG_FIELDS_MAX} scalar entries")
-        for name, value in fields.items():
-            if len(name) > 64 or not (value is None or isinstance(value, (str, int, float, bool))):
-                raise _invalid("fields", f"field {name[:64]!r} must have a scalar value and a name of at most 64 characters")
+
+        bad_field = next((name for name, value in fields.items()
+                          if len(name) > 64 or not (value is None or isinstance(value, (str, int, float, bool)))), None)
+        if bad_field is not None:
+            raise _invalid("fields", f"field {bad_field[:64]!r} must have a scalar value and a name of at most 64 characters")
         task_id = payload.get("task_id")
         if task_id is not None:
             task_id = _name(payload, "task_id")
@@ -641,12 +652,13 @@ def _route_reason(table: dict[str, dict[str, Any]], sender: str, recipient: str,
 
 def route_check(payload: dict[str, Any]) -> dict[str, Any]:
     def run() -> dict[str, Any]:
-        values = {}
-        for field in ("sender", "recipient", "message_type"):
+        def required_text(field: str) -> str:
             value = payload.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise _invalid(field, f"{field} must be a non-empty string")
-            values[field] = value
+            return value
+
+        values = {field: required_text(field) for field in ("sender", "recipient", "message_type")}
         from swarm import acp
 
         data = acp.load_agents()

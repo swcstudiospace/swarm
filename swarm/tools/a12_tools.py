@@ -21,9 +21,11 @@ Tools:
 import math
 import re
 from datetime import date, datetime, timedelta, timezone
+from itertools import accumulate, islice
 from typing import Any
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 
 def canary_verdict(payload: dict[str, Any]) -> dict[str, Any]:
@@ -47,13 +49,9 @@ def rollback_trigger(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         limit = payload["slo_burn_max"]
         needed = payload["consecutive_required"]
-        run = 0
-        breach = -1
-        for index, rate in enumerate(payload["burn_rates"]):
-            run = run + 1 if rate > limit else 0
-            if run >= needed:
-                breach = index
-                break
+        # Length of the breaching streak that ends at each sample.
+        streaks = islice(accumulate(payload["burn_rates"], lambda run, rate: run + 1 if rate > limit else 0, initial=0), 1, None)
+        breach = next((index for index, run in enumerate(streaks) if run >= needed), -1)
         return {
             "state": "SUCCESS",
             "triggered": breach >= 0,
@@ -144,21 +142,16 @@ def gate_order_check(payload: dict[str, Any]) -> dict[str, Any]:
         wanted = payload["required_order"]
         if len(set(wanted)) != len(wanted):
             return {"state": "INVALID_INPUT", "field": "required_order", "message": "gate names must be unique"}
-        for field, names in (("steps", steps), ("required_order", wanted)):
-            if any("," in name for name in names):
-                return {"state": "INVALID_INPUT", "field": field, "message": "gate names must not contain commas"}
-        first: dict[str, int] = {}
-        for index, name in enumerate(steps):
-            first.setdefault(name, index)
+
+        with_comma = next((field for field, names in (("steps", steps), ("required_order", wanted)) if any("," in name for name in names)), None)
+        if with_comma is not None:
+            return {"state": "INVALID_INPUT", "field": with_comma, "message": "gate names must not contain commas"}
+        # Reversed so that a repeated step keeps the index of its first occurrence.
+        first: dict[str, int] = {name: index for index, name in reversed([*enumerate(steps)])}
         missing = [name for name in wanted if name not in first]
-        out_of_order = []
-        last = -1
-        for name in wanted:
-            if name not in first:
-                continue
-            if first[name] < last:
-                out_of_order.append(name)
-            last = max(last, first[name])
+        present = [name for name in wanted if name in first]
+        latest_before = accumulate((first[name] for name in present), max, initial=-1)
+        out_of_order = [name for name, latest in zip(present, latest_before) if first[name] < latest]
         return {
             "state": "SUCCESS",
             "ordered": not missing and not out_of_order,
@@ -209,21 +202,28 @@ def gate_freshness(payload: dict[str, Any]) -> dict[str, Any]:
         if now is None:
             return _invalid("now", "now must be an ISO 8601 timestamp with a UTC offset (2026-08-29T09:41:00Z) or epoch seconds as a string")
         limits = payload["max_age_h"]
-        for gate, hours in limits.items():
-            if not _finite(hours) or hours <= 0 or hours > _MAX_AGE_HOURS:
-                return _invalid("max_age_h", f"max age for gate {gate!r} must be a number of hours above 0 and at most {_MAX_AGE_HOURS}")
+
+        bad_limit = next(((gate,) for gate, hours in limits.items() if not _finite(hours) or hours <= 0 or hours > _MAX_AGE_HOURS), None)
+        if bad_limit is not None:
+            return _invalid("max_age_h", f"max age for gate {bad_limit[0]!r} must be a number of hours above 0 and at most {_MAX_AGE_HOURS}")
         approvals: dict[str, str] = {}
-        for index, waiver in enumerate(payload.get("waivers", [])):
+
+        def record_approval(index: int, waiver: Any) -> dict[str, Any] | None:
             approval = waiver["approval_id"].strip()
             if not approval:
                 return _invalid("waivers", f"waiver {index} has a blank approval_id")
             approvals[waiver["gate"]] = approval
+            return None
+
+        if (rejected := kernel.first_star(record_approval, enumerate(payload.get("waivers", [])))) is not None:
+            return rejected
         seen: set[str] = set()
         fresh: list[str] = []
         expired: list[str] = []
         unwaived: list[str] = []
         failed: list[str] = []
-        for index, entry in enumerate(payload["verdicts"]):
+
+        def judge_verdict(index: int, entry: Any) -> dict[str, Any] | None:
             gate = entry["gate"]
             if "," in gate:
                 return _invalid("verdicts", f"verdict {index}: gate names must not contain commas")
@@ -244,6 +244,10 @@ def gate_freshness(payload: dict[str, Any]) -> dict[str, Any]:
                 unwaived.append(gate)
             if entry["verdict"] == "fail":
                 failed.append(gate)
+            return None
+
+        if (rejected := kernel.first_star(judge_verdict, enumerate(payload["verdicts"]))) is not None:
+            return rejected
         return {
             "state": "SUCCESS",
             "fresh": ",".join(fresh),
@@ -275,9 +279,10 @@ def freeze_decision(payload: dict[str, Any]) -> dict[str, Any]:
         frozen_by = payload.get("frozen_by")
         if unfreeze_by is not None and frozen_by is None:
             return _invalid("frozen_by", "frozen_by is required to judge an unfreeze request")
-        for index, alert in enumerate(payload["alerts"]):
-            if "," in alert["id"]:
-                return _invalid("alerts", f"alert {index}: ids must not contain commas")
+
+        with_comma = next((index for index, alert in enumerate(payload["alerts"]) if "," in alert["id"]), None)
+        if with_comma is not None:
+            return _invalid("alerts", f"alert {with_comma}: ids must not contain commas")
         severities = [alert["severity"] for alert in payload["alerts"]]
         worst = min(severities) if severities else 0
         freezing = [alert for alert in payload["alerts"] if alert["severity"] <= 2]
@@ -367,9 +372,10 @@ def guardrail_breaches(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         observed = payload["observed"]
         limits = payload["limits"]
-        for name, value in [*observed.items(), *limits.items()]:
-            if not _finite(value) or value < 0:
-                return _invalid("observed" if name in observed else "limits", f"{name} must be a finite number of at least 0")
+
+        bad = next(((name,) for name, value in [*observed.items(), *limits.items()] if not _finite(value) or value < 0), None)
+        if bad is not None:
+            return _invalid("observed" if bad[0] in observed else "limits", f"{bad[0]} must be a finite number of at least 0")
         breaches = [metric for metric, limit in _GUARDRAIL_PAIRS if metric in observed and observed[metric] > limits[limit]]
         missing = [metric for metric, _limit in _GUARDRAIL_PAIRS if metric not in observed]
         return {

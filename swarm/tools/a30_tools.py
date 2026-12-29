@@ -34,9 +34,13 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import reduce
+from itertools import accumulate, chain, count, starmap
+from operator import xor
 from typing import Any
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 SEVERITY_RANK = {"info": 0, "minor": 1, "major": 2, "blocker": 3}
 MAX_FINDINGS = 100  # unbounded input (events, files) must not push the result past the registry's output cap
@@ -123,13 +127,8 @@ def _capped(findings: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
 
 def _min_groups(sizes: Iterable[int], target: int) -> int:
     """Fewest groups whose sizes add up to at least `target` (largest first is optimal for a sum)."""
-    total = 0
     ordered = sorted(sizes, reverse=True)
-    for count, size in enumerate(ordered, 1):
-        total += size
-        if total >= target:
-            return count
-    return len(ordered)
+    return next((groups for groups, total in enumerate(accumulate(ordered), 1) if total >= target), len(ordered))
 
 
 # --- Keccak-256 (pure Python), EIP-55 and selectors -------------------------------------------------------------------
@@ -144,12 +143,10 @@ _KECCAK_RC = (
 
 
 def _rho_offsets() -> list[list[int]]:
-    offsets = [[0] * 5 for _ in range(5)]
-    x, y = 1, 0
-    for t in range(24):
-        offsets[x][y] = ((t + 1) * (t + 2) // 2) % 64
-        x, y = y, (2 * x + 3 * y) % 5
-    return offsets
+    # (x, y) walk of the rho step: (1, 0), then (y, 2x + 3y mod 5), 24 lanes in all.
+    walk = accumulate(range(23), lambda lane, _: (lane[1], (2 * lane[0] + 3 * lane[1]) % 5), initial=(1, 0))
+    offsets = {lane: ((t + 1) * (t + 2) // 2) % 64 for t, lane in enumerate(walk)}
+    return [[offsets.get((x, y), 0) for y in range(5)] for x in range(5)]
 
 
 _KECCAK_ROT = _rho_offsets()
@@ -159,18 +156,25 @@ def _rotl64(value: int, shift: int) -> int:
     return ((value << shift) | (value >> (64 - shift))) & _MASK64 if shift else value
 
 
+# Pi step, by destination lane: the (source lane, rho offset) rotated into it.
+_KECCAK_PI = tuple(
+    (source, rotation)
+    for _, source, rotation in sorted((y + 5 * ((2 * x + 3 * y) % 5), x + 5 * y, _KECCAK_ROT[x][y]) for x in range(5) for y in range(5))
+)
+
+
+def _keccak_round(lanes: list[int], rc: int) -> list[int]:
+    parity = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
+    delta = [parity[(x - 1) % 5] ^ _rotl64(parity[(x + 1) % 5], 1) for x in range(5)]
+    mixed = [lanes[i] ^ delta[i % 5] for i in range(25)]
+    moved = [_rotl64(mixed[source], rotation) for source, rotation in _KECCAK_PI]
+    out = [moved[x + 5 * y] ^ ((~moved[(x + 1) % 5 + 5 * y]) & moved[(x + 2) % 5 + 5 * y]) for y in range(5) for x in range(5)]
+    out[0] ^= rc
+    return out
+
+
 def _keccak_f(lanes: list[int]) -> list[int]:
-    for rc in _KECCAK_RC:
-        parity = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
-        delta = [parity[(x - 1) % 5] ^ _rotl64(parity[(x + 1) % 5], 1) for x in range(5)]
-        lanes = [lanes[i] ^ delta[i % 5] for i in range(25)]
-        moved = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                moved[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(lanes[x + 5 * y], _KECCAK_ROT[x][y])
-        lanes = [moved[x + 5 * y] ^ ((~moved[(x + 1) % 5 + 5 * y]) & moved[(x + 2) % 5 + 5 * y]) for y in range(5) for x in range(5)]
-        lanes[0] ^= rc
-    return lanes
+    return reduce(_keccak_round, _KECCAK_RC, lanes)
 
 
 def _keccak256(data: bytes) -> bytes:
@@ -178,15 +182,14 @@ def _keccak256(data: bytes) -> bytes:
     rate = 136
     padded = bytearray(data)
     padded.append(0x01)
-    while len(padded) % rate:
-        padded.append(0)
+    padded.extend(bytes(-len(padded) % rate))
     padded[-1] |= 0x80
-    lanes = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset:offset + rate]
-        for i in range(rate // 8):
-            lanes[i] ^= int.from_bytes(block[8 * i:8 * i + 8], "little")
-        lanes = _keccak_f(lanes)
+
+    def absorb(lanes: list[int], offset: int) -> list[int]:
+        words = (int.from_bytes(padded[start:start + 8], "little") for start in range(offset, offset + rate, 8))
+        return _keccak_f([*map(xor, lanes, words), *lanes[rate // 8:]])
+
+    lanes = reduce(absorb, range(0, len(padded), rate), [0] * 25)
     return b"".join(lanes[i].to_bytes(8, "little") for i in range(4))
 
 
@@ -325,12 +328,9 @@ def _assignment_hit(text: str) -> bool:
 
 def _b58check(text: str) -> bytes | None:
     """Payload of a valid Base58Check string (version byte included), else None."""
-    number = 0
-    for char in text:
-        digit = _B58_INDEX.get(char)
-        if digit is None:
-            return None
-        number = number * 58 + digit
+    if any(char not in _B58_INDEX for char in text):
+        return None
+    number = reduce(lambda total, char: total * 58 + _B58_INDEX[char], text, 0)
     raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
     raw = b"\x00" * (len(text) - len(text.lstrip("1"))) + raw
     if len(raw) < 5 or hashlib.sha256(hashlib.sha256(raw[:-4]).digest()).digest()[:4] != raw[-4:]:
@@ -353,14 +353,17 @@ def _is_wif(token: str) -> bool:
 def _mnemonic_matches(text: str) -> Iterator[tuple[int, int]]:
     """(start, length) of each mnemonic assignment in `text` whose phrase has a valid BIP-39 word count and word shapes
     (3-8 letters). A run that swallowed the words of the next line is cut back to a line break that gives a valid count."""
-    for match in _MNEMONIC_RE.finditer(text):
+
+    def assignment(match: re.Match[str]) -> tuple[int, int] | None:
         phrase = match.group(1)
         cuts = [len(phrase)] + [m.start() for m in re.finditer("\n", phrase)][::-1]
-        for cut in cuts:
-            words = list(_MNEMONIC_WORD_RE.finditer(phrase, 0, cut))
-            if len(words) in _MNEMONIC_WORDS and all(3 <= len(w.group()) <= 8 for w in words):
-                yield match.start(1), words[-1].end()
-                break
+        candidates = (list(_MNEMONIC_WORD_RE.finditer(phrase, 0, cut)) for cut in cuts)
+        return next(
+            ((match.start(1), words[-1].end()) for words in candidates if len(words) in _MNEMONIC_WORDS and all(3 <= len(w.group()) <= 8 for w in words)),
+            None,
+        )
+
+    yield from filter(None, map(assignment, _MNEMONIC_RE.finditer(text)))
 
 
 def _secret_kind(text: str, strict: bool = True) -> str:
@@ -374,9 +377,10 @@ def _secret_kind(text: str, strict: bool = True) -> str:
         return "extended-private-key"
     if any(_is_wif(m.group()) for m in _WIF_RE.finditer(text)):
         return "wif-private-key"
-    for kind, pattern in _TOKEN_RES:
-        if pattern.search(text):
-            return kind
+
+    token_kind = next((kind for kind, pattern in _TOKEN_RES if pattern.search(text)), None)
+    if token_kind is not None:
+        return token_kind
     if _assignment_hit(text):
         return "key-assignment"
     squeezed = " ".join(text.lower().split())
@@ -416,15 +420,17 @@ def _multisig_policy(payload: dict[str, Any]) -> dict[str, Any]:
     seen: set[str] = set()
     entities: Counter[str] = Counter()
     regions: Counter[str] = Counter()
-    hot = 0
-    for index, signer in enumerate(signers):
+
+    def record_signer(index: int, signer: Any) -> None:
         sid = _norm(_ident("signers", signer["signer_id"]))
         if sid in seen:
             raise _Invalid("signers", f"duplicate signer_id at position {index}")
         seen.add(sid)
         entities[_norm(_ident("signers", signer["entity"]))] += 1
         regions[_norm(_ident("signers", signer["region"]))] += 1
-        hot += signer["device"] in HOT_DEVICES
+
+    kernel.each_star(record_signer, enumerate(signers))
+    hot = sum(signer["device"] in HOT_DEVICES for signer in signers)
     min_entities = _min_groups(entities.values(), threshold)
     min_regions = _min_groups(regions.values(), threshold)
     findings: list[dict[str, Any]] = []
@@ -451,15 +457,19 @@ def _multisig_policy(payload: dict[str, Any]) -> dict[str, Any]:
             raise _Invalid("tiers", "two tiers start at the same min_value_usd")
         if ordered[0][0] != 0:
             findings.append(_finding("tier-gap-below-lowest", "major", f"values below {ordered[0][0]} USD fall under no tier"))
-        previous = 0
-        for index, (_low, required) in enumerate(ordered, 1):
+
+        def check_tier(index: int, tier: tuple[Decimal, Any], previous: Any) -> None:
+            _low, required = tier
             if required > n:
                 findings.append(_finding(f"tier-unsatisfiable:{index}", "blocker", f"tier {index} needs {required} signatures but only {n} signer(s) exist"))
             if required < previous:
                 findings.append(_finding(f"tier-not-monotonic:{index}", "major", f"tier {index} needs fewer signatures ({required}) than the tier below ({previous})"))
             if required < threshold:
                 findings.append(_finding(f"tier-below-onchain-threshold:{index}", "minor", f"tier {index} needs {required} signature(s), below the on-chain threshold {threshold}, which governs"))
-            previous = max(previous, required)
+
+        # The highest requirement of all the tiers below each one.
+        previous_max = accumulate((required for _low, required in ordered), max, initial=0)
+        kernel.each_star(check_tier, zip(count(1), ordered, previous_max))
     findings = _ordered(findings)
     return {
         "state": "SUCCESS", "signer_count": n, "threshold": threshold, "loss_tolerance": n - threshold,
@@ -485,10 +495,7 @@ def _timelock_check(payload: dict[str, Any]) -> dict[str, Any]:
     bands = sorted(((_dec(b["min_value_usd"]), b["min_delay_seconds"]) for b in payload["delay_bands"]), key=lambda b: b[0])
     if len({b[0] for b in bands}) != len(bands):
         raise _Invalid("delay_bands", "two bands start at the same min_value_usd")
-    required = 0
-    for low, min_delay in bands:
-        if value >= low:
-            required = max(required, min_delay)
+    required = max([0, *(min_delay for low, min_delay in bands if value >= low)])
     findings: list[dict[str, Any]] = []
     if bands and bands[0][0] != 0:
         findings.append(_finding("band-gap-below-lowest", "major", f"values below {bands[0][0]} USD fall under no delay band"))
@@ -555,7 +562,8 @@ def _ceremony_checklist(payload: dict[str, Any]) -> dict[str, Any]:
     required = _CEREMONY_ITEMS[payload["ceremony_type"]]
     min_witnesses = payload["min_witnesses"]
     given: dict[str, dict[str, Any]] = {}
-    for index, entry in enumerate(payload["items"]):
+
+    def record_item(index: int, entry: Any) -> None:
         name = entry["item"]
         if name not in required:
             raise _Invalid("items", f"items[{index}] is not part of the {payload['ceremony_type']} checklist; valid items: {', '.join(required)}")
@@ -563,19 +571,22 @@ def _ceremony_checklist(payload: dict[str, Any]) -> dict[str, Any]:
             raise _Invalid("items", f"items[{index}] repeats an earlier item")
         _label("items", entry["evidence_ref"], strict=False)
         given[name] = entry
-    findings: list[dict[str, Any]] = []
-    missing: list[str] = []
-    for name in required:
+
+    kernel.each_star(record_item, enumerate(payload["items"]))
+
+    def shortfall(name: str) -> dict[str, Any] | None:
         entry = given.get(name)
         if entry is None or not entry["done"]:
-            findings.append(_finding(f"item-open:{name}", "major", f"{name} is not done"))
-        elif not entry["evidence_ref"].strip():
-            findings.append(_finding(f"missing-evidence:{name}", "major", f"{name} is marked done without an evidence reference"))
-        elif name in _WITNESSED and entry["witness_count"] < min_witnesses:
-            findings.append(_finding(f"insufficient-witnesses:{name}", "major", f"{name} had {entry['witness_count']} witness(es), {min_witnesses} required"))
-        else:
-            continue
-        missing.append(name)
+            return _finding(f"item-open:{name}", "major", f"{name} is not done")
+        if not entry["evidence_ref"].strip():
+            return _finding(f"missing-evidence:{name}", "major", f"{name} is marked done without an evidence reference")
+        if name in _WITNESSED and entry["witness_count"] < min_witnesses:
+            return _finding(f"insufficient-witnesses:{name}", "major", f"{name} had {entry['witness_count']} witness(es), {min_witnesses} required")
+        return None
+
+    shortfalls = [(name, finding) for name in required if (finding := shortfall(name)) is not None]
+    missing = [name for name, _ in shortfalls]
+    findings = [finding for _name, finding in shortfalls]
     findings = _ordered(findings)
     completed = len(required) - len(missing)
     return {
@@ -604,7 +615,8 @@ def _shard_distribution(payload: dict[str, Any]) -> dict[str, Any]:
     orgs: Counter[str] = Counter()
     countries: Counter[str] = Counter()
     org_of: dict[str, str] = {}
-    for index, shard in enumerate(shards):
+
+    def record_shard(index: int, shard: Any) -> None:
         sid = _norm(_ident("shards", shard["shard_id"]))
         if sid in ids:
             raise _Invalid("shards", f"duplicate shard_id at position {index}")
@@ -618,6 +630,8 @@ def _shard_distribution(payload: dict[str, Any]) -> dict[str, Any]:
         custodians[custodian] += 1
         orgs[org] += 1
         countries[country] += 1
+
+    kernel.each_star(record_shard, enumerate(shards))
     min_custodians = _min_groups(custodians.values(), threshold)
     min_orgs = _min_groups(orgs.values(), threshold)
     min_countries = _min_groups(countries.values(), threshold)
@@ -632,9 +646,11 @@ def _shard_distribution(payload: dict[str, Any]) -> dict[str, Any]:
         findings.append(_finding("single-organization-quorum", "blocker", "one organization holds enough shards to reconstruct the secret"))
     if min_countries == 1 and threshold > 1:
         findings.append(_finding("single-jurisdiction-quorum", "major", "enough shards sit in one country that a single legal order can compel a quorum"))
-    for name, count in sorted(custodians.items()):
-        if count > 1 and threshold > 1 and count < threshold:
-            findings.append(_finding(f"custodian-holds-multiple:{name}", "minor", f"custodian {name} holds {count} shards"))
+    findings.extend(
+        _finding(f"custodian-holds-multiple:{name}", "minor", f"custodian {name} holds {count} shards")
+        for name, count in sorted(custodians.items())
+        if count > 1 and threshold > 1 and count < threshold
+    )
     findings = _ordered(findings)
     return {
         "state": "SUCCESS", "shard_count": n, "threshold": threshold, "loss_tolerance": n - threshold,
@@ -696,25 +712,25 @@ _TIER_ORDER = ("hot", "warm", "cold")
 
 def _wallet_tier_caps(payload: dict[str, Any]) -> dict[str, Any]:
     seen: set[str] = set()
-    for entry in payload["tiers"]:
+
+    def claim_tier(entry: Any) -> None:
         if entry["tier"] in seen:
             raise _Invalid("tiers", f"tier {entry['tier']!r} is listed twice")
         seen.add(entry["tier"])
+
+    kernel.each(claim_tier, payload["tiers"])
     by_tier = {e["tier"]: e for e in payload["tiers"]}
     total = sum((_dec(e["balance_usd"]) for e in payload["tiers"]), Decimal(0))
     findings: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
-    sweep = Decimal(0)
-    for tier in _TIER_ORDER:
-        entry = by_tier.get(tier)
-        if entry is None:
-            continue
+
+    def assess_tier(tier: str, entry: Any) -> Decimal:
+        """Record the tier's row (and finding); return its excess over the cap."""
         balance = _dec(entry["balance_usd"])
         cap = total * _dec(entry["max_pct_of_total"]) / 100
         if "max_balance_usd" in entry:
             cap = min(cap, _dec(entry["max_balance_usd"]))
         excess = max(Decimal(0), balance - cap)
-        sweep += excess
         if excess > 0:
             findings.append(_finding(f"{tier}-over-cap", "minor" if tier == "cold" else "major",
                                      f"{tier} holds {_num(balance, 2)} USD, {_num(excess, 2)} USD above its cap of {_num(cap, 2)} USD"))
@@ -722,6 +738,9 @@ def _wallet_tier_caps(payload: dict[str, Any]) -> dict[str, Any]:
             "tier": tier, "balance_usd": _num(balance, 2), "pct_of_total": _num(balance * 100 / total, 4) if total else 0.0,
             "cap_usd": _num(cap, 2), "excess_usd": _num(excess, 2), "within_cap": excess == 0,
         })
+        return excess
+
+    sweep = sum((assess_tier(tier, by_tier[tier]) for tier in _TIER_ORDER if tier in by_tier), Decimal(0))
     pct = {r["tier"]: r["pct_of_total"] for r in rows}
     cold_pct = Decimal(0) if "cold" not in by_tier or not total else _dec(by_tier["cold"]["balance_usd"]) * 100 / total
     if total > 0 and cold_pct < _dec(payload["min_cold_pct"]):
@@ -752,9 +771,9 @@ def _key_rotation(payload: dict[str, Any]) -> dict[str, Any]:
     as_of = _ts("as_of", payload["as_of"])
     warn = timedelta(days=payload["warn_days"])
     seen: set[str] = set()
-    rows: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
-    for key in payload["keys"]:
+
+    def key_row(key: Any) -> dict[str, Any]:
         key_id = _ident("keys", key["key_id"])
         if _norm(key_id) in seen:
             raise _Invalid("keys", f"duplicate key_id {key_id!r}")
@@ -781,7 +800,9 @@ def _key_rotation(payload: dict[str, Any]) -> dict[str, Any]:
                                      f"{key_id} reaches its {key['max_age_days']}-day maximum in {_days(remaining)} days"))
         else:
             status = "ok"
-        rows.append({"key_id": key_id, "age_days": _days(age), "days_remaining": _days(remaining), "status": status})
+        return {"key_id": key_id, "age_days": _days(age), "days_remaining": _days(remaining), "status": status}
+
+    rows = [key_row(key) for key in payload["keys"]]
     rows.sort(key=lambda r: (r["days_remaining"], r["key_id"]))
     findings = _ordered(findings)
     count = Counter(r["status"] for r in rows)
@@ -878,8 +899,9 @@ def _sanctions_screening(payload: dict[str, Any]) -> dict[str, Any]:
     max_screen = timedelta(hours=payload["max_screening_age_hours"])
     findings: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
-    stale_lists = 0
-    for entry in payload["screenings"]:
+
+    def screen(entry: Any) -> bool:
+        """Record the entry's findings; return whether its list was stale when used."""
         subject, lst = _ident("screenings", entry["subject_id"]), _ident("screenings", entry["list_name"])
         tag = f"{subject}@{lst}"
         updated, screened = _ts("screenings", entry["list_updated_at"]), _ts("screenings", entry["screened_at"])
@@ -889,8 +911,8 @@ def _sanctions_screening(payload: dict[str, Any]) -> dict[str, Any]:
             raise _Invalid("screenings", f"{tag}: the list version is newer than the screening")
         result, action = entry["result"], entry["action"]
         counts[result] += 1
-        if screened - updated > max_list:
-            stale_lists += 1
+        stale = screened - updated > max_list
+        if stale:
             findings.append(_finding(f"stale-list:{tag}", "major", f"{lst} was {round((screened - updated).total_seconds() / 3600, 2)} h old when used, maximum {payload['max_list_age_hours']} h"))
         if as_of - screened > max_screen and result == "clear":
             findings.append(_finding(f"stale-screening:{tag}", "minor", f"the clear result is {round((as_of - screened).total_seconds() / 3600, 2)} h old, maximum {payload['max_screening_age_hours']} h: rescreen before release"))
@@ -915,6 +937,9 @@ def _sanctions_screening(payload: dict[str, Any]) -> dict[str, Any]:
                 findings.append(_finding(f"confirmed-match-not-blocked:{tag}", "blocker", f"confirmed match with action {action}: the funds must be blocked"))
         elif action in ("held", "blocked"):
             findings.append(_finding(f"clear-but-withheld:{tag}", "info", f"result is clear but the action is {action}: record why"))
+        return stale
+
+    stale_lists = sum(map(screen, payload["screenings"]))
     findings, omitted = _capped(findings)
     return {
         "state": "SUCCESS", "screened": len(payload["screenings"]), "stale_lists": stale_lists,
@@ -937,8 +962,11 @@ def _travel_rule(payload: dict[str, Any]) -> dict[str, Any]:
     amount, threshold = _dec(payload["amount"]), _dec(payload["threshold"])
     applies = amount >= threshold if payload["comparison"] == "at_or_above" else amount > threshold
     kind, ident = payload["originator_identifier_kind"], payload["originator_identifier"]
-    for field in ("originator_name", "originator_account", "originator_identifier", "beneficiary_name", "beneficiary_account"):
+
+    def check_label(field: str) -> None:
         _label(field, payload[field], strict=False)  # never echoed: a digest or transaction hash is a legitimate value here
+
+    kernel.each(check_label, ("originator_name", "originator_account", "originator_identifier", "beneficiary_name", "beneficiary_account"))
     if kind == "none" and ident.strip():
         raise _Invalid("originator_identifier_kind", "an identifier is supplied but its kind is none")
     fields = {
@@ -997,15 +1025,22 @@ def _audit_trail(payload: dict[str, Any]) -> dict[str, Any]:
     genesis = payload.get("genesis_hash", GENESIS_HASH)
     if not _HASH_RE.fullmatch(genesis):
         raise _Invalid("genesis_hash", "genesis_hash must be 64 lower-case hex digits")
-    for event in events:
-        for field in ("prev_hash", "hash"):
-            if not _HASH_RE.fullmatch(event[field]):
-                raise _Invalid("events", f"event {event['seq']}: {field} must be 64 lower-case hex digits")
-        for text in (event["actor"], event["action"], *event["approvers"]):
+
+
+    def check_event(event: Any) -> None:
+        malformed = next((field for field in ("prev_hash", "hash") if not _HASH_RE.fullmatch(event[field])), None)
+        if malformed is not None:
+            raise _Invalid("events", f"event {event['seq']}: {malformed} must be 64 lower-case hex digits")
+
+        def check_text(text: Any) -> None:
             if "|" in text or "," in text:
                 raise _Invalid("events", f"event {event['seq']}: actor, action and approvers must not contain '|' or ','")
             _label("events", text)
+
+        kernel.each(check_text, (event["actor"], event["action"], *event["approvers"]))
         _ts("events", event["at"])
+
+    kernel.each(check_event, events)
     ordered = sorted(events, key=lambda e: e["seq"])
     findings: list[dict[str, Any]] = []
     breaks: list[int] = []
@@ -1015,8 +1050,8 @@ def _audit_trail(payload: dict[str, Any]) -> dict[str, Any]:
         if rule in _CHAIN_RULES:
             breaks.append(seq)
 
-    previous = None
-    for event in ordered:
+
+    def check_link(previous: Any, event: Any) -> None:
         seq = event["seq"]
         if previous is None:
             if event["prev_hash"] != genesis:
@@ -1043,7 +1078,8 @@ def _audit_trail(payload: dict[str, Any]) -> dict[str, Any]:
                 flag("self-approval", "major", seq, "the actor is among the approvers")
             if len(approvers - {actor}) < min_approvals:
                 flag("insufficient-approvals", "major", seq, f"{event['action'].strip()} needs {min_approvals} independent approval(s)")
-        previous = event
+
+    kernel.each_star(check_link, zip(chain((None,), ordered), ordered))
     findings, omitted = _capped(findings)
     return {
         "state": "SUCCESS", "event_count": len(events), "chain_valid": not breaks, "first_break_seq": min(breaks) if breaks else -1,
@@ -1065,16 +1101,19 @@ def _recovery_drill(payload: dict[str, Any]) -> dict[str, Any]:
     maximum = timedelta(days=payload["max_age_days"])
     target = _dec(payload["target_rto_minutes"])
     by_scenario: dict[str, dict[str, Any]] = {}
-    for drill in payload["drills"]:
+
+    def index_drill(drill: Any) -> None:
         if drill["scenario"] in by_scenario:
             raise _Invalid("drills", f"scenario {drill['scenario']!r} appears twice")
         when = _ts("drills", drill["last_drill_at"])
         if when > as_of:
             raise _Invalid("drills", f"the {drill['scenario']} drill is dated after as_of")
         by_scenario[drill["scenario"]] = {**drill, "when": when}
-    rows: list[dict[str, Any]] = []
+
+    kernel.each(index_drill, payload["drills"])
     findings: list[dict[str, Any]] = []
-    for scenario in sorted(set(payload["required_scenarios"])):
+
+    def scenario_row(scenario: Any) -> dict[str, Any]:
         drill = by_scenario.get(scenario)
         age: float | None = None  # absent for a scenario never drilled: there is no age to report
         if drill is None:
@@ -1097,7 +1136,9 @@ def _recovery_drill(payload: dict[str, Any]) -> dict[str, Any]:
         row = {"scenario": scenario, "status": status}
         if age is not None:
             row["age_days"] = age
-        rows.append(row)
+        return row
+
+    rows = [scenario_row(scenario) for scenario in sorted(set(payload["required_scenarios"]))]
     findings = _ordered(findings)
     count = Counter(r["status"] for r in rows)
     return {
@@ -1124,42 +1165,50 @@ def _line_of(newlines: list[int], index: int) -> int:
 def _scan_content(path: str, content: str) -> list[dict[str, Any]]:
     """Findings for one file. Only the location, the kind and the length of the matched text are reported."""
     hits: list[tuple[str, str, int, int]] = []  # (kind, severity, start offset, length)
-    ends: list[int] | None = None
-    for match in _PEM_RE.finditer(content):
-        if ends is None:
-            ends = [m.start() for m in re.finditer("-----END", content)]
+    pems = [*_PEM_RE.finditer(content)]
+    ends = [m.start() for m in re.finditer("-----END", content)] if pems else []
+
+    def pem_hit(match: re.Match[str]) -> tuple[str, str, int, int]:
         slot = bisect.bisect_left(ends, match.end())
         end = ends[slot] if slot < len(ends) else -1
         close = content.find("-----", end + 8) if end != -1 else -1
         stop = close + 5 if close != -1 else match.end()
         encrypted = "ENCRYPTED" in match.group(1)
-        hits.append(("pem-private-key", "major" if encrypted else "blocker", match.start(), stop - match.start()))
-    for match in _XPRV_RE.finditer(content):
-        if _is_xprv(match.group()):
-            hits.append(("extended-private-key", "blocker", match.start(), len(match.group())))
-    for match in _WIF_RE.finditer(content):
-        if _is_wif(match.group()):
-            hits.append(("wif-private-key", "blocker", match.start(), len(match.group())))
-    for match in _HEX_KEY_RE.finditer(content):
-        digits = match.group(1)
-        if len(set(digits.lower())) > 1:  # 000..0 and fff..f are placeholders, not keys
-            hits.append(("hex-private-key", "blocker", match.start(1), len(digits)))
-    for start, length in _mnemonic_matches(content):
-        hits.append(("mnemonic-phrase", "blocker", start, length))
+        return ("pem-private-key", "major" if encrypted else "blocker", match.start(), stop - match.start())
+
+    hits.extend(map(pem_hit, pems))
+    hits.extend(
+        ("extended-private-key", "blocker", match.start(), len(match.group()))
+        for match in _XPRV_RE.finditer(content)
+        if _is_xprv(match.group())
+    )
+    hits.extend(
+        ("wif-private-key", "blocker", match.start(), len(match.group()))
+        for match in _WIF_RE.finditer(content)
+        if _is_wif(match.group())
+    )
+
+    hits.extend(
+        ("hex-private-key", "blocker", match.start(1), len(match.group(1)))
+        for match in _HEX_KEY_RE.finditer(content)
+        if len(set(match.group(1).lower())) > 1  # 000..0 and fff..f are placeholders, not keys
+    )
+    hits.extend(("mnemonic-phrase", "blocker", start, length) for start, length in _mnemonic_matches(content))
     if re.search(r'"ciphertext"\s*:', content) and re.search(r'"kdf"\s*:', content):
         start = content.index('"ciphertext"')
         hits.append(("encrypted-keystore", "major", start, len(content) - start))
     if not hits:
         return []
     newlines = [m.start() for m in re.finditer("\n", content)]
-    out = []
-    for kind, severity, start, length in hits:
+
+    def located(kind: str, severity: str, start: int, length: int) -> dict[str, Any]:
         line = _line_of(newlines, start)
-        out.append({
+        return {
             "id": f"{kind}:{path}:{line}", "severity": severity, "kind": kind, "location": f"{path}:{line}", "length": length,
             "summary": f"{kind} found at {path} line {line} ({length} characters); the value is not reproduced",
-        })
-    return out
+        }
+
+    return [*starmap(located, hits)]
 
 
 def _path_label(path: str, ordinal: int) -> str:
@@ -1172,12 +1221,15 @@ def _path_label(path: str, ordinal: int) -> str:
 def _secret_scan(payload: dict[str, Any]) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for index, entry in enumerate(payload["files"]):
+
+    def scan_file(index: int, entry: Any) -> None:
         if entry["path"] in seen:
             raise _Invalid("files", f"files[{index}] repeats an earlier path")
         seen.add(entry["path"])
         shown = _path_label(entry["path"], index + 1)
         findings.extend(_scan_content(shown, entry["content"]))
+
+    kernel.each_star(scan_file, enumerate(payload["files"]))
     findings.sort(key=lambda f: (-SEVERITY_RANK[f["severity"]], f["location"], f["kind"]))
     return {
         "state": "SUCCESS", "files_scanned": len(payload["files"]), "finding_count": len(findings),
