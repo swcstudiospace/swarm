@@ -31,6 +31,7 @@ def test_read_never_requests_or_buffers_past_limit(tmp_path, monkeypatch):
         requested.append(n)
         return b"x" * 100 if len(requested) == 1 else b""
 
+    path.write_text("12345", encoding="utf-8")  # passes fstat; the stub then grows past the limit
     monkeypatch.setattr(os, "read", greedy)
     assert inst._read(path, limit=5) is None
     assert requested == [6]  # explicit bound: at most limit+1 requested/buffered despite growth past fstat

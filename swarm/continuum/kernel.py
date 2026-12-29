@@ -38,7 +38,9 @@ def each_star(apply: Callable[[Unpack[Ts]], object], items: Iterable[tuple[Unpac
 
 
 def first(step: Callable[[T], R | None], items: Iterable[T]) -> R | None:
-    """The first answer of ``step`` over ``items`` that is not ``None``; later items are not visited."""
+    """The first answer of ``step`` over ``items`` that is not ``None``; later items are not visited.
+
+    ``False`` and ``0`` are answers too: a ``step`` that means "continue" returns ``None``."""
     return next((found for found in (step(item) for item in items) if found is not None), None)
 
 

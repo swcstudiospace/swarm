@@ -131,7 +131,7 @@ def test_report_emits_no_extra_newline(capsys: pytest.CaptureFixture[str]) -> No
 
 
 def test_missing_baseline_is_an_error_and_deleted_tracked_baseline_is_not_recreated(tmp_path: Path) -> None:
-    root = repo(tmp_path, {"pkg/a.py": "x = 1\n"})
+    root = repo(tmp_path, {"pkg/a.py": "x = 1\n", "scripts/tool.py": "y = 2\n"})
     missing = run(root)
     assert missing.returncode == 2
     assert "missing baseline" in missing.stderr

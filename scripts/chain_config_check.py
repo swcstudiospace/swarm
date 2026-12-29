@@ -1008,7 +1008,7 @@ def scan(root: Path, base: Path) -> dict:
     flags = {"visit_capped": False}
 
     def scan_file(entry: tuple[Path, str]) -> bool | None:
-        """Scan one candidate; True stops the walk at the candidate cap."""
+        """Scan one candidate; True stops the walk at the candidate cap, which is checked before a file is counted or read."""
         nonlocal candidates, truncated_files
         path, kind = entry
         rel = _rel(path, root)
