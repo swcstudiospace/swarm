@@ -476,20 +476,24 @@ def _main_ref(root: Path) -> str | None:
     return None
 
 
-def _main_spec_bytes(root: Path) -> bytes | None:
-    """`swarm/substrate_mcp.json` as the local `main` ref has it, or None when no ref resolves.
+def _main_spec_bytes(root: Path) -> bytes:
+    """`swarm/substrate_mcp.json` as the local `main` ref has it.
 
     A shallow CI checkout may carry neither `origin/main` nor `main`; try one bounded fetch of
-    `origin main` (as the pre-move version of this test fetched its base) and report None — never
-    fail — when the ref is still unavailable, so the caller can skip instead of hard-failing.
+    `origin main` (as the pre-move version of this test fetched its base), then fail rather
+    than skip: without a main ref this identity check has not run, and a skip would pass
+    silently. CI must fetch full history / the main ref for this test to have its teeth.
     """
     ref = _main_ref(root)
     if ref is None:
         fetched = subprocess.run(["git", "-C", str(root), "fetch", "--depth=1", "origin", "main"],
                                  capture_output=True)
         ref = _main_ref(root) if fetched.returncode == 0 else None
-    if ref is None:
-        return None
+    assert ref is not None, (
+        "no local `main`/`origin/main` ref available to compare the vendored substrate spec "
+        "against (fetch of origin main failed or is unavailable); refusing to skip the "
+        "byte-identity check — fetch with full history so `main` resolves"
+    )
     shown = subprocess.run(["git", "-C", str(root), "show", f"{ref}:swarm/substrate_mcp.json"],
                            capture_output=True)
     assert shown.returncode == 0, (
@@ -502,10 +506,6 @@ def _main_spec_bytes(root: Path) -> bytes | None:
 def test_substrate_spec_is_byte_identical_to_main(tree):
     root = Path(__file__).resolve().parent.parent
     expected = _main_spec_bytes(root)
-    if expected is None:
-        # Documented CI contract: no local main ref (e.g. a shallow checkout whose fetch failed
-        # or is unavailable) skips this identity check rather than failing the suite.
-        pytest.skip("no local `main`/`origin/main` ref available to compare the vendored substrate spec against")
     assert (root / "swarm" / "substrate_mcp.json").read_bytes() == expected
 
 
