@@ -2355,6 +2355,8 @@ _MAX_ECHO = 120
 
 def _userinfo_spans(text: str) -> Iterator[tuple[int, int]]:
     """(start, end) of the `user[:password]` part of every `scheme://user[:password]@host` in text (end is the index of the @)."""
+    # `_URL_USERINFO_AT` admits no `/`, so no userinfo holds a second `://`: matching at every `://` gives the same ascending,
+    # disjoint spans as resuming the search after each match.
     separators = (found.start() for found in re.finditer("://", text))
     matches = (_URL_USERINFO_AT.match(text, index + 3) for index in separators
                if index and (text[index - 1].isalnum() or text[index - 1] in "+.-"))

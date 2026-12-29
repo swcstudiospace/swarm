@@ -59,7 +59,8 @@ def _top_level_parts(body: str) -> list[str]:
     if "(" in body:  # otherwise every comma is at depth 0
         marks = _PART_MARK.findall(body)
         depths = list(accumulate(map(_PART_STEP.__getitem__, marks)))
-        if min(depths) < 0:  # a stray ')' does not go below depth 0: lift the running sum by its lowest point so far
+        if min(depths) < 0:  # a stray ')' does not go below depth 0: subtracting the running minimum (with 0) of the running
+            # sum gives d_i = max(d_{i-1} +/- 1, 0), the per-step clamp
             depths = list(map(sub, depths, islice(accumulate(depths, min, initial=0), 1, None)))
         commas = accumulate(len(piece) + 1 for piece in pieces[:-1])  # one past each comma
         at_top = compress(commas, map(not_, compress(depths, map(",".__eq__, marks))))
