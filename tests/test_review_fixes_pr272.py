@@ -25,7 +25,7 @@ def test_read_never_requests_or_buffers_past_limit(tmp_path, monkeypatch):
     assert inst._read(path, limit=5) == "12345"
     path.write_text("123456", encoding="utf-8")
     assert inst._read(path, limit=5) is None
-    requested, real_read = [], os.read
+    requested: list[int] = []
 
     def greedy(fd, n):
         requested.append(n)

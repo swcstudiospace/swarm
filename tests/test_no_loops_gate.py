@@ -137,6 +137,7 @@ def test_missing_baseline_is_an_error_and_deleted_tracked_baseline_is_not_recrea
     assert "missing baseline" in missing.stderr
     assert run(root, "--list").returncode == 0  # listing needs no baseline
     assert run(root, "--update").returncode == 0  # bootstrap: baseline never tracked
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "b"],
                    check=True)
     (root / "scripts" / "loop_baseline.json").unlink()
