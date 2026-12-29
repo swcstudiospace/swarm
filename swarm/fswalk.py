@@ -7,19 +7,11 @@ from itertools import chain
 
 
 def walk_files(
-    base: str | os.PathLike[str],
-    onerror: Callable[[OSError], object],
-    keep_dir: Callable[[str, str], object],
-    *,
-    follow_symlinks: bool = False,
+    base: str | os.PathLike[str], onerror: Callable[[OSError], object], keep_dir: Callable[[str, str], object]
 ) -> Iterator[tuple[str, str]]:
-    """``(folder, name)`` for every file below ``base``, depth first in sorted order.
+    """``(folder, name)`` for every file below ``base``, depth first in sorted order, never following symlinks.
 
-    ``keep_dir(folder, name)`` decides, in sorted order, which subdirectories are descended into;
-    it is the only pruning policy — this walker imposes no symlink rule of its own. Symlinked
-    directories are descended only when the caller passes ``follow_symlinks=True`` (the
-    ``os.walk`` default is not to follow them, as before this shared walker existed, and every
-    current caller's ``keep_dir`` records and rejects symlinked dirs itself). Directories are
+    ``keep_dir(folder, name)`` decides, in sorted order, which subdirectories are descended into. Directories are
     listed only as the caller consumes, so stopping early (``takewhile``) reads nothing further.
     """
 
@@ -28,4 +20,4 @@ def walk_files(
         dirs[:] = [name for name in sorted(dirs) if keep_dir(folder, name)]  # pruned before os.walk descends
         return ((folder, name) for name in sorted(files))
 
-    return chain.from_iterable(map(listing, os.walk(base, followlinks=follow_symlinks, onerror=onerror)))
+    return chain.from_iterable(map(listing, os.walk(base, followlinks=False, onerror=onerror)))

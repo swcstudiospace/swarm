@@ -32,5 +32,4 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     mine = [zlib.crc32(item.nodeid.partition("::")[0].encode()) % total == index - 1 for item in items]
     dropped = list(compress(items, map(not_, mine)))
     items[:] = list(compress(items, mine))
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
+    config.hook.pytest_deselected(items=dropped)
