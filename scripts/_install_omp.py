@@ -115,7 +115,7 @@ _T = TypeVar("_T")
 
 def _each(apply: Callable[[_T], object], items: Iterable[_T]) -> None:
     """Call `apply` on every item, in order, for its effect."""
-    deque(map(apply, items), maxlen=0)
+    deque((apply(item) for item in items), maxlen=0)
 
 
 def _key_re(key: str) -> str:
@@ -141,6 +141,9 @@ def _find_key(lines: list[str], key: str, start: int, depth: int, nested: bool) 
     )
 
 
+_INVALID = object()
+
+
 def _block_list(lines: list[str], indent: int) -> list[str] | None:
     """The `- item` lines under a key at `indent`; None when the block holds anything else."""
     item = re.compile(r"^\s*-\s+(.*)$")
@@ -148,8 +151,10 @@ def _block_list(lines: list[str], indent: int) -> list[str] | None:
         lambda raw: _indent(raw) > indent or (_indent(raw) == indent and item.match(raw)),
         (raw for raw in lines if not _skip(raw)),
     )
-    values = [_scalar(m.group(1)) if (m := item.match(raw)) and _indent(raw) >= indent else None for raw in body]
-    return None if None in values else values
+    # A distinct sentinel for non-item lines, so a scalar of None (an invalid or
+    # unquoted-empty item) is never conflated with one; both reject the block.
+    values = [_scalar(m.group(1)) if (m := item.match(raw)) and _indent(raw) >= indent else _INVALID for raw in body]
+    return None if _INVALID in values or None in values else values
 
 
 def _read_list(text: str, *keys: str) -> list[str] | None:
@@ -1137,7 +1142,7 @@ def install_omp(
                         os.close(parent_fd)
                     failed = None
 
-                deque(starmap(copy_one, plan.copies), maxlen=0)
+                deque((copy_one(*copy) for copy in plan.copies), maxlen=0)
                 changed = len(written)
             except InstallError as exc:
                 say(_partial_error(ws, exc, written, failed) if written else _error(ws, exc))

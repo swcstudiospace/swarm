@@ -35,8 +35,8 @@ GSD_AUTONOMOUS = re.compile(r"^\s*/gsd-autonomous(?:\s|$)", re.I | re.A)
 
 # ASCII case-insensitive tag scanners (parity with omp/src/hooks.ts indexOfAscii). The opening tag must not run on into
 # an identifier character; U+212A (Kelvin) counts as one because it lowercases to ASCII "k".
-_ORIGINAL_OPEN = re.compile(r"<original(?![a-z0-9_\u212a])", re.I | re.A)
-_ORIGINAL_CLOSE = re.compile(r"</original>", re.I | re.A)
+_ORIGINAL_OPEN = re.compile(r"<[oO][rR][iI][gG][iI][nN][aA][lL](?![a-zA-Z0-9_\u212a])")
+_ORIGINAL_CLOSE = re.compile(r"</[oO][rR][iI][gG][iI][nN][aA][lL]>")
 
 _KNOWN_EXT = r"(?:ts|tsx|js|jsx|py|rs|md|json|toml|yaml|yml)"
 _BARE_PATH = re.compile(r"[\w.-]+/[\w./-]*\.\w+|[\w.-]+\." + _KNOWN_EXT + r"\b", re.A)

@@ -79,7 +79,12 @@ def script_tokens(text: str) -> list[tuple[int, str]]:
 
     def template(pos: int) -> int:
         end = _JS_TEMPLATE_TEXT.match(text, pos).end()  # type: ignore[union-attr]  # always matches
-        return template(code(end + 2, closing=True)) if text.startswith("${", end) else end + 1
+        if end >= len(text):
+            return len(text)  # unterminated template: the rest is template text, consume to EOF
+        if text.startswith("${", end):
+            inner_end = code(end + 2, closing=True)
+            return len(text) if inner_end >= len(text) else template(inner_end)
+        return end + 1
 
     def code(pos: int, closing: bool) -> int:
         depth = 0
@@ -87,7 +92,7 @@ def script_tokens(text: str) -> list[tuple[int, str]]:
         def step() -> int | None:
             nonlocal pos, depth
             if pos >= len(text):
-                return pos
+                return len(text)  # EOF sentinel: ends this code() without skipping a character
             if skip := _JS_SKIP.match(text, pos):
                 pos = skip.end()
                 return None
@@ -152,8 +157,11 @@ _RUST_LITERAL = re.compile(
 _RUST_TEST = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*(?:all\s*\(\s*)?test\b|(?:\w+\s*::\s*)?test\b)[^\]]*\]")
 _RUST_TEST_MODULE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\b[^\]]*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 _RUST_LOOP = re.compile(
-    r"(?<![\w.])(?:(?P<for>for)\s+(?!<)(?:[^;{}=]|\{[^{}=]*\})*?\s+in\s|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
+    # A for pattern may contain `=` (range patterns such as `1..=5`, bindings) and braces
+    # nested two deep (struct destructuring); a lone `{...}` group alone is not the pattern.
+    r"(?<![\w.])(?:(?P<for>for)\s+(?!<)(?:[^;{}]|\{[^{}]*\}|\{[^{}]*\{[^{}]*\}[^{}]*\})*?\s+in\s|(?P<while>while)\b|(?P<loop>loop)\s*\{)"
 )
+_RUST_IMPL_BEFORE = re.compile(r"\bimpl\b[^;{}]*$")
 
 
 def comment_end(text: str, start: int) -> int:
@@ -180,7 +188,7 @@ def rust_code(text: str) -> str:
         cursor = end
         return None
 
-    any(step() for _ in count())
+    next(end for end in (step() for _ in count()) if end is not None)
     return "".join(pieces)
 
 
@@ -213,7 +221,13 @@ def strip_tests(code: str) -> str:
 
 def rust_loops(text: str) -> list[Loop]:
     code = strip_tests(rust_code(text))
-    return [(line_of(code, m.start()), m.lastgroup or "loop") for m in _RUST_LOOP.finditer(code)]
+
+    def is_loop(m: re.Match[str]) -> bool:
+        # `impl Trait for Type { ... }` is a header, not a loop: skip a `for` whose line
+        # prefix (since the last `;`/`{`/`}`) is an impl header with no intervening item.
+        return m.lastgroup != "for" or not _RUST_IMPL_BEFORE.search(code[code.rfind("\n", 0, m.start()) + 1 : m.start()])
+
+    return [(line_of(code, m.start()), m.lastgroup or "loop") for m in _RUST_LOOP.finditer(code) if is_loop(m)]
 
 
 # Gate ----------------------------------------------------------------------------------------------------------------
@@ -293,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         found = scan(args.root)
         baseline = read_baseline(path)
-    except (SyntaxError, ValueError) as error:
+    except (SyntaxError, ValueError, subprocess.CalledProcessError, OSError) as error:
         print(f"loop gate: {error}", file=sys.stderr)
         return 2
     if args.list:

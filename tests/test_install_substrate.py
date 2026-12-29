@@ -467,3 +467,20 @@ def test_failed_rollback_does_not_follow_symlink_for_recovery_copy(tmp_path, mon
     assert stat.S_IMODE(victim.stat().st_mode) == 0o755
 
 
+def _main_spec_bytes(root: Path) -> bytes:
+    """`swarm/substrate_mcp.json` as `main` has it, fetched when a remote is reachable, else skipped."""
+    fetched = subprocess.run(["git", "-C", str(root), "fetch", "--depth=1", "origin", "main"],
+                             capture_output=True)
+    ref = "FETCH_HEAD" if fetched.returncode == 0 else "origin/main"
+    shown = subprocess.run(["git", "-C", str(root), "show", f"{ref}:swarm/substrate_mcp.json"],
+                           capture_output=True)
+    if shown.returncode != 0:
+        pytest.skip("main is not available to compare the vendored substrate spec against")
+    return shown.stdout
+
+
+def test_substrate_spec_is_byte_identical_to_main(tree):
+    root = Path(__file__).resolve().parent.parent
+    assert (root / "swarm" / "substrate_mcp.json").read_bytes() == _main_spec_bytes(root)
+
+
