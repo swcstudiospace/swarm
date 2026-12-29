@@ -18,6 +18,7 @@
 //! command, a file path, or an unvalidated state transition.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,27 +69,53 @@ CREATE TABLE IF NOT EXISTS transitions (
 );
 ";
 
-/// Legal FSM moves, mirrored from `swarm/taskstore.py` `LEGAL_TRANSITIONS`.
-/// The table in the Python store stays the source of truth; this mirror is
-/// what the surface validates a requested transition against before it is
-/// attempted, and an illegal attempt is refused and recorded.
+/// Legal FSM moves of the task chart (read by `gsd_route`): what the surface
+/// validates a requested transition against before it is attempted; an illegal
+/// attempt is refused and recorded.
 fn legal_transition(from: &str, to: &str) -> bool {
-    let targets: &[&str] = match from {
-        "CREATED" => &["VALIDATED", "CANCELLED"],
-        "VALIDATED" => &["PLANNED", "BLOCKED", "CANCELLED"],
-        "PLANNED" => &["CLAIMED", "BLOCKED", "FAILED", "CANCELLED"],
-        "CLAIMED" => &["IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_PROGRESS" => &["IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_REVIEW" => &["APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"],
-        "CHANGES_REQUESTED" => &["IN_PROGRESS", "ESCALATED", "CANCELLED"],
-        "APPROVED" => &["DONE", "CANCELLED"],
-        "BLOCKED" => &["PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"],
-        "FAILED" => &["RETRY", "ESCALATED", "CANCELLED"],
-        "RETRY" => &["PLANNED", "CLAIMED", "ESCALATED"],
-        "ESCALATED" => &["PLANNED", "CANCELLED"],
-        _ => &[],
-    };
-    targets.contains(&to)
+    gsd_route::transition_plan::legal_targets(from).is_some_and(|targets| targets.contains(&to))
+}
+
+/// One audited step of the creation walk.
+async fn creation_step(
+    tx: &mut sqlx::SqliteConnection,
+    req: &DispatchReq,
+    from: &str,
+    to: &str,
+    reason: &str,
+) -> Result<(), SwarmError> {
+    if !legal_transition(from, to) {
+        return Err(SwarmError::new(
+            "E_CONTRACT",
+            format!("illegal transition {from} -> {to} for {}", req.task_id),
+        ));
+    }
+    let updated =
+        sqlx::query("UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?")
+            .bind(to)
+            .bind(now_s())
+            .bind(&req.task_id)
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
+    if updated.rows_affected() != 1 {
+        return Err(SwarmError::new("E_UNAVAILABLE", "task store write failed"));
+    }
+    sqlx::query(
+        "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&req.task_id)
+    .bind(from)
+    .bind(to)
+    .bind(&req.agent)
+    .bind(reason)
+    .bind(now_s())
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
+    Ok(())
 }
 
 /// `RETRY_EXHAUSTION_REASON` of `swarm/taskstore.py`: retry metrics key on audit rows carrying it, so no caller may write it.
@@ -357,10 +384,10 @@ fn truncate_reason(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes.saturating_sub("…".len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = (0..=max_bytes.saturating_sub("…".len()))
+        .rev()
+        .find(|&end| s.is_char_boundary(end))
+        .unwrap_or(0);
     format!("{}…", &s[..end])
 }
 
@@ -418,34 +445,34 @@ impl SwarmSurface {
         })?;
         let manifest: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("agents manifest is not valid JSON: {e}"))?;
-        let mut agents = HashMap::new();
-        for agent in manifest
+        let agents = manifest
             .get("agents")
             .and_then(Value::as_array)
             .ok_or("agents manifest has no `agents` array")?
-        {
-            let Some(id) = agent.get("id").and_then(Value::as_str) else {
-                return Err("agents manifest: agent entry missing string `id`".into());
-            };
-            if id.is_empty() {
-                return Err("agents manifest: agent entry has empty `id`".into());
-            }
-            let Some(caps) = agent.get("capabilities").and_then(Value::as_array) else {
-                return Err(format!(
-                    "agents manifest: agent {id} missing `capabilities` array"
-                ));
-            };
-            let mut capabilities = Vec::with_capacity(caps.len());
-            for cap in caps {
-                let Some(cap) = cap.as_str() else {
-                    return Err(format!(
-                        "agents manifest: agent {id} has non-string capability"
-                    ));
-                };
-                capabilities.push(cap.to_string());
-            }
-            agents.insert(id.to_string(), AgentBinding { capabilities });
-        }
+            .iter()
+            .map(|agent| -> Result<_, String> {
+                let id = agent
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("agents manifest: agent entry missing string `id`")?;
+                if id.is_empty() {
+                    return Err("agents manifest: agent entry has empty `id`".into());
+                }
+                let capabilities = agent
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        format!("agents manifest: agent {id} missing `capabilities` array")
+                    })?
+                    .iter()
+                    .map(|cap| cap.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        format!("agents manifest: agent {id} has non-string capability")
+                    })?;
+                Ok((id.to_string(), AgentBinding { capabilities }))
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
         if agents.is_empty() {
             return Err("agents manifest lists no agents".into());
         }
@@ -461,28 +488,35 @@ impl SwarmSurface {
         // The switch to WAL on a new store can report SQLITE_BUSY at once, without
         // the busy handler, while another opener holds the file: retry it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let pool = loop {
+        let options = &options;
+        let pool = gsd_continuum::try_drive((), move |()| async move {
             match SqlitePoolOptions::new()
                 .max_connections(4)
                 .connect_with(options.clone())
                 .await
             {
-                Ok(pool) => break pool,
+                Ok(pool) => Ok(ControlFlow::Break(pool)),
                 Err(e) if is_busy(&e) && tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(ControlFlow::Continue(()))
                 }
-                Err(e) => return Err(format!("cannot open task store: {e}")),
+                Err(e) => Err(format!("cannot open task store: {e}")),
             }
-        };
-        for stmt in STORE_SCHEMA.split(';') {
-            let stmt = stmt.trim();
-            if !stmt.is_empty() {
-                sqlx::query(stmt)
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| format!("task store schema init failed: {e}"))?;
-            }
-        }
+        })
+        .await?;
+        let db = &pool;
+        let statements = STORE_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .filter(|stmt| !stmt.is_empty());
+        let _ = gsd_continuum::try_fold_async(statements, (), move |(), stmt| async move {
+            sqlx::query(stmt)
+                .execute(db)
+                .await
+                .map_err(|e| format!("task store schema init failed: {e}"))?;
+            Ok::<_, String>(ControlFlow::<(), ()>::Continue(()))
+        })
+        .await?;
         Ok(Arc::new(Self {
             config,
             agents,
@@ -571,13 +605,15 @@ impl SwarmSurface {
     /// are the cooperative-cancel candidates the caller records).
     pub async fn wait_drained(&self) -> u64 {
         let deadline = tokio::time::Instant::now() + self.config.drain_grace;
-        loop {
+        gsd_continuum::drive((), move |()| async move {
             let n = self.in_flight();
             if n == 0 || tokio::time::Instant::now() >= deadline {
-                return n;
+                return ControlFlow::Break(n);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            ControlFlow::Continue(())
+        })
+        .await
     }
 
     /// Latches store unavailability after a failed store operation so
@@ -822,50 +858,17 @@ impl SwarmSurface {
         .await
         .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
         // The orch_plan creation walk, each step audited in `transitions`.
-        let mut state = "CREATED";
-        for (to, reason) in [
-            ("VALIDATED", format!("brief validated by {}", req.agent)),
-            (
-                "PLANNED",
-                "dispatched via gsd-server swarm surface".to_string(),
-            ),
-        ] {
-            if !legal_transition(state, to) {
-                let _ = tx.rollback().await;
-                return Err(SwarmError::new(
-                    "E_CONTRACT",
-                    format!("illegal transition {state} -> {to} for {}", req.task_id),
-                ));
-            }
-            let updated = sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
-            )
-            .bind(to)
-            .bind(now_s())
-            .bind(&req.task_id)
-            .bind(state)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
-            if updated.rows_affected() != 1 {
-                let _ = tx.rollback().await;
-                return Err(SwarmError::new("E_UNAVAILABLE", "task store write failed"));
-            }
-            sqlx::query(
-                "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&req.task_id)
-            .bind(state)
-            .bind(to)
-            .bind(&req.agent)
-            .bind(&reason)
-            .bind(now_s())
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
-            state = to;
+        let walk = async {
+            let reason = format!("brief validated by {}", req.agent);
+            creation_step(&mut tx, req, "CREATED", "VALIDATED", &reason).await?;
+            let reason = "dispatched via gsd-server swarm surface";
+            creation_step(&mut tx, req, "VALIDATED", "PLANNED", reason).await
+        };
+        if let Err(error) = walk.await {
+            let _ = tx.rollback().await;
+            return Err(error);
         }
+        let mut state = "PLANNED";
         if let Some(target) = &req.initial_transition {
             // A claim consumes an attempt, as in `TaskStore.transition`.
             let updated = sqlx::query(

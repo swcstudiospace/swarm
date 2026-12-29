@@ -125,30 +125,37 @@ impl ClaimTable {
         owner: &str,
         claims: &[(S, ClaimMode)],
     ) -> Result<(), AcquireError> {
-        let mut wanted: Vec<HeldClaim> = Vec::with_capacity(claims.len());
-        for (pattern, mode) in claims {
-            let claim =
-                PathClaim::new(pattern.as_ref(), *mode).map_err(AcquireError::InvalidPattern)?;
-            wanted.push(HeldClaim {
-                pattern: claim.pattern(),
-                mode: *mode,
-                claim,
-            });
-        }
-        let mut conflicts = Vec::new();
-        for want in &wanted {
-            for other in self.owners.iter().filter(|other| other.name != owner) {
-                for held in &other.claims {
-                    if claims_conflict(&want.claim, &held.claim) {
-                        conflicts.push(ClaimConflict {
-                            holder: other.name.clone(),
-                            held: held.pattern.clone(),
-                            requested: want.pattern.clone(),
-                        });
-                    }
-                }
-            }
-        }
+        let wanted = claims
+            .iter()
+            .map(|(pattern, mode)| {
+                let claim = PathClaim::new(pattern.as_ref(), *mode)
+                    .map_err(AcquireError::InvalidPattern)?;
+                Ok(HeldClaim {
+                    pattern: claim.pattern(),
+                    mode: *mode,
+                    claim,
+                })
+            })
+            .collect::<Result<Vec<_>, AcquireError>>()?;
+        let conflicts: Vec<ClaimConflict> = wanted
+            .iter()
+            .flat_map(|want| {
+                self.owners
+                    .iter()
+                    .filter(|other| other.name != owner)
+                    .flat_map(move |other| {
+                        other
+                            .claims
+                            .iter()
+                            .filter(|held| claims_conflict(&want.claim, &held.claim))
+                            .map(|held| ClaimConflict {
+                                holder: other.name.clone(),
+                                held: held.pattern.clone(),
+                                requested: want.pattern.clone(),
+                            })
+                    })
+            })
+            .collect();
         if !conflicts.is_empty() {
             return Err(AcquireError::Conflicts(conflicts));
         }
@@ -166,14 +173,14 @@ impl ClaimTable {
             }
         };
         let mine = &mut self.owners[index].claims;
-        for want in wanted {
+        wanted.into_iter().for_each(|want| {
             if !mine
                 .iter()
                 .any(|held| held.pattern == want.pattern && held.mode == want.mode)
             {
                 mine.push(want);
             }
-        }
+        });
         Ok(())
     }
 

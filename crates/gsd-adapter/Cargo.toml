@@ -16,6 +16,7 @@ keywords = ["adapter", "migration", "legacy", "subagent"]
 sandbox-write = ["gsd-sandbox/write-routes"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-proto = { path = "../gsd-proto" }
 gsd-runtime = { path = "../gsd-runtime" }
 gsd-serde = { path = "../gsd-serde" }

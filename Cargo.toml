@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+"crates/gsd-continuum",
 "crates/gsd-runtime",
 "crates/gsd-proto",
 "crates/gsd-serde",

@@ -11,9 +11,9 @@ const DIGEST_FILE: &str = "proto.digest";
 const COMPUTED_DIGEST_FILE: &str = "proto.digest.computed";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    for proto in PROTO_FILES {
-        println!("cargo:rerun-if-changed={proto}");
-    }
+    PROTO_FILES
+        .iter()
+        .for_each(|proto| println!("cargo:rerun-if-changed={proto}"));
     println!("cargo:rerun-if-changed={DIGEST_FILE}");
     prost_build::Config::new().compile_protos(PROTO_FILES, INCLUDE_DIRS)?;
     enforce_proto_freshness()?;
@@ -48,12 +48,10 @@ fn enforce_proto_freshness() -> Result<(), Box<dyn Error>> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha256(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    sha256(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Minimal dependency-free SHA-256: the freshness gate must not add a hashing
@@ -72,7 +70,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
+    const H0: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
@@ -82,56 +80,51 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     let bit_len = (bytes.len() as u64) * 8;
     let mut padded = bytes.to_vec();
     padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
+    padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     // Padding guarantees a whole number of 64-byte blocks, so the remainder
     // from as_chunks is always empty.
-    for chunk in padded.as_chunks::<64>().0 {
+    let h = padded.as_chunks::<64>().0.iter().fold(H0, |h, chunk| {
         let mut w = [0u32; 64];
-        for (i, word) in w.iter_mut().enumerate().take(16) {
-            *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().expect("whole word"));
-        }
-        for i in 16..64 {
+        w.iter_mut()
+            .zip(chunk.as_chunks::<4>().0)
+            .for_each(|(word, bytes)| *word = u32::from_be_bytes(*bytes));
+        (16..64).for_each(|i| {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
-        }
+        });
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h7] = h;
-        for (ki, wi) in K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = h7
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*ki)
-                .wrapping_add(*wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h7 = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, round) in h.iter_mut().zip([a, b, c, d, e, f, g, h7]) {
-            *slot = slot.wrapping_add(round);
-        }
-    }
+        let rounds = K
+            .iter()
+            .zip(w)
+            .fold(h, |[a, b, c, d, e, f, g, h7], (ki, wi)| {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ (!e & g);
+                let t1 = h7
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(*ki)
+                    .wrapping_add(wi);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g]
+            });
+        std::array::from_fn(|i| h[i].wrapping_add(rounds[i]))
+    });
 
     let mut out = [0u8; 32];
-    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        slot.copy_from_slice(&word.to_be_bytes());
-    }
+    out.as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(h)
+        .for_each(|(slot, word)| {
+            slot.copy_from_slice(&word.to_be_bytes());
+        });
     out
 }

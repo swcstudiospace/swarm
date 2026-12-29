@@ -100,11 +100,13 @@ where
             .as_ref()
             .ok_or(DispatchError::MissingWorkflow)?;
         let built = build_dag(workflow)?;
-        for task in &built.tasks {
-            let id = task_id_of(task);
-            if thread_for_task(&guard, id).is_none() {
-                return Err(DispatchError::Unbound(id.to_string()));
-            }
+        if let Some(id) = built
+            .tasks
+            .iter()
+            .map(task_id_of)
+            .find(|id| thread_for_task(&guard, id).is_none())
+        {
+            return Err(DispatchError::Unbound(id.to_string()));
         }
         built
     };

@@ -16,6 +16,7 @@
 //! 1080-1103) reports them, in match order. Overlapping spans are merged by the caller.
 
 use crate::cls::{is_alnum, is_alpha, is_blank, is_space, is_word};
+use crate::patterns::run_len;
 
 /// One detector hit: the reported span `(start, end)` and the end of the whole match, where the
 /// next `finditer` search resumes.
@@ -81,11 +82,7 @@ fn run_min(s: &[char], i: usize, pred: fn(char) -> bool, min: usize) -> Option<u
 
 /// The end of a greedy `[ \t]{0,max}` from `i`.
 fn blanks_upto(s: &[char], i: usize, max: usize) -> usize {
-    let mut p = i;
-    while p - i < max && s.get(p).is_some_and(|&c| is_blank(c)) {
-        p += 1;
-    }
-    p
+    i + run_len(s, i, max, is_blank)
 }
 
 /// Run `attempt` at every start offset in turn, like `finditer`: after a hit the search resumes at the match end.
@@ -95,15 +92,12 @@ fn finditer(
     attempt: impl Fn(&[char], usize, char) -> Option<Hit>,
 ) {
     let mut i = 0;
-    while let Some(&c) = s.get(i) {
-        match attempt(s, i, c) {
-            Some((start, end, resume)) => {
-                spans.push((start, end));
-                i = resume.max(i + 1);
-            }
-            None => i += 1,
-        }
-    }
+    spans.extend(std::iter::from_fn(|| {
+        let (at, (start, end, resume)) =
+            (i..s.len()).find_map(|at| attempt(s, at, s[at]).map(|hit| (at, hit)))?;
+        i = resume.max(at + 1);
+        Some((start, end))
+    }));
 }
 
 /// `-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----` at `s[i]` (the kind carries its trailing space); the end offset.
@@ -117,19 +111,18 @@ fn pem_marker(s: &[char], i: usize, kind: &str) -> Option<usize> {
         t.iter().take(40).take_while(|&&c| is_label(c)).count()
     });
     // `{0,40}` is greedy: the longest label first, then shorter ones until `PRIVATE KEY` fits
-    for k in (0..=reach).rev() {
+    (0..=reach).rev().find_map(|k| {
         let q = p + k;
-        if lit_at(s, q, "PRIVATE KEY") {
-            let r = q + 11;
-            if lit_at(s, r, " BLOCK-----") {
-                return Some(r + 11);
-            }
-            if lit_at(s, r, "-----") {
-                return Some(r + 5);
-            }
+        if !lit_at(s, q, "PRIVATE KEY") {
+            return None;
         }
-    }
-    None
+        let r = q + 11;
+        if lit_at(s, r, " BLOCK-----") {
+            Some(r + 11)
+        } else {
+            lit_at(s, r, "-----").then_some(r + 5)
+        }
+    })
 }
 
 /// `_PEM_RE` (`redact.py:134`): a private-key block, from `-----BEGIN ... PRIVATE KEY-----` to the first matching `-----END ... PRIVATE KEY-----`, or to the end of the text when
@@ -290,9 +283,9 @@ fn token_spans(
 
 /// The five `_TOKEN_RES` patterns (`redact.py:139-147`), one `finditer` pass each in source order. Appends `(m.start(), m.end())`.
 pub fn vendor_token_spans(s: &[char], spans: &mut Vec<(usize, usize)>) {
-    for token in [gh_token, sk_token, aws_key, slack_token, vendor_token] {
-        token_spans(s, spans, token);
-    }
+    [gh_token, sk_token, aws_key, slack_token, vendor_token]
+        .into_iter()
+        .for_each(|token| token_spans(s, spans, token));
 }
 
 /// `_BEARER_RE` (`redact.py:151`): `Bearer <16+ token characters>`. Appends `(m.end(1), m.end())`, the token without its scheme.
@@ -303,10 +296,7 @@ pub fn bearer_spans(s: &[char], spans: &mut Vec<(usize, usize)>) {
         }
         // `\s{1,16}` then a class without whitespace: 17 or more blanks leave a blank where a token character is needed
         let p = i + 6;
-        let mut q = p;
-        while q - p < 16 && s.get(q).is_some_and(|&c| is_space(c)) {
-            q += 1;
-        }
+        let q = p + run_len(s, p, 16, is_space);
         if q == p {
             return None;
         }

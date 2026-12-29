@@ -168,15 +168,18 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     // Serve has drained in-flight requests and stopped accepting new ones.
     // Shut every project's pool down with a short grace so running messages can
     // finish (or are reported), then log each report's counts before exit.
-    for (name, report) in registry.shutdown_all(Duration::from_secs(5)) {
-        tracing::info!(
-            project = %name,
-            flushed = report.flushed.len(),
-            dropped = report.dropped.len(),
-            abandoned = report.abandoned.len(),
-            cancelled = report.cancelled.len(),
-            "gsd-server pool drained on shutdown"
-        );
-    }
+    registry
+        .shutdown_all(Duration::from_secs(5))
+        .into_iter()
+        .for_each(|(name, report)| {
+            tracing::info!(
+                project = %name,
+                flushed = report.flushed.len(),
+                dropped = report.dropped.len(),
+                abandoned = report.abandoned.len(),
+                cancelled = report.cancelled.len(),
+                "gsd-server pool drained on shutdown"
+            );
+        });
     Ok(())
 }

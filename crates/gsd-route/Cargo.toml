@@ -22,4 +22,5 @@ write-routes-2 = []
 host-routes = []
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-codes = { path = "../gsd-codes" }

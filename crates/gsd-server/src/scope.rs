@@ -136,16 +136,17 @@ impl ProjectScope {
             ));
         }
         let mut current = root.clone();
-        for component in relative.components() {
-            match component {
-                Component::CurDir => {}
+        relative
+            .components()
+            .try_for_each(|component| match component {
+                Component::CurDir => Ok(()),
                 Component::Normal(part) => {
                     current.push(part);
                     match std::fs::symlink_metadata(&current) {
                         Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(ProjectError::ScopeEscape(format!(
+                            Err(ProjectError::ScopeEscape(format!(
                                 "path component {current:?} is a symlink"
-                            )));
+                            )))
                         }
                         Ok(_) => {
                             let canonical = std::fs::canonicalize(&current).map_err(|err| {
@@ -158,22 +159,20 @@ impl ProjectScope {
                                     "path component {current:?} escapes project root {root:?}"
                                 )));
                             }
+                            Ok(())
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => {
-                            return Err(ProjectError::ScopeEscape(format!(
-                                "cannot inspect {current:?}: {err}"
-                            )));
-                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(err) => Err(ProjectError::ScopeEscape(format!(
+                            "cannot inspect {current:?}: {err}"
+                        ))),
                     }
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(ProjectError::ScopeEscape(format!(
+                    Err(ProjectError::ScopeEscape(format!(
                         "path {relative:?} escapes the project root"
-                    )));
+                    )))
                 }
-            }
-        }
+            })?;
         ensure_inside(&root, &current)
     }
 }

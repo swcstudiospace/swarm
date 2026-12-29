@@ -402,42 +402,53 @@ pub(crate) async fn gather(
             }
         }
     }
-    for entry in rows
-        .iter_mut()
+    rows.iter_mut()
         .filter(|entry| verify.contains(&entry.row.id))
-    {
-        entry.sig_ok = keys.row_sig_ok(entry)?;
-    }
+        .try_for_each(|entry| -> Result<(), WriterError> {
+            entry.sig_ok = keys.row_sig_ok(entry)?;
+            Ok(())
+        })?;
 
     let now = source.clock(requested_now);
     let reasons = missing_gate_reasons(&target, &rows, now).map_err(unsupported)?;
 
     // The issuer rule reads the state of each gate task a passing current row names, in this same transaction.
     let mut issuers: Vec<IssuerState> = Vec::new();
-    for (gate, entry) in latest_rows(&target, &rows, false) {
-        let required = target.required_gates.iter().any(|name| name == gate);
-        let reported = reasons.iter().any(|(name, _)| name == gate);
-        if !required || reported || !entry.sig_ok {
-            continue;
-        }
-        let EnvelopeState::Valid(envelope) = &entry.envelope else {
-            continue;
-        };
-        let GateTask::Task(issuer) = &envelope.gate_task else {
-            continue;
-        };
-        if issuers.iter().any(|known| known.task_id == *issuer) {
-            continue;
-        }
-        if let Some(row) = tx.task(issuer).await? {
-            if let Some(state) = text_column(&row, "state")? {
-                issuers.push(IssuerState {
-                    task_id: issuer.clone(),
-                    state: state.to_string(),
-                });
+    let target = &target;
+    let reasons = &reasons;
+    let _ = gsd_continuum::try_fold_async(
+        latest_rows(target, &rows, false),
+        (&mut issuers, &mut *tx),
+        move |(issuers, tx), (gate, entry)| async move {
+            let required = target.required_gates.iter().any(|name| name == gate);
+            let reported = reasons.iter().any(|(name, _)| name == gate);
+            let issuer = match &entry.envelope {
+                EnvelopeState::Valid(envelope) if required && !reported && entry.sig_ok => {
+                    match &envelope.gate_task {
+                        GateTask::Task(issuer)
+                            if !issuers.iter().any(|known| known.task_id == *issuer) =>
+                        {
+                            Some(issuer)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(issuer) = issuer {
+                if let Some(row) = tx.task(issuer).await? {
+                    if let Some(state) = text_column(&row, "state")? {
+                        issuers.push(IssuerState {
+                            task_id: issuer.clone(),
+                            state: state.to_string(),
+                        });
+                    }
+                }
             }
-        }
-    }
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue((issuers, tx)))
+        },
+    )
+    .await?;
 
     let inputs = Inputs {
         now,

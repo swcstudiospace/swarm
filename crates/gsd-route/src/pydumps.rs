@@ -33,6 +33,8 @@
 //! A [`Json::Obj`] with a repeated key cannot come from a Python `dict`. The writers do not check for one; the reader never
 //! produces one (the last value wins at the first position, as in Python).
 
+use std::ops::ControlFlow;
+
 use gsd_codes::ErrorCode;
 
 use crate::{parse_json, py_float, write_str, Json, SeamError};
@@ -61,12 +63,12 @@ fn write_compact(value: &Json, sort_keys: bool, out: &mut String) {
         Json::Str(text) => write_str(text, out),
         Json::Arr(items) => {
             out.push('[');
-            for (index, item) in items.iter().enumerate() {
+            items.iter().enumerate().for_each(|(index, item)| {
                 if index > 0 {
                     out.push_str(", ");
                 }
                 write_compact(item, sort_keys, out);
-            }
+            });
             out.push(']');
         }
         Json::Obj(fields) => {
@@ -76,14 +78,17 @@ fn write_compact(value: &Json, sort_keys: bool, out: &mut String) {
                 ordered.sort_by(|left, right| left.0.cmp(&right.0));
             }
             out.push('{');
-            for (index, (key, item)) in ordered.into_iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_str(key, out);
-                out.push_str(": ");
-                write_compact(item, sort_keys, out);
-            }
+            ordered
+                .into_iter()
+                .enumerate()
+                .for_each(|(index, (key, item))| {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    write_str(key, out);
+                    out.push_str(": ");
+                    write_compact(item, sort_keys, out);
+                });
             out.push('}');
         }
     }
@@ -120,7 +125,10 @@ fn refusal(reason: &str) -> SeamError {
 fn find_unrepresentable(text: &str) -> Result<(), &'static str> {
     let bytes = text.as_bytes();
     let mut pos = 0;
-    while let Some(&byte) = bytes.get(pos) {
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, &'static str> {
+        let Some(&byte) = bytes.get(pos) else {
+            return Ok(ControlFlow::Break(()));
+        };
         match byte {
             b'"' => pos = skip_string(bytes, pos + 1)?,
             b'N' | b'I'
@@ -146,17 +154,20 @@ fn find_unrepresentable(text: &str) -> Result<(), &'static str> {
             }
             _ => pos += 1,
         }
-    }
-    Ok(())
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 /// Advances past one string body (after its opening quote), refusing a lone surrogate escape. An unterminated string
 /// ends the scan; the parser reports it.
 fn skip_string(bytes: &[u8], mut pos: usize) -> Result<usize, &'static str> {
-    while let Some(&byte) = bytes.get(pos) {
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<usize>, &'static str> {
+        let Some(&byte) = bytes.get(pos) else {
+            return Ok(ControlFlow::Break(pos));
+        };
         pos += 1;
         match byte {
-            b'"' => return Ok(pos),
+            b'"' => return Ok(ControlFlow::Break(pos)),
             b'\\' if bytes.get(pos) == Some(&b'u') => {
                 pos += 1;
                 match hex_unit(bytes, pos) {
@@ -175,8 +186,8 @@ fn skip_string(bytes: &[u8], mut pos: usize) -> Result<usize, &'static str> {
             b'\\' => pos += 1,
             _ => {}
         }
-    }
-    Ok(pos)
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 /// The UTF-16 unit written as four hexadecimal digits at `pos`, if there are four.

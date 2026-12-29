@@ -18,51 +18,59 @@ use crate::tokens::header_prefix_search;
 /// then the escaped ones. Each search resumes past the previous match start or accepted value, so both passes are linear.
 pub fn pair_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) {
     let mut pos = 0;
-    while let Some(m) = pair(s, pos) {
-        let p = m.end;
-        // `_PAIR_RE` ends in a lookahead for a quote, so `s[p]` exists; `get` keeps the port panic-free regardless.
-        let Some(&q) = s.get(p) else { break };
-        let (end, close) = rd.quoted(p, q, 1, 0);
-        // `end - close > p + 1` and the value `s[p + 1:end - close]`: the value is never empty, and `close <= end` for every quote.
-        if end > close + p + 1
-            && credential_pair(&s[m.name_start..m.name_end], &s[p + 1..end - close])
-        {
-            spans.push((p + 1, end - close));
-            pos = end;
-        } else {
-            pos = p + 1;
-        }
-    }
+    spans.extend(
+        std::iter::from_fn(|| {
+            let m = pair(s, pos)?;
+            let p = m.end;
+            // `_PAIR_RE` ends in a lookahead for a quote, so `s[p]` exists; `get` keeps the port panic-free regardless.
+            let q = *s.get(p)?;
+            let (end, close) = rd.quoted(p, q, 1, 0);
+            // `end - close > p + 1` and the value `s[p + 1:end - close]`: the value is never empty, and `close <= end` for every quote.
+            let hit = end > close + p + 1
+                && credential_pair(&s[m.name_start..m.name_end], &s[p + 1..end - close]);
+            pos = if hit { end } else { p + 1 };
+            Some(hit.then(|| (p + 1, end - close)))
+        })
+        .flatten(),
+    );
     pos = 0;
-    while let Some(m) = esc_pair(s, pos) {
-        let p = m.end;
-        let run = m.bs_len;
-        pos = p + run + 1;
-        if run % 2 == 0 || !is_sensitive_key(&s[m.name_start..m.name_end]) {
-            continue;
-        }
-        let (end, close) = rd.quoted(p, '"', run + 1, run);
-        if end > close + p + run + 1 {
-            spans.push((p + run + 1, end - close));
-            pos = end;
-        }
-    }
+    spans.extend(
+        std::iter::from_fn(|| {
+            let m = esc_pair(s, pos)?;
+            let p = m.end;
+            let run = m.bs_len;
+            pos = p + run + 1;
+            if run % 2 == 0 || !is_sensitive_key(&s[m.name_start..m.name_end]) {
+                return Some(None);
+            }
+            let (end, close) = rd.quoted(p, '"', run + 1, run);
+            Some((end > close + p + run + 1).then(|| {
+                pos = end;
+                (p + run + 1, end - close)
+            }))
+        })
+        .flatten(),
+    );
 }
 
 /// `_subscript_spans`: the value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value.
 pub fn subscript_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) {
     let mut pos = 0;
-    while let Some(m) = subscript(s, pos) {
-        pos = m.end;
-        if !is_sensitive_key(&s[m.name_start..m.name_end]) {
-            continue;
-        }
-        let end = rd.read(m.end, name_bare).0;
-        if end > m.end {
-            spans.push((m.end, end));
-            pos = end;
-        }
-    }
+    spans.extend(
+        std::iter::from_fn(|| {
+            let m = subscript(s, pos)?;
+            pos = m.end;
+            if !is_sensitive_key(&s[m.name_start..m.name_end]) {
+                return Some(None);
+            }
+            let end = rd.read(m.end, name_bare).0;
+            Some((end > m.end).then(|| {
+                pos = end;
+                (m.end, end)
+            }))
+        })
+        .flatten(),
+    );
 }
 
 /// `_header_end` (redact.py:1068): the end of the header value that begins at `value_start` (the first non-blank, non-quote character).
@@ -85,10 +93,11 @@ pub fn header_end(rd: &Reader<'_>, value_start: usize) -> usize {
 /// Searching resumes at the end of each value, so a value is never scanned twice.
 pub fn header_spans(s: &[char], spans: &mut Vec<(usize, usize)>, rd: &Reader<'_>) {
     let mut pos = 0;
-    while let Some(m) = header_prefix_search(s, pos) {
+    spans.extend(std::iter::from_fn(|| {
+        let m = header_prefix_search(s, pos)?;
         pos = header_end(rd, m.value_start);
-        spans.push((m.value_start, pos));
-    }
+        Some((m.value_start, pos))
+    }));
 }
 
 #[cfg(test)]

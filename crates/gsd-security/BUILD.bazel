@@ -18,6 +18,7 @@ rust_library(
         "CARGO_PKG_VERSION": "0.1.0",
     },
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         "@crates//:anyhow",
         "@crates//:dashmap",
@@ -41,6 +42,7 @@ rust_test(
         "CARGO_PKG_VERSION": "0.1.0",
     },
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         "@crates//:anyhow",
         "@crates//:dashmap",
@@ -70,6 +72,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         ":gsd-security",
         "@crates//:anyhow",
@@ -100,6 +103,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         ":gsd-security",
         "@crates//:anyhow",
@@ -130,6 +134,7 @@ rust_test(
     },
     edition = "2021",
     deps = [
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         ":gsd-security",
         "@crates//:anyhow",

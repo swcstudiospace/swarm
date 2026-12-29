@@ -151,10 +151,10 @@ pub fn verify_module(
 /// Encodes bytes as lowercase hex.
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
+    bytes.iter().for_each(|byte| {
         // Writing into a String cannot fail.
         let _ = write!(out, "{byte:02x}");
-    }
+    });
     out
 }
 

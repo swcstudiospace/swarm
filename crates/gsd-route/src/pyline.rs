@@ -22,18 +22,19 @@ pub fn py_is_blank(line: &str) -> bool {
 pub fn py_splitlines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        if !is_line_break(ch) {
-            continue;
-        }
-        lines.push(&text[start..index]);
-        start = index + ch.len_utf8();
-        if ch == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
-            chars.next();
-            start += 1;
-        }
-    }
+    text.char_indices()
+        .filter(|&(_, ch)| is_line_break(ch))
+        .for_each(|(index, ch)| {
+            // The `\n` of a `\r\n` pair was already consumed with its `\r`.
+            if index < start {
+                return;
+            }
+            lines.push(&text[start..index]);
+            start = index + ch.len_utf8();
+            if ch == '\r' && text[start..].starts_with('\n') {
+                start += 1;
+            }
+        });
     if start < text.len() {
         lines.push(&text[start..]);
     }

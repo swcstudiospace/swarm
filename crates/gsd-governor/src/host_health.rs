@@ -205,7 +205,7 @@ fn parse_kib_line(line: &str) -> Option<u64> {
 /// malformed entries read as zero.
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let mut out = MemInfo::default();
-    for line in text.lines() {
+    text.lines().for_each(|line| {
         if line.starts_with("MemTotal:") {
             out.mem_total_kib = parse_kib_line(line).unwrap_or(0);
         } else if line.starts_with("SwapTotal:") {
@@ -213,7 +213,7 @@ pub fn parse_meminfo(text: &str) -> MemInfo {
         } else if line.starts_with("SwapFree:") {
             out.swap_free_kib = parse_kib_line(line).unwrap_or(0);
         }
-    }
+    });
     out
 }
 
@@ -231,17 +231,15 @@ pub fn parse_loadavg_1min(text: &str) -> f64 {
 /// `size used avail use% mount`. Returns `(total_bytes, avail_bytes)`, or
 /// `None` when no root line parses.
 pub fn parse_df_b1_root(text: &str) -> Option<(u64, u64)> {
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 || cols[cols.len() - 1] != "/" {
-            continue;
-        }
-        let n = cols.len();
-        let total = cols[n - 5].parse::<u64>().ok()?;
-        let avail = cols[n - 3].parse::<u64>().ok()?;
-        return Some((total, avail));
-    }
-    None
+    let cols = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cols| cols.len() >= 6 && cols[cols.len() - 1] == "/")?;
+    let n = cols.len();
+    let total = cols[n - 5].parse::<u64>().ok()?;
+    let avail = cols[n - 3].parse::<u64>().ok()?;
+    Some((total, avail))
 }
 
 /// Reads the freeze-guard state file, cheaply: at most

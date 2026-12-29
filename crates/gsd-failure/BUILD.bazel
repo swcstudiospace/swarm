@@ -19,6 +19,7 @@ rust_library(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "@crates//:anyhow",
         "@crates//:bytes",
         "@crates//:crossbeam",
@@ -51,6 +52,7 @@ rust_test(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "@crates//:anyhow",
         "@crates//:bytes",
         "@crates//:crossbeam",
@@ -91,6 +93,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",
@@ -132,6 +135,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",
@@ -173,6 +177,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",
@@ -214,6 +219,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",
@@ -255,6 +261,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",
@@ -296,6 +303,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         ":gsd-failure",
         "@crates//:anyhow",
         "@crates//:bytes",

@@ -45,6 +45,7 @@
 //! no further port call.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use crate::admission::AdmissionGate;
 use crate::claim_pattern::ClaimMode;
@@ -248,7 +249,7 @@ pub(crate) fn plan_pass_recorded(
     progress.ready = rows.len();
     let mut eligible: Vec<&str> = Vec::with_capacity(rows.len());
     let mut backoff_wall: Option<f64> = None;
-    for index in order {
+    order.into_iter().for_each(|index| {
         let row = &rows[index];
         let failures = state
             .internal_failures
@@ -271,7 +272,7 @@ pub(crate) fn plan_pass_recorded(
             }
             _ => eligible.push(row.task_id.as_str()),
         }
-    }
+    });
     let mut effective_parallel = state
         .config
         .max_concurrent
@@ -428,10 +429,10 @@ fn select_controlled(
     let mut slots = free;
     // replicas selected in this pass, on top of `running` (Python copies `running` and increments it)
     let mut added: HashMap<String, u32> = HashMap::new();
-    for &tid in ready {
+    let stopped = gsd_continuum::try_each(ready, |&tid| -> Result<ControlFlow<()>, PortError> {
         // asked before anything about the candidate, the slot test included, as Python's `select_batch` asks at the top of its loop
         if stop_requested(checkpoint)? {
-            return Ok((batch, true));
+            return Ok(ControlFlow::Break(()));
         }
         // Host-health gate: before a work unit is offered, and before any port
         // call for it. A refusal queues the unit with a `host-health:*` reason
@@ -445,7 +446,7 @@ fn select_controlled(
                     task_id: tid.to_owned(),
                     reason: refusal.reason,
                 });
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
         }
         if slots == 0 {
@@ -453,15 +454,15 @@ fn select_controlled(
                 task_id: tid.to_owned(),
                 reason: NO_FREE_SLOT.to_owned(),
             });
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
         let Some(agent) = ports.agent_for(tid)? else {
             if stop_requested(checkpoint)? {
-                return Ok((batch, true));
+                return Ok(ControlFlow::Break(()));
             }
             ports.block(tid, BLOCK_REASON_NO_AGENT)?;
             slots -= 1;
-            continue;
+            return Ok(ControlFlow::Continue(()));
         };
         let ceiling = agent.max_parallel.max(1);
         let replicas = running
@@ -475,10 +476,10 @@ fn select_controlled(
                 task_id: tid.to_owned(),
                 reason: format!("class-ceiling:{}", agent.agent_id),
             });
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
         if stop_requested(checkpoint)? {
-            return Ok((batch, true));
+            return Ok(ControlFlow::Break(()));
         }
         let invalid = match ports.claims_for(tid)? {
             ClaimsVerdict::Invalid(text) => Some(text),
@@ -504,7 +505,7 @@ fn select_controlled(
                             task_id: tid.to_owned(),
                             reason: format!("claim-conflict:{holder}"),
                         });
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
                 }
             }
@@ -512,7 +513,7 @@ fn select_controlled(
         if let Some(text) = invalid {
             // a malformed claim blocks the task rather than running it unclaimed
             if stop_requested(checkpoint)? {
-                return Ok((batch, true));
+                return Ok(ControlFlow::Break(()));
             }
             let reason: String = format!("E-INPUT: invalid notes.claims: {text}")
                 .chars()
@@ -520,13 +521,13 @@ fn select_controlled(
                 .collect();
             ports.block(tid, &reason)?;
             slots -= 1;
-            continue;
+            return Ok(ControlFlow::Continue(()));
         }
         // asked once the claims are taken and before any lease is requested, leases on or off, as Python does
         if stop_requested(checkpoint)? {
             // acquired for this candidate and not selected: its claims go back here
             claims.release(tid);
-            return Ok((batch, true));
+            return Ok(ControlFlow::Break(()));
         }
         let mut leased = false;
         if !*leases_off {
@@ -547,7 +548,7 @@ fn select_controlled(
                         task_id: tid.to_owned(),
                         reason: format!("lease:{}", verdict.status),
                     });
-                    continue;
+                    return Ok(ControlFlow::Continue(()));
                 }
                 Some(_) => leased = true,
             }
@@ -561,8 +562,10 @@ fn select_controlled(
             task_id: tid.to_owned(),
             agent,
         });
-    }
-    Ok((batch, false))
+        Ok(ControlFlow::Continue(()))
+    })?
+    .is_break();
+    Ok((batch, stopped))
 }
 
 #[cfg(test)]

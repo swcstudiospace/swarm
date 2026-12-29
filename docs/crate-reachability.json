@@ -11,6 +11,11 @@
       "via": "gsd-envelope"
     },
     {
+      "crate": "gsd-continuum",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
       "crate": "gsd-envelope",
       "door": "engine",
       "via": "gsd_engine"

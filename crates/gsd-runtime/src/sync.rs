@@ -10,6 +10,7 @@ use crate::clock::Clock;
 use crossbeam::channel::{bounded, unbounded, Receiver, Sender};
 use crossbeam::queue::SegQueue;
 use parking_lot::RwLock;
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,12 +51,14 @@ impl<T> LockFreeQueue<T> {
     }
 
     pub async fn pop(&self) -> T {
-        loop {
-            if let Some(item) = self.try_pop() {
-                return item;
+        gsd_continuum::drive(self, |queue| async move {
+            if let Some(item) = queue.try_pop() {
+                return std::ops::ControlFlow::Break(item);
             }
-            self.pop_notify.notified().await;
-        }
+            queue.pop_notify.notified().await;
+            std::ops::ControlFlow::Continue(queue)
+        })
+        .await
     }
 
     pub fn len(&self) -> usize {
@@ -246,26 +249,23 @@ impl Drop for WaitGuard {
 /// Returns one permit: hands it to the best live waiter, or increments `available`.
 fn release(shared: &Shared) {
     let mut state = shared.state.lock();
-    while let Some(idx) = next_waiter_index(&state.waiters) {
-        if let Some(waiter) = state.waiters.remove(idx) {
-            if waiter.tx.send(()).is_ok() {
-                return;
-            }
-        }
+    // A waiter whose receiver is already gone is discarded and the next one tried.
+    let delivered = std::iter::from_fn(|| {
+        next_waiter_index(&state.waiters).and_then(|idx| state.waiters.remove(idx))
+    })
+    .any(|waiter| waiter.tx.send(()).is_ok());
+    if !delivered {
+        state.available += 1;
     }
-    state.available += 1;
 }
 
 /// Index of the highest-priority waiter; ties keep the earliest queued entry.
 fn next_waiter_index(waiters: &VecDeque<Waiter>) -> Option<usize> {
-    let mut best: Option<(usize, i32)> = None;
-    for (idx, waiter) in waiters.iter().enumerate() {
-        match best {
-            Some((_, priority)) if waiter.priority <= priority => {}
-            _ => best = Some((idx, waiter.priority)),
-        }
-    }
-    best.map(|(idx, _)| idx)
+    waiters
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, waiter)| Reverse(waiter.priority))
+        .map(|(idx, _)| idx)
 }
 
 /// Reusable async barrier with timeout support.
@@ -337,7 +337,7 @@ impl WaitForGraph {
         let mut rec_stack = HashMap::new();
         let mut cycles = Vec::new();
 
-        for &node in edges.keys() {
+        edges.keys().for_each(|&node| {
             if !visited.contains_key(&node) {
                 self.dfs_cycle(
                     node,
@@ -348,7 +348,7 @@ impl WaitForGraph {
                     Vec::new(),
                 );
             }
-        }
+        });
 
         cycles
     }
@@ -368,7 +368,7 @@ impl WaitForGraph {
         new_path.push(node);
 
         if let Some(neighbors) = edges.get(&node) {
-            for &neighbor in neighbors {
+            neighbors.iter().for_each(|&neighbor| {
                 if !visited.get(&neighbor).copied().unwrap_or(false) {
                     self.dfs_cycle(
                         neighbor,
@@ -384,7 +384,7 @@ impl WaitForGraph {
                         cycles.push(new_path[start..].to_vec());
                     }
                 }
-            }
+            });
         }
 
         rec_stack.remove(&node);

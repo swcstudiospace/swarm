@@ -52,6 +52,7 @@
 //! ticket has been discharged after its actual restore or attached disposal returned. A held Rust `PyErr` is not a transfer.
 
 use std::ffi::CStr;
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -340,27 +341,26 @@ impl FenceShared {
     /// Checks at most once before the deadline. Spurious wakeups consume the same deadline. The guard is dropped before the
     /// caller reacquires the GIL, and no Python code runs under it.
     fn wait_until(&self, deadline: Instant) -> Result<bool, Fresh> {
-        let mut state = self.guard();
-        loop {
+        gsd_continuum::fold_until(self.guard(), |state| {
             if !state.claimed {
-                return Err(Fresh);
+                return ControlFlow::Break(Err(Fresh));
             }
             if state.entry_sealed && state.disposed && state.tickets == 0 && !state.poisoned {
-                return Ok(true);
+                return ControlFlow::Break(Ok(true));
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(false);
+                return ControlFlow::Break(Ok(false));
             }
-            state = match self.changed.wait_timeout(state, deadline - now) {
+            ControlFlow::Continue(match self.changed.wait_timeout(state, deadline - now) {
                 Ok((guard, _)) => guard,
                 Err(poison) => {
                     let (mut guard, _) = poison.into_inner();
                     guard.poisoned = true;
                     guard
                 }
-            };
-        }
+            })
+        })
     }
 }
 
@@ -489,14 +489,18 @@ impl PythonPorts {
             #[cfg(test)]
             fault: TEST_FAULT.with(|fault| fault.replace(TestFault::None)),
         };
-        for (index, name) in NAMES.iter().enumerate() {
-            let callback = with_host_callback(|| ports.getattr(*name))?;
-            if !callback.is_callable() {
-                with_host_callback(|| drop(callback));
-                return Err(input("all sixteen ports must be callable"));
-            }
-            result.callbacks[index] = Some(callback.unbind());
-        }
+        NAMES
+            .iter()
+            .zip(&mut result.callbacks)
+            .try_for_each(|(name, slot)| -> PyResult<()> {
+                let callback = with_host_callback(|| ports.getattr(*name))?;
+                if !callback.is_callable() {
+                    with_host_callback(|| drop(callback));
+                    return Err(input("all sixteen ports must be callable"));
+                }
+                *slot = Some(callback.unbind());
+                Ok(())
+            })?;
         Ok(result)
     }
 
@@ -547,9 +551,9 @@ impl Drop for PythonPorts {
     fn drop(&mut self) {
         with_host_callback(|| {
             Python::attach(|_| {
-                for callback in &mut self.callbacks {
+                self.callbacks.iter_mut().for_each(|callback| {
                     drop(callback.take());
-                }
+                });
             })
         });
         #[cfg(test)]
@@ -996,7 +1000,7 @@ fn bind<'py>(
     let mut fence = None;
     let mut config: [Option<Bound<'py, PyAny>>; CONFIG_COUNT] = std::array::from_fn(|_| None);
     if let Some(kwargs) = kwargs {
-        for (key, value) in kwargs.iter() {
+        kwargs.iter().try_for_each(|(key, value)| -> PyResult<()> {
             let name = key
                 .cast::<PyString>()
                 .map_err(|_| type_error(UNEXPECTED_ARGUMENT))?
@@ -1014,7 +1018,8 @@ fn bind<'py>(
             } else {
                 return Err(type_error(UNEXPECTED_ARGUMENT));
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(Arguments {
         ports: ports.ok_or_else(|| type_error(MISSING_PORTS))?,

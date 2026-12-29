@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -441,40 +442,46 @@ where
     let mut start_failed = BTreeSet::new();
     {
         let mut guard = ctx.session.lock();
-        for record in report.log.records() {
-            let id = record.key.task_id.as_str();
-            if run.replayed.contains(id) || skipped.contains(id) {
-                continue;
-            }
-            if !started.contains(id) {
-                // `run_task` records a start failure without admitting the thread, so the task
-                // did not run. Report it; its key stays uncollected so a retry can run it.
-                start_failed.insert(id.to_string());
-                continue;
-            }
-            let is_forced = forced.contains(id);
-            let is_cooperative = cooperative.contains(id);
-            let terminal = terminal_for(&record.outcome, is_forced, is_cooperative);
-            apply_terminal_to_task(&mut guard, id, terminal)?;
-            by_task
-                .entry(id.to_string())
-                .or_default()
-                .push(record.clone());
-        }
+        report
+            .log
+            .records()
+            .iter()
+            .try_for_each(|record| -> JoinResult<()> {
+                let id = record.key.task_id.as_str();
+                if run.replayed.contains(id) || skipped.contains(id) {
+                    return Ok(());
+                }
+                if !started.contains(id) {
+                    // `run_task` records a start failure without admitting the thread, so the task
+                    // did not run. Report it; its key stays uncollected so a retry can run it.
+                    start_failed.insert(id.to_string());
+                    return Ok(());
+                }
+                let is_forced = forced.contains(id);
+                let is_cooperative = cooperative.contains(id);
+                let terminal = terminal_for(&record.outcome, is_forced, is_cooperative);
+                apply_terminal_to_task(&mut guard, id, terminal)?;
+                by_task
+                    .entry(id.to_string())
+                    .or_default()
+                    .push(record.clone());
+                Ok(())
+            })?;
     }
 
-    let mut stages = Vec::with_capacity(keys.len());
-    for (id, key) in ids.iter().zip(keys) {
-        if run.replayed.contains(id) {
-            stages.push(StageEmit {
-                key,
-                emit: Emit::Deduplicated,
-            });
-        } else if let Some(records) = by_task.remove(id) {
-            let emit = ledger.emit(key.clone(), CompletionLog::from_records(records));
-            stages.push(StageEmit { key, emit });
-        }
-    }
+    let stages = ids
+        .iter()
+        .zip(keys)
+        .filter_map(|(id, key)| {
+            let emit = if run.replayed.contains(id) {
+                Emit::Deduplicated
+            } else {
+                let records = by_task.remove(id)?;
+                ledger.emit(key.clone(), CompletionLog::from_records(records))
+            };
+            Some(StageEmit { key, emit })
+        })
+        .collect();
     Ok(JoinCompletion {
         stages,
         forced: sorted(forced),
@@ -541,12 +548,9 @@ where
         .into_iter()
         .collect();
     prepare_fresh(&ctx.session, &ids, ctx.attempt)?;
-    for id in &ids {
-        if let Err(error) = start_task(&ctx.session, id) {
-            fail_running_threads(&ctx.session, &ids);
-            return Err(error);
-        }
-    }
+    ids.iter()
+        .try_for_each(|id| start_task(&ctx.session, id))
+        .inspect_err(|_| fail_running_threads(&ctx.session, &ids))?;
 
     let window = forced_after(ctx.cancel.clone(), ctx.timing.cooperative);
     let joined = tokio::select! {
@@ -562,11 +566,13 @@ where
         }
     };
 
-    let mut stages = Vec::with_capacity(merges.len());
-    for (key, log) in merges {
-        let emit = ledger.emit(key.clone(), log);
-        stages.push(StageEmit { key, emit });
-    }
+    let stages = merges
+        .into_iter()
+        .map(|(key, log)| {
+            let emit = ledger.emit(key.clone(), log);
+            StageEmit { key, emit }
+        })
+        .collect();
     Ok(JoinCompletion {
         stages,
         forced,
@@ -579,17 +585,19 @@ where
 /// second stage's terminal write would then fail after the first had already been written.
 fn reject_repeated_across_stages(plan: &NexusPlan) -> JoinResult<()> {
     let mut first_stage: BTreeMap<&str, usize> = BTreeMap::new();
-    for (index, tasks) in plan.stages.iter().enumerate() {
-        for task in tasks {
+    plan.stages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, tasks)| tasks.iter().map(move |task| (index, task)))
+        .try_for_each(|(index, task)| {
             let first = *first_stage.entry(task_id_of(task)).or_insert(index);
             if first != index {
                 return Err(JoinError::Scheduler(SchedulerError::Other(format!(
                     "a task id appears in stage {first} and again in stage {index}"
                 ))));
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        })
 }
 
 /// Resolves every stage key and writes the terminal phase of each thread of a nexus run. Returns the
@@ -603,27 +611,28 @@ fn settle_nexus(
 ) -> JoinResult<NexusSettlement> {
     let Some(result) = joined else {
         let mut guard = session.lock();
-        for id in ids {
+        ids.iter().try_for_each(|id| {
             apply_terminal_to_task(
                 &mut guard,
                 id,
                 Terminal::Cancelled(TerminalReason::TimedOut),
-            )?;
-        }
+            )
+        })?;
         return Ok((Vec::new(), ids.to_vec()));
     };
-    let report = result?;
-    let mut merges = Vec::with_capacity(report.stages.len());
-    for merge in report.stages {
-        merges.push((stage_key(stage_keys, merge.stage)?, merge.log));
-    }
+    let merges = result?
+        .stages
+        .into_iter()
+        .map(|merge| stage_key(stage_keys, merge.stage).map(|key| (key, merge.log)))
+        .collect::<JoinResult<Vec<_>>>()?;
     let mut guard = session.lock();
-    for (_, log) in &merges {
-        for record in log.records() {
+    merges
+        .iter()
+        .flat_map(|(_, log)| log.records())
+        .try_for_each(|record| {
             let terminal = nexus_terminal_for(&record.outcome);
-            apply_terminal_to_task(&mut guard, &record.key.task_id, terminal)?;
-        }
-    }
+            apply_terminal_to_task(&mut guard, &record.key.task_id, terminal)
+        })?;
     Ok((merges, Vec::new()))
 }
 
@@ -631,9 +640,9 @@ fn settle_nexus(
 /// they are, so a run that errors after its threads start leaves none of them RUNNING.
 fn fail_running_threads(session: &Mutex<SessionState>, ids: &[String]) {
     let mut guard = session.lock();
-    for id in ids {
+    ids.iter().for_each(|id| {
         let Some(thread_id) = thread_for_task(&guard, id) else {
-            continue;
+            return;
         };
         let running = guard
             .threads
@@ -645,7 +654,7 @@ fn fail_running_threads(session: &Mutex<SessionState>, ids: &[String]) {
                  RUNNING check and this write, so RUNNING -> FAILED cannot be refused",
             );
         }
-    }
+    });
 }
 
 /// Runs one matrix task under the cancel window and returns its result to the matrix join.
@@ -695,12 +704,15 @@ where
 /// in [`CANCEL_SLICE`] slices and never runs past `cooperative`.
 async fn forced_after(cancel: CancelSignal, cooperative: Duration) {
     cancel.cancelled().await;
-    let mut waited = Duration::ZERO;
-    while waited < cooperative {
-        let slice = CANCEL_SLICE.min(cooperative - waited);
+    gsd_continuum::drive(cooperative, |remaining| async move {
+        if remaining.is_zero() {
+            return ControlFlow::Break(());
+        }
+        let slice = CANCEL_SLICE.min(remaining);
         sleep(slice).await;
-        waited += slice;
-    }
+        ControlFlow::Continue(remaining - slice)
+    })
+    .await;
 }
 
 /// Splits one join run's tagged keys into replays and fresh tags: the single dedup-before-refusal path.
@@ -717,13 +729,13 @@ fn partition_replayed(
 ) -> (HashSet<String>, Vec<String>) {
     let mut replayed = HashSet::new();
     let mut fresh = Vec::new();
-    for (tag, key) in tagged {
+    tagged.into_iter().for_each(|(tag, key)| {
         if ledger.contains(&key) {
             replayed.insert(tag);
         } else {
             fresh.push(tag);
         }
-    }
+    });
     (replayed, fresh)
 }
 
@@ -735,7 +747,7 @@ fn partition_replayed(
 fn prepare_fresh(session: &Mutex<SessionState>, ids: &[String], attempt: u32) -> JoinResult<()> {
     let mut guard = session.lock();
     let mut resets = Vec::new();
-    for id in ids {
+    ids.iter().try_for_each(|id| -> JoinResult<()> {
         let thread_id =
             thread_for_task(&guard, id).ok_or_else(|| DispatchError::Unbound(id.clone()))?;
         let thread = guard
@@ -756,11 +768,11 @@ fn prepare_fresh(session: &Mutex<SessionState>, ids: &[String], attempt: u32) ->
                 });
             }
         }
-    }
-    for thread_id in &resets {
-        reset_for_retry(&mut guard, thread_id)?;
-    }
-    Ok(())
+        Ok(())
+    })?;
+    resets
+        .iter()
+        .try_for_each(|thread_id| reset_for_retry(&mut guard, thread_id))
 }
 
 /// Returns a thread that ended `CANCELLED_TIMED_OUT`, or `FAILED` by a timeout, to IDLE through its retry reset,
@@ -908,13 +920,9 @@ fn task_id_of(task: &Task) -> &str {
 /// stages share a key only when they hold the same ids.
 fn participant_key(tasks: &[Task]) -> String {
     let ids: BTreeSet<&str> = tasks.iter().map(task_id_of).collect();
-    let mut key = String::new();
-    for id in ids {
-        key.push_str(&id.len().to_string());
-        key.push(':');
-        key.push_str(id);
-    }
-    key
+    ids.into_iter()
+        .map(|id| format!("{}:{id}", id.len()))
+        .collect()
 }
 
 /// Returns the key of `stage` from `stage_keys`, which holds one key per plan stage in stage order.

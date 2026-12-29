@@ -5,6 +5,7 @@
 //! rather than maintaining a second implementation.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 /// A refusal from [`simple_topological_order`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,17 +41,15 @@ pub fn simple_topological_order(
     legacy_fallback: bool,
 ) -> Result<Vec<String>, SimpleGraphError> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(nodes.len());
-    for node in nodes {
-        if !seen.insert(node.as_str()) {
-            return Err(SimpleGraphError::DuplicateNode(node.clone()));
-        }
+    if let Some(node) = nodes.iter().find(|node| !seen.insert(node.as_str())) {
+        return Err(SimpleGraphError::DuplicateNode(node.clone()));
     }
-    for (from, to) in edges {
-        for endpoint in [from, to] {
-            if !seen.contains(endpoint.as_str()) {
-                return Err(SimpleGraphError::UnknownNode(endpoint.clone()));
-            }
-        }
+    if let Some(endpoint) = edges
+        .iter()
+        .flat_map(|(from, to)| [from, to])
+        .find(|endpoint| !seen.contains(endpoint.as_str()))
+    {
+        return Err(SimpleGraphError::UnknownNode(endpoint.clone()));
     }
     let index: HashMap<&str, usize> = nodes
         .iter()
@@ -59,41 +58,48 @@ pub fn simple_topological_order(
         .collect();
     let mut indegree: HashMap<&str, usize> = nodes.iter().map(|n| (n.as_str(), 0)).collect();
     let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (from, to) in edges {
+    edges.iter().try_for_each(|(from, to)| {
         outgoing.entry(from.as_str()).or_default().push(to.as_str());
-        if let Some(degree) = indegree.get_mut(to.as_str()) {
-            *degree += 1;
-        } else {
-            return Err(SimpleGraphError::UnknownNode(to.clone()));
-        }
-    }
+        let degree = indegree
+            .get_mut(to.as_str())
+            .ok_or_else(|| SimpleGraphError::UnknownNode(to.clone()))?;
+        *degree += 1;
+        Ok::<_, SimpleGraphError>(())
+    })?;
     let mut ready: Vec<&str> = nodes
         .iter()
         .map(String::as_str)
         .filter(|node| indegree[node] == 0)
         .collect();
     let mut order: Vec<String> = Vec::with_capacity(nodes.len());
-    while let Some(pos) = ready
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, n)| index[*n])
-        .map(|(i, _)| i)
-    {
+    // A worklist: emitting a node can make its successors ready.
+    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, SimpleGraphError> {
+        let Some(pos) = ready
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, n)| index[*n])
+            .map(|(i, _)| i)
+        else {
+            return Ok(ControlFlow::Break(()));
+        };
         let node = ready.remove(pos);
         order.push(node.to_owned());
-        if let Some(nexts) = outgoing.get(node) {
-            for next in nexts {
-                if let Some(degree) = indegree.get_mut(next) {
-                    *degree -= 1;
-                    if *degree == 0 {
-                        ready.push(next);
-                    }
-                } else {
-                    return Err(SimpleGraphError::UnknownNode((*next).to_owned()));
+        outgoing
+            .get(node)
+            .into_iter()
+            .flatten()
+            .try_for_each(|&next| {
+                let degree = indegree
+                    .get_mut(next)
+                    .ok_or_else(|| SimpleGraphError::UnknownNode(next.to_owned()))?;
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.push(next);
                 }
-            }
-        }
-    }
+                Ok::<_, SimpleGraphError>(())
+            })?;
+        Ok(ControlFlow::Continue(()))
+    })?;
     if order.len() != nodes.len() {
         return Err(SimpleGraphError::Cycle);
     }

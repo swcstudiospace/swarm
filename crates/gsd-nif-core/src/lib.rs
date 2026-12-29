@@ -102,58 +102,47 @@ pub fn check_payload_len(payload: &str) -> Result<(), String> {
 /// No truncation: a value nested 20 deep reports 20 even though [`MAX_INPUT_DEPTH`] is 8.
 pub fn json_depth(value: &Value) -> usize {
     // Iterative: avoids recursion so deep structures cannot overflow the stack.
-    let mut max = 0usize;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
-    while let Some((current, parent)) = stack.pop() {
-        match current {
+    std::iter::from_fn(|| {
+        let (current, parent) = stack.pop()?;
+        Some(match current {
             Value::Array(items) => {
                 let depth = parent + 1;
-                max = max.max(depth);
                 stack.extend(items.iter().map(|v| (v, depth)));
+                depth
             }
             Value::Object(map) => {
                 let depth = parent + 1;
-                max = max.max(depth);
                 stack.extend(map.values().map(|v| (v, depth)));
+                depth
             }
-            _ => {}
-        }
-    }
-    max
+            _ => parent,
+        })
+    })
+    .max()
+    .unwrap_or(0)
 }
 
 /// Scans raw JSON bytes tracking bracket depth outside strings (iterative, no allocation).
 /// Returns the true maximum nesting depth; string contents/escapes are skipped so markers
 /// inside string literals do not count. No truncation at [`MAX_INPUT_DEPTH`].
 pub fn json_depth_bytes(input: &str) -> usize {
-    let bytes = input.as_bytes();
     let mut depth = 0usize;
     let mut max = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
+    input.bytes().for_each(|b| match b {
+        _ if escaped => escaped = false,
+        b'\\' if in_string => escaped = true,
+        b'"' => in_string = !in_string,
+        _ if in_string => {}
+        b'{' | b'[' => {
+            depth += 1;
+            max = max.max(depth);
         }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                max = max.max(depth);
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
+        b'}' | b']' => depth = depth.saturating_sub(1),
+        _ => {}
+    });
     max
 }
 
@@ -175,6 +164,8 @@ pub fn check_json_depth(input: &str) -> Result<(), String> {
 /// `"\\u0061pi"` collide as they do after parsing. Runs after the depth cap, so its
 /// recursion is bounded by [`MAX_INPUT_DEPTH`].
 fn duplicate_json_key(input: &str) -> Option<String> {
+    use std::ops::ControlFlow;
+
     enum ScanError {
         Malformed,
     }
@@ -185,9 +176,12 @@ fn duplicate_json_key(input: &str) -> Option<String> {
     }
     impl Scan<'_> {
         fn ws(&mut self) {
-            while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                self.i += 1;
-            }
+            self.i += self
+                .b
+                .iter()
+                .skip(self.i)
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                .count();
         }
         fn peek(&mut self) -> Option<u8> {
             self.ws();
@@ -210,11 +204,11 @@ fn duplicate_json_key(input: &str) -> Option<String> {
             }
             self.i += 1;
             let mut out = String::new();
-            loop {
+            gsd_continuum::try_unfold(|| -> Option<ControlFlow<String>> {
                 let c = *self.b.get(self.i)?;
                 self.i += 1;
                 match c {
-                    b'"' => return Some(out),
+                    b'"' => return Some(ControlFlow::Break(std::mem::take(&mut out))),
                     b'\\' => {
                         let e = *self.b.get(self.i)?;
                         self.i += 1;
@@ -266,12 +260,18 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         self.i = start + len;
                     }
                 }
-            }
+                Some(ControlFlow::Continue(()))
+            })
         }
         fn primitive(&mut self) -> bool {
             let start = self.i;
-            let digit =
-                |s: &Scan<'_>, j: usize| matches!(s.b.get(j), Some(c) if c.is_ascii_digit());
+            // Length of the digit run starting at `j`.
+            let digits = |s: &Scan<'_>, j: usize| {
+                s.b.iter()
+                    .skip(j)
+                    .take_while(|c| c.is_ascii_digit())
+                    .count()
+            };
             // A number/literal token is only valid when followed by a delimiter
             // (whitespace, ',', ']', '}' or end of input): reject `01`, `1x`,
             // `truex` here instead of relying on each caller to notice the
@@ -320,33 +320,27 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                     }
                     match self.b.get(j) {
                         Some(b'0') => j += 1,
-                        Some(b'1'..=b'9') => {
-                            while digit(self, j) {
-                                j += 1;
-                            }
-                        }
+                        Some(b'1'..=b'9') => j += digits(self, j),
                         _ => return false,
                     }
                     if self.b.get(j) == Some(&b'.') {
                         j += 1;
-                        if !digit(self, j) {
+                        let run = digits(self, j);
+                        if run == 0 {
                             return false;
                         }
-                        while digit(self, j) {
-                            j += 1;
-                        }
+                        j += run;
                     }
                     if matches!(self.b.get(j), Some(b'e' | b'E')) {
                         j += 1;
                         if matches!(self.b.get(j), Some(b'+' | b'-')) {
                             j += 1;
                         }
-                        if !digit(self, j) {
+                        let run = digits(self, j);
+                        if run == 0 {
                             return false;
                         }
-                        while digit(self, j) {
-                            j += 1;
-                        }
+                        j += run;
                     }
                     if !at_delim(self, j) {
                         return false;
@@ -366,7 +360,7 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         self.i += 1;
                         return Ok(());
                     }
-                    loop {
+                    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, ScanError> {
                         let key = self.string().ok_or(ScanError::Malformed)?;
                         if !seen.insert(key.clone()) && self.duplicate.is_none() {
                             self.duplicate = Some(key);
@@ -389,11 +383,12 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                             }
                             Some(b'}') => {
                                 self.i += 1;
-                                return Ok(());
+                                return Ok(ControlFlow::Break(()));
                             }
                             _ => return Err(ScanError::Malformed),
                         }
-                    }
+                        Ok(ControlFlow::Continue(()))
+                    })
                 }
                 Some(b'[') => {
                     self.i += 1;
@@ -401,7 +396,7 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         self.i += 1;
                         return Ok(());
                     }
-                    loop {
+                    gsd_continuum::try_unfold(|| -> Result<ControlFlow<()>, ScanError> {
                         self.value()?;
                         match self.peek() {
                             Some(b',') => {
@@ -409,11 +404,12 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                             }
                             Some(b']') => {
                                 self.i += 1;
-                                return Ok(());
+                                return Ok(ControlFlow::Break(()));
                             }
                             _ => return Err(ScanError::Malformed),
                         }
-                    }
+                        Ok(ControlFlow::Continue(()))
+                    })
                 }
                 Some(b'"') => {
                     self.string().ok_or(ScanError::Malformed)?;

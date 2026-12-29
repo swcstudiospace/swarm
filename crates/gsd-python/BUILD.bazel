@@ -20,6 +20,7 @@ rust_library(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         "//crates/gsd-governor:gsd-governor",
         "//crates/gsd-pool:gsd-pool",
@@ -43,6 +44,7 @@ rust_test(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         "//crates/gsd-governor:gsd-governor",
         "//crates/gsd-pool:gsd-pool",
@@ -74,6 +76,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-failure:gsd-failure",
         "//crates/gsd-governor:gsd-governor",
         "//crates/gsd-pool:gsd-pool",

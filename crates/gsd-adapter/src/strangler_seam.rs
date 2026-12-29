@@ -9,9 +9,11 @@
 //! and history, and the host `--transition` write route (`crate::write_route`). Every other entrypoint refuses with `E-DEP`
 //! and `error.details.write_state = "not_started"`, so the Python body answers it, until its route flips.
 
+use std::convert::Infallible;
 use std::fs;
 use std::future::{pending, Future};
 use std::io::{ErrorKind, Write};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -139,24 +141,22 @@ pub fn is_valid_stem(script: &str) -> bool {
 
 /// Rejects an `--input` payload above [`INPUT_CAP_BYTES`], in both `--input V` and `--input=V` forms.
 pub fn check_input_cap(argv: &[String]) -> Result<(), SeamError> {
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        let value: Option<&str> = if token == "--input" {
-            index += 1;
-            argv.get(index).map(|v| v.as_str())
+    let mut tokens = argv.iter().map(String::as_str);
+    let oversized = std::iter::from_fn(|| {
+        let token = tokens.next()?;
+        Some(if token == "--input" {
+            tokens.next()
         } else {
             token.strip_prefix("--input=")
-        };
-        if let Some(payload) = value {
-            if payload.len() > INPUT_CAP_BYTES {
-                return Err(SeamError::new(
-                    ErrorCode::Input,
-                    format!("--input exceeds {INPUT_CAP_BYTES} bytes"),
-                ));
-            }
-        }
-        index += 1;
+        })
+    })
+    .flatten()
+    .any(|payload| payload.len() > INPUT_CAP_BYTES);
+    if oversized {
+        return Err(SeamError::new(
+            ErrorCode::Input,
+            format!("--input exceeds {INPUT_CAP_BYTES} bytes"),
+        ));
     }
     Ok(())
 }
@@ -329,35 +329,30 @@ pub(crate) fn canonical_or(path: &Path) -> PathBuf {
         return done;
     }
     let normal = lexical_normal(path);
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut head = normal.clone();
-    loop {
-        if let Ok(done) = fs::canonicalize(&head) {
-            return tail.iter().rev().fold(done, |acc, part| acc.join(part));
-        }
-        let Some(name) = head.file_name().map(std::ffi::OsStr::to_os_string) else {
-            return normal;
-        };
-        let Some(parent) = head.parent().map(Path::to_path_buf) else {
-            return normal;
-        };
-        tail.push(name);
-        head = parent;
+    let found = std::iter::successors(Some(normal.as_path()), |head| {
+        head.file_name().and(head.parent())
+    })
+    .find_map(|head| Some((head, fs::canonicalize(head).ok()?)));
+    match found {
+        Some((head, done)) => normal
+            .strip_prefix(head)
+            .expect("an ancestor is a prefix of its path")
+            .components()
+            .fold(done, |acc, part| acc.join(part)),
+        None => normal,
     }
 }
 
 /// Removes `.` components and resolves each `..` against the components before it.
 fn lexical_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+    path.components().for_each(|component| match component {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
         }
-    }
+        other => out.push(other.as_os_str()),
+    });
     out
 }
 
@@ -386,11 +381,11 @@ fn git_toplevel(base: &Path) -> Option<String> {
     // A child that needs nothing from the caller's environment gets nothing: no signing key or other secret rides along.
     let mut git = Command::new("git");
     git.env_clear();
-    for name in ["PATH", "HOME"] {
-        if let Some(value) = std::env::var_os(name) {
-            git.env(name, value);
-        }
-    }
+    git.envs(
+        ["PATH", "HOME"]
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?))),
+    );
     let output = git
         .arg("-C")
         .arg(base)
@@ -784,12 +779,16 @@ pub(crate) async fn open_store(swarm: &Path) -> Result<SqlitePool, SeamError> {
         .connect_with(options)
         .await
         .map_err(store_err)?;
-    for statement in SCHEMA_STATEMENTS {
-        sqlx::query(statement)
-            .execute(&pool)
-            .await
-            .map_err(store_err)?;
-    }
+    let db = &pool;
+    let ControlFlow::Continue(()) =
+        gsd_continuum::try_fold_async(SCHEMA_STATEMENTS, (), move |(), statement| async move {
+            sqlx::query(statement)
+                .execute(db)
+                .await
+                .map_err(store_err)?;
+            Ok::<_, SeamError>(ControlFlow::<Infallible, _>::Continue(()))
+        })
+        .await?;
     migrate_verdicts(&pool).await?;
     migrate_transition_stamps(&pool).await?;
     Ok(pool)
@@ -807,10 +806,10 @@ async fn migrate_transition_stamps(pool: &SqlitePool) -> Result<(), SeamError> {
     if columns.is_empty() {
         return Ok(());
     }
-    let mut names: Vec<String> = Vec::new();
-    for row in &columns {
-        names.push(row.try_get::<String, _>("name").map_err(store_err)?);
-    }
+    let names = columns
+        .iter()
+        .map(|row| row.try_get::<String, _>("name").map_err(store_err))
+        .collect::<Result<Vec<_>, _>>()?;
     if !names.iter().any(|name| name == "table_version") {
         if let Err(error) = sqlx::query("ALTER TABLE transitions ADD COLUMN table_version TEXT")
             .execute(pool)
@@ -841,59 +840,65 @@ async fn migrate_verdicts(pool: &SqlitePool) -> Result<(), SeamError> {
         .fetch_all(pool)
         .await
         .map_err(store_err)?;
-    let mut names: Vec<String> = Vec::new();
-    for row in &columns {
-        names.push(row.try_get::<String, _>("name").map_err(store_err)?);
-    }
-    for (column, ddl) in [
+    let names = columns
+        .iter()
+        .map(|row| row.try_get::<String, _>("name").map_err(store_err))
+        .collect::<Result<Vec<_>, _>>()?;
+    let columns = [
         (
             "envelope_json",
             "ALTER TABLE verdicts ADD COLUMN envelope_json TEXT",
         ),
         ("sig", "ALTER TABLE verdicts ADD COLUMN sig TEXT"),
-    ] {
-        if names.iter().any(|name| name.as_str() == column) {
-            continue;
-        }
-        if let Err(error) = sqlx::query(ddl).execute(pool).await {
-            if !error.to_string().contains("duplicate column") {
-                return Err(store_err(error));
+    ];
+    let names = &names;
+    let ControlFlow::Continue(()) =
+        gsd_continuum::try_fold_async(columns, (), |(), (column, ddl)| async move {
+            if !names.iter().any(|name| name.as_str() == column) {
+                if let Err(error) = sqlx::query(ddl).execute(pool).await {
+                    if !error.to_string().contains("duplicate column") {
+                        return Err(store_err(error));
+                    }
+                }
             }
-        }
-    }
+            Ok(ControlFlow::<Infallible, _>::Continue(()))
+        })
+        .await?;
     Ok(())
 }
 
 /// Converts one SQLite row into ordered fields, typed by the stored value (Python `dict(row)`).
 fn row_fields(row: &SqliteRow) -> Result<Fields, SeamError> {
-    let mut fields = Vec::with_capacity(row.columns().len());
-    for (index, column) in row.columns().iter().enumerate() {
-        let value = {
-            let raw = row.try_get_raw(index).map_err(store_err)?;
-            if raw.is_null() {
-                Json::Null
-            } else {
-                let type_name = raw.type_info().name().to_string();
-                match type_name.as_str() {
-                    "INTEGER" | "BOOLEAN" => {
-                        Json::Int(row.try_get::<i64, _>(index).map_err(store_err)?)
-                    }
-                    "REAL" | "NUMERIC" => {
-                        Json::Float(row.try_get::<f64, _>(index).map_err(store_err)?)
-                    }
-                    "TEXT" => Json::Str(row.try_get::<String, _>(index).map_err(store_err)?),
-                    other => {
-                        return Err(SeamError::new(
-                            ErrorCode::Internal,
-                            format!("unsupported column type {other}"),
-                        ));
+    row.columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let value = {
+                let raw = row.try_get_raw(index).map_err(store_err)?;
+                if raw.is_null() {
+                    Json::Null
+                } else {
+                    let type_name = raw.type_info().name().to_string();
+                    match type_name.as_str() {
+                        "INTEGER" | "BOOLEAN" => {
+                            Json::Int(row.try_get::<i64, _>(index).map_err(store_err)?)
+                        }
+                        "REAL" | "NUMERIC" => {
+                            Json::Float(row.try_get::<f64, _>(index).map_err(store_err)?)
+                        }
+                        "TEXT" => Json::Str(row.try_get::<String, _>(index).map_err(store_err)?),
+                        other => {
+                            return Err(SeamError::new(
+                                ErrorCode::Internal,
+                                format!("unsupported column type {other}"),
+                            ));
+                        }
                     }
                 }
-            }
-        };
-        fields.push((column.name().to_string(), value));
-    }
-    Ok(fields)
+            };
+            Ok((column.name().to_string(), value))
+        })
+        .collect()
 }
 
 /// `TaskStore._fetch(task_id)`: the task row in column order, or none.
@@ -928,11 +933,7 @@ async fn fetch_tasks(
         }
     }
     .map_err(store_err)?;
-    let mut tasks = Vec::with_capacity(rows.len());
-    for row in &rows {
-        tasks.push(row_fields(row)?);
-    }
-    Ok(tasks)
+    rows.iter().map(row_fields).collect()
 }
 
 /// One `verdicts` entry of the request: the verdict rows `TaskStore._latest_rows(task)` reads, at or
@@ -945,10 +946,10 @@ async fn verdict_entry(pool: &SqlitePool, task: &Task) -> Result<Json, SeamError
         .fetch_all(pool)
         .await
         .map_err(store_err)?;
-    let mut verdict_rows: Vec<Json> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        verdict_rows.push(Json::Obj(row_fields(row)?));
-    }
+    let verdict_rows = rows
+        .iter()
+        .map(|row| row_fields(row).map(Json::Obj))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json::Obj(vec![
         ("task_id".to_string(), jstr(&task.task_id)),
         ("rows".to_string(), Json::Arr(verdict_rows)),
@@ -989,17 +990,16 @@ fn parse_run_ts(text: &str) -> Option<f64> {
     if bytes.len() != 20 {
         return None;
     }
-    for (index, sep) in [
+    let separators = [
         (4, b'-'),
         (7, b'-'),
         (10, b'T'),
         (13, b':'),
         (16, b':'),
         (19, b'Z'),
-    ] {
-        if bytes[index] != sep {
-            return None;
-        }
+    ];
+    if separators.iter().any(|&(index, sep)| bytes[index] != sep) {
+        return None;
     }
     let num = |from: usize, to: usize| -> Option<i64> {
         let part = text.get(from..to)?;
@@ -1064,13 +1064,13 @@ fn harvest_events(swarm: &Path, correlation_id: Option<&str>) -> Result<(i64, Wa
     let wanted = correlation_id.filter(|correlation| !correlation.is_empty());
     let mut count = 0i64;
     let mut walls: Vec<(String, Vec<f64>)> = Vec::new();
-    for line in py_splitlines(&text)
+    py_splitlines(&text)
         .into_iter()
         .filter(|line| !py_is_blank(line))
-    {
+        .try_for_each(|line| -> Result<(), SeamError> {
         let fields = match parse_run_record(line)? {
             Some(fields) => fields,
-            None => continue,
+            None => return Ok(()),
         };
         let matched = match wanted {
             Some(wanted) => {
@@ -1079,19 +1079,19 @@ fn harvest_events(swarm: &Path, correlation_id: Option<&str>) -> Result<(i64, Wa
             None => true,
         };
         if !matched {
-            continue;
+            return Ok(());
         }
         count += 1;
         let signal = matches!(obj_get(&fields, "type"), Some(Json::Str(kind)) if kind.as_str() == EV_HEARTBEAT || kind.as_str() == EV_ACTIVITY);
         if !signal {
-            continue;
+            return Ok(());
         }
         let wall = match obj_get(&fields, "ts") {
             Some(Json::Str(stamp)) => parse_run_ts(stamp),
             _ => None,
         };
         let Some(wall) = wall else {
-            continue;
+            return Ok(());
         };
         let mut lanes: Vec<String> = Vec::new();
         let push_lane = |lanes: &mut Vec<String>, lane: &str| {
@@ -1115,7 +1115,7 @@ fn harvest_events(swarm: &Path, correlation_id: Option<&str>) -> Result<(i64, Wa
                 }
             }
         }
-        for lane in lanes {
+        lanes.into_iter().for_each(|lane| {
             match walls
                 .iter_mut()
                 .find(|(known, _)| known.as_str() == lane.as_str())
@@ -1123,8 +1123,9 @@ fn harvest_events(swarm: &Path, correlation_id: Option<&str>) -> Result<(i64, Wa
                 Some((_, lane_walls)) => lane_walls.push(wall),
                 None => walls.push((lane, vec![wall])),
             }
-        }
-    }
+        });
+        Ok(())
+    })?;
     Ok((count, walls))
 }
 
@@ -1238,10 +1239,10 @@ async fn history_snapshot(
                 .fetch_all(pool)
                 .await
                 .map_err(store_err)?;
-            let mut transitions: Vec<Json> = Vec::with_capacity(rows.len());
-            for transition in &rows {
-                transitions.push(Json::Obj(row_fields(transition)?));
-            }
+            let transitions = rows
+                .iter()
+                .map(|transition| row_fields(transition).map(Json::Obj))
+                .collect::<Result<Vec<_>, _>>()?;
             let verdict = verdict_entry(pool, &parsed).await?;
             (Json::Obj(row), transitions, vec![verdict])
         }
@@ -1279,11 +1280,16 @@ async fn list_snapshot(
     correlation: Option<String>,
 ) -> Result<Json, SeamError> {
     let rows = fetch_tasks(pool, correlation.as_deref()).await?;
-    let mut verdicts: Vec<Json> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let task = Task::from_row(row.clone())?;
-        verdicts.push(verdict_entry(pool, &task).await?);
-    }
+    let ControlFlow::Continue(verdicts) = gsd_continuum::try_fold_async(
+        &rows,
+        Vec::with_capacity(rows.len()),
+        move |mut verdicts, row| async move {
+            let task = Task::from_row(row.clone())?;
+            verdicts.push(verdict_entry(pool, &task).await?);
+            Ok::<_, SeamError>(ControlFlow::<Infallible, _>::Continue(verdicts))
+        },
+    )
+    .await?;
     // An empty table never reads the run log, so a malformed log cannot fail an empty answer.
     let (events, event_walls) = if rows.is_empty() {
         (0, Vec::new())

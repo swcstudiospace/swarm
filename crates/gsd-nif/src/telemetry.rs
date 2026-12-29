@@ -216,10 +216,9 @@ impl HistogramCell {
 
     /// Reader backoff: spin briefly, then yield the thread so a continuously
     /// written cell cannot livelock a busy-spinning snapshot (F-2).
-    fn backoff(attempts: &mut u64) {
+    fn backoff(attempt: u64) {
         const SPIN_BUDGET: u64 = 64;
-        *attempts = attempts.wrapping_add(1);
-        if (*attempts).is_multiple_of(SPIN_BUDGET) {
+        if (attempt + 1).is_multiple_of(SPIN_BUDGET) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
@@ -228,22 +227,13 @@ impl HistogramCell {
 
     /// Saturating `sum_ns += ns`: clamps at `u64::MAX` instead of wrapping.
     fn add_sum_saturating(&self, ns: u64) {
-        let mut current = self.sum_ns.load(Ordering::Relaxed);
-        loop {
-            let next = current.saturating_add(ns);
-            if next == current {
-                return;
-            }
-            match self.sum_ns.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
+        // `Err` means the addition would not change the sum: nothing to store.
+        let _ = self
+            .sum_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                let next = current.saturating_add(ns);
+                (next != current).then_some(next)
+            });
     }
 
     /// Seqlock read: retries until `version` is even and unchanged across the
@@ -254,28 +244,23 @@ impl HistogramCell {
     /// omitted series (F-2/F-4/F-5).
     fn read_consistent(&self) -> Option<(u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()], u64)> {
         const MAX_READ_ATTEMPTS: u64 = 128;
-        let mut attempts: u64 = 0;
-        loop {
-            if attempts >= MAX_READ_ATTEMPTS {
-                return None;
-            }
+        (0..MAX_READ_ATTEMPTS).find_map(|attempt| {
             let version = self.version.load(Ordering::Acquire);
-            if version % 2 == 1 {
-                Self::backoff(&mut attempts);
-                continue;
+            if version.is_multiple_of(2) {
+                fence(Ordering::Acquire);
+                let count = self.count.load(Ordering::Relaxed);
+                let sum_ns = self.sum_ns.load(Ordering::Relaxed);
+                let max_ns = self.max_ns.load(Ordering::Relaxed);
+                let buckets = std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed));
+                let dropped = self.dropped.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                if self.version.load(Ordering::Acquire) == version {
+                    return Some((count, sum_ns, max_ns, buckets, dropped));
+                }
             }
-            fence(Ordering::Acquire);
-            let count = self.count.load(Ordering::Relaxed);
-            let sum_ns = self.sum_ns.load(Ordering::Relaxed);
-            let max_ns = self.max_ns.load(Ordering::Relaxed);
-            let buckets = std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed));
-            let dropped = self.dropped.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            if self.version.load(Ordering::Acquire) == version {
-                return Some((count, sum_ns, max_ns, buckets, dropped));
-            }
-            Self::backoff(&mut attempts);
-        }
+            Self::backoff(attempt);
+            None
+        })
     }
 }
 
@@ -453,22 +438,30 @@ fn histogram_snapshot_within(deadline: Duration) -> Result<Vec<HistogramSample>,
     let started = Instant::now();
     let table = histograms();
     let mut samples = Vec::with_capacity(Operation::ALL.len() * SchedulerClass::ALL.len());
-    for (op_idx, operation) in Operation::ALL.iter().enumerate() {
-        for (class_idx, scheduler) in SchedulerClass::ALL.iter().enumerate() {
-            let cell = &table[op_idx][class_idx];
-            let (count, sum_ns, max_ns, buckets, dropped) = loop {
+    Operation::ALL
+        .iter()
+        .zip(table)
+        .flat_map(|(operation, row)| {
+            SchedulerClass::ALL
+                .iter()
+                .zip(row)
+                .map(move |(scheduler, cell)| (operation, scheduler, cell))
+        })
+        .try_for_each(|(operation, scheduler, cell)| -> Result<(), String> {
+            let (count, sum_ns, max_ns, buckets, dropped) = gsd_continuum::unfold(|| {
                 if let Some(read) = cell.read_consistent() {
-                    break read;
+                    return Some(Ok(read));
                 }
                 if started.elapsed() >= deadline {
-                    return Err(format!(
+                    return Some(Err(format!(
                         "E-INTERNAL: telemetry snapshot contended beyond {deadline:?} at {}/{})",
                         operation.as_str(),
                         scheduler.as_str()
-                    ));
+                    )));
                 }
                 std::thread::yield_now();
-            };
+                None
+            })?;
             samples.push(HistogramSample {
                 operation: operation.as_str(),
                 scheduler: scheduler.as_str(),
@@ -478,8 +471,8 @@ fn histogram_snapshot_within(deadline: Duration) -> Result<Vec<HistogramSample>,
                 max_ns,
                 buckets,
             });
-        }
-    }
+            Ok(())
+        })?;
     Ok(samples)
 }
 

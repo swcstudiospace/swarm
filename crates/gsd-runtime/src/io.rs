@@ -4,6 +4,7 @@
 
 use std::io;
 use std::io::SeekFrom;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -241,18 +242,24 @@ impl TempFileManager {
     /// Removes every tracked file. Paths that cannot be removed stay tracked, and the first such
     /// error is returned once the rest have been attempted. A file already gone is not an error.
     pub async fn cleanup(&mut self) -> io::Result<()> {
-        let mut first_error = None;
-        let mut failed = Vec::new();
-        for file in self.files.drain(..) {
-            match fs::remove_file(&file).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    failed.push(file);
+        let (first_error, failed) = gsd_continuum::drive(
+            (self.files.drain(..), None, Vec::new()),
+            |(mut files, mut first_error, mut failed)| async move {
+                let Some(file) = files.next() else {
+                    return ControlFlow::Break((first_error, failed));
+                };
+                match fs::remove_file(&file).await {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                        failed.push(file);
+                    }
                 }
-            }
-        }
+                ControlFlow::Continue((files, first_error, failed))
+            },
+        )
+        .await;
         self.files = failed;
         first_error.map_or(Ok(()), Err)
     }
@@ -281,18 +288,29 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buffer = [0u8; 8192];
-    let mut total = 0u64;
-
-    loop {
-        let n = match reader.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => return Err(e),
-        };
-        writer.write_all(&buffer[..n]).await?;
-        total += n as u64;
-        progress(total, 0);
-    }
+    let state = (
+        &mut reader,
+        &mut writer,
+        &mut progress,
+        &mut buffer[..],
+        0u64,
+    );
+    let total = gsd_continuum::try_drive(
+        state,
+        |(reader, writer, progress, buffer, mut total)| async move {
+            let n = reader.read(buffer).await?;
+            if n == 0 {
+                return Ok(ControlFlow::Break(total));
+            }
+            writer.write_all(&buffer[..n]).await?;
+            total += n as u64;
+            progress(total, 0);
+            Ok::<_, io::Error>(ControlFlow::Continue((
+                reader, writer, progress, buffer, total,
+            )))
+        },
+    )
+    .await?;
 
     writer.flush().await?;
     Ok(total)
@@ -303,41 +321,59 @@ pub async fn copy_with_progress_and_cancel<R, W>(
     mut reader: R,
     mut writer: W,
     mut progress: impl FnMut(u64, u64) + Send,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buffer = [0u8; 8192];
-    let mut total = 0u64;
-    let mut cancel_rx = cancel;
     // Once every sender is dropped, `changed()` fails at once; the cancel branch is then disabled.
-    let mut cancel_open = true;
-
-    loop {
-        tokio::select! {
-            biased;
-            changed = cancel_rx.changed(), if cancel_open => {
-                if changed.is_err() {
-                    // Every sender is gone, so no cancel can arrive; stop polling this branch.
-                    cancel_open = false;
-                } else if *cancel_rx.borrow() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+    let cancel_open = true;
+    let state = (
+        &mut reader,
+        &mut writer,
+        &mut progress,
+        &mut cancel,
+        cancel_open,
+        &mut buffer[..],
+        0u64,
+    );
+    let total = gsd_continuum::try_drive(
+        state,
+        |(reader, writer, progress, cancel, mut cancel_open, buffer, mut total)| async move {
+            tokio::select! {
+                biased;
+                changed = cancel.changed(), if cancel_open => {
+                    if changed.is_err() {
+                        // Every sender is gone, so no cancel can arrive; stop polling this branch.
+                        cancel_open = false;
+                    } else if *cancel.borrow() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                    }
+                }
+                n = reader.read(buffer) => {
+                    let n = n?;
+                    if n == 0 {
+                        return Ok(ControlFlow::Break(total));
+                    }
+                    writer.write_all(&buffer[..n]).await?;
+                    total += n as u64;
+                    progress(total, 0);
                 }
             }
-            n = reader.read(&mut buffer) => {
-                let n = match n {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) => return Err(e),
-                };
-                writer.write_all(&buffer[..n]).await?;
-                total += n as u64;
-                progress(total, 0);
-            }
-        }
-    }
+            Ok::<_, io::Error>(ControlFlow::Continue((
+                reader,
+                writer,
+                progress,
+                cancel,
+                cancel_open,
+                buffer,
+                total,
+            )))
+        },
+    )
+    .await?;
 
     writer.flush().await?;
     Ok(total)
@@ -374,14 +410,26 @@ pub async fn copy_and_verify<P: AsRef<Path>, Q: AsRef<Path>>(src: P, dst: Q) -> 
     let mut buffer = [0u8; 8192];
     let mut hasher = blake3::Hasher::new();
 
-    loop {
-        let n = src_reader.read(&mut buffer).await?;
-        if n == 0 {
-            break;
-        }
-        dst_writer.write_all(&buffer[..n]).await?;
-        hasher.update(&buffer[..n]);
-    }
+    gsd_continuum::try_drive(
+        (
+            &mut src_reader,
+            &mut dst_writer,
+            &mut hasher,
+            &mut buffer[..],
+        ),
+        |(src_reader, dst_writer, hasher, buffer)| async move {
+            let n = src_reader.read(buffer).await?;
+            if n == 0 {
+                return Ok(ControlFlow::Break(()));
+            }
+            dst_writer.write_all(&buffer[..n]).await?;
+            hasher.update(&buffer[..n]);
+            Ok::<_, io::Error>(ControlFlow::Continue((
+                src_reader, dst_writer, hasher, buffer,
+            )))
+        },
+    )
+    .await?;
 
     dst_writer.flush().await?;
     Ok(())
@@ -435,25 +483,23 @@ impl Iterator for AsyncWalkDir {
     type Item = io::Result<PathBuf>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let current = self.stack.last_mut()?;
-            match current.next() {
-                Some(Ok(entry)) => {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        match std::fs::read_dir(&path) {
-                            Ok(read_dir) => self.stack.push(read_dir),
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-                    return Some(Ok(path));
+        // An exhausted directory is popped and its parent resumed.
+        gsd_continuum::unfold(|| {
+            let Some(current) = self.stack.last_mut() else {
+                return Some(None);
+            };
+            let Some(entry) = current.next() else {
+                self.stack.pop();
+                return None;
+            };
+            Some(Some(entry.and_then(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    self.stack.push(std::fs::read_dir(&path)?);
                 }
-                Some(Err(e)) => return Some(Err(e)),
-                None => {
-                    self.stack.pop();
-                }
-            }
-        }
+                Ok(path)
+            })))
+        })
     }
 }
 
@@ -533,25 +579,27 @@ impl<R: AsyncRead + Unpin> AsyncDecompressor<R> {
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let decoded = self.decoder.get_mut();
+        gsd_continuum::try_drive((self, buf), |(this, buf)| async move {
+            let decoded = this.decoder.get_mut();
             if !decoded.is_empty() {
                 let n = decoded.len().min(buf.len());
                 buf[..n].copy_from_slice(&decoded[..n]);
                 decoded.drain(..n);
-                return Ok(n);
+                return Ok(ControlFlow::Break(n));
             }
             let mut chunk = [0u8; 8192];
-            let n = self.reader.read(&mut chunk).await?;
+            let n = this.reader.read(&mut chunk).await?;
             if n == 0 {
-                self.decoder.try_finish()?;
-                if self.decoder.get_mut().is_empty() {
-                    return Ok(0);
+                this.decoder.try_finish()?;
+                if this.decoder.get_mut().is_empty() {
+                    return Ok(ControlFlow::Break(0));
                 }
             } else {
-                std::io::Write::write_all(&mut self.decoder, &chunk[..n])?;
+                std::io::Write::write_all(&mut this.decoder, &chunk[..n])?;
             }
-        }
+            Ok::<_, io::Error>(ControlFlow::Continue((this, buf)))
+        })
+        .await
     }
 }
 

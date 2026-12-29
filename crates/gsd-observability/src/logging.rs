@@ -62,6 +62,7 @@
 //! strand callers.
 
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// Replacement written in place of every masked span.
 pub const REDACTED: &str = "[REDACTED]";
@@ -269,22 +270,22 @@ impl CorrelationContext {
             out.push_str("correlation_id=");
             out.push_str(id);
         }
-        for (key, value) in [
+        [
             ("graph_id", self.graph_id.as_str()),
             ("node_id", self.node_id.as_str()),
             ("subagent_id", self.subagent_id.as_str()),
             ("tool", self.tool_name.as_str()),
-        ] {
-            if value.is_empty() {
-                continue;
-            }
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .for_each(|(key, value)| {
             if !out.is_empty() {
                 out.push(' ');
             }
             out.push_str(key);
             out.push('=');
             out.push_str(value);
-        }
+        });
         out
     }
 }
@@ -558,17 +559,15 @@ impl GraphEvent {
 /// Escapes a string for inclusion in JSON output.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    s.chars().for_each(|ch| match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
+    });
     out
 }
 
@@ -622,12 +621,12 @@ impl EventRecorder {
         let total = events.len();
         let take = total.min(max_events);
         let mut out = format!("{{\"total\":{total},\"shown\":{take},\"events\":[");
-        for (i, e) in events[..take].iter().enumerate() {
+        events[..take].iter().enumerate().for_each(|(i, e)| {
             if i > 0 {
                 out.push(',');
             }
             out.push_str(&e.to_json());
-        }
+        });
         out.push_str("]}");
         out
     }
@@ -784,7 +783,7 @@ fn name_tokens(name: &str) -> Vec<String> {
     let mut current = String::new();
     let mut prev_lower = false;
     let mut prev_upper = false;
-    for ch in name.chars() {
+    name.chars().for_each(|ch| {
         if ch.is_ascii_alphanumeric() {
             let lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
             let upper = ch.is_ascii_uppercase();
@@ -801,7 +800,7 @@ fn name_tokens(name: &str) -> Vec<String> {
             prev_lower = false;
             prev_upper = false;
         }
-    }
+    });
     if !current.is_empty() {
         tokens.push(current.to_lowercase());
     }
@@ -871,7 +870,7 @@ pub fn is_sensitive_key(name: &str) -> bool {
     if tokens.len() > 1 && matches!(tokens[tokens.len() - 1].as_str(), "file" | "path") {
         return false;
     }
-    for (i, token) in tokens.iter().enumerate() {
+    tokens.iter().enumerate().any(|(i, token)| {
         if is_sensitive_token(token) {
             return true;
         }
@@ -892,17 +891,12 @@ pub fn is_sensitive_key(name: &str) -> bool {
         {
             return true;
         }
-        if i > 0 {
-            let prev = &tokens[i - 1];
-            if matches!(token.as_str(), "key" | "seed") && KEY_PREFIXES.contains(&prev.as_str()) {
-                return true;
-            }
-            if matches!(token.as_str(), "pass" | "pwd") && PASS_CONTEXT.contains(&prev.as_str()) {
-                return true;
-            }
+        i > 0 && {
+            let prev = tokens[i - 1].as_str();
+            (matches!(token.as_str(), "key" | "seed") && KEY_PREFIXES.contains(&prev))
+                || (matches!(token.as_str(), "pass" | "pwd") && PASS_CONTEXT.contains(&prev))
         }
-    }
-    false
+    })
 }
 
 fn is_name_byte(b: u8) -> bool {
@@ -913,27 +907,25 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=')
 }
 
+/// Index of the first byte at or after `from` that fails `keep`, or the
+/// end of the input.
+fn run_end(bytes: &[u8], from: usize, keep: impl Fn(u8) -> bool) -> usize {
+    bytes[from..]
+        .iter()
+        .position(|&b| !keep(b))
+        .map_or(bytes.len(), |rel| from + rel)
+}
+
 /// End of the value starting at `start`: a quoted value runs to its
 /// closing quote, a bare value to whitespace or a separator.
 fn value_end(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-        let quote = bytes[i];
-        i += 1;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        return i; // the closing quote itself stays visible
+    match bytes.get(start) {
+        // The closing quote itself stays visible.
+        Some(&quote @ (b'"' | b'\'')) => run_end(bytes, start + 1, |b| b != quote),
+        _ => run_end(bytes, start, |b| {
+            !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b';' | b'}' | b']')
+        }),
     }
-    while i < bytes.len()
-        && !matches!(
-            bytes[i],
-            b' ' | b'\t' | b'\n' | b'\r' | b',' | b';' | b'}' | b']'
-        )
-    {
-        i += 1;
-    }
-    i
 }
 
 /// Span of the value at `start`, excluding surrounding quotes so the
@@ -959,79 +951,66 @@ fn push_span(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) {
 }
 
 fn scan_assignments(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
-    let mut i = 0;
-    while i < bytes.len() {
-        if !is_name_byte(bytes[i]) {
-            i += 1;
-            continue;
+    let is_blank = |b| matches!(b, b' ' | b'\t');
+    let mut name_start = 0;
+    bytes.split(|&b| !is_name_byte(b)).for_each(|name| {
+        let name_end = name_start + name.len();
+        name_start = name_end + 1;
+        if name.is_empty() {
+            return;
         }
-        let name_start = i;
-        while i < bytes.len() && is_name_byte(bytes[i]) {
-            i += 1;
-        }
-        let name_end = i;
         // Skip blanks and an optional closing quote of a quoted key
         // (`"token": ...`), then require `=` or `:`.
-        let mut j = i;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'') {
-            j += 1;
+        let j = run_end(bytes, name_end, |b| {
+            matches!(b, b' ' | b'\t' | b'"' | b'\'')
+        });
+        if !matches!(bytes.get(j), Some(b'=' | b':')) {
+            return;
         }
-        if j >= bytes.len() || !matches!(bytes[j], b'=' | b':') {
-            continue;
-        }
-        let name = std::str::from_utf8(&bytes[name_start..name_end]).unwrap_or("");
+        let name = std::str::from_utf8(name).unwrap_or("");
         if !is_sensitive_key(name) {
-            continue;
+            return;
         }
-        let mut value_start = j + 1;
-        while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
-            value_start += 1;
-        }
+        let value_start = run_end(bytes, j + 1, is_blank);
         if is_already_redacted(bytes, value_start)
-            || (value_start < bytes.len()
-                && matches!(bytes[value_start], b'"' | b'\'')
+            || (matches!(bytes.get(value_start), Some(b'"' | b'\''))
                 && is_already_redacted(bytes, value_start + 1))
         {
-            continue;
+            return;
         }
         if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("auth") {
             // Header form (`Authorization: Bearer <token>`): mask the
             // whole remainder of the value, scheme included.
-            let mut end = value_start;
-            while end < bytes.len() && !matches!(bytes[end], b'\n' | b'\r' | b'"') {
-                end += 1;
-            }
+            let end = run_end(bytes, value_start, |b| !matches!(b, b'\n' | b'\r' | b'"'));
             push_span(spans, value_start, end);
         } else {
             let (s, e) = value_span(bytes, value_start);
             push_span(spans, s, e);
         }
-    }
+    });
 }
 
 fn scan_bearer(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
     let needle = b"bearer";
-    let mut start = 0;
-    while start + needle.len() <= bytes.len() {
-        if bytes[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+    let is_blank = |b| matches!(b, b' ' | b'\t');
+    // `resume`: after a hit the scan goes on at its value, so the word and the blanks behind it are not rescanned
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .fold(0, |resume, (start, window)| {
             let after = start + needle.len();
             let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            let spaced = after < bytes.len() && matches!(bytes[after], b' ' | b'\t');
-            if boundary_ok && spaced {
-                let mut value_start = after;
-                while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
-                    value_start += 1;
-                }
-                if !is_already_redacted(bytes, value_start) {
-                    let (s, e) = value_span(bytes, value_start);
-                    push_span(spans, s, e);
-                }
-                start = value_start.max(after);
-                continue;
+            let spaced = bytes.get(after).is_some_and(|&b| is_blank(b));
+            if start < resume || !window.eq_ignore_ascii_case(needle) || !boundary_ok || !spaced {
+                return resume;
             }
-        }
-        start += 1;
-    }
+            let value_start = run_end(bytes, after, is_blank);
+            if !is_already_redacted(bytes, value_start) {
+                let (s, e) = value_span(bytes, value_start);
+                push_span(spans, s, e);
+            }
+            value_start
+        });
 }
 
 /// Byte-window search for an ASCII needle (indices stay byte-exact
@@ -1047,7 +1026,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|rel| from + rel)
 }
 
-fn scan_token_shapes(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
+/// Masks the token shape starting at `i`, if any, and returns the index
+/// where scanning resumes.
+fn scan_token_at(bytes: &[u8], i: usize, spans: &mut Vec<(usize, usize)>) -> usize {
     let prefixes: &[&[u8]] = &[
         b"sk-",
         b"ghp_",
@@ -1057,97 +1038,83 @@ fn scan_token_shapes(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
         b"ghr_",
         b"github_pat_",
     ];
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &bytes[i..];
-        // PEM private-key blocks.
-        if rest.starts_with(b"-----BEGIN") {
-            if let Some(end_rel) = find_bytes(bytes, b"-----END", i) {
-                let mut end = end_rel + "-----END".len();
-                while end < bytes.len() && bytes[end] != b'\n' {
-                    end += 1;
-                }
-                push_span(spans, i, end);
-                i = end;
-                continue;
-            }
+    let rest = &bytes[i..];
+    // PEM private-key blocks.
+    if rest.starts_with(b"-----BEGIN") {
+        if let Some(end_rel) = find_bytes(bytes, b"-----END", i) {
+            let end = run_end(bytes, end_rel + "-----END".len(), |b| b != b'\n');
+            push_span(spans, i, end);
+            return end;
         }
-        if prefixes.iter().any(|p| rest.starts_with(p)) {
-            let mut end = i;
-            while end < bytes.len() && is_token_byte(bytes[end]) {
-                end += 1;
-            }
-            if end - i >= 12 {
-                push_span(spans, i, end);
-            }
-            i = end.max(i + 1);
-            continue;
-        }
-        if rest.starts_with(b"AKIA") {
-            let run = rest
-                .iter()
-                .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                .count();
-            if run >= 20 {
-                push_span(spans, i, i + 20);
-                i += 20;
-                continue;
-            }
-        }
-        if rest.starts_with(b"xox")
-            && rest.len() > 4
-            && matches!(rest[3], b'b' | b'a' | b'p' | b'r' | b's')
-        {
-            let mut end = i;
-            while end < bytes.len() && is_token_byte(bytes[end]) {
-                end += 1;
-            }
-            if end - i >= 10 {
-                push_span(spans, i, end);
-            }
-            i = end.max(i + 1);
-            continue;
-        }
-        // JWT: three base64url segments, header segment starts `eyJ`.
-        if rest.starts_with(b"eyJ") {
-            let mut end = i;
-            let mut dots = 0;
-            while end < bytes.len() {
-                let b = bytes[end];
-                if b == b'.' {
-                    dots += 1;
-                } else if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-                    break;
-                }
-                end += 1;
-            }
-            if dots == 2 && end - i >= 20 {
-                push_span(spans, i, end);
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
     }
+    // Prefixed tokens, with the shortest length that counts as one.
+    let min_len = if prefixes.iter().any(|p| rest.starts_with(p)) {
+        Some(12)
+    } else if rest.starts_with(b"xox")
+        && rest.len() > 4
+        && matches!(rest[3], b'b' | b'a' | b'p' | b'r' | b's')
+    {
+        Some(10)
+    } else {
+        None
+    };
+    if let Some(min_len) = min_len {
+        let end = run_end(bytes, i, is_token_byte);
+        if end - i >= min_len {
+            push_span(spans, i, end);
+        }
+        return end.max(i + 1);
+    }
+    if rest.starts_with(b"AKIA") {
+        let run = rest
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .count();
+        if run >= 20 {
+            push_span(spans, i, i + 20);
+            return i + 20;
+        }
+    }
+    // JWT: three base64url segments, header segment starts `eyJ`.
+    if rest.starts_with(b"eyJ") {
+        let end = run_end(bytes, i, |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+        });
+        let dots = bytes[i..end].iter().filter(|&&b| b == b'.').count();
+        if dots == 2 && end - i >= 20 {
+            push_span(spans, i, end);
+            return end;
+        }
+    }
+    i + 1
+}
+
+fn scan_token_shapes(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
+    gsd_continuum::fold_until(0, |i| {
+        if i < bytes.len() {
+            ControlFlow::Continue(scan_token_at(bytes, i, spans))
+        } else {
+            ControlFlow::Break(())
+        }
+    });
 }
 
 fn scan_url_userinfo(bytes: &[u8], spans: &mut Vec<(usize, usize)>) {
-    let mut from = 0;
-    while let Some(rel) = bytes[from..].windows(3).position(|w| w == b"://") {
-        let userinfo_start = from + rel + 3;
-        let mut end = userinfo_start;
-        while end < bytes.len() && !matches!(bytes[end], b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n')
-        {
-            if bytes[end] == b'@' {
+    bytes
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| *window == b"://")
+        .for_each(|(at, _)| {
+            let userinfo_start = at + 3;
+            let end = run_end(bytes, userinfo_start, |b| {
+                !matches!(b, b'@' | b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n')
+            });
+            if bytes.get(end) == Some(&b'@') {
                 if let Some(colon) = bytes[userinfo_start..end].iter().position(|b| *b == b':') {
                     push_span(spans, userinfo_start + colon + 1, end);
                 }
-                break;
             }
-            end += 1;
-        }
-        from = userinfo_start;
-    }
+        });
 }
 
 /// Returns a copy of `input` with every credential masked by
@@ -1168,28 +1135,25 @@ pub fn redact_text(input: &str) -> String {
     // Merge overlapping spans (e.g. an Authorization header span and a
     // Bearer span over the same token) so they yield one placeholder,
     // and drop spans already equal to the placeholder (idempotence).
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
+    spans.dedup_by(|next, last| {
+        let overlaps = next.0 <= last.1;
+        if overlaps {
+            last.1 = last.1.max(next.1);
         }
-        merged.push((start, end));
-    }
+        overlaps
+    });
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
-    for (start, end) in merged {
-        if &input[start..end] == REDACTED {
-            continue;
-        }
-        if start > cursor {
-            out.push_str(&input[cursor..start]);
-        }
-        out.push_str(REDACTED);
-        cursor = end;
-    }
+    spans
+        .into_iter()
+        .filter(|&(start, end)| &input[start..end] != REDACTED)
+        .for_each(|(start, end)| {
+            if start > cursor {
+                out.push_str(&input[cursor..start]);
+            }
+            out.push_str(REDACTED);
+            cursor = end;
+        });
     out.push_str(&input[cursor..]);
     out
 }

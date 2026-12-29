@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -242,32 +243,32 @@ fn depth_of(
     visiting[start] = true;
     // Each frame is (task, index of the next dependency to visit, deepest dependency seen so far + 1).
     let mut stack = vec![(start, 0usize, 0usize)];
-    loop {
+    gsd_continuum::unfold(|| {
         let top = stack.len() - 1;
         let (i, next, depth) = stack[top];
         let Some(dep) = tasks[i].dependencies.get(next) else {
             visiting[i] = false;
             memo[i] = Some(depth);
             stack.pop();
-            match stack.last_mut() {
-                Some(parent) => parent.2 = parent.2.max(depth + 1),
-                None => return depth,
-            }
-            continue;
+            let Some(parent) = stack.last_mut() else {
+                return Some(depth);
+            };
+            parent.2 = parent.2.max(depth + 1);
+            return None;
         };
         stack[top].1 += 1;
-        let Some(&j) = index.get(dep.value.as_str()) else {
-            continue;
-        };
-        if let Some(known) = memo[j] {
-            stack[top].2 = depth.max(known + 1);
-        } else if visiting[j] {
-            stack[top].2 = depth.max(1);
-        } else {
-            visiting[j] = true;
-            stack.push((j, 0, 0));
+        if let Some(&j) = index.get(dep.value.as_str()) {
+            if let Some(known) = memo[j] {
+                stack[top].2 = depth.max(known + 1);
+            } else if visiting[j] {
+                stack[top].2 = depth.max(1);
+            } else {
+                visiting[j] = true;
+                stack.push((j, 0, 0));
+            }
         }
-    }
+        None
+    })
 }
 
 fn task_key(task: &Task) -> &str {
@@ -348,14 +349,14 @@ where
             agent_max_parallel: &self.config.agent_max_parallel,
             free_slots: free,
         });
-        for id in ready {
+        ready.into_iter().for_each(|id| {
             let Some(pos) = self
                 .built
                 .tasks
                 .iter()
                 .position(|t| task_key(t) == id.value)
             else {
-                continue;
+                return;
             };
             let task = self.built.tasks.remove(pos);
             let agent = agent_key(&task).to_string();
@@ -375,7 +376,7 @@ where
                 .dispatched_at
                 .push((id.value.clone(), dispatched));
             self.spawn_worker(id.value, task);
-        }
+        });
         self.report.max_in_flight = self.report.max_in_flight.max(self.in_flight.len());
     }
 
@@ -473,12 +474,12 @@ where
         task_ids: HashMap::new(),
         report: DispatchReport::default(),
     };
-    loop {
+    gsd_continuum::try_drive(&mut run, |run| async move {
         if run.config.mode == DispatchMode::Continuous || run.in_flight.is_empty() {
             run.refill();
         }
         if run.set.is_empty() {
-            break;
+            return Ok(ControlFlow::Break(()));
         }
         match run.set.join_next_with_id().await {
             Some(Ok((task_id, result))) => {
@@ -489,9 +490,11 @@ where
                 let id = run.finish_id(join_error.id())?;
                 run.complete((id, Err(join_error)));
             }
-            None => break,
+            None => return Ok(ControlFlow::Break(())),
         }
-    }
+        Ok::<_, SchedulerError>(ControlFlow::Continue(run))
+    })
+    .await?;
     run.report.undispatched = run
         .built
         .tasks

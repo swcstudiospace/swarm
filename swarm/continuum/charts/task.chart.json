@@ -1,0 +1,22 @@
+{
+  "schema": "swarm.chart.v1",
+  "id": "swarm.task",
+  "version": "1.1.0",
+  "initial": "CREATED",
+  "transitions": {
+    "CREATED": ["VALIDATED", "CANCELLED"],
+    "VALIDATED": ["PLANNED", "BLOCKED", "CANCELLED"],
+    "PLANNED": ["CLAIMED", "BLOCKED", "FAILED", "CANCELLED"],
+    "CLAIMED": ["IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
+    "IN_PROGRESS": ["IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
+    "IN_REVIEW": ["APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"],
+    "CHANGES_REQUESTED": ["IN_PROGRESS", "ESCALATED", "CANCELLED"],
+    "APPROVED": ["DONE", "CANCELLED"],
+    "DONE": [],
+    "BLOCKED": ["PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"],
+    "FAILED": ["RETRY", "ESCALATED", "CANCELLED"],
+    "RETRY": ["PLANNED", "CLAIMED", "ESCALATED"],
+    "ESCALATED": ["PLANNED", "CANCELLED"],
+    "CANCELLED": []
+  }
+}

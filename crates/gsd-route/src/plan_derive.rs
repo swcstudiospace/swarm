@@ -544,22 +544,20 @@ fn repr_str(text: &str) -> Option<String> {
     };
     let mut out = String::with_capacity(text.len() + 2);
     out.push(quote);
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", u32::from(c)));
-            }
-            c => out.push(c),
+    text.chars().for_each(|ch| match ch {
+        '\\' => out.push_str("\\\\"),
+        '\t' => out.push_str("\\t"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        c if c == quote => {
+            out.push('\\');
+            out.push(c);
         }
-    }
+        c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
+            out.push_str(&format!("\\x{:02x}", u32::from(c)));
+        }
+        c => out.push(c),
+    });
     out.push(quote);
     Some(out)
 }
@@ -583,9 +581,10 @@ fn repr_json(value: &Json) -> Option<String> {
         }
         Json::Obj(fields) => {
             let mut parts = Vec::with_capacity(fields.len());
-            for (key, item) in fields {
+            fields.iter().try_for_each(|(key, item)| -> Option<()> {
                 parts.push(format!("{}: {}", repr_str(key)?, repr_json(item)?));
-            }
+                Some(())
+            })?;
             format!("{{{}}}", parts.join(", "))
         }
     })
@@ -639,16 +638,18 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
     let mut message = data.to_vec();
     message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
+    let padded = (message.len() + 8).next_multiple_of(64) - 8;
+    message.resize(padded, 0);
     message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
+    message.as_chunks::<64>().0.iter().for_each(|block| {
         let mut schedule = [0u32; 64];
-        for (slot, word) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*word);
-        }
-        for at in 16..64 {
+        schedule
+            .iter_mut()
+            .zip(block.as_chunks::<4>().0)
+            .for_each(|(slot, word)| {
+                *slot = u32::from_be_bytes(*word);
+            });
+        (16..64).for_each(|at| {
             let low = schedule[at - 15].rotate_right(7)
                 ^ schedule[at - 15].rotate_right(18)
                 ^ (schedule[at - 15] >> 3);
@@ -659,9 +660,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(low)
                 .wrapping_add(schedule[at - 7])
                 .wrapping_add(high);
-        }
+        });
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for at in 0..64 {
+        (0..64).for_each(|at| {
             let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let choose = (e & f) ^ (!e & g);
             let first = h
@@ -680,11 +681,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
             c = b;
             b = a;
             a = first.wrapping_add(second);
-        }
-        for (slot, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(add);
-        }
-    }
+        });
+        state
+            .iter_mut()
+            .zip([a, b, c, d, e, f, g, h])
+            .for_each(|(slot, add)| {
+                *slot = slot.wrapping_add(add);
+            });
+    });
     state.iter().map(|word| format!("{word:08x}")).collect()
 }
 
@@ -709,7 +713,7 @@ fn is_graph_id(text: &str) -> bool {
 /// Whether Python's `re.search(r"\.r\d+$", id)` matches. `$` also matches before one trailing newline; `\d` is Unicode-aware, so an id that
 /// ends in a non-ASCII number is declined.
 fn ends_in_rework_suffix(id: &str) -> Planned<bool> {
-    for end in std::iter::once(id).chain(id.strip_suffix('\n')) {
+    let matches = |end: &str| -> Planned<bool> {
         let digits = end.chars().rev().take_while(char::is_ascii_digit).count();
         let head = &end[..end.len() - digits];
         if head
@@ -722,8 +726,13 @@ fn ends_in_rework_suffix(id: &str) -> Planned<bool> {
         if digits > 0 && head.ends_with(".r") {
             return Ok(true);
         }
-    }
-    Ok(false)
+        Ok(false)
+    };
+    Ok(matches(id)?
+        || match id.strip_suffix('\n') {
+            Some(end) => matches(end)?,
+            None => false,
+        })
 }
 
 /// `"T" + corr.replace("-", "")[:n]`.
@@ -1096,31 +1105,34 @@ fn visit_graph(
 ) -> Result<(), GraphIssue> {
     color[node] = 1;
     stack.push(node);
-    for dep in &walk.deps_by_id[node] {
-        let dep_at = walk.index[dep];
-        if color[dep_at] == 1 {
-            let start = stack.iter().position(|at| *at == dep_at).unwrap_or(0);
-            let mut cycle: Vec<String> = stack[start..]
-                .iter()
-                .map(|at| walk.ids[*at].clone())
-                .collect();
-            let refuse_ok =
-                stack[start..].iter().all(|at| walk.id_text[*at]) && walk.id_text[dep_at];
-            cycle.push(dep.clone());
-            return Err(GraphIssue {
-                message: format!("graph-cycle: {}", cycle.join(" -> ")),
-                refuse_ok,
-                decline: if walk.nonlist.iter().any(|flag| *flag) {
-                    "value-shape"
-                } else {
-                    "python-trace"
-                },
-            });
-        }
-        if color[dep_at] == 0 {
-            visit_graph(walk, dep_at, color, stack)?;
-        }
-    }
+    walk.deps_by_id[node]
+        .iter()
+        .try_for_each(|dep| -> Result<(), GraphIssue> {
+            let dep_at = walk.index[dep];
+            if color[dep_at] == 1 {
+                let start = stack.iter().position(|at| *at == dep_at).unwrap_or(0);
+                let mut cycle: Vec<String> = stack[start..]
+                    .iter()
+                    .map(|at| walk.ids[*at].clone())
+                    .collect();
+                let refuse_ok =
+                    stack[start..].iter().all(|at| walk.id_text[*at]) && walk.id_text[dep_at];
+                cycle.push(dep.clone());
+                return Err(GraphIssue {
+                    message: format!("graph-cycle: {}", cycle.join(" -> ")),
+                    refuse_ok,
+                    decline: if walk.nonlist.iter().any(|flag| *flag) {
+                        "value-shape"
+                    } else {
+                        "python-trace"
+                    },
+                });
+            }
+            if color[dep_at] == 0 {
+                visit_graph(walk, dep_at, color, stack)?;
+            }
+            Ok(())
+        })?;
     stack.pop();
     color[node] = 2;
     Ok(())
@@ -1133,7 +1145,7 @@ fn validate_custom_graph(tasks: &[Json], dry_run: bool) -> Planned<()> {
     let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
     let mut id_text: Vec<bool> = Vec::with_capacity(tasks.len());
     let mut seen: HashMap<String, bool> = HashMap::new();
-    for task in tasks {
+    tasks.iter().try_for_each(|task| -> Planned<()> {
         let Json::Obj(task) = task else {
             return not_started("python-trace: a custom task is not an object");
         };
@@ -1152,86 +1164,97 @@ fn validate_custom_graph(tasks: &[Json], dry_run: bool) -> Planned<()> {
         seen.insert(tid.clone(), is_text);
         ids.push(tid);
         id_text.push(is_text);
-    }
+        Ok(())
+    })?;
     let mut deps_by_id: Vec<Vec<String>> = Vec::with_capacity(tasks.len());
     let mut deps_text: Vec<Vec<bool>> = Vec::with_capacity(tasks.len());
     let mut nonlist: Vec<bool> = Vec::with_capacity(tasks.len());
-    for (at, task) in tasks.iter().enumerate() {
-        let Json::Obj(task) = task else {
-            return not_started("python-trace: a custom task is not an object");
-        };
-        let raw = obj_get(task, "depends_on").unwrap_or(&NULL);
-        let mut deps: Vec<String> = Vec::new();
-        let mut texts: Vec<bool> = Vec::new();
-        let mut is_nonlist = false;
-        if truthy(raw) {
-            match raw {
-                Json::Arr(items) => {
-                    for item in items {
-                        match item {
-                            Json::Str(text) => {
-                                deps.push(text.clone());
-                                texts.push(true);
+    tasks
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, task)| -> Planned<()> {
+            let Json::Obj(task) = task else {
+                return not_started("python-trace: a custom task is not an object");
+            };
+            let raw = obj_get(task, "depends_on").unwrap_or(&NULL);
+            let mut deps: Vec<String> = Vec::new();
+            let mut texts: Vec<bool> = Vec::new();
+            let mut is_nonlist = false;
+            if truthy(raw) {
+                match raw {
+                    Json::Arr(items) => {
+                        items.iter().try_for_each(|item| -> Planned<()> {
+                            match item {
+                                Json::Str(text) => {
+                                    deps.push(text.clone());
+                                    texts.push(true);
+                                }
+                                other => {
+                                    deps.push(str_text(other)?);
+                                    texts.push(false);
+                                }
                             }
-                            other => {
-                                deps.push(str_text(other)?);
-                                texts.push(false);
-                            }
-                        }
+                            Ok(())
+                        })?;
                     }
-                }
-                Json::Str(text) => {
-                    is_nonlist = true;
-                    for ch in text.chars() {
-                        deps.push(ch.to_string());
-                        texts.push(true);
+                    Json::Str(text) => {
+                        is_nonlist = true;
+                        text.chars().for_each(|ch| {
+                            deps.push(ch.to_string());
+                            texts.push(true);
+                        });
                     }
-                }
-                Json::Obj(fields) => {
-                    is_nonlist = true;
-                    for (key, _) in fields {
-                        deps.push(key.clone());
-                        texts.push(true);
+                    Json::Obj(fields) => {
+                        is_nonlist = true;
+                        fields.iter().for_each(|(key, _)| {
+                            deps.push(key.clone());
+                            texts.push(true);
+                        });
                     }
-                }
-                _ => {
-                    return if dry_run {
-                        not_started("python-trace: depends_on is not iterable")
-                    } else {
-                        not_started("value-shape: depends_on is not a list")
-                    };
+                    _ => {
+                        return if dry_run {
+                            not_started("python-trace: depends_on is not iterable")
+                        } else {
+                            not_started("value-shape: depends_on is not a list")
+                        };
+                    }
                 }
             }
-        }
-        if let Some(pos) = deps.iter().position(|dep| dep == &ids[at]) {
-            return Err(graph_failure(GraphIssue {
-                message: format!("graph-self-loop: {}", ids[at]),
-                refuse_ok: id_text[at] && texts[pos],
-                decline: if is_nonlist {
-                    "value-shape"
-                } else {
-                    "python-trace"
-                },
-            }));
-        }
-        deps_by_id.push(deps);
-        deps_text.push(texts);
-        nonlist.push(is_nonlist);
-    }
-    for (at, deps) in deps_by_id.iter().enumerate() {
-        for (pos, dep) in deps.iter().enumerate() {
-            if !seen.contains_key(dep) {
+            if let Some(pos) = deps.iter().position(|dep| dep == &ids[at]) {
                 return Err(graph_failure(GraphIssue {
-                    message: format!("graph-dangling-ref: {} depends on missing {dep}", ids[at]),
-                    refuse_ok: id_text[at] && deps_text[at][pos],
-                    decline: if nonlist[at] {
+                    message: format!("graph-self-loop: {}", ids[at]),
+                    refuse_ok: id_text[at] && texts[pos],
+                    decline: if is_nonlist {
                         "value-shape"
                     } else {
                         "python-trace"
                     },
                 }));
             }
-        }
+            deps_by_id.push(deps);
+            deps_text.push(texts);
+            nonlist.push(is_nonlist);
+            Ok(())
+        })?;
+    let dangling = deps_by_id
+        .iter()
+        .enumerate()
+        .flat_map(|(at, deps)| {
+            deps.iter()
+                .enumerate()
+                .map(move |(pos, dep)| (at, pos, dep))
+        })
+        .find(|(_, _, dep)| !seen.contains_key(*dep));
+    if let Some((at, pos, dep)) = dangling {
+        return Err(graph_failure(GraphIssue {
+            message: format!("graph-dangling-ref: {} depends on missing {dep}", ids[at]),
+            refuse_ok: id_text[at] && deps_text[at][pos],
+            decline: if nonlist[at] {
+                "value-shape"
+            } else {
+                "python-trace"
+            },
+        }));
     }
     let index: HashMap<String, usize> = ids
         .iter()
@@ -1247,64 +1270,61 @@ fn validate_custom_graph(tasks: &[Json], dry_run: bool) -> Planned<()> {
     };
     let mut color = vec![0u8; ids.len()];
     let mut stack: Vec<usize> = Vec::new();
-    for at in 0..ids.len() {
+    (0..ids.len()).try_for_each(|at| -> Planned<()> {
         if color[at] == 0 {
             visit_graph(&walk, at, &mut color, &mut stack).map_err(graph_failure)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `schedule_waves` over the final rows, or `None` where a row's deps are not a plain string list
 /// Rust schedules exactly (the existing declines then answer, as Python would after scheduling).
 fn schedule_waves(rows: &[PlanRow]) -> Option<Json> {
     let mut index: HashMap<String, usize> = HashMap::new();
-    for (at, row) in rows.iter().enumerate() {
-        if index.insert(row.suffix.clone(), at).is_some() {
-            return None;
-        }
+    if rows
+        .iter()
+        .enumerate()
+        .any(|(at, row)| index.insert(row.suffix.clone(), at).is_some())
+    {
+        return None;
     }
-    let mut deps_by_id: Vec<Vec<usize>> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let raw_deps: Vec<String> = match &row.deps {
-            Json::Arr(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        Json::Str(text) => out.push(text.clone()),
-                        other => out.push(str_text(other).ok()?),
-                    }
-                }
-                out
-            }
-            Json::Str(text) => text.chars().map(|ch| ch.to_string()).collect(),
-            Json::Obj(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
-            _ => return None,
-        };
-        let mut deps = Vec::with_capacity(raw_deps.len());
-        for dep in &raw_deps {
-            deps.push(*index.get(dep)?);
-        }
-        deps_by_id.push(deps);
-    }
+    let deps_by_id = rows
+        .iter()
+        .map(|row| -> Option<Vec<usize>> {
+            let raw_deps: Vec<String> = match &row.deps {
+                Json::Arr(items) => items
+                    .iter()
+                    .map(|item| match item {
+                        Json::Str(text) => Some(text.clone()),
+                        other => str_text(other).ok(),
+                    })
+                    .collect::<Option<_>>()?,
+                Json::Str(text) => text.chars().map(|ch| ch.to_string()).collect(),
+                Json::Obj(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
+                _ => return None,
+            };
+            raw_deps.iter().map(|dep| index.get(dep).copied()).collect()
+        })
+        .collect::<Option<Vec<_>>>()?;
     let mut done = vec![false; rows.len()];
     let mut left = rows.len();
-    let mut waves: Vec<Json> = Vec::new();
-    while left > 0 {
-        let wave: Vec<usize> = (0..rows.len())
-            .filter(|at| !done[*at] && deps_by_id[*at].iter().all(|dep| done[*dep]))
-            .collect();
-        if wave.is_empty() {
-            return None;
-        }
-        left -= wave.len();
-        for at in &wave {
-            done[*at] = true;
-        }
-        waves.push(Json::Arr(
-            wave.iter().map(|at| jstr(&rows[*at].suffix)).collect(),
-        ));
-    }
+    let waves = std::iter::from_fn(|| {
+        (left > 0).then(|| {
+            let wave: Vec<usize> = (0..rows.len())
+                .filter(|at| !done[*at] && deps_by_id[*at].iter().all(|dep| done[*dep]))
+                .collect();
+            if wave.is_empty() {
+                return None;
+            }
+            left -= wave.len();
+            wave.iter().for_each(|at| done[*at] = true);
+            Some(Json::Arr(
+                wave.iter().map(|at| jstr(&rows[*at].suffix)).collect(),
+            ))
+        })
+    })
+    .collect::<Option<Vec<_>>>()?;
     Some(Json::Arr(waves))
 }
 
@@ -1321,7 +1341,7 @@ fn load_custom(file: &FileRead, agents: &[Agent], dry_run: bool) -> Planned<Vec<
     };
     validate_custom_graph(tasks, dry_run)?;
     let mut rows = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    tasks.iter().try_for_each(|task| -> Planned<()> {
         let Json::Obj(task) = task else {
             return not_started("python-trace: a custom task is not an object");
         };
@@ -1395,16 +1415,19 @@ fn load_custom(file: &FileRead, agents: &[Agent], dry_run: bool) -> Planned<Vec<
                 .unwrap_or_else(|| Json::Arr(Vec::new())),
             lane: None,
         });
-    }
+        Ok(())
+    })?;
     // Gate synthesis (Python `load_custom`): a gate row for each kind a plain row's gates list
     // requires, in quality, review, security, release order, unless a gates-dict row already is one.
     let mut synthesized: Vec<String> = Vec::new();
-    for (kind, capability, agent) in [
+    [
         ("quality", "gate.quality", "A08"),
         ("review", "gate.review", "A09"),
         ("security", "gate.security", "A10"),
         ("release", "release.plan", "A12"),
-    ] {
+    ]
+    .into_iter()
+    .for_each(|(kind, capability, agent)| {
         let requiring: Vec<String> = rows
             .iter()
             .filter(|row| {
@@ -1413,20 +1436,20 @@ fn load_custom(file: &FileRead, agents: &[Agent], dry_run: bool) -> Planned<Vec<
             .map(|row| row.suffix.clone())
             .collect();
         if requiring.is_empty() {
-            continue;
+            return;
         }
         if rows.iter().any(|row| {
             matches!(&row.gates, Json::Obj(spec) if obj_get(spec, "gate").is_some_and(|gate| py_eq(gate, &jstr(kind))))
         }) {
-            continue;
+            return;
         }
         let mut deps = requiring.clone();
         if kind == "release" {
-            for gate_id in &synthesized {
+            synthesized.iter().for_each(|gate_id| {
                 if !deps.contains(gate_id) {
                     deps.push(gate_id.clone());
                 }
-            }
+            });
         }
         let gate_id = format!("gate-{kind}");
         rows.push(PlanRow {
@@ -1444,7 +1467,7 @@ fn load_custom(file: &FileRead, agents: &[Agent], dry_run: bool) -> Planned<Vec<
             lane: None,
         });
         synthesized.push(gate_id);
-    }
+    });
     Ok(rows)
 }
 
@@ -1573,7 +1596,7 @@ fn normalize_slices(raw: &Json, agents: &[Agent]) -> Planned<Vec<Slice>> {
     }
     let mut slices: Vec<Slice> = Vec::with_capacity(items.len());
     let mut seen: Vec<(String, String)> = Vec::new();
-    for item in items {
+    items.iter().try_for_each(|item| -> Planned<()> {
         let Json::Obj(item) = item else {
             return refused(ErrorCode::Input, "each blast radius must be an object");
         };
@@ -1611,7 +1634,7 @@ fn normalize_slices(raw: &Json, agents: &[Agent]) -> Planned<Vec<Slice>> {
             }
         };
         let mut cleaned: Vec<String> = Vec::with_capacity(paths.len());
-        for path in paths {
+        paths.iter().try_for_each(|path| -> Planned<()> {
             let norm = slice_path(path, &id)?;
             if cleaned.contains(&norm) {
                 return refused(
@@ -1628,7 +1651,8 @@ fn normalize_slices(raw: &Json, agents: &[Agent]) -> Planned<Vec<Slice>> {
             }
             seen.push((id.clone(), norm.clone()));
             cleaned.push(norm);
-        }
+            Ok(())
+        })?;
         let agent_ref = obj_get(item, "agent").unwrap_or(&NULL);
         let capability = obj_get(item, "capability").unwrap_or(&NULL);
         let named_capability = match capability {
@@ -1735,28 +1759,23 @@ fn normalize_slices(raw: &Json, agents: &[Agent]) -> Planned<Vec<Slice>> {
             title,
             acceptance,
         });
-    }
+        Ok(())
+    })?;
     Ok(slices)
 }
 
 /// The blocks of `_FENCE = r"```blast-radii[^\n]*\n(.*?)```"` (`DOTALL`), as `findall` returns them: left to right, not overlapping.
 fn blast_radii_blocks(brief: &str) -> Vec<&str> {
     const OPEN: &str = "```blast-radii";
-    let mut blocks = Vec::new();
-    let mut from = 0;
-    while let Some(found) = brief[from..].find(OPEN) {
-        let after = from + found + OPEN.len();
-        let Some(newline) = brief[after..].find('\n') else {
-            break;
-        };
-        let body = after + newline + 1;
-        let Some(end) = brief[body..].find("```") else {
-            break;
-        };
-        blocks.push(&brief[body..body + end]);
-        from = body + end + 3;
-    }
-    blocks
+    let mut rest = brief;
+    std::iter::from_fn(move || {
+        let after = &rest[rest.find(OPEN)? + OPEN.len()..];
+        let body = &after[after.find('\n')? + 1..];
+        let end = body.find("```")?;
+        rest = &body[end + 3..];
+        Some(&body[..end])
+    })
+    .collect()
 }
 
 /// `load_slices`: the one source of blast radii, or `None`.
@@ -1906,23 +1925,27 @@ fn parallel_rows(slices: &[Slice], risk: &str) -> Planned<Vec<PlanRow>> {
         ]),
     });
     let mut predecessors: Vec<&str> = Vec::new();
-    for name in needed.iter().filter(|name| **name != "release") {
-        let Some((suffix, capability, agent, title, lane)) = gate_row(name) else {
-            return not_started("a gate has no row");
-        };
-        rows.push(PlanRow {
-            suffix: suffix.to_string(),
-            capability: capability.to_string(),
-            agent: agent.to_string(),
-            title: jstr(title),
-            deps: strings(&["join"]),
-            gates: gate_task_spec(name, &ids),
-            risk: Json::Null,
-            acceptance: Json::Arr(Vec::new()),
-            lane: Some(lane),
-        });
-        predecessors.push(suffix);
-    }
+    needed
+        .iter()
+        .filter(|name| **name != "release")
+        .try_for_each(|name| -> Planned<()> {
+            let Some((suffix, capability, agent, title, lane)) = gate_row(name) else {
+                return not_started("a gate has no row");
+            };
+            rows.push(PlanRow {
+                suffix: suffix.to_string(),
+                capability: capability.to_string(),
+                agent: agent.to_string(),
+                title: jstr(title),
+                deps: strings(&["join"]),
+                gates: gate_task_spec(name, &ids),
+                risk: Json::Null,
+                acceptance: Json::Arr(Vec::new()),
+                lane: Some(lane),
+            });
+            predecessors.push(suffix);
+            Ok(())
+        })?;
     if needed.contains(&"release") {
         let Some((suffix, capability, agent, title, lane)) = gate_row("release") else {
             return not_started("a gate has no row");
@@ -2062,16 +2085,18 @@ fn task_view(row: &Fields) -> Planned<Json> {
         Some(_) => return not_started("stored-row: notes.gates is not a list"),
     };
     let mut view: Fields = Vec::with_capacity(14);
-    for name in ["task_id", "capability", "agent_id", "title"] {
-        view.push((name.to_string(), column(row, name).clone()));
-    }
+    view.extend(
+        ["task_id", "capability", "agent_id", "title"]
+            .map(|name| (name.to_string(), column(row, name).clone())),
+    );
     view.push((
         "depends_on".to_string(),
         json_column(row, "depends_on", "[]")?,
     ));
-    for name in ["risk_class", "state", "dag_depth"] {
-        view.push((name.to_string(), column(row, name).clone()));
-    }
+    view.extend(
+        ["risk_class", "state", "dag_depth"]
+            .map(|name| (name.to_string(), column(row, name).clone())),
+    );
     view.push(("inputs".to_string(), json_column(row, "inputs", "[]")?));
     view.push((
         "acceptance".to_string(),
@@ -2103,11 +2128,12 @@ fn list_key(row: &Fields) -> Planned<(i64, f64)> {
 /// `dag_depth, created_at`.
 fn correlation_rows<'a>(rows: &'a [&'a Fields], corr: &str) -> Planned<Vec<&'a Fields>> {
     let mut keyed: Vec<((i64, f64), &Fields)> = Vec::new();
-    for row in rows {
+    rows.iter().try_for_each(|row| -> Planned<()> {
         if column(row, "correlation_id") == &jstr(corr) {
             keyed.push((list_key(row)?, row));
         }
-    }
+        Ok(())
+    })?;
     keyed.sort_by(|left, right| {
         left.0
              .0
@@ -2170,12 +2196,13 @@ struct Compare<'a> {
 /// `_reusable`: the correlation to reuse when the prefix already holds exactly this plan.
 fn reusable(existing: &[&Fields], compare: &Compare<'_>) -> Planned<Option<String>> {
     let mut owners: Vec<String> = Vec::new();
-    for task in existing {
+    existing.iter().try_for_each(|task| -> Planned<()> {
         let owner = text_column(task, "correlation_id")?;
         if !owners.contains(&owner) {
             owners.push(owner);
         }
-    }
+        Ok(())
+    })?;
     if existing.len() != compare.rows.len() || owners.len() != 1 {
         return Ok(None);
     }
@@ -2184,7 +2211,7 @@ fn reusable(existing: &[&Fields], compare: &Compare<'_>) -> Planned<Option<Strin
         return Ok(None);
     }
     let excerpt: String = compare.brief.chars().take(BRIEF_EXCERPT_CHARS).collect();
-    for (task, row) in existing.iter().zip(compare.rows) {
+    let matches = |(task, row): (&&Fields, &PlanRow)| -> Planned<bool> {
         let notes = notes_of(task)?;
         let same_brief = match obj_get(&notes, "brief_sha256") {
             Some(recorded) => py_eq(recorded, &jstr(compare.brief_sha)),
@@ -2198,7 +2225,7 @@ fn reusable(existing: &[&Fields], compare: &Compare<'_>) -> Planned<Option<Strin
         let same_pattern = obj_get(&notes, "pattern")
             .is_some_and(|recorded| py_eq(recorded, &jstr(compare.pattern)));
         if !same_pattern || !same_brief || !same_plan {
-            return Ok(None);
+            return Ok(false);
         }
         let risk = if truthy(&row.risk) {
             row.risk.clone()
@@ -2219,8 +2246,18 @@ fn reusable(existing: &[&Fields], compare: &Compare<'_>) -> Planned<Option<Strin
             || !py_eq(stored.1, &jstr(&compare.request.priority))
             || !py_eq(stored.2, &acceptance)
         {
-            return Ok(None);
+            return Ok(false);
         }
+        Ok(true)
+    };
+    let mismatch = existing
+        .iter()
+        .zip(compare.rows)
+        .map(matches)
+        .find(|same| !matches!(same, Ok(true)))
+        .transpose()?;
+    if mismatch.is_some() {
+        return Ok(None);
     }
     Ok(Some(corr))
 }
@@ -2395,120 +2432,126 @@ fn creation_ops(
     let mut depth: HashMap<&str, i64> = HashMap::new();
     let mut created: Vec<NewTask> = Vec::with_capacity(prepared.rows.len());
     let excerpt: String = prepared.brief.chars().take(BRIEF_EXCERPT_CHARS).collect();
-    for (index, row) in prepared.rows.iter().enumerate() {
-        let task_id = format!("{prefix}-{}", row.suffix);
-        let risk = if truthy(&row.risk) {
-            row.risk.clone()
-        } else {
-            jstr(&request.risk_class)
-        };
-        let Json::Arr(deps) = &row.deps else {
-            return not_started("value-shape: depends_on is not a list");
-        };
-        let mut deepest = -1;
-        let mut depends_on = Vec::with_capacity(deps.len());
-        for dep in deps {
-            let Json::Str(name) = dep else {
-                return not_started(
-                    "python-trace: depends_on names something that is not a task id",
-                );
+    prepared
+        .rows
+        .iter()
+        .enumerate()
+        .try_for_each(|(index, row)| -> Planned<()> {
+            let task_id = format!("{prefix}-{}", row.suffix);
+            let risk = if truthy(&row.risk) {
+                row.risk.clone()
+            } else {
+                jstr(&request.risk_class)
             };
-            let Some(at) = depth.get(name.as_str()) else {
-                return not_started(
-                    "python-trace: depends_on names a task defined later or not at all",
-                );
+            let Json::Arr(deps) = &row.deps else {
+                return not_started("value-shape: depends_on is not a list");
             };
-            deepest = deepest.max(*at);
-            depends_on.push(format!("{prefix}-{name}"));
-        }
-        let dag_depth = 1 + deepest;
-        depth.insert(&row.suffix, dag_depth);
-        let mut notes: Fields = vec![
-            ("pattern".to_string(), jstr(&prepared.pattern)),
-            ("brief_excerpt".to_string(), jstr(&excerpt)),
-            ("brief_sha256".to_string(), jstr(&prepared.brief_sha)),
-            ("plan_sha256".to_string(), jstr(&prepared.plan_sha)),
-        ];
-        if prepared.pattern == "custom" {
-            notes.push(("graph_node".to_string(), jstr(&row.suffix)));
-        }
-        match &row.gates {
-            Json::Null => {}
-            Json::Obj(spec) => {
-                let (Some(gate), Some(targets)) = (obj_get(spec, "gate"), obj_get(spec, "for"))
-                else {
-                    return not_started("python-trace: a gate task has no `gate` or no `for`");
+            let mut deepest = -1;
+            let mut depends_on = Vec::with_capacity(deps.len());
+            deps.iter().try_for_each(|dep| -> Planned<()> {
+                let Json::Str(name) = dep else {
+                    return not_started(
+                        "python-trace: depends_on names something that is not a task id",
+                    );
                 };
-                let Json::Arr(targets) = targets else {
-                    return not_started("value-shape: a gate task's `for` is not a list");
+                let Some(at) = depth.get(name.as_str()) else {
+                    return not_started(
+                        "python-trace: depends_on names a task defined later or not at all",
+                    );
                 };
-                let ids: Vec<Json> = targets
-                    .iter()
-                    .map(|target| match target {
-                        Json::Str(name) => Ok(jstr(&format!("{prefix}-{name}"))),
-                        _ => not_started("value-shape: a gate target is not a task id"),
-                    })
-                    .collect::<Planned<_>>()?;
-                set(&mut notes, "gate", gate.clone());
-                set(&mut notes, "gate_for", Json::Arr(ids));
-                set(&mut notes, "gates", Json::Arr(Vec::new()));
+                deepest = deepest.max(*at);
+                depends_on.push(format!("{prefix}-{name}"));
+                Ok(())
+            })?;
+            let dag_depth = 1 + deepest;
+            depth.insert(&row.suffix, dag_depth);
+            let mut notes: Fields = vec![
+                ("pattern".to_string(), jstr(&prepared.pattern)),
+                ("brief_excerpt".to_string(), jstr(&excerpt)),
+                ("brief_sha256".to_string(), jstr(&prepared.brief_sha)),
+                ("plan_sha256".to_string(), jstr(&prepared.plan_sha)),
+            ];
+            if prepared.pattern == "custom" {
+                notes.push(("graph_node".to_string(), jstr(&row.suffix)));
             }
-            gates @ Json::Arr(_) => set(&mut notes, "gates", gates.clone()),
-            _ => return not_started("value-shape: gates is neither a list nor an object"),
-        }
-        if let Some(lane) = &row.lane {
-            for (key, value) in lane_notes(lane, prefix, &row.suffix)? {
-                set(&mut notes, &key, value);
+            match &row.gates {
+                Json::Null => {}
+                Json::Obj(spec) => {
+                    let (Some(gate), Some(targets)) = (obj_get(spec, "gate"), obj_get(spec, "for"))
+                    else {
+                        return not_started("python-trace: a gate task has no `gate` or no `for`");
+                    };
+                    let Json::Arr(targets) = targets else {
+                        return not_started("value-shape: a gate task's `for` is not a list");
+                    };
+                    let ids: Vec<Json> = targets
+                        .iter()
+                        .map(|target| match target {
+                            Json::Str(name) => Ok(jstr(&format!("{prefix}-{name}"))),
+                            _ => not_started("value-shape: a gate target is not a task id"),
+                        })
+                        .collect::<Planned<_>>()?;
+                    set(&mut notes, "gate", gate.clone());
+                    set(&mut notes, "gate_for", Json::Arr(ids));
+                    set(&mut notes, "gates", Json::Arr(Vec::new()));
+                }
+                gates @ Json::Arr(_) => set(&mut notes, "gates", gates.clone()),
+                _ => return not_started("value-shape: gates is neither a list nor an object"),
             }
-        }
-        let acceptance = if truthy(&row.acceptance) {
-            row.acceptance.clone()
-        } else {
-            strings(&request.acceptance)
-        };
-        let risk_class = match &risk {
-            Json::Str(name) if budget_of(name).is_some() => name.clone(),
-            _ => {
+            if let Some(lane) = &row.lane {
+                lane_notes(lane, prefix, &row.suffix)?
+                    .into_iter()
+                    .for_each(|(key, value)| set(&mut notes, &key, value));
+            }
+            let acceptance = if truthy(&row.acceptance) {
+                row.acceptance.clone()
+            } else {
+                strings(&request.acceptance)
+            };
+            let risk_class = match &risk {
+                Json::Str(name) if budget_of(name).is_some() => name.clone(),
+                _ => {
+                    return not_started(
+                        "python-trace: `_budget(risk)` raises KeyError for this risk class",
+                    )
+                }
+            };
+            let budget = budget_of(&risk_class).unwrap_or(Json::Null);
+            if !matches!(row.title, Json::Str(_) | Json::Null) {
                 return not_started(
-                    "python-trace: `_budget(risk)` raises KeyError for this risk class",
-                )
+                    "value-shape: a title that is not text or null is bound or coerced by sqlite",
+                );
             }
-        };
-        let budget = budget_of(&risk_class).unwrap_or(Json::Null);
-        if !matches!(row.title, Json::Str(_) | Json::Null) {
-            return not_started(
-                "value-shape: a title that is not text or null is bound or coerced by sqlite",
-            );
-        }
-        if created.iter().any(|task| task.task_id == task_id) {
-            return refused(
-                ErrorCode::Contract,
-                format!("prefix {prefix} already in use; pass a new --prefix"),
-            );
-        }
-        created.push(NewTask {
-            task_id,
-            correlation_id: prepared.correlation_id.clone(),
-            capability: row.capability.clone(),
-            title: row.title.clone(),
-            agent_id: row.agent.clone(),
-            dag_depth,
-            depends_on,
-            acceptance,
-            budget,
-            risk_class,
-            priority: request.priority.clone(),
-            notes,
-            created_at: now + index as f64 * CREATED_AT_STEP,
-        });
-    }
+            if created.iter().any(|task| task.task_id == task_id) {
+                return refused(
+                    ErrorCode::Contract,
+                    format!("prefix {prefix} already in use; pass a new --prefix"),
+                );
+            }
+            created.push(NewTask {
+                task_id,
+                correlation_id: prepared.correlation_id.clone(),
+                capability: row.capability.clone(),
+                title: row.title.clone(),
+                agent_id: row.agent.clone(),
+                dag_depth,
+                depends_on,
+                acceptance,
+                budget,
+                risk_class,
+                priority: request.priority.clone(),
+                notes,
+                created_at: now + index as f64 * CREATED_AT_STEP,
+            });
+            Ok(())
+        })?;
     Ok(created)
 }
 
 /// The creation transaction's operations: each task is created and then moved `CREATED -> VALIDATED -> PLANNED`.
 fn operations(created: Vec<NewTask>, pattern: &str) -> Vec<PlanOp> {
     let mut ops = Vec::with_capacity(created.len() * 3);
-    for task in created {
+    created.into_iter().for_each(|task| {
         let task_id = task.task_id.clone();
         ops.push(PlanOp::Create(Box::new(task)));
         ops.push(PlanOp::Transition(Step {
@@ -2525,7 +2568,7 @@ fn operations(created: Vec<NewTask>, pattern: &str) -> Vec<PlanOp> {
             actor: "A01",
             reason: format!("pattern={pattern}"),
         }));
-    }
+    });
     ops
 }
 
@@ -2619,7 +2662,7 @@ fn execution_step(
     let mut acceptance: Vec<Json> = Vec::new();
     let mut totals = [0i64; 3];
     let mut satisfied: Vec<String> = Vec::new();
-    for task in &tasks {
+    tasks.iter().try_for_each(|task| -> Planned<()> {
         match view(task, "risk_class") {
             Json::Str(name) => match RISK_ORDER.iter().position(|known| *known == name) {
                 Some(at) => risk_index = risk_index.max(at),
@@ -2638,7 +2681,7 @@ fn execution_step(
         let Json::Arr(lines) = view(task, "acceptance") else {
             return not_started("kickoff-input: a task's acceptance is not a list");
         };
-        for line in lines {
+        lines.into_iter().try_for_each(|line| -> Planned<()> {
             if !matches!(line, Json::Str(_)) {
                 return not_started(
                     "kickoff-input: a task's acceptance holds an item that is not text",
@@ -2647,36 +2690,38 @@ fn execution_step(
             if !acceptance.contains(&line) {
                 acceptance.push(line);
             }
-        }
+            Ok(())
+        })?;
         let Json::Obj(budget) = view(task, "budget") else {
             return not_started("kickoff-input: a task's budget is not an object");
         };
-        for (total, name) in totals
+        totals
             .iter_mut()
             .zip(["max_tokens", "max_wall_s", "max_cost_usd"])
-        {
-            let amount = match obj_get(&budget, name) {
-                None => 0,
-                Some(Json::Int(amount)) => *amount,
-                Some(_) => {
-                    return not_started(
-                        "kickoff-input: a task's budget holds a number that is not an integer",
-                    )
-                }
-            };
-            *total = total.checked_add(amount).map_or_else(
-                || not_started("kickoff-input: the budget sum overflows"),
-                Ok,
-            )?;
-        }
+            .try_for_each(|(total, name)| -> Planned<()> {
+                let amount =
+                    match obj_get(&budget, name) {
+                        None => 0,
+                        Some(Json::Int(amount)) => *amount,
+                        Some(_) => return not_started(
+                            "kickoff-input: a task's budget holds a number that is not an integer",
+                        ),
+                    };
+                *total = total.checked_add(amount).map_or_else(
+                    || not_started("kickoff-input: the budget sum overflows"),
+                    Ok,
+                )?;
+                Ok(())
+            })?;
         if let (Json::Str(id), Json::Str(state)) = (view(task, "task_id"), view(task, "state")) {
             if SATISFIED_STATES.contains(&state.as_str()) {
                 satisfied.push(id);
             }
         }
-    }
+        Ok(())
+    })?;
     let mut ready: Vec<Json> = Vec::new();
-    for task in &tasks {
+    tasks.iter().try_for_each(|task| -> Planned<()> {
         let (Json::Str(id), Json::Str(state), Json::Arr(deps)) = (
             view(task, "task_id"),
             view(task, "state"),
@@ -2685,19 +2730,21 @@ fn execution_step(
             return not_started("kickoff-input: a task has no id, state or dependency list");
         };
         if !READY_STATES.contains(&state.as_str()) {
-            continue;
+            return Ok(());
         }
         let mut done = true;
-        for dep in &deps {
+        deps.iter().try_for_each(|dep| -> Planned<()> {
             let Json::Str(name) = dep else {
                 return not_started("kickoff-input: a dependency is not a task id");
             };
             done &= satisfied.contains(name);
-        }
+            Ok(())
+        })?;
         if done {
             ready.push(jstr(&id));
         }
-    }
+        Ok(())
+    })?;
     let risk = RISK_ORDER[risk_index];
     let payload = Json::Obj(vec![
         ("task_id".to_string(), jstr(corr)),
@@ -2791,15 +2838,15 @@ fn reuse_reply(
 /// The head `_docs_context` queries: the brief with every whitespace run collapsed to one space, first 160 characters.
 fn docs_head(brief: &str) -> String {
     let mut collapsed = String::new();
-    for word in brief.split(py_isspace) {
-        if word.is_empty() {
-            continue;
-        }
-        if !collapsed.is_empty() {
-            collapsed.push(' ');
-        }
-        collapsed.push_str(word);
-    }
+    brief
+        .split(py_isspace)
+        .filter(|word| !word.is_empty())
+        .for_each(|word| {
+            if !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            collapsed.push_str(word);
+        });
     collapsed.chars().take(160).collect()
 }
 
@@ -2809,12 +2856,11 @@ fn docs_head(brief: &str) -> String {
 /// A pure function of the brief: the same head, queries and empty items Python records.
 fn docs_context_record(brief: &str) -> Json {
     let head = docs_head(brief);
-    let mut queries = Vec::new();
-    for query in [format!("runbook {head}"), format!("design doc {head}")] {
-        if !py_strip(&query).is_empty() {
-            queries.push(jstr(&query));
-        }
-    }
+    let queries = [format!("runbook {head}"), format!("design doc {head}")]
+        .into_iter()
+        .filter(|query| !py_strip(query).is_empty())
+        .map(|query| jstr(&query))
+        .collect();
     Json::Obj(vec![
         ("source".to_string(), jstr("hindsight-only")),
         ("lightrag".to_string(), jstr("unavailable")),
@@ -2925,19 +2971,19 @@ fn archive_shape(text: &str, file_correlation: &str) -> Option<GraphShape> {
         _ => Vec::new(),
     };
     let mut mix: HashMap<String, i64> = HashMap::new();
-    for task in &tasks {
+    tasks.iter().for_each(|task| {
         *mix.entry(archetype_of(task)).or_insert(0) += 1;
-    }
+    });
     let mut archetypes: Vec<(String, i64)> = mix.into_iter().collect();
     archetypes.sort();
     let mut depths: HashMap<i64, i64> = HashMap::new();
-    for task in &tasks {
+    tasks.iter().for_each(|task| {
         if let Json::Obj(fields) = task {
             if let Some(Json::Int(depth)) = obj_get(fields, "dag_depth") {
                 *depths.entry(*depth).or_insert(0) += 1;
             }
         }
-    }
+    });
     let mut ordered: Vec<i64> = depths.keys().copied().collect();
     ordered.sort();
     let wave_sizes: Vec<i64> = ordered.iter().map(|depth| depths[depth]).collect();
@@ -2986,19 +3032,18 @@ fn archive_shape(text: &str, file_correlation: &str) -> Option<GraphShape> {
 /// `graph_library._score`: archetype multiset distance plus size-band distance plus the outcome bonus.
 fn shape_score(mix: &HashMap<String, i64>, lo: i64, hi: i64, shape: &GraphShape) -> f64 {
     let mut keys: HashSet<&str> = mix.keys().map(String::as_str).collect();
-    for (key, _) in &shape.archetypes {
-        keys.insert(key.as_str());
-    }
+    keys.extend(shape.archetypes.iter().map(|(key, _)| key.as_str()));
     let shape_mix: HashMap<&str, i64> = shape
         .archetypes
         .iter()
         .map(|(key, count)| (key.as_str(), *count))
         .collect();
-    let mut arche_distance: i64 = 0;
-    for key in keys {
-        arche_distance +=
-            (mix.get(key).copied().unwrap_or(0) - shape_mix.get(key).copied().unwrap_or(0)).abs();
-    }
+    let arche_distance: i64 = keys
+        .into_iter()
+        .map(|key| {
+            (mix.get(key).copied().unwrap_or(0) - shape_mix.get(key).copied().unwrap_or(0)).abs()
+        })
+        .sum();
     let size = shape.size as i64;
     let size_distance = if (lo..=hi).contains(&size) {
         0.0
@@ -3015,46 +3060,29 @@ fn shape_score(mix: &HashMap<String, i64>, lo: i64, hi: i64, shape: &GraphShape)
 /// an empty archive leaves the plan uncited.
 fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Option<Json> {
     let mut mix: HashMap<String, i64> = HashMap::new();
-    for task in plan_tasks {
+    plan_tasks.iter().for_each(|task| {
         *mix.entry(archetype_of(task)).or_insert(0) += 1;
-    }
+    });
     let (lo, hi) = band_range(band_label(plan_tasks.len()));
-    let mut held: Vec<GraphShape> = Vec::new();
-    for file in &facts.plan_files {
-        if file.correlation_id == corr {
-            continue;
-        }
-        let Some(text) = file.text.as_deref() else {
-            continue;
-        };
-        let Some(shape) = archive_shape(text, &file.correlation_id) else {
-            continue;
-        };
-        if shape.source == corr || shape.source.is_empty() {
-            continue;
-        }
-        held.push(shape);
-    }
-    let mut best: Option<(usize, f64)> = None;
-    for (index, shape) in held.iter().enumerate() {
-        let score = shape_score(&mix, lo, hi, shape);
-        if best
-            .as_ref()
-            .is_none_or(|(_, best_score)| score < *best_score)
-        {
-            best = Some((index, score));
-        }
-    }
-    let (index, score) = best?;
-    let shape = &held[index];
+    let held: Vec<GraphShape> = facts
+        .plan_files
+        .iter()
+        .filter(|file| file.correlation_id != corr)
+        .filter_map(|file| archive_shape(file.text.as_deref()?, &file.correlation_id))
+        .filter(|shape| shape.source != corr && !shape.source.is_empty())
+        .collect();
+    let (shape, score) = held
+        .iter()
+        .map(|shape| (shape, shape_score(&mix, lo, hi, shape)))
+        .reduce(|best, next| if next.1 < best.1 { next } else { best })?;
     let mut depths: HashMap<i64, i64> = HashMap::new();
-    for task in plan_tasks {
+    plan_tasks.iter().for_each(|task| {
         if let Json::Obj(fields) = task {
             if let Some(Json::Int(depth)) = obj_get(fields, "dag_depth") {
                 *depths.entry(*depth).or_insert(0) += 1;
             }
         }
-    }
+    });
     let mut ordered: Vec<i64> = depths.keys().copied().collect();
     ordered.sort();
     let mut adopted_archetypes: Vec<(String, i64)> = mix.into_iter().collect();
@@ -3160,32 +3188,19 @@ fn cost_policy_record() -> Json {
 fn cost_predicted_makespan(plan_tasks: &[Json]) -> Json {
     const DEFAULT_ESTIMATE_S: f64 = 300.0;
     let mut by_depth: HashMap<i64, f64> = HashMap::new();
-    for task in plan_tasks {
-        let Json::Obj(fields) = task else {
-            continue;
-        };
-        let depth = match obj_get(fields, "dag_depth") {
-            Some(Json::Int(depth)) => *depth,
-            _ => 0,
-        };
-        let seconds = match obj_get(fields, "notes") {
-            Some(Json::Obj(notes)) => match obj_get(notes, "cost_estimate") {
-                Some(Json::Int(seconds)) => {
-                    let value = *seconds as f64;
-                    if value < 0.0 {
-                        DEFAULT_ESTIMATE_S
-                    } else {
-                        value
-                    }
-                }
-                Some(Json::Float(seconds)) => {
-                    if *seconds < 0.0 {
-                        DEFAULT_ESTIMATE_S
-                    } else {
-                        *seconds
-                    }
-                }
-                Some(Json::Obj(entry)) => match obj_get(entry, "seconds") {
+    plan_tasks
+        .iter()
+        .filter_map(|task| match task {
+            Json::Obj(fields) => Some(fields),
+            _ => None,
+        })
+        .for_each(|fields| {
+            let depth = match obj_get(fields, "dag_depth") {
+                Some(Json::Int(depth)) => *depth,
+                _ => 0,
+            };
+            let seconds = match obj_get(fields, "notes") {
+                Some(Json::Obj(notes)) => match obj_get(notes, "cost_estimate") {
                     Some(Json::Int(seconds)) => {
                         let value = *seconds as f64;
                         if value < 0.0 {
@@ -3201,17 +3216,33 @@ fn cost_predicted_makespan(plan_tasks: &[Json]) -> Json {
                             *seconds
                         }
                     }
+                    Some(Json::Obj(entry)) => match obj_get(entry, "seconds") {
+                        Some(Json::Int(seconds)) => {
+                            let value = *seconds as f64;
+                            if value < 0.0 {
+                                DEFAULT_ESTIMATE_S
+                            } else {
+                                value
+                            }
+                        }
+                        Some(Json::Float(seconds)) => {
+                            if *seconds < 0.0 {
+                                DEFAULT_ESTIMATE_S
+                            } else {
+                                *seconds
+                            }
+                        }
+                        _ => DEFAULT_ESTIMATE_S,
+                    },
                     _ => DEFAULT_ESTIMATE_S,
                 },
                 _ => DEFAULT_ESTIMATE_S,
-            },
-            _ => DEFAULT_ESTIMATE_S,
-        };
-        by_depth
-            .entry(depth)
-            .and_modify(|held| *held = held.max(seconds))
-            .or_insert(seconds);
-    }
+            };
+            by_depth
+                .entry(depth)
+                .and_modify(|held| *held = held.max(seconds))
+                .or_insert(seconds);
+        });
     if by_depth.is_empty() {
         Json::Int(0)
     } else {
@@ -3271,9 +3302,10 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
             let short = derived_prefix(corr, 4);
             let holders = existing_tasks(facts, &short, &prepared.rows);
             let mut other = !holders.is_empty();
-            for task in &holders {
+            holders.iter().try_for_each(|task| -> Planned<()> {
                 other &= text_column(task, "correlation_id")? != corr;
-            }
+                Ok(())
+            })?;
             if other {
                 derived_prefix(corr, 6)
             } else {
@@ -3299,12 +3331,13 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
             return reuse_reply(facts, &reused, &prepared.pattern, prepared.waves.as_ref());
         }
         let mut owners: Vec<String> = Vec::new();
-        for task in &existing {
+        existing.iter().try_for_each(|task| -> Planned<()> {
             let owner = text_column(task, "correlation_id")?;
             if !owners.contains(&owner) {
                 owners.push(owner);
             }
-        }
+            Ok(())
+        })?;
         owners.sort();
         let hint = if request
             .prefix

@@ -29,13 +29,17 @@ py_test(
 py_library(
     name = "swarm_py",
     srcs = glob(["swarm/**/*.py"]),
+    data = glob(["swarm/continuum/charts/*.json"]),
     imports = ["."],
     visibility = ["//visibility:public"],
 )
 
 # Cross-tree files that Rust parity tests read at runtime through
 # CARGO_MANIFEST_DIR-relative paths (see crates/*/BUILD.bazel).
-exports_files(["swarm/errors.py"])
+exports_files([
+    "swarm/continuum/charts/task.chart.json",
+    "swarm/errors.py",
+])
 
 filegroup(
     name = "omp_src_tree",

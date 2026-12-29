@@ -9,6 +9,7 @@ categories = ["concurrency", "development-tools", "thread-pool"]
 keywords = ["thread-pool", "concurrency", "subtask", "retry", "partial-results", "multithreading"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 crossbeam = { workspace = true }

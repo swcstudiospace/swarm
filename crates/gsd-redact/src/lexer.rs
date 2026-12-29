@@ -16,6 +16,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::iter;
 
 use crate::cls::is_alnum;
 use crate::keys::{is_sensitive_key, name_hit};
@@ -91,9 +92,7 @@ impl Hasher for KeyHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
+        bytes.iter().for_each(|&b| self.write_u64(u64::from(b)));
     }
 
     fn write_u64(&mut self, k: u64) {
@@ -140,6 +139,11 @@ impl Counts {
     }
 }
 
+/// Where the run of backslashes that ends just before `s[at]` starts (`at` itself when there is none).
+fn backslash_run_start(s: &[char], at: usize) -> usize {
+    at - s[..at].iter().rev().take_while(|&&c| c == '\\').count()
+}
+
 /// `_prose_quote` (redact.py:225): whether the plain quote at `s[p]` sits right after a letter or digit that is not part of a flag
 /// word (`it's`, `users'`, but not `-p'x'`).
 pub fn prose_quote(s: &[char], p: usize) -> bool {
@@ -149,9 +153,7 @@ pub fn prose_quote(s: &[char], p: usize) -> bool {
     if !s.get(i).copied().is_some_and(is_alnum) {
         return false;
     }
-    while i > 0 && s.get(i - 1).copied().is_some_and(is_alnum) {
-        i -= 1;
-    }
+    i -= s[..i].iter().rev().take_while(|&&c| is_alnum(c)).count();
     // `_PROSE_FLAG` is "-": a word that starts right after a dash is a flag (`-p'x'`), not prose.
     !(i > 0 && s.get(i - 1) == Some(&'-'))
 }
@@ -161,19 +163,7 @@ pub fn prose_quote(s: &[char], p: usize) -> bool {
 pub fn mate(s: &[char], p: usize, stop: usize) -> Option<usize> {
     let c = *s.get(p)?;
     let end = stop.min(s.len());
-    let mut from = p + 1;
-    while from < end {
-        let q = from + s.get(from..end)?.iter().position(|&x| x == c)?;
-        let mut r = q;
-        while r > 0 && s.get(r - 1) == Some(&'\\') {
-            r -= 1;
-        }
-        if (q - r).is_multiple_of(2) {
-            return Some(q);
-        }
-        from = q + 1;
-    }
-    None
+    (p + 1..end).find(|&q| s[q] == c && (q - backslash_run_start(s, q)).is_multiple_of(2))
 }
 
 /// `_COMMENT_LEAD` (redact.py:219).
@@ -184,79 +174,63 @@ fn is_comment_lead(c: char) -> bool {
 /// `_comment_at` (redact.py:249): whether the `#` at `s[p]` starts a word, so that it begins a shell comment (`echo x #note`, `#`
 /// at the start of a line); not `a#b`, and not after an escaped blank or joiner (`\ #`).
 pub fn comment_at(s: &[char], p: usize) -> bool {
-    let Some(mut r) = p.checked_sub(1) else {
+    let Some(r) = p.checked_sub(1) else {
         return true;
     };
     if !s.get(r).copied().is_some_and(is_comment_lead) {
         return false;
     }
-    let lead = r;
-    while r > 0 && s.get(r - 1) == Some(&'\\') {
-        r -= 1;
-    }
-    (lead - r) % 2 == 0
+    (r - backslash_run_start(s, r)).is_multiple_of(2)
 }
 
 /// `_value_starts` (redact.py:265): `(offset, ends at ; and & too)` for every value of a SENSITIVE name in `line` (one comment, from
 /// its `#`), ascending. The caller passes the comment as its own slice, so the lookbehinds of the patterns cannot see the text
 /// before the `#`, exactly as in Python (`line = s[p:skip_to]`).
 pub fn value_starts(line: &[char]) -> Vec<(usize, bool)> {
-    let mut out: Vec<(usize, bool)> = Vec::new();
-    let mut at = 0;
-    while let Some(m) = name_sep(line, at) {
-        at = m.end;
-        // `NAME:` followed by `//` is a URL scheme, not a value (redact.py:273).
-        if !m.eq && line.get(m.end..m.end + 2) == Some(&['/', '/'][..]) {
-            continue;
-        }
-        if line
-            .get(m.start..m.name_end)
-            .is_some_and(|name| name_hit(name, m.eq))
-        {
-            out.push((m.end, true));
-        }
-    }
-    at = 0;
-    while let Some(m) = flag_sep(line, at) {
-        at = m.end;
-        if line
-            .get(m.start..m.name_end)
-            .is_some_and(|name| name_hit(name, false))
-        {
-            out.push((m.end, false));
-        }
-    }
-    at = 0;
-    while let Some(m) = pair(line, at) {
-        at = m.end;
-        if line
-            .get(m.name_start..m.name_end)
-            .is_some_and(is_sensitive_key)
-        {
-            out.push((m.end, true));
-        }
-    }
-    at = 0;
-    while let Some(m) = subscript(line, at) {
-        at = m.end;
-        if line
-            .get(m.name_start..m.name_end)
-            .is_some_and(is_sensitive_key)
-        {
-            out.push((m.end, true));
-        }
-    }
-    at = 0;
-    while let Some(m) = esc_pair(line, at) {
-        at = m.end;
-        if m.bs_len % 2 == 1
-            && line
-                .get(m.name_start..m.name_end)
-                .is_some_and(is_sensitive_key)
-        {
-            out.push((m.end, true));
-        }
-    }
+    let mut out: Vec<(usize, bool)> =
+        iter::successors(name_sep(line, 0), |m| name_sep(line, m.end))
+            // `NAME:` followed by `//` is a URL scheme, not a value (redact.py:273).
+            .filter(|m| m.eq || line.get(m.end..m.end + 2) != Some(&['/', '/'][..]))
+            .filter(|m| {
+                line.get(m.start..m.name_end)
+                    .is_some_and(|name| name_hit(name, m.eq))
+            })
+            .map(|m| (m.end, true))
+            .collect();
+    out.extend(
+        iter::successors(flag_sep(line, 0), |m| flag_sep(line, m.end))
+            .filter(|m| {
+                line.get(m.start..m.name_end)
+                    .is_some_and(|name| name_hit(name, false))
+            })
+            .map(|m| (m.end, false)),
+    );
+    out.extend(
+        iter::successors(pair(line, 0), |m| pair(line, m.end))
+            .filter(|m| {
+                line.get(m.name_start..m.name_end)
+                    .is_some_and(is_sensitive_key)
+            })
+            .map(|m| (m.end, true)),
+    );
+    out.extend(
+        iter::successors(subscript(line, 0), |m| subscript(line, m.end))
+            .filter(|m| {
+                line.get(m.name_start..m.name_end)
+                    .is_some_and(is_sensitive_key)
+            })
+            .map(|m| (m.end, true)),
+    );
+    out.extend(
+        iter::successors(esc_pair(line, 0), |m| esc_pair(line, m.end))
+            .filter(|m| {
+                m.bs_len % 2 == 1
+                    && line
+                        .get(m.name_start..m.name_end)
+                        .is_some_and(is_sensitive_key)
+            })
+            .map(|m| (m.end, true)),
+    );
     out.sort_unstable();
     out
 }
@@ -265,23 +239,12 @@ pub fn value_starts(line: &[char]) -> Vec<(usize, bool)> {
 /// (`joiners`) a `;` or `&`. Python searches with `endpos = b`; `b` past the text is clamped.
 pub fn word_break(s: &[char], a: usize, b: usize, joiners: bool) -> bool {
     let end = b.min(s.len());
-    let mut k = a;
-    while k < end {
-        let Some(off) = s.get(k..end).and_then(|w| {
-            w.iter()
-                .position(|&c| c == ' ' || c == '\t' || (joiners && (c == ';' || c == '&')))
-        }) else {
-            return false;
-        };
-        k += off;
-        let c = s.get(k).copied();
+    (a..end).any(|k| match s[k] {
         // A `;` or `&` always breaks; a blank breaks unless the single character before it is a backslash (redact.py:296).
-        if matches!(c, Some(';' | '&')) || k == 0 || s.get(k - 1) != Some(&'\\') {
-            return true;
-        }
-        k += 1;
-    }
-    false
+        ';' | '&' => joiners,
+        ' ' | '\t' => k == 0 || s[k - 1] != '\\',
+        _ => false,
+    })
 }
 
 /// Every quote mark of one string with its role (see the module documentation). The arrays are indexed by the mark's number
@@ -362,18 +325,18 @@ impl Lexer {
         };
         // A comment began and no mark has come after its line yet: the first mark after that line closes the quotes it opened.
         let mut comment_open = false;
-        for (p, &c) in s.iter().enumerate() {
+        s.iter().enumerate().for_each(|(p, &c)| {
             if !matches!(c, '"' | '\'' | '#') {
-                continue;
+                return;
             }
             let mark = i32_of(i);
             // Rule (a): the comment's line has ended; no quote it opened outlives that line.
             if comment_open && p >= skip_to {
                 comment_open = false;
-                for (o, k) in stack.drain(..) {
+                stack.drain(..).for_each(|(o, k)| {
                     set(&mut link, o, mark); // `how` stays UNCLOSED: the value it opened runs to the end of its line
                     cnt.dec(k);
-                }
+                });
             }
             if c == '#' {
                 // A `#` inside a comment, or inside a quote, is plain text.
@@ -390,12 +353,9 @@ impl Lexer {
                     cs.vact = false;
                     comment_open = true;
                 }
-                continue;
+                return;
             }
-            let mut r = p;
-            while r > 0 && s.get(r - 1) == Some(&'\\') {
-                r -= 1;
-            }
+            let r = backslash_run_start(s, p);
             let q1 = c == '\'';
             let level = if (p - r) & 1 == 1 { p - r } else { 0 };
             let key = key_of(level, q1);
@@ -407,35 +367,37 @@ impl Lexer {
             let in_comment = p < skip_to;
             if in_comment && Self::comment_prose(s, p, level, skip_to, stack.is_empty(), &mut cs) {
                 i += 1;
-                continue;
+                return;
             }
             if level == 0 {
                 // A plain quote ends the escaped quotes of its kind on top of the stack.
-                while let Some(&(o, k)) = stack.last() {
-                    if k < 2 || (k & 1) != u64::from(q1) {
-                        break;
-                    }
-                    stack.pop();
+                let keep = stack
+                    .iter()
+                    .rposition(|&(_, k)| k < 2 || (k & 1) != u64::from(q1))
+                    .map_or(0, |j| j + 1);
+                stack.drain(keep..).rev().for_each(|(o, k)| {
                     cnt.dec(k);
                     set(&mut link, o, mark);
                     // The plain quote closes a quote that holds the escaped one (`"mysql -p\\"x"`); with none it ends nothing.
                     if cnt.get(key) > 0 {
                         set(&mut how, o, CUT);
                     }
-                }
+                });
             }
             if cnt.get(key) > 0 {
-                while let Some((o, k)) = stack.pop() {
+                // The innermost quote of this key closes; every quote opened inside it is cut.
+                let opener = stack.iter().rposition(|&(_, k)| k == key).unwrap_or(0);
+                stack.drain(opener..).rev().for_each(|(o, k)| {
                     cnt.dec(k);
                     set(&mut link, o, mark);
                     if k == key {
                         set(&mut how, o, CLOSED);
                         set(&mut role, i, CLOSE);
                         set(&mut link, i, i32_of(o));
-                        break;
+                    } else {
+                        set(&mut how, o, CUT);
                     }
-                    set(&mut how, o, CUT);
-                }
+                });
             } else if level > 0 || !prose_quote(s, p) {
                 set(&mut role, i, OPEN);
                 stack.push((i, key));
@@ -445,7 +407,7 @@ impl Lexer {
                 cs.vscan = cs.vscan.max(p + 1);
             }
             i += 1;
-        }
+        });
         Lexer {
             pos,
             lvl,
@@ -468,27 +430,28 @@ impl Lexer {
         no_stack: bool,
         cs: &mut CommentScan,
     ) -> bool {
-        while let Some(&(st, joins)) = cs.starts.get(cs.si) {
-            if st > p {
-                break;
-            }
-            if no_stack {
-                // Only the text past the cursor is scanned: every character of the comment is scanned once.
-                if cs.vact && st > cs.vscan {
-                    cs.vact = !word_break(s, cs.vscan, st, cs.vjoin);
-                    cs.vscan = st;
+        cs.starts
+            .iter()
+            .skip(cs.si)
+            .take_while(|&&(st, _)| st <= p)
+            .for_each(|&(st, joins)| {
+                if no_stack {
+                    // Only the text past the cursor is scanned: every character of the comment is scanned once.
+                    if cs.vact && st > cs.vscan {
+                        cs.vact = !word_break(s, cs.vscan, st, cs.vjoin);
+                        cs.vscan = st;
+                    }
+                    if cs.vact {
+                        // A second reading of the same word (`--password :;` is also `password :`): the union, the longer word.
+                        cs.vjoin = cs.vjoin && joins;
+                    } else {
+                        cs.vact = true;
+                        cs.vscan = st;
+                        cs.vjoin = joins;
+                    }
                 }
-                if cs.vact {
-                    // A second reading of the same word (`--password :;` is also `password :`): the union, the longer word.
-                    cs.vjoin = cs.vjoin && joins;
-                } else {
-                    cs.vact = true;
-                    cs.vscan = st;
-                    cs.vjoin = joins;
-                }
-            }
-            cs.si += 1;
-        }
+                cs.si += 1;
+            });
         if cs.vact && no_stack && p > cs.vscan {
             cs.vact = !word_break(s, cs.vscan, p, cs.vjoin);
             cs.vscan = p;
@@ -554,14 +517,13 @@ impl Lexer {
         let mut top: Vec<i32> = Vec::with_capacity(n);
         let mut par: Vec<i32> = Vec::with_capacity(n);
         let mut stack: Vec<usize> = Vec::new();
-        for (i, &role) in self.role.iter().enumerate() {
+        self.role.iter().enumerate().for_each(|(i, &role)| {
             // The quotes that end at mark i.
-            while stack
-                .last()
-                .is_some_and(|&t| self.link.get(t) == Some(&i32_of(i)))
-            {
-                stack.pop();
-            }
+            let keep = stack
+                .iter()
+                .rposition(|&t| self.link.get(t) != Some(&i32_of(i)))
+                .map_or(0, |j| j + 1);
+            stack.truncate(keep);
             if role == OPEN {
                 par.push(stack.last().map_or(-1, |&t| i32_of(t)));
                 stack.push(i);
@@ -569,7 +531,7 @@ impl Lexer {
                 par.push(-1);
             }
             top.push(stack.last().map_or(-1, |&t| i32_of(t)));
-        }
+        });
         (top, par)
     }
 
@@ -613,7 +575,7 @@ impl Lexer {
             let mut nxl: Vec<i32> = Vec::with_capacity(n);
             let mut last0 = [-1i32; 2];
             let mut lastk: KeyMap<i32> = KeyMap::default();
-            for i in (0..n).rev() {
+            (0..n).rev().for_each(|i| {
                 let apostrophe = s.get(self.pos_at(i)) == Some(&'\'');
                 let level = self.lvl_at(i);
                 let k = key_of(level, apostrophe);
@@ -625,7 +587,7 @@ impl Lexer {
                 } else {
                     lastk.insert(k, i32_of(i));
                 }
-            }
+            });
             // Built from the last mark to the first.
             nx0.reverse();
             nxl.reverse();

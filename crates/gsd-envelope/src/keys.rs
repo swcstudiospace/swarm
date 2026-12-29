@@ -83,25 +83,29 @@ fn classify_path(path: &Path, lstat: impl Fn(&Path) -> io::Result<EntryKind>) ->
     }
     let mut seen = PathBuf::new();
     let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
+    // Pairs every component with whether it is the last one.
+    std::iter::from_fn(|| {
+        components
+            .next()
+            .map(|component| (component, components.peek().is_none()))
+    })
+    .find_map(|(component, is_last)| {
         if !matches!(
             component,
             Component::RootDir | Component::Normal(_) | Component::ParentDir
         ) {
-            return KeyFilePresence::Unclear;
+            return Some(KeyFilePresence::Unclear);
         }
         seen.push(component);
         match lstat(&seen) {
-            Ok(_) if components.peek().is_none() => return KeyFilePresence::Present,
-            Ok(EntryKind::Directory) => {}
-            Ok(EntryKind::Symlink | EntryKind::Other) => return KeyFilePresence::Unclear,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return KeyFilePresence::Absent
-            }
-            Err(_) => return KeyFilePresence::Unclear,
+            Ok(_) if is_last => Some(KeyFilePresence::Present),
+            Ok(EntryKind::Directory) => None,
+            Ok(EntryKind::Symlink | EntryKind::Other) => Some(KeyFilePresence::Unclear),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(KeyFilePresence::Absent),
+            Err(_) => Some(KeyFilePresence::Unclear),
         }
-    }
-    KeyFilePresence::Unclear
+    })
+    .unwrap_or(KeyFilePresence::Unclear)
 }
 
 /// The HMAC secret that signs and verifies `hmac:` signatures.
@@ -178,21 +182,21 @@ impl Environment {
 /// `bytes.fromhex(raw)` followed by the 32-byte length check of `Ed25519PrivateKey.from_private_bytes`. Python skips ASCII
 /// whitespace between byte pairs and accepts either case; a space inside a pair, any other character or another length fails.
 fn seed_from_hex(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
-    let bytes = raw.as_bytes();
     let mut seed = Zeroizing::new([0u8; 32]);
-    let mut filled = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        if matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            at += 1;
-            continue;
-        }
-        let high = char::from(bytes[at]).to_digit(16)?;
-        let low = char::from(*bytes.get(at + 1)?).to_digit(16)?;
-        *seed.get_mut(filled)? = u8::try_from(high * 16 + low).ok()?;
-        filled += 1;
-        at += 2;
-    }
+    // Pairs never straddle whitespace, so each whitespace-free run must split into whole pairs.
+    let filled = raw
+        .as_bytes()
+        .split(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .flat_map(|run| run.chunks(2))
+        .try_fold(0, |filled, pair| {
+            let &[high, low] = pair else {
+                return None;
+            };
+            let high = char::from(high).to_digit(16)?;
+            let low = char::from(low).to_digit(16)?;
+            *seed.get_mut(filled)? = u8::try_from(high * 16 + low).ok()?;
+            Some(filled + 1)
+        })?;
     (filled == 32).then_some(seed)
 }
 
