@@ -1640,3 +1640,9 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     big = _best_seconds(comment(1_000_000), 2)
     assert big / max(small, 1e-3) < 9, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up
+
+
+def test_an_escaped_blank_stays_inside_a_comment_value():
+    # `\\ ` does not end a value word, so the whole of `pa\\ ss` is the secret; a plain blank ends it
+    assert redact_text("# PASSWORD=pa\\ ss") == "# PASSWORD=[REDACTED]"
+    assert redact_text("# PASSWORD=pa ss") == "# PASSWORD=[REDACTED] ss"
