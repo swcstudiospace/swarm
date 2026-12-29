@@ -295,7 +295,7 @@ def read_baseline(path: Path) -> dict[str, int] | None:
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema") != SCHEMA or not isinstance(data.get("files"), dict):
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("files"), dict):
         raise ValueError(f"{path}: not a {SCHEMA} document")
     return {str(k): int(v) for k, v in data["files"].items()}
 
