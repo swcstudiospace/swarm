@@ -10,7 +10,7 @@ and vendored code; Rust ``#[cfg(test)]`` and ``#[test]`` items are tests. Compre
 array methods are expressions, not loop statements. The baseline only ratchets down: a file above its baseline
 fails, and so does a file below it until ``--update`` records the lower count.
 
-Exit codes: 0 clean, 1 baseline violated, 2 a source file could not be parsed or the arguments are wrong.
+Exit codes: 0 clean, 1 baseline violated, 2 a source file could not be parsed, the baseline is missing, or the arguments are wrong.
 Stdlib only and free of loop statements, like the source it checks.
 """
 from __future__ import annotations
@@ -137,7 +137,9 @@ def script_loops(text: str) -> list[Loop]:
 
     def kind(index: int) -> str | None:
         word, after = words[index], words[index + 1 : index + 3]
-        if index and words[index - 1] == ".":
+        if index and words[index - 1] in (".", "?."):
+            return None
+        if index >= 2 and words[index - 2 : index] == ["?", "."]:  # `?.` tokenises as `?` + `.`
             return None
         if word == "for" and after[:1] == ["("]:
             return "for"
@@ -150,7 +152,16 @@ def script_loops(text: str) -> list[Loop]:
                 return None  # a property, shorthand or destructured name, not a statement
             if after[0] == "(":
                 end = after_parens(index)
-                return None if end is not None and end < len(words) and words[end] == "{" else "do"  # a method named do
+                if end is None or end >= len(words):
+                    return None
+                close = words[end]
+                if close == "{":
+                    return None  # a method named do
+                if close == ";" and end + 1 < len(words) and words[end + 1] == "while":
+                    return "do"  # `do (stmt); while (...)`
+                if close in (":", ";", ",", ")", "=", "=>"):
+                    return None  # a call to a helper named do, or a TS overload/interface signature
+                return "do"
             return "do"  # bare body: `do stmt; while (...)` counts too, not only `do { ... }`
         return None
 
@@ -212,8 +223,8 @@ def item_end(code: str, start: int) -> int:
     def closes(token: re.Match[str]) -> int | None:
         nonlocal depth
         char = token.group()
-        if depth == 0 and char == ";":
-            return token.end()
+        if depth == 0 and char in (";", ",", "}"):
+            return token.end()  # `,`/`}` bound a field/variant item with no `;` or body (e.g. `#[cfg(test)]` on a field)
         if depth == 0 and char == "{":
             braces = list(re.finditer(r"[{}]", code[token.start() :]))
             levels = accumulate(1 if m.group() == "{" else -1 for m in braces)
@@ -221,7 +232,7 @@ def item_end(code: str, start: int) -> int:
         depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(char, 0)
         return None
 
-    tokens = re.compile(r"[{};()\[\]]").finditer(code, start)
+    tokens = re.compile(r"[{};,()\[\]]").finditer(code, start)
     return next((end for end in map(closes, tokens) if end is not None), len(code))
 
 
@@ -289,6 +300,14 @@ def read_baseline(path: Path) -> dict[str, int] | None:
     return {str(k): int(v) for k, v in data["files"].items()}
 
 
+def baseline_tracked(root: Path) -> bool:
+    """True when the baseline is recorded in HEAD or the index, so its absence on disk means deleted, not bootstrap."""
+    in_head = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"HEAD:{BASELINE}"], capture_output=True)
+    tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", BASELINE],
+                             capture_output=True)
+    return in_head.returncode == 0 or tracked.returncode == 0
+
+
 def write_baseline(path: Path, counts: dict[str, int]) -> None:
     path.write_text(json.dumps({"schema": SCHEMA, "files": dict(sorted(counts.items()))}, indent=1) + "\n")
 
@@ -330,6 +349,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     counts = {name: len(loops) for name, loops in found.items()}
     if args.update:
+        if baseline is None and baseline_tracked(args.root):
+            print(f"loop gate: refusing to recreate deleted tracked baseline {BASELINE}; restore it instead", file=sys.stderr)
+            return 2
         raised = sorted(n for n, c in counts.items() if baseline is not None and c > baseline.get(n, 0))
         if raised:
             print(f"loop gate: refusing to raise the baseline for {', '.join(raised)}", file=sys.stderr)
@@ -337,7 +359,10 @@ def main(argv: list[str] | None = None) -> int:
         write_baseline(path, counts)
         print(f"loop gate: baseline written, {sum(counts.values())} loop statements")
         return 0
-    return report(found, baseline or {})
+    if baseline is None:
+        print(f"loop gate: missing baseline {BASELINE}; restore it or run python3 scripts/_check_no_loops.py --update", file=sys.stderr)
+        return 2
+    return report(found, baseline)
 
 
 if __name__ == "__main__":

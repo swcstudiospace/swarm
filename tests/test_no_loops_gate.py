@@ -130,6 +130,22 @@ def test_report_emits_no_extra_newline(capsys: pytest.CaptureFixture[str]) -> No
     assert not captured.out.endswith("\n\n")
 
 
+def test_missing_baseline_is_an_error_and_deleted_tracked_baseline_is_not_recreated(tmp_path: Path) -> None:
+    root = repo(tmp_path, {"pkg/a.py": "x = 1\n"})
+    missing = run(root)
+    assert missing.returncode == 2
+    assert "missing baseline" in missing.stderr
+    assert run(root, "--list").returncode == 0  # listing needs no baseline
+    assert run(root, "--update").returncode == 0  # bootstrap: baseline never tracked
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "b"],
+                   check=True)
+    (root / "scripts" / "loop_baseline.json").unlink()
+    refused = run(root, "--update")
+    assert refused.returncode == 2
+    assert "deleted tracked baseline" in refused.stderr
+    assert not (root / "scripts" / "loop_baseline.json").exists()
+
+
 def test_unparsable_source_is_an_error(tmp_path: Path) -> None:
     root = repo(tmp_path, {"pkg/bad.py": "def (:\n"})
     assert run(root).returncode == 2

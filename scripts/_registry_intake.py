@@ -395,16 +395,19 @@ def _append_tools(text: str, container: str, tools: list[dict], nl: str = "\n") 
 
 def _tool_path(text: str, name: str) -> list:
     document = json.loads(text)
-    shared = (["shared_tools", i] for i, tool in enumerate(document.get("shared_tools") or [])
-              if isinstance(tool, dict) and tool.get("name") == name)
-    owned = (["agents", ai, "registered_tools", ti]
-             for ai, agent in enumerate(document["agents"])
-             for ti, tool in enumerate(agent.get("registered_tools") or [])
-             if isinstance(tool, dict) and tool.get("name") == name)
-    path = next(chain(shared, owned), None)
-    if path is None:
+    # Sequential scans, as before: a shared match returns without touching document["agents"],
+    # so its KeyError keeps its original precedence (only when the tool is not shared).
+    shared = next((["shared_tools", i] for i, tool in enumerate(document.get("shared_tools") or [])
+                   if isinstance(tool, dict) and tool.get("name") == name), None)
+    if shared is not None:
+        return shared
+    owned = next((["agents", ai, "registered_tools", ti]
+                  for ai, agent in enumerate(document["agents"])
+                  for ti, tool in enumerate(agent.get("registered_tools") or [])
+                  if isinstance(tool, dict) and tool.get("name") == name), None)
+    if owned is None:
         raise KeyError(name)
-    return path
+    return owned
 
 
 def _replace_probe(text: str, name: str, probe: str) -> str:
