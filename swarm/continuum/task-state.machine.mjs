@@ -69,6 +69,18 @@ export function taskStateOf(snapshot) {
   return node;
 }
 
+/**
+ * The run projection of a snapshot, from the chart's `runStates`. A queued task with unmet dependencies waits on them, and a
+ * BLOCKED task that knows what it waits on is in that wait kind's run state. `swarm/dataplane/statechart.py` reads the same
+ * table for the shadow.
+ */
+export function runStateOf(snapshot, { depsUnmet = false } = {}) {
+  const state = taskStateOf(snapshot);
+  if (depsUnmet && chart.runStates[state] === "queued") return "waiting_dependency";
+  const kind = WAIT_KINDS.find((each) => snapshot.matches({ open: { waiting: { BLOCKED: each } } }));
+  return kind === undefined ? chart.runStates[state] : `waiting_${kind}`;
+}
+
 // Bookkeeping beside the state: the attempt and rework counters and the retry history of the current progress window
 // (accepted work closes the window, as `TaskStore._retry_cutoff_id` does), all as taskstore keeps them, and the review
 // round a gate verdict has to name.

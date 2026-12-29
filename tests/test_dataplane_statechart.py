@@ -1,14 +1,18 @@
 """CF-SWARM-01 (statechart) and CF-SWARM-02 (phase regions)."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from dataplane_harness import CLAIMED, HUMAN, PLANNED, add_task, open_plane
-from swarm.dataplane import phase_regions, statechart
-from swarm.dataplane.core import Actor
+from swarm.dataplane import amendments, hooks, phase_regions, runner, statechart
+from swarm.dataplane.core import Actor, Plane
+from swarm.dataplane.schema import installed
 from swarm.errors import SwarmError
 from swarm.lifecycle import RunState
 from swarm.phase_state_store import PhaseStateStore
+from swarm.taskstore import TaskStore
 
 
 def test_given_a_task_waiting_on_a_dependency_when_the_run_projection_is_read_then_it_reports_the_same_superstate(tmp_path):
@@ -93,3 +97,77 @@ def test_given_a_verdict_arrives_while_the_phase_is_held_when_it_is_applied_then
     phase_regions.hold(plane, "1", actor=HUMAN, delivery_id="d1")
     regions = phase_regions.apply_verdict(plane, "1", "gaps_found", correlation_id="run-1", delivery_id="d2")
     assert (regions.verdict, regions.stage, regions.hold) == ("gaps_found", "verification", "held")
+
+
+def test_given_the_shadow_is_switched_on_when_the_scheduler_sweeps_then_it_folds_without_a_chart_start(tmp_path, monkeypatch):
+    """Given SWARM_STATECHART=shadow and no chart.start, when a pass sweeps, then actors are snapshotted and appended."""
+    monkeypatch.setenv("SWARM_STATECHART", "shadow")
+    store = TaskStore(tmp_path / ".swarm" / "tasks.db")
+    add_task(store, "work", *PLANNED)
+    hooks.sweep(store)
+    plane = Plane(TaskStore(tmp_path / ".swarm" / "tasks.db"))  # another process restores what was persisted
+    snapshot = statechart.restore(plane, "work")
+    assert snapshot is not None and (snapshot["state"], snapshot["run_state"]) == ("PLANNED", "queued")
+    assert plane.history("CF-SWARM-01", "task:work") == [("CREATED", "VALIDATED"), ("VALIDATED", "PLANNED")]
+    add_task(plane.store, "other", *PLANNED)
+    plane.store.transition("work", "CLAIMED")
+    hooks.sweep(plane.store)
+    assert statechart.restore(plane, "work")["state"] == "CLAIMED"
+    assert plane.history("CF-SWARM-01", "task:work")[2:] == [("PLANNED", "CLAIMED")]
+
+
+def test_given_the_shadow_is_off_when_the_scheduler_sweeps_then_no_data_plane_tables_appear(tmp_path, monkeypatch):
+    monkeypatch.delenv("SWARM_STATECHART", raising=False)
+    store = TaskStore(tmp_path / ".swarm" / "tasks.db")
+    add_task(store, "work", *PLANNED)
+    hooks.sweep(store)
+    assert not installed(store.conn)
+
+
+def test_given_the_fold_fails_when_a_plan_is_amended_then_the_amendment_still_applies(tmp_path, monkeypatch):
+    plane = open_plane(tmp_path)
+    statechart.start(plane, actor=HUMAN)
+    add_task(plane.store, "work", *PLANNED)
+
+    def broken(_plane: Plane) -> None:
+        raise RuntimeError("fold broke")
+
+    monkeypatch.setattr(statechart, "fold", broken)
+    verdict = amendments.propose(plane, amendments.SwarmAmendment(
+        "a1", "run-1", amendments.graph_revision(plane, "run-1"), remove=("work",)), actor=HUMAN)
+    assert verdict.state == "applied"
+    assert plane.store.get("work")["state"] == "CANCELLED"
+
+
+@pytest.mark.parametrize(("notes", "kind", "run_state"), [
+    ({"foreign_wait": {"state": "waiting-on-foreign", "executor": {"kind": "external"}}}, "foreign",
+     RunState.WAITING_FOREIGN),
+    ({"sandbox_binding": {"child_state": "conflicted"}}, "realm", RunState.WAITING_REALM),
+    ({"bus_wait": {"item_id": "work", "project": "swarm"}}, "bus", RunState.WAITING_BUS),
+    ({"plane_wait": {"plane": "code", "state": "building"}}, "plane", RunState.WAITING_PLANE),
+    ({}, "input", RunState.WAITING_INPUT),
+])
+def test_given_a_blocked_task_when_it_is_projected_then_the_wait_names_who_holds_it(tmp_path, notes, kind, run_state):
+    plane = open_plane(tmp_path)
+    add_task(plane.store, "work", *PLANNED, "BLOCKED", notes=notes)
+    snapshot = statechart.project(plane.store, "work")
+    assert snapshot.wait_reason is not None and snapshot.wait_reason.kind == kind
+    assert (snapshot.run_state, snapshot.superstate) == (run_state, "waiting")
+
+
+def test_given_a_tasks_question_is_on_the_bus_when_the_relay_runs_then_it_waits_on_the_bus_until_answered(tmp_path):
+    plane = open_plane(tmp_path)
+    add_task(plane.store, "work", *PLANNED, "BLOCKED")
+    fleet = SimpleNamespace(plane=lambda: plane, corr="run-1", project="acme/repo")
+    runner.RunnerPlane._bus_wait(fleet, SimpleNamespace(id="work", status="OPEN"))
+    assert statechart.project(plane.store, "work").run_state is RunState.WAITING_BUS
+    runner.RunnerPlane._bus_wait(fleet, SimpleNamespace(id="work", status="ANSWERED"))
+    assert statechart.project(plane.store, "work").run_state is RunState.WAITING_INPUT
+
+
+def test_given_a_task_offered_to_a_realm_when_it_is_projected_then_it_waits_on_the_realm(tmp_path):
+    plane = open_plane(tmp_path)
+    add_task(plane.store, "work", *CLAIMED)
+    plane.create("CF-SWARM-09", "fd-work-a1", {"task_id": "work"})
+    snapshot = statechart.project(plane.store, "work")
+    assert (snapshot.run_state, snapshot.superstate) == (RunState.WAITING_REALM, "waiting")

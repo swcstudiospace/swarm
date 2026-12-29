@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import asdict, dataclass, field
 
 from ..continuum.kernel import Land, drive
@@ -10,6 +11,8 @@ from ..errors import ErrorCode, SwarmError
 from ..manifest import get_agent
 from . import statechart
 from .core import Actor, Plane, Record, bounded, each, ident, text
+
+_LOG = logging.getLogger(__name__)
 
 FEATURE = "CF-SWARM-15"
 #: States in which a node's dependencies may still change or the node be removed.
@@ -107,7 +110,10 @@ def _apply(plane: Plane, amendment: SwarmAmendment, actor: Actor) -> None:
     each(lambda task_id: store.transition(task_id, "CANCELLED", actor=actor.principal,
                                           reason=f"amendment {amendment.amendment_id}"), amendment.remove)
     if plane.get(statechart.FEATURE, statechart.CHART_KEY) is not None:
-        statechart.fold(plane)  # first, while depends_on still reads as it did for the stored transitions
+        try:  # first, while depends_on still reads as it did for the stored transitions
+            statechart.fold(plane)
+        except Exception:  # noqa: BLE001 - shadow: a fold rolls back to its savepoint and never fails the amendment
+            _LOG.warning("chart shadow fold failed before amendment %s", amendment.amendment_id, exc_info=True)
     each(lambda item: store.update(item[0], depends_on=list(item[1])), amendment.rewire.items())
     def create(node: SwarmNewNode) -> None:
         store.create(task_id=node.task_id, correlation_id=amendment.correlation_id, capability=node.capability,

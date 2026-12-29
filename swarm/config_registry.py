@@ -48,6 +48,7 @@ SPECS: tuple[ConfigSpec, ...] = (
     ConfigSpec("SWARM_FAIL_STREAK", "int", 3, "scripts/swarm_run.py", min_value=0, max_value=100),
     ConfigSpec("SWARM_CANCEL_GRACE_S", "float", 10.0, "scripts/swarm_run.py", min_value=0.0, max_value=600.0),
     ConfigSpec("SWARM_SHUTDOWN_BUDGET_S", "float", 15.0, "scripts/swarm_run.py", min_value=0.0, max_value=600.0),
+    ConfigSpec("SWARM_STATECHART", "enum", "off", "swarm/dataplane/config.py", choices=("off", "shadow")),
     ConfigSpec("SWARM_TOOL_USAGE_GATE", "enum", "off", "swarm/tool_usage.py", choices=("off", "warn", "on")),
     ConfigSpec("SWARM_TOOL_OUTPUT_FORMAT", "enum", "xml", "swarm/tool_envelope.py", choices=("json", "xml")),
     ConfigSpec("SWARM_TOOL_OUTPUT_MAX_BYTES", "int", 262_144, "swarm/tool_registry.py", min_value=1024, max_value=1_048_576),

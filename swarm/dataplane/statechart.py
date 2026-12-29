@@ -1,6 +1,7 @@
 """CF-SWARM-01: one statechart for a task and its run projection, shadowing the Task Store table.
 
-The chart's edges are read from `continuum/charts/task.chart.json`; this module names the events. It also refuses
+The chart's edges and run projection are read from `continuum/charts/task.chart.json`, the data the XState chart is built
+from; this module names the events. It also refuses
 combinations the table cannot see (a lease or a running session on a task whose dependencies are not satisfied).
 Shadow mode folds the store's transition
 ledger and only records; enforcement starts when a human moves the chart to `authoritative`.
@@ -8,23 +9,30 @@ ledger and only records; enforcement starts when a human moves the chart to `aut
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..errors import ErrorCode, SwarmError
-from ..lifecycle import RunState
+from ..lifecycle import WAIT_KIND_OF_STATE, WAIT_KIND_STATES, RunState
 from ..taskstore import SATISFIED_STATES, TaskStore
+from ..waiting import explain_task
 from .core import MAX_ITEMS, Actor, Plane, Record, each, ident
+from .schema import installed
 
 FEATURE = "CF-SWARM-01"
 CHART_KEY = "chart"
 DEFAULT_SOAK = 50
 
 _CHART_FILE = Path(__file__).parent.parent / "continuum" / "charts" / "task.chart.json"
+_CHART = json.loads(_CHART_FILE.read_text(encoding="utf-8"))
+CHART_VERSION = str(_CHART["version"])
 #: source state -> legal target states
-_EDGES: dict[str, list[str]] = json.loads(_CHART_FILE.read_text(encoding="utf-8"))["transitions"]
+_EDGES: dict[str, list[str]] = _CHART["transitions"]
+#: task state -> run state, before dependency and foreign waits are considered
+_RUN_OF: dict[str, RunState] = {state: RunState(run) for state, run in _CHART["runStates"].items()}
 
 #: event -> (target state, legal source states)
 CHART: dict[str, tuple[str, frozenset[str]]] = {
@@ -47,12 +55,15 @@ CHART: dict[str, tuple[str, frozenset[str]]] = {
 }
 _EVENT_OF_TARGET = {target: event for event, (target, _sources) in CHART.items()}
 _NEEDS_DEPS = frozenset({"CLAIMED", "IN_PROGRESS"})
-_QUEUED = frozenset({"CREATED", "VALIDATED", "PLANNED", "RETRY"})
+_QUEUED = frozenset(state for state, run in _RUN_OF.items() if run is RunState.QUEUED)
+_LIVE = frozenset({"CLAIMED", "IN_PROGRESS"})
 
 RUN_SUPERSTATE: dict[RunState, str] = {
     RunState.QUEUED: "queued", RunState.WAITING_DEPENDENCY: "waiting", RunState.WAITING_INPUT: "waiting",
     RunState.STARTING: "active", RunState.RUNNING: "active", RunState.HANDING_OFF: "review",
     RunState.COMPLETED: "finished", RunState.FAILED: "finished", RunState.CANCELLED: "finished",
+    RunState.WAITING_REALM: "waiting", RunState.WAITING_FOREIGN: "waiting", RunState.WAITING_BUS: "waiting",
+    RunState.WAITING_PLANE: "waiting",
 }
 
 
@@ -103,26 +114,41 @@ def _blocking(store: TaskStore, depends_on: list[str]) -> tuple[str, ...]:
     return tuple(filter(unmet, depends_on))
 
 
+def _offered_to_realm(store: TaskStore, task_id: str) -> bool:
+    """A live CF-SWARM-09 offer: a realm holds the task."""
+    return installed(store.conn) and store.conn.execute(
+        "SELECT 1 FROM dp_records WHERE feature='CF-SWARM-09' AND state IN ('offered','accepted','running')"
+        " AND json_extract(data,'$.task_id')=?", (task_id,)).fetchone() is not None
+
+
+def _external_wait(store: TaskStore, task: dict[str, Any]) -> str | None:
+    """The wait kind another project holds the task in (realm, foreign, bus, plane), from the producers' records.
+
+    Note records outlive their wait, so they explain only a BLOCKED task (and, for a realm child graph, a live one)."""
+    state = task["state"]
+    if state in _LIVE and _offered_to_realm(store, task["task_id"]):
+        return "realm"
+    if state != "BLOCKED" and state not in _LIVE:
+        return None
+    found = explain_task(task, now_s=time.time())
+    if found is None or (state in _LIVE and found["kind"] != "realm"):
+        return None
+    return str(found["kind"])
+
+
 def project(store: TaskStore, task_id: str) -> SwarmTaskSnapshot:
     """Run projection and task superstate from one function, so they cannot disagree."""
     task = store.get(task_id)
     state = task["state"]
+    run = _RUN_OF[state]
     wait: SwarmWaitReason | None = None
     blocking = _blocking(store, task["depends_on"]) if state in _QUEUED else ()
     if blocking:
         run, wait = RunState.WAITING_DEPENDENCY, SwarmWaitReason("dependency", blocking)
-    elif state in _QUEUED:
-        run = RunState.QUEUED
-    elif state in ("BLOCKED", "ESCALATED"):
-        run, wait = RunState.WAITING_INPUT, SwarmWaitReason("input")
-    elif state == "CLAIMED":
-        run = RunState.STARTING
-    elif state in ("IN_PROGRESS", "CHANGES_REQUESTED"):
-        run = RunState.RUNNING
-    elif state in ("IN_REVIEW", "APPROVED"):
-        run = RunState.HANDING_OFF
-    else:
-        run = {"DONE": RunState.COMPLETED, "FAILED": RunState.FAILED, "CANCELLED": RunState.CANCELLED}[state]
+    elif (kind := _external_wait(store, task)) is not None:
+        run, wait = WAIT_KIND_STATES[kind], SwarmWaitReason(kind)
+    elif run in WAIT_KIND_OF_STATE:
+        wait = SwarmWaitReason(WAIT_KIND_OF_STATE[run])
     return SwarmTaskSnapshot(task_id, state, RUN_SUPERSTATE[run], run, wait, revision_of(store, task_id))
 
 
@@ -161,7 +187,28 @@ def send(plane: Plane, task_id: str, event: str, *, actor: Actor, revision: int)
 
 def _fresh(min_transitions: int) -> dict[str, Any]:
     return {"last_id": 0, "states": {}, "folded": 0, "dropped": 0, "divergences": [], "diverged_total": 0,
-            "min_transitions": min_transitions}
+            "min_transitions": min_transitions, "chart_version": CHART_VERSION, "snapshots": {}}
+
+
+def _actor_key(task_id: str) -> str:
+    return f"task:{task_id}"
+
+
+def _forget_actors(plane: Plane) -> None:
+    """Drop the appended actor transitions; a refold from the start writes them again."""
+    plane.store.conn.execute("DELETE FROM dp_transitions WHERE feature=? AND key<>?", (FEATURE, CHART_KEY))
+
+
+def restore(plane: Plane, task_id: str) -> dict[str, Any] | None:
+    """The persisted chart snapshot of one task's actor, or None before its first fold."""
+    record = plane.get(FEATURE, CHART_KEY)
+    snapshot = None if record is None else record.data.get("snapshots", {}).get(task_id)
+    return None if snapshot is None else dict(snapshot)
+
+
+def ensure_shadow(plane: Plane) -> Record:
+    """SWARM_STATECHART=shadow: the operator's environment starts the shadow, so no `chart.start` is needed."""
+    return plane.create(FEATURE, CHART_KEY, _fresh(DEFAULT_SOAK))
 
 
 def start(plane: Plane, *, actor: Actor, min_transitions: int = DEFAULT_SOAK) -> Record:
@@ -180,7 +227,12 @@ def fold(plane: Plane) -> Record:
         if record.state == "authoritative":
             return record
         data = record.data
+        if data.setdefault("chart_version", CHART_VERSION) != CHART_VERSION:
+            _forget_actors(plane)  # another chart judged these: fold the whole ledger again
+            data = record.data = _fresh(data["min_transitions"])
         states: dict[str, str] = data["states"]
+        snapshots: dict[str, dict[str, Any]] = data.setdefault("snapshots", {})
+        touched: dict[str, None] = {}
         rows = plane.store.conn.execute(
             "SELECT t.id, t.task_id, t.from_state, t.to_state, k.depends_on, k.correlation_id FROM transitions t"
             " LEFT JOIN tasks k ON k.task_id=t.task_id WHERE t.id>? ORDER BY t.id", (data["last_id"],)).fetchall()
@@ -199,12 +251,28 @@ def fold(plane: Plane) -> Record:
                         data["divergences"] = [*data["divergences"], vars(divergence)][-MAX_ITEMS:]
                         plane.emit("swarm.task.diverged", dict(vars(divergence)), correlation_id=correlation_id,
                                    task_id=task_id)
+                    plane.store.conn.execute(
+                        "INSERT INTO dp_transitions (feature, key, from_state, to_state, actor, ts) VALUES (?,?,?,?,?,?)",
+                        (FEATURE, _actor_key(task_id), from_state, to_state, "chart", plane.now()))
+                if depends_on is not None:  # a deleted task has no actor left to snapshot
+                    touched[task_id] = None
                 states[task_id] = to_state
                 data["folded"] += 1
             except Exception:  # noqa: BLE001 - shadow: the table already stands; the drop is counted and blocks promotion
                 data["dropped"] += 1
 
+        def snap(task_id: str) -> None:
+            try:
+                seen = project(plane.store, task_id)
+                snapshots[task_id] = {
+                    "state": seen.state, "run_state": seen.run_state.value, "revision": seen.revision,
+                    "wait_kind": None if seen.wait_reason is None else seen.wait_reason.kind,
+                    "chart_version": CHART_VERSION}
+            except Exception:  # noqa: BLE001 - shadow: counted like any other drop
+                data["dropped"] += 1
+
         each(take, rows)
+        each(snap, touched)
         return _settle_state(plane, plane.save(record))
 
 
@@ -253,6 +321,7 @@ def replay(plane: Plane, *, actor: Actor) -> Record:
         if _still_refused(plane.store):
             raise SwarmError(ErrorCode.E_CONTRACT, "replay still diverges; correct the chart or the table first")
         record.data = _fresh(record.data["min_transitions"])
+        _forget_actors(plane)
         plane.move(record, "shadow", actor=actor.principal)
         return fold(plane)
 

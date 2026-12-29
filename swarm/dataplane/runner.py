@@ -187,6 +187,21 @@ class RunnerPlane:
             self.hitl = relay.hitl_relay(remote, self.env, path=self.config.hitl_store,
                                          approver=self.config.hitl_approver, graph_id=graph, project=self.project)
         self.hitl.sync()
+        each(self._bus_wait, self.hitl.store.ledger_view().items)
+
+    def _bus_wait(self, item: Any) -> None:
+        """A task whose question is on the bus waits on the bus (the `bus_wait` record of `swarm.waiting`)."""
+        store = self.plane().store
+        row = store.conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND correlation_id=?",
+                                 (item.id, self.corr)).fetchone()
+        if row is None:
+            return
+        held = store.get(item.id)["notes_json"].get("bus_wait")
+        if item.status == "OPEN" and held is None:
+            store.set_notes(item.id, bus_wait={"item_id": item.id, "project": self.project or "swarm",
+                                               "sla_class": "standard", "created_s": time.time(), "published": True})
+        elif item.status != "OPEN" and held is not None and held.get("item_id") == item.id:
+            store.set_notes(item.id, bus_wait=None)
 
     # -- one dispatch
     def admit(self, task: dict[str, Any], agent: str) -> str | None:

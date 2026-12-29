@@ -265,9 +265,22 @@ def call_tool(
     seen: dict[str, object] = {}
     result = _call_tool(name, caller, payload, timeout_s=timeout_s, path=path, data=data, seen=seen)
     result = _enforce_tagged_result(name, caller, result)
+    _capture_receipt(name, caller, payload, result, started)
     if existed or seen.get("tier") == "WRITE":  # a READ call never creates the state dir, not even for its own audit row
         _audit_call(name, caller, payload, result, started, registry_produced=not seen.get("handler_invoked"))
     return result
+
+
+def _capture_receipt(name: str, caller: str, payload: object, result: dict[str, Any], started: float) -> None:
+    """CDP-158-05: offer the call to Substrate as a `tool.receipt`; does nothing while capture is off."""
+    try:
+        from swarm import tool_receipt
+
+        state = result.get("state")
+        outcome = "ok" if state in ("SUCCESS", "PARTIAL_SUCCESS") else "denied" if state == "UNAUTHORIZED" else "error"
+        tool_receipt.report(name, caller, payload, outcome=outcome, duration_s=time.monotonic() - started)
+    except Exception:  # noqa: BLE001 - capture never changes the call result
+        return
 
 
 def _enforce_tagged_result(name: str, caller: str, result: dict[str, Any]) -> dict[str, Any]:
