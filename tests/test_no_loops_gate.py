@@ -90,6 +90,7 @@ fn f(v: V) {
 }
 """
     assert gate.rust_loops(text) == [(4, "for"), (5, "while"), (6, "for"), (7, "for"), (8, "for")]
+    assert gate.rust_loops("fn g(v: V) {\n    for A { b: B { c: C { d } } } in v {}\n}\n") == [(2, "for")]
 
 
 def repo(tmp_path: Path, files: dict[str, str]) -> Path:
