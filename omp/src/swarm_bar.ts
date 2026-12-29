@@ -1401,14 +1401,11 @@ function collectSpans(s: string): number[] {
 /** Disjoint, ascending `[start, end)` ranges as a flat list (`[s0, e0, s1, e1, ...]`): the union of every detector's spans, overlapping or touching spans merged. */
 function unionSpans(text: string): number[] {
   if (text.length < 6) return [];
-  const collected = collectSpans(text);
-  const spans: number[] = [];
-  for (let i = 0; i + 1 < collected.length; i += 2) {
-    if (collected[i]! < collected[i + 1]!) spans.push(collected[i]!, collected[i + 1]!);
-  }
+  // an empty span hides nothing: its pair is dropped here
+  const spans = collectSpans(text).filter((v, i, all) => (i % 2 === 0 ? v < all[i + 1]! : all[i - 1]! < v));
   if (spans.length <= 2) return spans;
   // union by coverage: the starts and the ends sorted separately (the cost follows the number of spans, not the length of the text); a new
-  // range begins at a start that lies past every end before it, so overlapping and touching spans stay one (no detector reports an empty one)
+  // range begins at a start that lies past every end before it, so overlapping and touching spans stay one
   const starts = new Int32Array(spans.length / 2);
   const ends = new Int32Array(spans.length / 2);
   let ordered = true; // one detector reports in ascending order: the usual case needs no sort
@@ -1424,7 +1421,7 @@ function unionSpans(text: string): number[] {
   let open = 0;
   ends.forEach((end, i) => {
     if (i === 0 || starts[i]! > ends[i - 1]!) open = starts[i]!;
-    if ((i === ends.length - 1 || starts[i + 1]! > end) && open < end) merged.push(open, end);
+    if (i === ends.length - 1 || starts[i + 1]! > end) merged.push(open, end);
   });
   return merged;
 }
