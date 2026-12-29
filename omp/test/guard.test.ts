@@ -429,6 +429,8 @@ describe("HOOK-02", () => {
     ["a quoted heredoc ends at its delimiter", "cat <<'EOF'\nfoo\\\nEOF\nrm -rf /etc"],
     ["a comment inside a substitution", 'echo "$( # note \\\nrm -rf /etc )"'],
     ["CRLF is not a continuation", "true \\\r\nrm -rf /etc"],
+    ["a continuation before the heredoc word", "cat <<\\\nEOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
+    ["a continuation inside the heredoc word", "cat <<E\\\nOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
   ])("%s", (_name, command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });

@@ -1250,6 +1250,9 @@ interface PendingHeredoc {
   tabs: boolean;
 }
 
+/** `<<<`, or `<<`/`<<-` with its WORD, with the line continuations bash removes allowed between and inside them. */
+const CONTINUED_REDIRECT = /<(?:\\\n)*<(?:((?:\\\n)*<)|(?:\\\n)*-?(?:[ \t]|\\\n)*(?:"([^"\n]*)"|'([^'\n]*)'|((?:\\\n|\\[^\n]|[^\s<>|&;()\\])+)))/y;
+
 /** What an unquoted `(`, `$(` or backtick opened: the quoting to return to, and whether it is arithmetic. */
 interface ContinuationFrame {
   quote: string | undefined;
@@ -1332,12 +1335,17 @@ function joinContinuations(command: string): string {
       const tick = top?.backtick ? command.indexOf("`", i) : -1;
       const end = newline === -1 ? command.length : newline;
       return tick === -1 ? end : Math.min(tick, end);
-    } else if (c === "<" && !arithmetic && command[i + 1] === "<" && command[i + 2] !== "<" && command[i - 1] !== "<") {
-      HEREDOC.lastIndex = i;
-      const m = HEREDOC.exec(command);
-      if (m === null) return i + 2;
-      const word = m[1] ?? m[2] ?? m[3];
-      heredocs.push({ delimiter: word.replace(/[\\"']/g, ""), literal: m[3] === undefined || /[\\"']/.test(word), tabs: m[0][2] === "-" });
+    } else if (c === "<" && !arithmetic && command[i - 1] !== "<") {
+      CONTINUED_REDIRECT.lastIndex = i;
+      const m = CONTINUED_REDIRECT.exec(command);
+      if (m === null) return i + 1;
+      each(m[0].matchAll(/\\\n/g), (joint) => cuts.push(i + joint.index));
+      if (m[1] === undefined) {
+        const bare = m[4]?.replaceAll("\\\n", "");
+        const word = m[2] ?? m[3] ?? bare ?? "";
+        const literal = bare === undefined || /[\\"']/.test(bare);
+        heredocs.push({ delimiter: word.replace(/[\\"']/g, ""), literal, tabs: m[0].replaceAll("\\\n", "")[2] === "-" });
+      }
       return i + m[0].length;
     } else if (c === "\n" && heredocs.length > 0) {
       let after = i + 1;
