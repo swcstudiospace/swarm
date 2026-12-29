@@ -99,10 +99,9 @@ class CoreGateRefused(SwarmError):
 
 def _reason_token(core_reason: str) -> str:
     lowered = core_reason.lower()
-    for prefix, token in _FAIL_REASON_TOKENS:
-        if lowered.startswith(prefix):
-            return token
-    return "core-refused"
+    return next(
+        (token for prefix, token in _FAIL_REASON_TOKENS if lowered.startswith(prefix)), "core-refused"
+    )
 
 
 def _satisfying_citations(record: Mapping[str, Any], verdict: CoreVerdict) -> list[dict[str, Any]]:
@@ -114,25 +113,23 @@ def _satisfying_citations(record: Mapping[str, Any], verdict: CoreVerdict) -> li
     re-judges it. Digests are cited as recorded (hash-only by Core's
     construction: make_verdict stores the sha256, never the content).
     """
-    citations: list[dict[str, Any]] = []
     raw = record.get("verdicts")
     if not isinstance(raw, list):
-        return citations
-    for item in raw:
-        if not isinstance(item, Mapping):
-            continue
-        checks = item.get("checks")
-        if not (isinstance(checks, list) and checks
-                and all(isinstance(c, str) and c.strip() for c in checks)):
-            continue
-        citations.append({
+        return []
+    return [
+        {
             "workbook_id": item.get("workbook_id"),
             "status": item.get("status"),
             "checks": list(checks),
             "evidence_digest": item.get("evidence_digest"),
             "evidence_path": item.get("evidence_path"),
-        })
-    return citations
+        }
+        for item in raw
+        if isinstance(item, Mapping)
+        and isinstance(checks := item.get("checks"), list)
+        and checks
+        and all(isinstance(c, str) and c.strip() for c in checks)
+    ]
 
 
 def _load_record(record: str | Path | Mapping[str, Any]) -> tuple[Path, dict[str, Any]]:

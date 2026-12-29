@@ -22,6 +22,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, NoReturn, TypeGuard
+from .continuum import kernel
 
 LEDGER_KEY_FIELDS = ("task_id", "stage", "join_seq", "attempt")
 RECORD_KEY_FIELDS = ("stage", "depth", "creation", "task_id")
@@ -56,9 +57,12 @@ def emit(ledger_path: Path, key: dict[Any, Any], log: list[dict[Any, Any]]) -> s
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             fh.seek(0)
-            for existing_key, _ in _parse(fh.read(), str(path)):
-                if all(existing_key[field] == key[field] for field in LEDGER_KEY_FIELDS):
-                    return "deduplicated"
+
+            if any(
+                all(existing[field] == key[field] for field in LEDGER_KEY_FIELDS)
+                for existing, _ in _parse(fh.read(), str(path))
+            ):
+                return "deduplicated"
             created = os.fstat(fh.fileno()).st_size == 0
             fh.seek(0, os.SEEK_END)
             fh.write(data)
@@ -96,18 +100,18 @@ def _parse(data: bytes, where: str) -> list[tuple[dict[Any, Any], list[dict[Any,
         return []
     if not data.endswith(b"\n"):
         _fail(where, "final line is not newline-terminated")
-    entries: list[tuple[dict[Any, Any], list[dict[Any, Any]]]] = []
-    for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1):
-        line_where = f"{where}:{lineno}"
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            _fail(line_where, f"not valid UTF-8 JSON ({exc})")
-        _exact(obj, ("key", "log"), line_where)
-        _check_ledger_key(obj["key"], f"{line_where}.key")
-        _check_log(obj["log"], f"{line_where}.log")
-        entries.append((obj["key"], obj["log"]))
-    return entries
+    return [_parse_line(raw, f"{where}:{lineno}") for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1)]
+
+
+def _parse_line(raw: bytes, where: str) -> tuple[dict[Any, Any], list[dict[Any, Any]]]:
+    try:
+        obj: Any = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _fail(where, f"not valid UTF-8 JSON ({exc})")
+    _exact(obj, ("key", "log"), where)
+    _check_ledger_key(obj["key"], f"{where}.key")
+    _check_log(obj["log"], f"{where}.log")
+    return obj["key"], obj["log"]
 
 
 def _record_sort_key(record: dict[Any, Any]) -> tuple[Any, ...]:
@@ -145,15 +149,17 @@ def _exact(obj: object, names: tuple[str, ...], where: str) -> TypeGuard[dict[An
 def _check_ledger_key(key: dict[Any, Any], where: str) -> None:
     _exact(key, LEDGER_KEY_FIELDS, where)
     _check(key["task_id"], "str", f"{where}.task_id")
-    for name in ("stage", "join_seq", "attempt"):
-        _check(key[name], "int", f"{where}.{name}")
+    _check_int_fields(key, ("stage", "join_seq", "attempt"), where)
+
+
+def _check_int_fields(obj: dict[Any, Any], names: tuple[str, ...], where: str) -> None:
+    kernel.each_star(_check, ((obj[name], "int", f"{where}.{name}") for name in names))
 
 
 def _check_record_key(key: dict[Any, Any], where: str) -> None:
     _exact(key, RECORD_KEY_FIELDS, where)
     _check(key["task_id"], "str", f"{where}.task_id")
-    for name in ("stage", "depth", "creation"):
-        _check(key[name], "int", f"{where}.{name}")
+    _check_int_fields(key, ("stage", "depth", "creation"), where)
 
 
 def _check_outcome(outcome: dict[Any, Any], where: str) -> None:
@@ -191,5 +197,4 @@ def _check_record(record: dict[Any, Any], where: str) -> None:
 def _check_log(log: object, where: str) -> None:
     if not isinstance(log, list) or not log:
         _fail(where, "expected a non-empty list of records")
-    for index, record in enumerate(log):
-        _check_record(record, f"{where}[{index}]")
+    kernel.each_star(_check_record, ((record, f"{where}[{index}]") for index, record in enumerate(log)))

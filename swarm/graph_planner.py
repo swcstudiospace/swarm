@@ -43,9 +43,11 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate, groupby
 from typing import Any
+from .continuum import kernel
 
 __all__ = [
     "Assignment",
@@ -220,13 +222,14 @@ def _as_str_tuple(value: Any, what: str) -> tuple[str, ...]:
         items = tuple(value)
     else:
         raise GraphError(f"{what} must be a string or iterable of strings, got {value!r}")
-    out: list[str] = []
-    for item in items:
+
+    def checked(item: Any) -> str:
         if not isinstance(item, str) or not item.strip():
             raise GraphError(f"{what} entries must be non-empty strings, got {item!r}")
-        if item not in out:  # de-duplicated, first occurrence wins
-            out.append(item)
-    return tuple(out)
+        return item
+
+    # de-duplicated, first occurrence wins
+    return tuple(dict.fromkeys(map(checked, items)))
 
 
 def _number(value: Any, what: str, *, allow_none: bool = False) -> float | None:
@@ -284,15 +287,17 @@ def _normalise(nodes: Iterable[Any]) -> list[TaskNode]:
         raise GraphError(f"nodes must be an iterable of nodes, got {nodes!r}")
     coerced = [_coerce(n) for n in nodes]
     seen: set[str] = set()
-    for node in coerced:
+
+    def claim_id(node: TaskNode) -> None:
         if node.id in seen:
             raise DuplicateNodeError(f"duplicate node id {node.id!r}")
         seen.add(node.id)
+
+    kernel.each(claim_id, coerced)
     by_id = {n.id: n for n in coerced}
-    for node in coerced:
-        for dep in node.dependencies:
-            if dep not in by_id:
-                raise UnknownDependencyError(f"node {node.id!r} depends on unknown node {dep!r}")
+    unknown = next(((node.id, dep) for node in coerced for dep in node.dependencies if dep not in by_id), None)
+    if unknown is not None:
+        raise UnknownDependencyError(f"node {unknown[0]!r} depends on unknown node {unknown[1]!r}")
     return coerced
 
 
@@ -327,19 +332,27 @@ def _python_order(nodes: list[TaskNode]) -> list[str]:
         n.id: {d for d in n.dependencies if d in by_id} for n in nodes
     }
     dependents: dict[str, list[str]] = {n.id: [] for n in nodes}
-    for node in nodes:
-        for dep in pending[node.id]:
-            dependents[dep].append(node.id)
+
+
+    def link(dep: str, node_id: str) -> None:
+        dependents[dep].append(node_id)
+
+    kernel.each_star(link, ((dep, node.id) for node in nodes for dep in pending[node.id]))
     ready = sorted((n for n in nodes if not pending[n.id]), key=_sort_key)
-    order: list[str] = []
-    while ready:
+
+    def release_next() -> tuple[str]:
         node = ready.pop(0)
-        order.append(node.id)
-        for dependent_id in dependents[node.id]:
+
+        def satisfy(dependent_id: str) -> None:
             pending[dependent_id].discard(node.id)
             if not pending[dependent_id]:
                 ready.append(by_id[dependent_id])
+
+        kernel.each(satisfy, dependents[node.id])
         ready.sort(key=_sort_key)
+        return (node.id,)
+
+    order = list(kernel.emit_while(lambda: ready, release_next))
     if len(order) < len(nodes):
         remaining = {i: by_id[i] for i in by_id if i not in set(order)}
         cycle = _find_cycle(remaining)
@@ -406,13 +419,19 @@ def _waves(nodes: list[TaskNode]) -> tuple[tuple[TaskNode, ...], ...]:
     order = _native_order(nodes)
     by_id = {n.id: n for n in nodes}
     level: dict[str, int] = {}
-    for node_id in order:
+
+    def assign_level(node_id: str) -> None:
         deps = by_id[node_id].dependencies
         level[node_id] = 0 if not deps else 1 + max(level[d] for d in deps)
-    grouped: list[list[TaskNode]] = [[] for _ in range(max(level.values(), default=-1) + 1)]
-    for node_id in order:
-        grouped[level[node_id]].append(by_id[node_id])
-    return tuple(tuple(sorted(wave, key=_sort_key)) for wave in grouped)
+
+    kernel.each(assign_level, order)
+
+    def level_of(node: TaskNode) -> int:
+        return level[node.id]
+
+    # A node at level d > 0 has a dependency at level d - 1, so the levels present are contiguous.
+    layered = sorted((by_id[node_id] for node_id in order), key=level_of)
+    return tuple(tuple(sorted(wave, key=_sort_key)) for _, wave in groupby(layered, key=level_of))
 
 
 def _find_cycle(remaining: dict[str, TaskNode]) -> list[str]:
@@ -424,24 +443,34 @@ def _find_cycle(remaining: dict[str, TaskNode]) -> list[str]:
     state: dict[str, int] = {}  # 0=unvisited implied, 1=in stack, 2=done
     stack: list[str] = []
 
-    def visit(node_id: str) -> list[str] | None:
+    frames: list[Iterator[str]] = []
+
+    def enter(node_id: str) -> None:
         state[node_id] = 1
         stack.append(node_id)
-        for dep in sorted(remaining[node_id].dependencies):
-            if dep not in remaining:
-                continue
-            if state.get(dep) == 1:
-                return stack[stack.index(dep):] + [dep]
-            if state.get(dep, 0) == 0 and (found := visit(dep)) is not None:
-                return found
-        stack.pop()
-        state[node_id] = 2
-        return None
+        frames.append(iter(sorted(remaining[node_id].dependencies)))
 
-    for node_id in sorted(remaining):
-        if state.get(node_id, 0) == 0 and (found := visit(node_id)) is not None:
-            return found
-    return sorted(remaining)
+    def search_step(depth: int) -> int | kernel.Land[list[str] | None]:
+        dep = next((d for d in frames[-1] if d in remaining and state.get(d) != 2), None)
+        if dep is None:
+            frames.pop()
+            state[stack.pop()] = 2
+            if frames:
+                return depth - 1
+            return kernel.Land(None)
+        if state.get(dep) == 1:
+            return kernel.Land(stack[stack.index(dep):] + [dep])
+        enter(dep)
+        return depth + 1
+
+    def search_from(root: str) -> list[str] | None:
+        if state.get(root, 0) != 0:
+            return None
+        enter(root)
+        return kernel.drive(search_step, 1)
+
+    found = kernel.first(search_from, sorted(remaining))
+    return sorted(remaining) if found is None else found
 
 
 def _paths_overlap(a: str, b: str) -> bool:
@@ -450,17 +479,29 @@ def _paths_overlap(a: str, b: str) -> bool:
 
 
 def _check_file_conflicts(waves: tuple[tuple[TaskNode, ...], ...]) -> None:
-    for index, wave in enumerate(waves):
+    def check_wave(index: int, wave: tuple[TaskNode, ...]) -> None:
         owner: dict[str, str] = {}
-        for node in wave:
-            for path in node.files:
-                for claimed, holder in owner.items():
-                    if holder != node.id and _paths_overlap(claimed, path):
-                        raise FileConflictError(
-                            f"nodes {holder!r} and {node.id!r} both claim overlapping file "
-                            f"{path!r} (vs {claimed!r}) in parallel wave {index}"
-                        )
-                owner.setdefault(path, node.id)
+
+        def claim(node_id: str, path: str) -> None:
+            clash = next(
+                (
+                    (claimed, holder)
+                    for claimed, holder in owner.items()
+                    if holder != node_id and _paths_overlap(claimed, path)
+                ),
+                None,
+            )
+            if clash is not None:
+                claimed, holder = clash
+                raise FileConflictError(
+                    f"nodes {holder!r} and {node_id!r} both claim overlapping file "
+                    f"{path!r} (vs {claimed!r}) in parallel wave {index}"
+                )
+            owner.setdefault(path, node_id)
+
+        kernel.each_star(claim, ((node.id, path) for node in wave for path in node.files))
+
+    kernel.each_star(check_wave, enumerate(waves))
 
 
 def _branch_name(node_id: str) -> str:
@@ -494,32 +535,31 @@ def plan_graph(nodes: Iterable[Any]) -> Plan:
     waves = _waves(coerced)
     _check_file_conflicts(waves)
 
-    assignments: dict[str, Assignment] = {}
-    branches: dict[str, str] = {}
-    makespan = 0.0
-    for index, wave in enumerate(waves):
-        wave_span = max((_effective_duration(n) for n in wave), default=0.0)
-        for node in wave:
-            duration = _effective_duration(node)
-            branch = _branch_name(node.id)
-            branches[node.id] = branch
-            assignments[node.id] = Assignment(
-                node_id=node.id,
-                branch=branch,
-                wave=index,
-                start=makespan,
-                finish=makespan + duration,
-                duration=duration,
-                files=tuple(node.files),
-                dependencies=tuple(node.dependencies),
-            )
-        makespan += wave_span
+    # starts[i] is when wave i begins; the final entry is the makespan.
+    starts = list(
+        accumulate((max((_effective_duration(n) for n in wave), default=0.0) for wave in waves), initial=0.0)
+    )
+    assignments = {
+        node.id: Assignment(
+            node_id=node.id,
+            branch=_branch_name(node.id),
+            wave=index,
+            start=start,
+            finish=start + duration,
+            duration=duration,
+            files=tuple(node.files),
+            dependencies=tuple(node.dependencies),
+        )
+        for index, (wave, start) in enumerate(zip(waves, starts))
+        for node in wave
+        for duration in (_effective_duration(node),)
+    }
     return Plan(
         waves=tuple(tuple(n.id for n in wave) for wave in waves),
         assignments=assignments,
-        makespan=makespan,
+        makespan=starts[-1],
         order=tuple(n.id for wave in waves for n in wave),
-        branches=branches,
+        branches={node_id: assignment.branch for node_id, assignment in assignments.items()},
     )
 
 
@@ -532,16 +572,14 @@ def _node_states(
     state strings are kept as-is (normalised) and are simply non-terminal:
     they never raise.
     """
-    out: dict[str, str] = {}
-    for node in nodes:
-        raw: Any = "queued" if states is None else states.get(node.id, "queued")
+
+    def normalised(node_id: str) -> str:
+        raw: Any = "queued" if states is None else states.get(node_id, "queued")
         if raw is None:
-            out[node.id] = "queued"
-        elif isinstance(raw, str):
-            out[node.id] = raw.strip().lower()
-        else:
-            out[node.id] = str(raw).strip().lower()
-    return out
+            return "queued"
+        return (raw if isinstance(raw, str) else str(raw)).strip().lower()
+
+    return {node.id: normalised(node.id) for node in nodes}
 
 
 def _verify_frontier(
@@ -568,7 +606,8 @@ def _verify_frontier(
             f"{sorted(classified)!r} is not the graph node set"
         )
     by_id = {node.id: node for node in coerced}
-    for node_id in result.ready:
+
+    def check_ready(node_id: str) -> None:
         if state_by_id[node_id] in TERMINAL_NODE_STATES or any(
             state_by_id[dep] not in TERMINAL_NODE_STATES
             for dep in by_id[node_id].dependencies
@@ -577,7 +616,10 @@ def _verify_frontier(
                 f"native frontier failed structural verification: ready "
                 f"node {node_id!r} is terminal or has a non-terminal dependency"
             )
-    for blocked in result.blocked:
+
+    kernel.each(check_ready, result.ready)
+
+    def check_blocked(blocked: BlockedNode) -> None:
         expected = tuple(
             Blocker(node_id=dep, state=state_by_id[dep])
             for dep in by_id[blocked.node_id].dependencies
@@ -592,6 +634,8 @@ def _verify_frontier(
                 f"native frontier failed structural verification: blocked "
                 f"node {blocked.node_id!r} blockers {blocked.blockers!r} != {expected!r}"
             )
+
+    kernel.each(check_blocked, result.blocked)
     terminal_ids = {
         node.id for node in coerced if state_by_id[node.id] in TERMINAL_NODE_STATES
     }

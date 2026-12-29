@@ -38,9 +38,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from functools import reduce
+from itertools import accumulate
+from operator import add
 from typing import Any
 
 from swarm import template_stats as _template_stats
+from swarm.continuum import kernel
 
 __all__ = [
     "DEFAULT_SECONDS",
@@ -149,11 +153,9 @@ def _sample_parts(item: Any) -> tuple[float | None, float | None, float | None]:
             return (None, None, None)
         return (float(item), None, None)
     if isinstance(item, Mapping):
-        seconds: Any = None
-        for key in ("seconds", "duration", "elapsed_s"):
-            if item.get(key) is not None:
-                seconds = item.get(key)
-                break
+        seconds: Any = next(
+            (item.get(key) for key in ("seconds", "duration", "elapsed_s") if item.get(key) is not None), None
+        )
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             return (None, None, None)
         if not math.isfinite(seconds) or seconds < 0:
@@ -178,12 +180,11 @@ def _weights(samples: list[tuple[float, float | None, float | None]], half_life_
         return [1.0] * len(samples)
     stamps = [ts for _, ts, _ in samples if ts is not None]
     now = max(stamps) if stamps else 0.0
-    out = []
-    for _, ts, age in samples:
-        if age is None:
-            age = max(0.0, now - ts) if ts is not None else 0.0
-        out.append(0.5 ** (age / half_life_s))
-    return out
+    ages = (
+        age if age is not None else max(0.0, now - ts) if ts is not None else 0.0
+        for _, ts, age in samples
+    )
+    return [0.5 ** (age / half_life_s) for age in ages]
 
 
 def _weighted_quantile(points: list[tuple[float, float]], q: float) -> float | None:
@@ -192,12 +193,9 @@ def _weighted_quantile(points: list[tuple[float, float]], q: float) -> float | N
     if not points or total <= 0:
         return None
     target = q * total
-    cumulative = 0.0
-    for seconds, weight in sorted(points):
-        cumulative += weight
-        if cumulative >= target:
-            return seconds
-    return sorted(points)[-1][0]
+    ordered = sorted(points)
+    reached = zip(ordered, accumulate(weight for _, weight in ordered))
+    return next((seconds for (seconds, _), cumulative in reached if cumulative >= target), ordered[-1][0])
 
 
 def distributions(
@@ -230,8 +228,8 @@ def distributions(
         raise ValueError("default_seconds must be a finite positive number")
     if isinstance(thin_n, bool) or not isinstance(thin_n, int) or thin_n < 0:
         raise ValueError("thin_n must be a non-negative int")
-    out: dict[str, dict[str, Any]] = {}
-    for archetype, samples in histories.items():
+
+    def distribution(archetype: str, samples: Any) -> dict[str, Any]:
         if not isinstance(archetype, str) or not archetype:
             raise ValueError("archetype keys must be non-empty strings")
         if samples is None:
@@ -244,27 +242,27 @@ def distributions(
         valid = [(seconds, ts, age) for seconds, ts, age in parsed if seconds is not None]
         n = len(valid)
         if n == 0:
-            out[archetype] = {
+            return {
                 "p50": float(default_seconds),
                 "p95": float(default_seconds),
                 "n": 0,
                 "effective_n": 0.0,
                 "mark": DEFAULT_MARK,
             }
-            continue
         weights = _weights(valid, half_life_s)
         points = [(seconds, weight) for (seconds, _, _), weight in zip(valid, weights)]
         p50 = _weighted_quantile(points, 0.5)
         p95 = _weighted_quantile(points, 0.95)
         assert p50 is not None and p95 is not None  # n > 0 with positive weights
-        out[archetype] = {
+        return {
             "p50": p50,
             "p95": p95,
             "n": n,
             "effective_n": sum(weights),
             "mark": THIN_DATA if n < thin_n else OK_MARK,
         }
-    return out
+
+    return {archetype: distribution(archetype, samples) for archetype, samples in histories.items()}
 
 
 def _policy_of(policy: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -361,8 +359,8 @@ def order_wave_detail(
         items = list(tasks)
     else:
         raise ValueError("tasks must be a list of task mappings or None")
-    indexed: list[tuple[int, str, float, str]] = []
-    for index, task in enumerate(items):
+
+    def cost_row(index: int, task: Any) -> tuple[int, str, float, str]:
         if isinstance(task, str):
             task = {"task_id": task}
         if not isinstance(task, Mapping):
@@ -371,7 +369,9 @@ def order_wave_detail(
         if not isinstance(task_id, str) or not task_id:
             raise ValueError("every task needs a non-empty task_id")
         cost, mark = _cost_of(task, dists, merged)
-        indexed.append((index, task_id, cost, mark))
+        return (index, task_id, cost, mark)
+
+    indexed = [cost_row(index, task) for index, task in enumerate(items)]
     ordered = sorted(indexed, key=lambda row: -row[2])
     ordered_ids = [task_id for _, task_id, _, _ in ordered]
     predicted = max((cost for _, _, cost, _ in ordered), default=0.0)
@@ -425,14 +425,14 @@ def detect_drift(
         raise ValueError("recent and history must be mappings of archetype to durations")
     if isinstance(band, bool) or not isinstance(band, (int, float)) or not math.isfinite(band) or band < 0:
         raise ValueError("band must be a finite non-negative number")
-    out: dict[str, dict[str, Any]] = {}
-    for archetype in list(history.keys()) + [k for k in recent.keys() if k not in history]:
+
+    def assess(archetype: str) -> dict[str, Any]:
         if not isinstance(archetype, str) or not archetype:
             raise ValueError("archetype keys must be non-empty strings")
         history_p50 = _p50_of(history.get(archetype)) if archetype in history else None
         recent_p50 = _p50_of(recent.get(archetype)) if archetype in recent else None
         if history_p50 is None or recent_p50 is None:
-            out[archetype] = {
+            return {
                 "history_p50": history_p50,
                 "recent_p50": recent_p50,
                 "relative_change": None,
@@ -442,7 +442,6 @@ def detect_drift(
                 "causes": [],
                 "sick_store_check": False,
             }
-            continue
         if history_p50 > 0:
             change = (recent_p50 - history_p50) / history_p50
             relative_change = change
@@ -450,7 +449,7 @@ def detect_drift(
         else:
             relative_change = None
             flagged = recent_p50 != history_p50
-        out[archetype] = {
+        return {
             "history_p50": history_p50,
             "recent_p50": recent_p50,
             "relative_change": relative_change,
@@ -467,7 +466,11 @@ def detect_drift(
             ),
             "sick_store_check": flagged,
         }
-    return out
+
+    return {
+        archetype: assess(archetype)
+        for archetype in list(history.keys()) + [k for k in recent.keys() if k not in history]
+    }
 
 
 def _blank_counts() -> dict[str, Any]:
@@ -566,32 +569,30 @@ def scorecard(
         raise ValueError("outcomes must be a list of outcome mappings")
     wave_rows = list(waves)
     outcome_rows = list(outcomes)
-    wave_out: list[dict[str, Any]] = []
-    predicted_total = 0.0
-    actual_total = 0.0
-    for index, wave in enumerate(wave_rows):
+
+    def wave_row(index: int, wave: Any) -> dict[str, Any]:
         if not isinstance(wave, Mapping):
             raise ValueError("waves must be mappings")
         wave_id = wave.get("wave_id", wave.get("id", f"wave-{index}"))
         predicted = _coerce_seconds(wave.get("predicted_s", wave.get("predicted")))
         actual = _coerce_seconds(wave.get("actual_s", wave.get("actual")))
-        if predicted is not None:
-            predicted_total += predicted
-        if actual is not None:
-            actual_total += actual
-        wave_out.append(
-            {
-                "wave_id": wave_id,
-                "predicted_s": predicted,
-                "actual_s": actual,
-                "delta_s": (actual - predicted) if (predicted is not None and actual is not None) else None,
-                "ratio": (actual / predicted) if (predicted is not None and actual is not None and predicted > 0) else None,
-            }
-        )
+        return {
+            "wave_id": wave_id,
+            "predicted_s": predicted,
+            "actual_s": actual,
+            "delta_s": (actual - predicted) if (predicted is not None and actual is not None) else None,
+            "ratio": (actual / predicted) if (predicted is not None and actual is not None and predicted > 0) else None,
+        }
+
+    wave_out = [wave_row(index, wave) for index, wave in enumerate(wave_rows)]
+    # Plain left-to-right addition: sum() compensates float error and would shift the totals.
+    predicted_total = reduce(add, (w["predicted_s"] for w in wave_out if w["predicted_s"] is not None), 0.0)
+    actual_total = reduce(add, (w["actual_s"] for w in wave_out if w["actual_s"] is not None), 0.0)
     by_archetype: dict[str, dict[str, Any]] = {}
     groups: dict[str, dict[str, Any]] = {_template_stats.CITED: _blank_counts(), _template_stats.UNCITED: _blank_counts()}
     totals = _blank_counts()
-    for outcome in outcome_rows:
+
+    def count_outcome(outcome: Any) -> None:
         if not isinstance(outcome, Mapping):
             raise ValueError("outcomes must be mappings")
         archetype = outcome.get("archetype")
@@ -601,7 +602,8 @@ def scorecard(
         status = _classify_outcome(outcome)
         group = groups[_template_stats.CITED if _outcome_cited(outcome) else _template_stats.UNCITED]
         counts = by_archetype.setdefault(archetype, _blank_counts())
-        for bucket in (counts, group, totals):
+
+        def bump(bucket: dict[str, Any]) -> None:
             bucket["tasks"] += 1
             if status != "unknown":
                 bucket["with_outcomes"] += 1
@@ -609,8 +611,11 @@ def scorecard(
                 bucket[status] += 1
             else:
                 bucket["unknown"] += 1
-    for counts in list(by_archetype.values()) + list(groups.values()) + [totals]:
-        _finish_rates(counts)
+
+        kernel.each(bump, (counts, group, totals))
+
+    kernel.each(count_outcome, outcome_rows)
+    kernel.each(_finish_rates, list(by_archetype.values()) + list(groups.values()) + [totals])
     has_predicted = any(w["predicted_s"] is not None for w in wave_out)
     has_actual = any(w["actual_s"] is not None for w in wave_out)
     return {

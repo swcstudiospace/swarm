@@ -59,13 +59,14 @@ def _capacity_figures(record: Any) -> tuple[int | None, int | None]:
         return None, None
 
     def _num(*keys: str) -> int | None:
-        for key in keys:
-            value = record.get(key)
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, int):
-                return value
-        return None
+        return next(
+            (
+                value
+                for value in map(record.get, keys)
+                if isinstance(value, int) and not isinstance(value, bool)
+            ),
+            None,
+        )
 
     return _num("total", "capacity"), _num("used", "reserved", "allocated")
 
@@ -155,8 +156,8 @@ class RealmProfile:
         ``node_type`` (a schedulable type in :data:`NODE_TYPES`).
         """
         capacity = self._check_capacity()
-        placed: list[dict[str, str]] = []
-        for node in nodes or []:
+
+        def placement(node: Mapping[str, Any]) -> dict[str, str]:
             nid = node.get("node_id") if isinstance(node, Mapping) else None
             ntype = node.get("node_type") if isinstance(node, Mapping) else None
             if not isinstance(nid, str) or not nid.strip():
@@ -165,7 +166,9 @@ class RealmProfile:
                 raise SwarmError(ErrorCode.E_INPUT,
                                  f"place: node_type {ntype!r} is not schedulable (want one of {sorted(NODE_TYPES)})",
                                  node_id=nid)
-            placed.append({"node_id": nid.strip(), "node_type": str(ntype)})
+            return {"node_id": nid.strip(), "node_type": str(ntype)}
+
+        placed = [placement(node) for node in nodes or []]
         if not placed:
             raise SwarmError(ErrorCode.E_INPUT, "place: at least one node is required")
         requirement = requirement or realm.SandboxRequirement(project=self.node_id)
@@ -183,9 +186,9 @@ class RealmProfile:
                           child_graph_id=self.child_graph_id, **capacity)
 
     def _node(self, node_id: str) -> dict[str, str]:
-        for node in self.placed:
-            if node["node_id"] == node_id:
-                return node
+        hit = next((node for node in self.placed if node["node_id"] == node_id), None)
+        if hit is not None:
+            return hit
         raise SwarmError(ErrorCode.E_INPUT, f"lane node {node_id!r} is not placed in this child graph",
                          child_graph_id=self.child_graph_id)
 

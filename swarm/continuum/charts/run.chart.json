@@ -1,0 +1,97 @@
+{
+  "schema": "swarm.chart.v1",
+  "id": "swarm.run",
+  "version": "1.0.0",
+  "initial": "queued",
+  "waitKinds": {
+    "dependency": {"entry": "await_dependency", "resolved": "deps_satisfied"},
+    "input": {"entry": "await_input", "resolved": "input_received"},
+    "realm": {"entry": "await_realm", "resolved": "realm_resolved"},
+    "foreign": {"entry": "await_foreign", "resolved": "foreign_resolved"},
+    "bus": {"entry": "await_bus", "resolved": "bus_resolved"},
+    "plane": {"entry": "await_plane", "resolved": "plane_resolved"}
+  },
+  "transitions": {
+    "waiting": {
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed",
+      "await_dependency": "waiting_dependency",
+      "await_input": "waiting_input",
+      "await_realm": "waiting_realm",
+      "await_foreign": "waiting_foreign",
+      "await_bus": "waiting_bus",
+      "await_plane": "waiting_plane"
+    },
+    "waiting_dependency": {
+      "deps_satisfied": "queued",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "waiting_input": {
+      "input_received": "running",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "waiting_realm": {
+      "realm_resolved": "running",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "waiting_foreign": {
+      "foreign_resolved": "running",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "waiting_bus": {
+      "bus_resolved": "running",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "waiting_plane": {
+      "plane_resolved": "running",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "finish_error": "failed"
+    },
+    "queued": {
+      "slot_acquired": "starting",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out"
+    },
+    "starting": {
+      "process_started": "running",
+      "finish_error": "failed",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out"
+    },
+    "running": {
+      "begin_handoff": "handing_off",
+      "finish_ok": "completed",
+      "finish_error": "failed",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out",
+      "await_dependency": "waiting_dependency",
+      "await_input": "waiting_input",
+      "await_realm": "waiting_realm",
+      "await_foreign": "waiting_foreign",
+      "await_bus": "waiting_bus",
+      "await_plane": "waiting_plane"
+    },
+    "handing_off": {
+      "handoff_done": "completed",
+      "finish_error": "failed",
+      "cancel": "cancelled",
+      "deadline_exceeded": "timed_out"
+    },
+    "completed": {},
+    "failed": {},
+    "cancelled": {},
+    "timed_out": {}
+  }
+}

@@ -76,6 +76,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from .continuum import kernel
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = HERE / "continuum_bridge.mjs"
@@ -372,21 +373,17 @@ def holds_change_events(kernel_state: str, from_row: dict[str, Any],
     Returns a list of event dicts (possibly empty). Pure.
     """
     def kinds(row: dict[str, Any]) -> set[str]:
-        out = set()
-        for hold in row.get("holds") or []:
-            kind = hold.get("kind") if isinstance(hold, dict) else str(hold)
-            if kind:
-                out.add(kind)
-        return out
+        return {kind for hold in row.get("holds") or []
+                if (kind := hold.get("kind") if isinstance(hold, dict) else str(hold))}
 
     before_kinds, after_kinds = kinds(from_row), kinds(to_row)
     new_kinds = after_kinds - before_kinds
     events: list[dict[str, Any]] = []
     if kernel_state in ("active", "gated"):
-        for kind in sorted(new_kinds & set(BLOCK_HOLD_KINDS)):
-            events.append({"type": "BLOCK", "reason": f"hold added: {kind}"})
-        for kind in sorted(new_kinds - set(BLOCK_HOLD_KINDS)):
-            events.append({"type": "HOLD", "reason": f"hold added: {kind}"})
+        events.extend({"type": "BLOCK", "reason": f"hold added: {kind}"}
+                      for kind in sorted(new_kinds & set(BLOCK_HOLD_KINDS)))
+        events.extend({"type": "HOLD", "reason": f"hold added: {kind}"}
+                      for kind in sorted(new_kinds - set(BLOCK_HOLD_KINDS)))
     if before_kinds and not after_kinds and kernel_state == "held":
         events.append({"type": "RESUME"})
     return events
@@ -613,8 +610,9 @@ def _flush(path: Path) -> dict[str, Any]:
     remaining: list[str] = []
     rejected: list[str] = []
     blocked: set[tuple[str, str, str]] = set()
-    replayed = 0
-    for line in lines:
+
+    def settle(line: str) -> None:
+        """Replay one queued line, filing it under `rejected` or `remaining` unless it is spent."""
         try:
             entry = json.loads(line)
             signed = isinstance(entry, dict) and hmac.compare_digest(str(entry.get("mac", "")), _outbox_mac(entry, key))
@@ -622,18 +620,19 @@ def _flush(path: Path) -> dict[str, Any]:
             signed = False
         if not signed:
             rejected.append(line)
-            continue
+            return
         node = _entry_node(entry)
         if node in blocked:
             remaining.append(line)
-            continue
+            return
         result = _replay(entry, path.parent)
-        if result.get("mirrored") or result.get("refused") \
-                or result.get("noop") or result.get("done"):
-            replayed += 1
-        else:
+        if not (result.get("mirrored") or result.get("refused")
+                or result.get("noop") or result.get("done")):
             remaining.append(line)
             blocked.add(node)
+
+    kernel.each(settle, lines)
+    replayed = len(lines) - len(remaining) - len(rejected)
     if rejected:
         with path.with_name("continuum-outbox.rejected.jsonl").open("a", encoding="utf-8") as handle:
             handle.write("".join(line + "\n" for line in rejected))
@@ -715,15 +714,20 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
 
         # Holds-list change at an unchanged stage: single-shot events.
         if from_row.get("stage") == to_row.get("stage"):
-            for event in holds_change_events(state.get("state", "proposed"),
-                                             from_row, to_row):
+            def mirror_hold_event(event: dict[str, Any]) -> dict[str, Any] | None:
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": event["type"], "result": result})
                 if result.get("refused"):
                     return {"mirrored": False, "refused": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
-                state = _read_state(node)
+                _read_state(node)  # an unreadable node queues the transition for replay
+                return None
+
+            refusal = kernel.first(mirror_hold_event, holds_change_events(
+                state.get("state", "proposed"), from_row, to_row))
+            if refusal is not None:
+                return refusal
             if driven and any(d.get("event") for d in driven):
                 return {"mirrored": True, "node_id": node, "driven": driven}
             return {"mirrored": False, "noop": True,
@@ -746,7 +750,8 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
             driven.append({"seed_receipt": receipt_id, "result": seeded})
             ruling_note = f"ledger://receipts/{receipt_id}"
 
-        for _ in range(6):
+        def drive_toward_phase(_: int) -> dict[str, Any] | None:
+            nonlocal state
             step = next_phase_event(state.get("state", "proposed"),
                                     from_row, to_row)
             if step.get("done"):
@@ -793,6 +798,11 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             state = _read_state(node)
+            return None
+
+        outcome = kernel.first(drive_toward_phase, range(6))
+        if outcome is not None:
+            return outcome
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:
@@ -838,13 +848,8 @@ def _task_verdict_rows(store: Any, after: dict[str, Any]) -> list[dict[str, Any]
 
 
 def _envelope_digests(rows: list[dict[str, Any]]) -> list[str]:
-    digests = []
-    for row in rows:
-        env = row.get("envelope_json")
-        if env:
-            digests.append(
-                hashlib.sha256(str(env).encode("utf-8")).hexdigest())
-    return digests
+    return [hashlib.sha256(str(env).encode("utf-8")).hexdigest()
+            for row in rows if (env := row.get("envelope_json"))]
 
 
 def _task_receipt(after: dict[str, Any], store: Any) -> tuple[str, str] | None:
@@ -906,7 +911,9 @@ def _mirror_task(before: dict[str, Any], after: dict[str, Any], *, reason: str =
             return {"mirrored": False, "noop": True,
                     "why": "no state change", "node_id": node,
                     "driven": driven}
-        for _ in range(6):
+
+        def drive_toward_task(_: int) -> dict[str, Any] | None:
+            nonlocal state
             step = next_task_event(state.get("state", "proposed"),
                                    before, after, reason=reason)
             if step.get("done"):
@@ -950,6 +957,11 @@ def _mirror_task(before: dict[str, Any], after: dict[str, Any], *, reason: str =
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             state = _read_state(node)
+            return None
+
+        outcome = kernel.first(drive_toward_task, range(6))
+        if outcome is not None:
+            return outcome
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:

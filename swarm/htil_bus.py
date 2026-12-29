@@ -160,10 +160,8 @@ class _ClientTransport:
 
 
 def _refusal_rule(detail: str) -> str:
-    for rule in ("not_open", "not_found", "bad_request", "redaction_refused", "io"):
-        if rule in detail:
-            return rule
-    return "refused"
+    rules = ("not_open", "not_found", "bad_request", "redaction_refused", "io")
+    return next((rule for rule in rules if rule in detail), "refused")
 
 
 @dataclass(frozen=True)
@@ -210,6 +208,24 @@ class AnswerOutcome:
     answered_at: str | None = None
     rule: str = ""
     detail: str = ""
+
+
+def _queue_item(row: Mapping[str, Any]) -> QueueItem:
+    wait = row.get("wait_ms")
+    return QueueItem(
+        question_id=str(row.get("question_id") or ""),
+        header=str(row.get("header") or ""),
+        question=str(row.get("question") or ""),
+        project=str(row.get("project") or ""),
+        graph_id=str(row.get("graph_id") or ""),
+        node_id=row.get("node_id") if isinstance(row.get("node_id"), str) else None,
+        severity=str(row.get("severity") or ""),
+        burn=str(row.get("burn") or ""),
+        wait_ms=int(wait) if isinstance(wait, (int, float)) and not isinstance(wait, bool) else None,
+        due_at=row.get("due_at") if isinstance(row.get("due_at"), str) else None,
+        expiry=row.get("expiry") if isinstance(row.get("expiry"), str) else None,
+        askers=int(row.get("askers") or 0) if isinstance(row.get("askers"), (int, float)) else 0,
+    )
 
 
 class HtilBusClient:
@@ -354,33 +370,11 @@ class HtilBusClient:
         rows = outcome.value.get("items")
         if not isinstance(rows, list):
             return None
-        out: list[QueueItem] = []
-        for row in rows:
-            if not isinstance(row, Mapping):
-                continue
-            wait = row.get("wait_ms")
-            out.append(QueueItem(
-                question_id=str(row.get("question_id") or ""),
-                header=str(row.get("header") or ""),
-                question=str(row.get("question") or ""),
-                project=str(row.get("project") or ""),
-                graph_id=str(row.get("graph_id") or ""),
-                node_id=row.get("node_id") if isinstance(row.get("node_id"), str) else None,
-                severity=str(row.get("severity") or ""),
-                burn=str(row.get("burn") or ""),
-                wait_ms=int(wait) if isinstance(wait, (int, float)) and not isinstance(wait, bool) else None,
-                due_at=row.get("due_at") if isinstance(row.get("due_at"), str) else None,
-                expiry=row.get("expiry") if isinstance(row.get("expiry"), str) else None,
-                askers=int(row.get("askers") or 0) if isinstance(row.get("askers"), (int, float)) else 0,
-            ))
-        return out
+        return [_queue_item(row) for row in rows if isinstance(row, Mapping)]
 
     def queue_item(self, question_id: str, *, project: str | None = None) -> QueueItem | None:
         """One open item by question id from the bus surface, or None."""
-        for item in self.queue(project=project) or []:
-            if item.question_id == question_id:
-                return item
-        return None
+        return next((item for item in self.queue(project=project) or [] if item.question_id == question_id), None)
 
     # -- answer (the owner's door, for completeness) --------------------------------
 
@@ -509,38 +503,38 @@ class HtilScheduler:
 
     def apply_answers(self, notes: list[SteeringNote]) -> list[HtilTransition]:
         """Apply delivered answer notes: exactly one transition per wait."""
-        applied: list[HtilTransition] = []
-        for note in notes:
-            if note.action != ANSWER_ACTION:
-                continue
-            wait = self._match(note)
-            if wait is None or wait.question_id in self._consumed:
-                continue
-            self._consumed.add(wait.question_id)
-            kind = answer_kind(note)
-            transition = HtilTransition(
-                question_id=wait.question_id,
-                node_id=wait.node_id,
-                graph_id=wait.graph_id,
-                kind=kind,
-                answer=note.payload.get("answer"),
-                answered_by=(note.payload.get("answered_by")
-                             if isinstance(note.payload.get("answered_by"), str) else None),
-                to_state=_TO_STATE[kind],
-            )
-            self.transitions.append(transition)
-            applied.append(transition)
-            self._record(transition, note)
-        return applied
+        return [transition for note in notes if (transition := self._apply_note(note)) is not None]
+
+    def _apply_note(self, note: SteeringNote) -> HtilTransition | None:
+        """Record the transition one note drives; None for another action, no matching wait or a consumed one."""
+        if note.action != ANSWER_ACTION:
+            return None
+        wait = self._match(note)
+        if wait is None or wait.question_id in self._consumed:
+            return None
+        self._consumed.add(wait.question_id)
+        kind = answer_kind(note)
+        transition = HtilTransition(
+            question_id=wait.question_id,
+            node_id=wait.node_id,
+            graph_id=wait.graph_id,
+            kind=kind,
+            answer=note.payload.get("answer"),
+            answered_by=(note.payload.get("answered_by")
+                         if isinstance(note.payload.get("answered_by"), str) else None),
+            to_state=_TO_STATE[kind],
+        )
+        self.transitions.append(transition)
+        self._record(transition, note)
+        return transition
 
     def _match(self, note: SteeringNote) -> PendingWait | None:
         qid = note.payload.get("question_id")
         if isinstance(qid, str) and qid in self._waits:
             return self._waits[qid]
-        for wait in self._waits.values():
-            if wait.graph_id == note.graph_id and wait.node_id == note.node_id:
-                return wait
-        return None
+        return next(
+            (w for w in self._waits.values() if w.graph_id == note.graph_id and w.node_id == note.node_id), None
+        )
 
     def _record(self, transition: HtilTransition, note: SteeringNote) -> None:
         if not self._record_enabled:

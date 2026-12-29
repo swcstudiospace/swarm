@@ -73,19 +73,17 @@ def validate_verdict(env: dict[str, Any]) -> dict[str, Any]:
     if not verify_envelope(env):
         raise SwarmError(ErrorCode.E_POLICY, "verdict signature invalid")
     p: dict[str, Any] = env["payload"]
-    for k in ("gate", "task_id", "verdict", "findings", "expires_s"):
-        if k not in p:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"verdict missing {k}")
+
+    if missing := next((k for k in ("gate", "task_id", "verdict", "findings", "expires_s") if k not in p), None):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"verdict missing {missing}")
     return p
 
 
 def conjunction(verdicts: dict[str, str], required: list[str]) -> tuple[str, list[str]]:
     """Most-restrictive-wins: returns (overall, missing_or_failing_gates)."""
-    problems = []
-    for g in required:
-        v = verdicts.get(g)
-        if v is None:
-            problems.append(f"{g}:missing")
-        elif v == "fail":
-            problems.append(f"{g}:fail")
+    problems = [
+        f"{g}:{'missing' if v is None else 'fail'}"
+        for g in required
+        if (v := verdicts.get(g)) is None or v == "fail"
+    ]
     return ("pass" if not problems else "fail"), problems

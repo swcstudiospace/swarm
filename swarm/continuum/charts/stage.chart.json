@@ -1,0 +1,22 @@
+{
+  "schema": "swarm.chart.v1",
+  "id": "swarm.stage",
+  "version": "1.0.0",
+  "initial": "undiscussed",
+  "transitions": {
+    "undiscussed": ["discussing", "gaps_found", "human_needed", "blocked_hold"],
+    "discussing": ["discussed", "gaps_found", "human_needed", "blocked_hold"],
+    "discussed": ["planning", "gaps_found", "human_needed", "blocked_hold"],
+    "planning": ["planned", "gaps_found", "human_needed", "blocked_hold"],
+    "planned": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "executing": ["verification", "gaps_found", "human_needed", "blocked_hold"],
+    "verification": ["passed", "passed_with_recorded_debt", "gaps_found", "human_needed", "blocked_hold"],
+    "done-hold": ["gaps_found", "human_needed", "blocked_hold"],
+    "passed": [],
+    "passed_with_recorded_debt": [],
+    "gaps_found": ["verification", "human_needed", "blocked_hold"],
+    "human_needed": ["verification", "blocked_hold"],
+    "failed": ["executing", "gaps_found", "human_needed", "blocked_hold"],
+    "blocked_hold": ["verification"]
+  }
+}

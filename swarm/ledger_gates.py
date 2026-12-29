@@ -129,26 +129,22 @@ def assess_verdict(env: dict[str, Any], *, verifier: LedgerVerifier | None = Non
     payload = validate_verdict(env)
     verifier = verifier or UnverifiedLedger()
     raw = payload.get("ledger_citations")
-    citations: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, dict):
-                citations.append(dict(item))
+    citations = [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
     if not citations:
         return {"gate": payload["gate"], "task_id": payload["task_id"],
                 "verdict": payload["verdict"], "binding": "advisory",
                 "reason": "verdict carries no ledger citations; its evidence is unverified",
                 "citations": []}
-    checked: list[dict[str, Any]] = []
-    failing: list[str] = []
-    for citation in citations:
+
+    def check(citation: dict[str, Any]) -> dict[str, Any]:
         try:
             outcome = verifier.verify(citation)
         except Exception as exc:  # noqa: BLE001 - a broken verifier demotes, never crashes intake
             outcome = {"status": "unverifiable", "detail": f"verifier error: {exc}"}
-        checked.append({**citation, "status": outcome["status"], "detail": outcome["detail"]})
-        if outcome["status"] != "verified":
-            failing.append(f"seq {citation.get('seq')}: {outcome['status']} ({outcome['detail']})")
+        return {**citation, "status": outcome["status"], "detail": outcome["detail"]}
+
+    checked = [check(citation) for citation in citations]
+    failing = [f"seq {c.get('seq')}: {c['status']} ({c['detail']})" for c in checked if c["status"] != "verified"]
     if failing:
         return {"gate": payload["gate"], "task_id": payload["task_id"],
                 "verdict": payload["verdict"], "binding": "advisory",
@@ -175,7 +171,7 @@ def require_citation_shape(citation: Any) -> dict[str, Any]:
     authoring time, not discovered at assessment."""
     if not isinstance(citation, dict):
         raise SwarmError(ErrorCode.E_CONTRACT, f"ledger citation must be a mapping, got {type(citation).__name__}")
-    for key in ("ledger", "seq", "digest"):
-        if key not in citation:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"ledger citation missing {key!r}")
+    missing = next((key for key in ("ledger", "seq", "digest") if key not in citation), None)
+    if missing is not None:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"ledger citation missing {missing!r}")
     return citation

@@ -50,6 +50,7 @@ from typing import Any, Mapping
 from swarm.atomic_file import dir_lock, write_text_atomic
 from swarm.errors import ErrorCode, SwarmError
 from swarm.lease_contract import DEFAULT_TTL_S, MAX_TTL_S, MIN_TTL_S
+from swarm.continuum import kernel
 
 CONTRACT_VERSION = "swarm-foreign-dispatch.v1"
 
@@ -552,8 +553,8 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
         return [_freeze_json_like(item, f"{path}[{index}]", depth + 1, budget)
                 for index, item in enumerate(list(value))]
     if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for key, item in list(value.items()):
+
+        def checked_key(key: Any) -> str:
             if not isinstance(key, str):
                 raise ForeignEnvelopeError(
                     f"foreign dispatch payload {path} keys must be strings, got {type(key).__name__}")
@@ -562,8 +563,10 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
                     f"foreign dispatch payload {path} key exceeds {MAX_PAYLOAD_STRING_CHARS} characters")
             _charge_chars(len(key))
             _require_utf8_encodable(str(key), path)
-            frozen[str(key)] = _freeze_json_like(item, f"{path}.{key}", depth + 1, budget)
-        return frozen
+            return str(key)
+
+        return {checked_key(key): _freeze_json_like(item, f"{path}.{key}", depth + 1, budget)
+                for key, item in list(value.items())}
     raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
 
 
@@ -655,15 +658,11 @@ def _positional_arity(capability: Callable[..., Any]) -> tuple[int, bool]:
         signature = inspect.signature(capability)
     except (TypeError, ValueError):
         return 0, False
-    explicit = 0
-    for param in signature.parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return explicit, True
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            explicit += 1
-        elif param.kind is inspect.Parameter.VAR_KEYWORD:
-            break
-    return explicit, False
+    # Signature orders positional parameters before *args, keyword-only ones and **kwargs.
+    kinds = [param.kind for param in signature.parameters.values()]
+    explicit = sum(
+        kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) for kind in kinds)
+    return explicit, inspect.Parameter.VAR_POSITIONAL in kinds
 
 
 def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
@@ -728,7 +727,10 @@ def _check_payload_bounds(value: Any) -> None:
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements")
         stack.append((child, depth))
 
-    while stack:
+    def scan_next() -> bool | None:
+        nonlocal chars
+        if not stack:
+            return True
         item, depth = stack.pop()
         if depth > MAX_PAYLOAD_DEPTH:
             raise ForeignEnvelopeError(
@@ -744,7 +746,10 @@ def _check_payload_bounds(value: Any) -> None:
             except Exception as exc:
                 raise ForeignEnvelopeError(
                     "foreign dispatch payload mapping is not iterable") from exc
-            for key, sub in pairs:
+
+            def scan_entry(entry: tuple[Any, Any]) -> None:
+                nonlocal chars
+                key, sub = entry
                 if isinstance(key, str):
                     chars += len(key)
                 elif isinstance(key, bool) or key is None:
@@ -762,11 +767,12 @@ def _check_payload_bounds(value: Any) -> None:
                     raise ForeignEnvelopeError(
                         f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
                 _push(sub, depth + 1)
+
+            kernel.each(scan_entry, pairs)
         elif isinstance(item, (list, tuple)):
             # Tuples are counted here (bounded) then fail-closed in
             # _freeze_json_like as not JSON-like.
-            for sub in item:
-                _push(sub, depth + 1)
+            kernel.each(lambda sub: _push(sub, depth + 1), item)
         elif isinstance(item, bool) or item is None:
             chars += 4
         elif isinstance(item, int):
@@ -784,6 +790,9 @@ def _check_payload_bounds(value: Any) -> None:
         if chars > MAX_PAYLOAD_TOTAL_CHARS:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
+        return None
+
+    kernel.unfold(scan_next)
 
 
 def _idempotency_key_for(source: str, operation: str, payload: Any) -> str:
@@ -847,10 +856,12 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     # keys, so stop at one past that instead of materialising a set of
     # an attacker-controlled mapping with millions of keys (pre-auth).
     fields: set[Any] = set()
-    for field in envelope.keys():
-        fields.add(field)
-        if len(fields) > len(RECEIVE_FIELDS):
-            break
+
+    def overflows(key: Any) -> bool | None:
+        fields.add(key)
+        return True if len(fields) > len(RECEIVE_FIELDS) else None
+
+    kernel.first(overflows, envelope.keys())
     if fields != RECEIVE_FIELDS:
         raise ForeignEnvelopeError(
             f"foreign dispatch envelope fields must be exactly {sorted(RECEIVE_FIELDS)}, "
@@ -1141,7 +1152,8 @@ class ForeignReceiver:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
         frozen: dict[str, frozenset[str]] = {}
-        for source, operations in allowed.items():
+
+        def allow_source(source: str, operations: Collection[str]) -> None:
             if not isinstance(source, str) or not source.strip():
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
@@ -1152,12 +1164,15 @@ class ForeignReceiver:
                                  f"ForeignReceiver: duplicate allowlist source after stripping whitespace: {_safe_desc(source)}")
             if isinstance(operations, (str, bytes)) or not isinstance(operations, Collection):
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {_safe_desc(source)} must be a collection of strings, got {_safe_desc(operations)}")
-            ops: set[str] = set()
-            for operation in operations:
+
+            def operation_name(operation: str) -> str:
                 if not isinstance(operation, str) or not operation.strip():
                     raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {_safe_desc(operation)}")
-                ops.add(operation.strip())
-            frozen[stripped_source] = frozenset(ops)
+                return operation.strip()
+
+            frozen[stripped_source] = frozenset(operation_name(operation) for operation in operations)
+
+        kernel.each_star(allow_source, allowed.items())
         if not callable(capability):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: capability must be callable")
         if clock is not None and not callable(clock):
@@ -1188,7 +1203,8 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
         frozen_secrets: dict[str, bytes] = {}
-        for source, secret in secrets.items():
+
+        def add_secret(source: str, secret: str | bytes) -> None:
             if not isinstance(source, str) or not source.strip():
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: secret source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
@@ -1196,6 +1212,8 @@ class ForeignReceiver:
                 raise SwarmError(ErrorCode.E_INPUT,
                                  f"ForeignReceiver: duplicate secret source after stripping whitespace: {_safe_desc(source)}")
             frozen_secrets[stripped_source] = _secret_bytes(secret)
+
+        kernel.each_star(add_secret, secrets.items())
         if set(frozen_secrets) != set(frozen):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: secrets must cover exactly the allowlisted sources "
@@ -1516,16 +1534,20 @@ class ForeignReceiver:
                 except RuntimeError:
                     raise SwarmError(ErrorCode.E_CAPACITY,
                                      "ForeignReceiver: replay store changed during admission; refusing") from None
-                for seen_sig, seen_deadline in _seen_items:
+
+                def prune_or_schedule(seen_sig: str, seen_deadline: Any) -> None:
+                    nonlocal next_deadline
                     try:
                         expired = seen_deadline < now
                     except TypeError:
-                        continue
+                        return
                     if expired:
                         self._seen_signatures.pop(seen_sig, None)
                     elif isinstance(seen_deadline, (int, float)) and not isinstance(seen_deadline, bool) \
                             and seen_deadline < next_deadline:
                         next_deadline = float(seen_deadline)
+
+                kernel.each_star(prune_or_schedule, _seen_items)
                 self._replay_next_prune_at = next_deadline
             if len(self._seen_signatures) >= self._max_replay_entries:
                 raise SwarmError(ErrorCode.E_CAPACITY,
@@ -1558,10 +1580,10 @@ class ForeignReceiver:
             # (at-most-once). Any arity: refuse while its timed-out
             # zombie is still alive (fresh-deadline retry race).
             _logical_key = _idempotency_key_for(source, operation, payload)
-            for _k in [k for k, w in self._timed_out_workers.items() if not w.is_alive()]:
-                del self._timed_out_workers[_k]
-            for _k in [k for k, exp in self._timed_out_keys.items() if exp <= now]:
-                del self._timed_out_keys[_k]
+            kernel.each(self._timed_out_workers.__delitem__,
+                        [k for k, w in self._timed_out_workers.items() if not w.is_alive()])
+            kernel.each(self._timed_out_keys.__delitem__,
+                        [k for k, exp in self._timed_out_keys.items() if exp <= now])
             if _logical_key in self._timed_out_workers:
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: identical dispatch already timed out and its worker "
@@ -1605,16 +1627,19 @@ class ForeignReceiver:
         try:
             remaining = deadline - now
             slice_s = min(max(remaining, 0.001), 0.05)
-            while worker.is_alive():
-                worker.join(timeout=slice_s)
-                if not worker.is_alive():
-                    break
+
+            def supervise(watched: threading.Thread) -> threading.Thread | kernel.Land[None]:
+                if not watched.is_alive():
+                    return kernel.Land(None)
+                watched.join(timeout=slice_s)
+                if not watched.is_alive():
+                    return kernel.Land(None)
                 checked = self._now()
                 if checked > deadline:
                     cancel.set()
-                    worker.join(timeout=0.05)
-                    if not worker.is_alive():
-                        break
+                    watched.join(timeout=0.05)
+                    if not watched.is_alive():
+                        return kernel.Land(None)
                     finished_at_boundary = False
                     with self._worker_lock:
                         if self._active_worker is worker:
@@ -1637,10 +1662,13 @@ class ForeignReceiver:
                                 # timed-out zombie may still side-effect,
                                 # so verbatim replay must stay refused.
                     if finished_at_boundary:
-                        break
+                        return kernel.Land(None)
                     raise ForeignTimeoutError(
                         f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                         f"capability did not return before deadline {deadline!r} (now {checked!r})")
+                return watched
+
+            kernel.drive(supervise, worker)
             with self._worker_lock:
                 try:
                     finished = outcome.get("finished_at")

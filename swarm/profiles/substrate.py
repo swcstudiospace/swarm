@@ -159,12 +159,8 @@ def observe_frontier(graph_id: str, local_ready_ids: Any, env: Mapping[str, str]
 
 def _median_seconds(samples: Any) -> float | None:
     """Median seconds of corpus samples (bare numbers or ``{"seconds": ...}``)."""
-    values: list[float] = []
-    for sample in samples or []:
-        raw = sample.get("seconds") if isinstance(sample, Mapping) else sample
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
-            continue
-        values.append(float(raw))
+    raws = (sample.get("seconds") if isinstance(sample, Mapping) else sample for sample in samples or [])
+    values = [float(raw) for raw in raws if not (isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0)]
     if not values:
         return None
     return float(statistics.median(values))
@@ -214,16 +210,19 @@ def plan_wave(
     if isinstance(corpus, Mapping) and corpus.get("available"):
         raw_samples = corpus.get("samples")
         samples: Mapping[str, Any] = raw_samples if isinstance(raw_samples, Mapping) else {}
-        for node_id, archetype in (archetypes or {}).items():
-            if not isinstance(archetype, str) or archetype not in samples:
-                continue
-            median = _median_seconds(samples.get(archetype))
-            if median is None:
-                continue
-            if node_id not in effective_ready:
-                continue
-            effective_estimates[node_id] = {"seconds": median, "source": "corpus:" + archetype}
-            corpus_citations.append({"kind": "corpus", "node_id": node_id, "archetype": archetype, "seconds": median})
+
+        corpus_citations = [
+            {"kind": "corpus", "node_id": node_id, "archetype": archetype, "seconds": median}
+            for node_id, archetype in (archetypes or {}).items()
+            if isinstance(archetype, str)
+            and archetype in samples
+            and (median := _median_seconds(samples.get(archetype))) is not None
+            and node_id in effective_ready
+        ]
+        effective_estimates.update(
+            (cite["node_id"], {"seconds": cite["seconds"], "source": "corpus:" + cite["archetype"]})
+            for cite in corpus_citations
+        )
 
     local_order, _ = fabric_module.order_wave(local_ready, estimates or {})
     order, predicted = fabric_module.order_wave(effective_ready, effective_estimates)
@@ -262,32 +261,33 @@ def plan_wave(
 _COMMAND_KEYS = {"prioritize": ("task_id",), "drop": ("task_id",), "reorder": ("order",)}
 
 
+def _validate_command(index: int, command: Any) -> dict[str, Any]:
+    if not isinstance(command, Mapping):
+        raise SteeringError(f"command {index}: must be a mapping, got {type(command).__name__}")
+    command_id = command.get("id")
+    if not isinstance(command_id, str) or not command_id.strip():
+        raise SteeringError(f"command {index}: needs a non-blank string id")
+    op = command.get("op")
+    if op not in _STEERING_OPS:
+        raise SteeringError(f"command {command_id}: unknown op {op!r}")
+    missing = next((key for key in _COMMAND_KEYS[op] if key not in command), None)
+    if missing is not None:
+        raise SteeringError(f"command {command_id}: {op!r} needs {missing!r}")
+    if op in ("prioritize", "drop"):
+        task_id = command.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise SteeringError(f"command {command_id}: task_id must be a non-blank string")
+    if op == "reorder":
+        wanted = command.get("order")
+        if not isinstance(wanted, (list, tuple)) or not all(isinstance(item, str) and item for item in wanted):
+            raise SteeringError(f"command {command_id}: order must be a list of task-id strings")
+    return dict(command)
+
+
 def _validate_commands(commands: Any) -> list[dict[str, Any]]:
     if not isinstance(commands, (list, tuple)):
         raise SteeringError(f"steering commands must be a list, got {type(commands).__name__}")
-    validated: list[dict[str, Any]] = []
-    for index, command in enumerate(commands):
-        if not isinstance(command, Mapping):
-            raise SteeringError(f"command {index}: must be a mapping, got {type(command).__name__}")
-        command_id = command.get("id")
-        if not isinstance(command_id, str) or not command_id.strip():
-            raise SteeringError(f"command {index}: needs a non-blank string id")
-        op = command.get("op")
-        if op not in _STEERING_OPS:
-            raise SteeringError(f"command {command_id}: unknown op {op!r}")
-        for key in _COMMAND_KEYS[op]:
-            if key not in command:
-                raise SteeringError(f"command {command_id}: {op!r} needs {key!r}")
-        if op in ("prioritize", "drop"):
-            task_id = command.get("task_id")
-            if not isinstance(task_id, str) or not task_id.strip():
-                raise SteeringError(f"command {command_id}: task_id must be a non-blank string")
-        if op == "reorder":
-            wanted = command.get("order")
-            if not isinstance(wanted, (list, tuple)) or not all(isinstance(item, str) and item for item in wanted):
-                raise SteeringError(f"command {command_id}: order must be a list of task-id strings")
-        validated.append(dict(command))
-    return validated
+    return [_validate_command(index, command) for index, command in enumerate(commands)]
 
 
 def apply_steering(record: Mapping[str, Any], commands: Any) -> dict[str, Any]:
@@ -318,8 +318,8 @@ def apply_steering(record: Mapping[str, Any], commands: Any) -> dict[str, Any]:
         return out
     estimates = out["estimates"]
     order = list(out["order"])
-    applied: list[dict[str, Any]] = []
-    for command in validated:
+
+    def apply_command(command: dict[str, Any]) -> dict[str, Any]:
         op = command["op"]
         if op == "prioritize":
             task_id = command["task_id"]
@@ -335,14 +335,17 @@ def apply_steering(record: Mapping[str, Any], commands: Any) -> dict[str, Any]:
         elif op == "reorder":
             wanted = [item for item in command["order"] if item in order]
             rest = [item for item in order if item not in wanted]
-            order = wanted + rest
-        applied.append({"kind": "steering", "id": command["id"], "op": op, "source": command.get("source", "fabric"),
-                        "detail": f"{op} applied to wave order {out['order']!r}"})
+            order[:] = wanted + rest
+        return {"kind": "steering", "id": command["id"], "op": op, "source": command.get("source", "fabric"),
+                "detail": f"{op} applied to wave order {out['order']!r}"}
+
+    applied = [apply_command(command) for command in validated]
     out["order"] = order
     out["signals"] = out["signals"] + applied
-    for state in (STEERING_RECEIVED, PLAN_ADJUSTED_BY_SIGNAL):
-        if state not in out["states"]:
-            out["states"].append(state)
+
+    out["states"].extend(
+        state for state in (STEERING_RECEIVED, PLAN_ADJUSTED_BY_SIGNAL) if state not in out["states"]
+    )
     fabric_module = _fabric_surface()
     remaining = [(node_id, fabric_module.estimate_for(node_id, estimates)["seconds"]) for node_id in order]
     out["predicted_makespan_s"] = max((seconds for _, seconds in remaining), default=0)

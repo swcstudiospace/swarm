@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from .circuit_breaker import CircuitBreaker
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 __all__ = ["GsdServerClient", "Outcome"]
 
@@ -298,13 +299,17 @@ class GsdServerClient:
         if not math.isfinite(poll_s) or poll_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "poll_s must be positive")
         deadline = time.monotonic() + timeout_s
-        while True:
+
+        def poll(until: float) -> float | kernel.Land[Outcome]:
             outcome = self.result(thread_id, msg_id)
             if outcome is not None:
-                return outcome
-            if time.monotonic() >= deadline:
+                return kernel.Land(outcome)
+            if time.monotonic() >= until:
                 raise SwarmError(ErrorCode.E_TIMEOUT, f"result {thread_id}/{msg_id} still pending after {timeout_s}s")
-            time.sleep(min(poll_s, deadline - time.monotonic()))
+            time.sleep(min(poll_s, until - time.monotonic()))
+            return until
+
+        return kernel.drive(poll, deadline)
 
     def cancel_thread(self, thread_id: str) -> dict[str, int]:
         """Cancels a thread; returns how many queued messages were removed and in-flight ones signalled."""

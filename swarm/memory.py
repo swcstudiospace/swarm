@@ -170,16 +170,13 @@ def _embedding_plane(reply: Mapping[str, Any] | None) -> str | None:
     try:
         if not isinstance(reply, Mapping):
             return None
-        for container in (reply, reply.get("provenance"), reply.get("embeddings"), reply.get("entry")):
-            if not isinstance(container, Mapping):
-                continue
-            for key in ("embedding_plane", "plane"):
-                value = container.get(key)
-                if isinstance(value, str):
-                    plane = _PLANE_ALIASES.get("".join(ch for ch in value.strip().lower() if ch.isalnum()))
-                    if plane is not None:
-                        return plane
-        return None
+
+        containers = (reply, reply.get("provenance"), reply.get("embeddings"), reply.get("entry"))
+        named = (container.get(key) for container in containers if isinstance(container, Mapping)
+                 for key in ("embedding_plane", "plane"))
+        planes = (_PLANE_ALIASES.get("".join(ch for ch in value.strip().lower() if ch.isalnum()))
+                  for value in named if isinstance(value, str))
+        return next((plane for plane in planes if plane is not None), None)
     except Exception:  # noqa: BLE001 - provenance reading never disturbs a write
         return None
 
@@ -214,19 +211,24 @@ def _current_version(scope: str, subject: str | None, conflict_with: str, env: M
     stops as a conflict.
     """
     want = (subject or "").strip().lower()
-    answered = True
-    for query in ([(subject or "").strip()] if want else []) + [""]:
+    unanswered: list[str] = []
+
+    def newest_version(query: str) -> int | None:
         entries = _search(query, scope, 100, env)
         if entries is None:
-            answered = False
-            continue
-        versions = [e["version"] for e in entries
+            unanswered.append(query)
+            return None
+        return max((e["version"] for e in entries
                     if e.get("kind") == "decision"
                     and (e.get("id") == conflict_with or (want and str(e.get("subject") or "").strip().lower() == want))
-                    and isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)]
-        if versions:
-            return True, max(versions)
-    if conflict_with or not answered:
+                    and isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)),
+                   default=None)
+
+    queries = ([(subject or "").strip()] if want else []) + [""]
+    version = next((found for found in map(newest_version, queries) if found is not None), None)
+    if version is not None:
+        return True, version
+    if conflict_with or unanswered:
         return False, None
     return True, None
 
@@ -267,8 +269,8 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     if expected_version is not None:
         body["expected_version"] = expected_version
 
-    posts = waits = resubmits = 0
-    while True:
+    def post(posts: int, waits: int, resubmits: int) -> WriteOutcome:
+        """One POST with what was spent before it; a retry recurses, at most as deep as the two retry caps allow."""
         got = substrate_client.rest_post("/memory", body, env)
         posts += 1
         if got is None:  # off, unreachable, back-off, or the reply was lost after the server got it: result UNKNOWN, not "nothing written"
@@ -303,16 +305,14 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
                 else:  # an older server (or an unusable value): re-read it
                     readable, version = _current_version(target, body.get("subject"), _str(reply, "conflict_with"), env)
                 if readable:
-                    resubmits += 1
                     if version is None:
                         body.pop("expected_version", None)
                     else:
                         body["expected_version"] = version
-                    continue
+                    return post(posts, waits, resubmits + 1)
             if reason == IN_FLIGHT_REASON and waits < MAX_UNVERIFIED_POSTS - 1:
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                waits += 1
-                continue
+                return post(posts, waits + 1, resubmits)
             return _outcome(CONFLICT, reply, key, posts)
 
         if outcome == "accepted":
@@ -320,11 +320,12 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
                 return _outcome(ACCEPTED, reply, key, posts)
             if waits < MAX_UNVERIFIED_POSTS - 1:  # same key: the server replays and re-verifies instead of writing again
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                waits += 1
-                continue
+                return post(posts, waits + 1, resubmits)
             return _outcome(ACCEPTED_UNVERIFIED, reply, key, posts, verified_persisted=False)
 
         return WriteOutcome(UNAVAILABLE, reason=f"outcome.unknown:{outcome}", idempotency_key=key, attempts=posts)
+
+    return post(0, 0, 0)
 
 
 def _search(query: str, scope: str | None, limit: int, env: Mapping[str, str] | None) -> list[dict[str, Any]] | None:

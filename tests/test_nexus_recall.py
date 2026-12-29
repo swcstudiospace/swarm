@@ -100,3 +100,9 @@ def test_fetch_blended_pack_over_recorded_surface(monkeypatch):
 def test_fetch_substrate_off_is_local_fallback():
     out = nexus_recall.fetch_blended_pack("anything")
     assert out["source"] == "local_fallback" and out["pack"] == []
+
+
+def test_normalise_limit_below_one_still_admits_first_usable_item():
+    reply = [{"text": ""}, {"text": "first"}, {"text": "second"}]
+    assert [i["text"] for i in nexus_recall._normalise("nexus", reply, 0)] == ["first"]
+    assert [i["text"] for i in nexus_recall._normalise("nexus", reply, -3)] == ["first"]

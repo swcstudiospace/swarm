@@ -246,10 +246,10 @@ class CoreClient:
     def invoke(self, tool: str, *args: str) -> CoreInvocation:
         """Run one allowlisted Core tool with plain-string argv (no shell)."""
         script, leading = self._script_for(tool)
-        for arg in args:
-            if not isinstance(arg, str) or "\x00" in arg:
-                raise CoreRefused("bad-argument", f"Core argv entries must be plain strings, got {arg!r}",
-                                  code=ErrorCode.E_INPUT)
+        invalid = [arg for arg in args if not isinstance(arg, str) or "\x00" in arg]
+        if invalid:
+            raise CoreRefused("bad-argument", f"Core argv entries must be plain strings, got {invalid[0]!r}",
+                              code=ErrorCode.E_INPUT)
         argv = (sys.executable, str(script), *leading, *args)
         try:
             exit_code, stdout, stderr = self._runner(argv, self._timeout_s)
@@ -328,25 +328,15 @@ class CoreClient:
         if repo_root is not None:
             args += ["--repo-root", str(repo_root)]
         inv = self.invoke("workbook-discover", *args)
-        workbooks: list[dict[str, Any]] = []
-        for raw in inv.stdout.splitlines():
-            line = raw.strip()
-            if line.startswith("OK: "):
-                wb, _, resolved = line[len("OK: "):].partition(" -> ")
-                workbooks.append({"workbook_id": wb.strip(), "resolved_path": resolved.strip() or None,
-                                  "resolved": True})
-            elif line.startswith("MISSING: "):
-                body = line[len("MISSING: "):]
-                wb = body.split(" (", 1)[0].strip()
-                workbooks.append({"workbook_id": wb, "resolved_path": None, "resolved": False})
+        workbooks = tuple(filter(None, map(_workbook_row, inv.stdout.splitlines())))
         if inv.exit_code == 0:
             return CoreDiscovery(entry_name=entry_name.strip(), ok=True,
-                                 workbooks=tuple(workbooks), exit_code=inv.exit_code)
+                                 workbooks=workbooks, exit_code=inv.exit_code)
         if inv.exit_code == 1:
             reason = _first_prefixed(inv.stderr, "FAIL:") or _first_prefixed(inv.stdout, "FAIL:") \
                 or "one or more workbooks unresolved (see MISSING lines)"
             return CoreDiscovery(entry_name=entry_name.strip(), ok=False,
-                                 workbooks=tuple(workbooks), reason=reason, exit_code=inv.exit_code)
+                                 workbooks=workbooks, reason=reason, exit_code=inv.exit_code)
         raise CoreRefused(
             "core-contract",
             f"workbook_verifier answered outside its contract: exit {inv.exit_code}, "
@@ -355,19 +345,31 @@ class CoreClient:
         )
 
 
+def _workbook_row(raw: str) -> dict[str, Any] | None:
+    """One `workbook_verifier` report line as a workbook record; None for any other line."""
+    line = raw.strip()
+    if line.startswith("OK: "):
+        wb, _, resolved = line[len("OK: "):].partition(" -> ")
+        return {"workbook_id": wb.strip(), "resolved_path": resolved.strip() or None, "resolved": True}
+    if line.startswith("MISSING: "):
+        wb = line[len("MISSING: "):].split(" (", 1)[0].strip()
+        return {"workbook_id": wb, "resolved_path": None, "resolved": False}
+    return None
+
+
 def _verdict_line(inv: CoreInvocation) -> str:
     """The gate's verdict line: stdout first, stderr as fallback."""
-    for text in (inv.stdout, inv.stderr):
-        for raw in text.splitlines():
-            line = raw.strip()
-            if line.startswith(("PASS:", "FAIL:")):
-                return line
-    return ""
+    return next(
+        (
+            line
+            for text in (inv.stdout, inv.stderr)
+            for line in map(str.strip, text.splitlines())
+            if line.startswith(("PASS:", "FAIL:"))
+        ),
+        "",
+    )
 
 
 def _first_prefixed(text: str, prefix: str) -> str:
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith(prefix):
-            return line[len(prefix):].strip()
-    return ""
+    lines = map(str.strip, text.splitlines())
+    return next((line[len(prefix):].strip() for line in lines if line.startswith(prefix)), "")

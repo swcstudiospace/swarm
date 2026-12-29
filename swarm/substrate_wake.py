@@ -58,9 +58,10 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, NamedTuple, Protocol
 
 from . import runlog, substrate_client
+from .continuum import kernel
 
 # The MCP tools of the queue's claim door (agent-substrate mcp.ts).
 TOOL_QUEUE = "actions_queue"
@@ -202,10 +203,14 @@ def _refusal_rule(detail: str) -> str:
     """The queue words an isError refusal as JSON {"error": <rule>, ...} or as
     prose naming the rule; substrate_client.Outcome keeps the server's own
     text in `detail`. Extract the rule token when it is one of the queue's."""
-    for rule in ("not_open", "not_found", "not_claimant", "bad_request", "redaction_refused", "io"):
-        if rule in detail:
-            return rule
-    return "refused"
+    rules = ("not_open", "not_found", "not_claimant", "bad_request", "redaction_refused", "io")
+    return next((rule for rule in rules if rule in detail), "refused")
+
+
+class _WakeWatch(NamedTuple):
+    """What a wait for an order carries from one look at the queue to the next."""
+
+    last_hint: tuple[int, str] | None
 
 
 class WakeConsumer:
@@ -296,11 +301,10 @@ class WakeConsumer:
         # The claim reply carries the claim, not the order body; read the
         # order back from the queue (the truth) so the caller gets the task.
         order = WorkOrder.from_reply({**value, "status": value.get("status") or "claimed"})
-        for listed in self.queue() or []:
-            if listed.order_id == order.order_id:
-                order = WorkOrder.from_reply({**listed.__dict__, **value,
-                                              "status": value.get("status") or listed.status})
-                break
+        listed = next((item for item in self.queue() or [] if item.order_id == order.order_id), None)
+        if listed is not None:
+            order = WorkOrder.from_reply({**listed.__dict__, **value,
+                                          "status": value.get("status") or listed.status})
         got = ClaimOutcome(
             CLAIMED,
             order=order,
@@ -408,36 +412,42 @@ class WakeConsumer:
         race (REFUSED/not_open) keeps waiting: the order went to the
         consumer that won it, exactly once."""
         deadline = time.monotonic() + max(0.0, float(timeout_s))
-        last_hint = self._wake_hint()
-        while True:
-            orders, _outcome = self.queue_outcome(status="open", repo=repo)
-            if _outcome.status == "off":
-                return ClaimOutcome(OFF, detail=_outcome.detail)
-            if orders:
-                for order in orders:
-                    if engine is not None and order.engine not in (engine, "auto"):
-                        continue
-                    got = self.claim(order.order_id)
-                    if got.status == CLAIMED:
-                        return got
-                    if got.status == OFF:
-                        return got
-                    # REFUSED: another consumer won it (or it closed) — look again.
-                    # UNAVAILABLE: no answer; fall through to the wait.
+
+        def look(watch: _WakeWatch) -> _WakeWatch | kernel.Land[ClaimOutcome | None]:
+            orders, outcome = self.queue_outcome(status="open", repo=repo)
+            if outcome.status == "off":
+                return kernel.Land(ClaimOutcome(OFF, detail=outcome.detail))
+            # REFUSED: another consumer won it (or it closed) — try the next.
+            # UNAVAILABLE: no answer; fall through to the wait.
+            claims = (self.claim(order.order_id) for order in orders or ()
+                      if engine is None or order.engine in (engine, "auto"))
+            settled = next((got for got in claims if got.status in (CLAIMED, OFF)), None)
+            if settled is not None:
+                return kernel.Land(settled)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return kernel.Land(None)
             if self._wake_file is not None and not self._open_order_hinted():
                 # Sleep until the hint changes (a lifecycle write landed) or
                 # the deadline's next poll slice expires.
                 slice_end = min(deadline, time.monotonic() + max(self._poll_s, 0.05))
-                while time.monotonic() < slice_end:
-                    if self._wake_hint() != last_hint:
-                        break
-                    time.sleep(0.01)
-                last_hint = self._wake_hint()
-            else:
-                time.sleep(min(self._poll_s, remaining))
+                self._sleep_until_hint_changes(watch.last_hint, slice_end)
+                return _WakeWatch(self._wake_hint())
+            time.sleep(min(self._poll_s, remaining))
+            return watch
+
+        return kernel.drive(look, _WakeWatch(self._wake_hint()))
+
+    def _sleep_until_hint_changes(self, last_hint: tuple[int, str] | None, slice_end: float) -> None:
+        """Nap until the wake hint differs from `last_hint` or `slice_end` passes."""
+
+        def nap(until: float) -> float | kernel.Land[None]:
+            if time.monotonic() >= until or self._wake_hint() != last_hint:
+                return kernel.Land(None)
+            time.sleep(0.01)
+            return until
+
+        kernel.drive(nap, slice_end)
 
     # -- steering -----------------------------------------------------------------------------------
 
@@ -470,34 +480,35 @@ class WakeConsumer:
             rows = outcome.value.get("rows")
         if not isinstance(rows, list):
             return []
-        notes: list[SteeringNote] = []
-        for row in rows:
-            if not isinstance(row, Mapping):
-                continue
-            raw_payload = row.get("payload")
-            payload: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
-            action = payload.get("action")
-            if action not in actions:
-                continue
-            ts = str(row.get("ts") or "")
-            key = (ts, str(action), str(row.get("session_id") or ""),
-                   json.dumps(payload, sort_keys=True, default=str))
-            if key in self._seen_steering:
-                continue
-            self._seen_steering.add(key)
-            if ts:
-                self._steering_cursor_ts = ts
-            note = SteeringNote(
-                action=str(action),
-                payload=payload,
-                ts=ts,
-                session_id=str(row.get("session_id") or ""),
-                graph_id=str(row.get("graph_id") or payload.get("graph_id") or ""),
-                node_id=str(row.get("node_id") or payload.get("node_id") or ""),
-            )
-            notes.append(note)
-            self._record_steering(note)
-        return notes
+        return [note for row in rows if (note := self._deliver_steering(row, actions)) is not None]
+
+    def _deliver_steering(self, row: Any, actions: frozenset[str]) -> SteeringNote | None:
+        """The note of one ledger row, marked seen and recorded; None when the row is not a new steering note."""
+        if not isinstance(row, Mapping):
+            return None
+        raw_payload = row.get("payload")
+        payload: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        action = payload.get("action")
+        if action not in actions:
+            return None
+        ts = str(row.get("ts") or "")
+        key = (ts, str(action), str(row.get("session_id") or ""),
+               json.dumps(payload, sort_keys=True, default=str))
+        if key in self._seen_steering:
+            return None
+        self._seen_steering.add(key)
+        if ts:
+            self._steering_cursor_ts = ts
+        note = SteeringNote(
+            action=str(action),
+            payload=payload,
+            ts=ts,
+            session_id=str(row.get("session_id") or ""),
+            graph_id=str(row.get("graph_id") or payload.get("graph_id") or ""),
+            node_id=str(row.get("node_id") or payload.get("node_id") or ""),
+        )
+        self._record_steering(note)
+        return note
 
     def _record_steering(self, note: SteeringNote) -> None:
         def write() -> dict[str, Any]:
@@ -522,15 +533,18 @@ class WakeConsumer:
     ) -> list[SteeringNote]:
         """Block until at least one new steering note for this run arrives,
         or `timeout_s` elapses (empty list). Same bounded wait as the wake."""
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        while True:
+
+        def poll(deadline: float) -> float | kernel.Land[list[SteeringNote]]:
             notes = self.poll_steering(graph_id=graph_id, session_id=session_id, actions=actions)
             if notes:
-                return notes
+                return kernel.Land(notes)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return []
+                return kernel.Land([])
             time.sleep(min(self._poll_s, remaining))
+            return deadline
+
+        return kernel.drive(poll, time.monotonic() + max(0.0, float(timeout_s)))
 
     # -- run record ---------------------------------------------------------------------------------
 

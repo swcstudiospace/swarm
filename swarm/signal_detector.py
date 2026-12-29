@@ -17,27 +17,10 @@ SDLC = re.compile(
 )
 
 UPLIFT_ROOT = re.compile(r"^<(BUILD_PROMPT|FIX_PROMPT|RESEARCH_PROMPT|CHANGE_PROMPT|UPLIFTED_PROMPT|uplifted|ultrathink)\b", re.I)
-ORIGINAL_OPEN = "<original"
-ORIGINAL_CLOSE = "</original>"
-
-
-def _index_of_ascii(text: str, needle: str, start: int = 0) -> int:
-    """Forward ASCII case-insensitive index (parity with omp/src/hooks.ts)."""
-    n = len(needle)
-    matched = 0
-    for i in range(start, len(text)):
-        low = text[i].lower()
-        if len(low) == 1 and low == needle[matched].lower():
-            matched += 1
-            if matched == n:
-                return i - n + 1
-        else:
-            matched = 1 if len(low) == 1 and low == needle[0].lower() else 0
-    return -1
-
-
-def _is_ascii_ident(ch: str) -> bool:
-    return len(ch) == 1 and (ch.isalnum() or ch == "_")
+# "<original" as a whole tag name; ASCII case-insensitive (parity with omp/src/hooks.ts).
+# `(?!\w)` is Unicode-aware on purpose: any `str.isalnum()` character continues the tag name here.
+ORIGINAL_OPEN = re.compile(r"(?ai:<original)(?!\w)")
+ORIGINAL_CLOSE = re.compile(r"</original>", re.I | re.A)
 
 
 def extract_unescaped_original(prompt: str) -> str:
@@ -48,31 +31,24 @@ def extract_unescaped_original(prompt: str) -> str:
     t = prompt.strip()
     if not UPLIFT_ROOT.search(t):
         return prompt
-    from_pos = 0
-    while from_pos < len(t):
-        open_idx = _index_of_ascii(t, ORIGINAL_OPEN, from_pos)
-        if open_idx < 0:
-            return prompt
-        after = t[open_idx + len(ORIGINAL_OPEN): open_idx + len(ORIGINAL_OPEN) + 1]
-        if after and _is_ascii_ident(after):
-            from_pos = open_idx + len(ORIGINAL_OPEN)
-            continue
-        gt = t.find(">", open_idx)
-        if gt < 0:
-            return prompt
-        close = _index_of_ascii(t, ORIGINAL_CLOSE, gt + 1)
-        if close < 0:
-            return prompt
-        inner = t[gt + 1 : close]
-        # unescape in order: lt/gt/quot/apos then amp last
-        return (
-            inner.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", '"')
-            .replace("&apos;", "'")
-            .replace("&amp;", "&")
-        )
-    return prompt
+    opening = ORIGINAL_OPEN.search(t)
+    if opening is None:
+        return prompt
+    gt = t.find(">", opening.end())
+    if gt < 0:
+        return prompt
+    closing = ORIGINAL_CLOSE.search(t, gt + 1)
+    if closing is None:
+        return prompt
+    # unescape in order: lt/gt/quot/apos then amp last
+    return (
+        t[gt + 1 : closing.start()]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", '"')
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+    )
 
 
 def classify(text: str) -> str:

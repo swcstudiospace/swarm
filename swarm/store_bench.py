@@ -36,6 +36,8 @@ import math
 import random
 import sys
 import time
+from collections import deque
+from itertools import starmap
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -106,30 +108,25 @@ def load_local_corpus(repo_root: str | Path | None = None) -> list[Any]:
 
     root = Path(repo_root) if repo_root else Path.cwd()
     phases = root / ".planning" / "phases"
-    docs: list[Any] = []
     if not phases.is_dir():
-        return docs
-    for phase_dir in sorted(p for p in phases.iterdir() if p.is_dir()):
-        heading = ""
+        return []
+
+    def phase_doc(phase_dir: Path) -> Any:
         plan = phase_dir / "PLAN.md"
         try:
             text = plan.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-        for line in text.splitlines():
-            if line.startswith("# "):
-                heading = line[2:].strip()
-                break
+        heading = next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), "")
         tokens = recall_blend.tokenize(phase_dir.name.replace("-", " ") + " " + heading)
-        docs.append(
-            recall_blend.Doc(
-                doc_id=phase_dir.name,
-                template=tokens,
-                text=(phase_dir.name + " " + heading).strip(),
-                archetype="phase",
-            )
+        return recall_blend.Doc(
+            doc_id=phase_dir.name,
+            template=tokens,
+            text=(phase_dir.name + " " + heading).strip(),
+            archetype="phase",
         )
-    return docs
+
+    return [phase_doc(p) for p in sorted(p for p in phases.iterdir() if p.is_dir())]
 
 
 def _cross_project_docs() -> tuple[list[Any], str]:
@@ -151,19 +148,20 @@ def _cross_project_docs() -> tuple[list[Any], str]:
         return [], "cross_project_corpus: %s" % reason
     from swarm import recall_blend
 
-    docs = []
+    docs: list[Any] = []
     corpus = result.get("corpus") or {}
     if isinstance(corpus, Mapping):
-        for archetype, samples in corpus.items():
+
+        def archetype_doc(archetype: Any, samples: Any) -> Any:
             n = len(samples) if isinstance(samples, (list, tuple)) else 0
-            docs.append(
-                recall_blend.Doc(
-                    doc_id="xpc:%s" % archetype,
-                    template=recall_blend.tokenize(str(archetype)),
-                    text="%s %d samples" % (archetype, n),
-                    archetype=str(archetype),
-                )
+            return recall_blend.Doc(
+                doc_id="xpc:%s" % archetype,
+                template=recall_blend.tokenize(str(archetype)),
+                text="%s %d samples" % (archetype, n),
+                archetype=str(archetype),
             )
+
+        docs.extend(starmap(archetype_doc, corpus.items()))
     return docs, "cross_project_corpus advertised; %d archetypes" % len(docs)
 
 
@@ -176,18 +174,14 @@ def _scale_corpus(base: list[Any], scale: int, seed: int = 42) -> list[Any]:
     from swarm import recall_blend
 
     rng = random.Random(seed)
-    vocab: list[str] = []
-    for doc in base:
-        vocab.extend(sorted(doc.template))
-    vocab = sorted(set(vocab)) or ["plan", "wave", "gate"]
-    docs = list(base)
-    i = 0
-    while len(docs) < scale:
+    vocab = sorted({token for doc in base for token in doc.template}) or ["plan", "wave", "gate"]
+
+    def synthetic(i: int) -> Any:
         tokens = frozenset(rng.sample(vocab, k=min(3, len(vocab))))
         text = " ".join(sorted(tokens))
-        docs.append(recall_blend.Doc(doc_id="synth-%04d" % i, template=tokens, text=text, archetype="synthetic"))
-        i += 1
-    return docs
+        return recall_blend.Doc(doc_id="synth-%04d" % i, template=tokens, text=text, archetype="synthetic")
+
+    return [*base, *map(synthetic, range(scale - len(base)))]
 
 
 # ---- lever (a): Greptime batching ------------------------------------------
@@ -255,7 +249,9 @@ def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> di
     hits = misses = stale_hits = index_reads = max_lag = 0
     view_ms_samples: list[float] = []
     index_ms_samples: list[float] = []
-    for i in range(replays):
+
+    def replay(i: int) -> None:
+        nonlocal hits, index_reads, max_lag, misses, stale_hits
         if i > 0 and i % bump_every == 0:
             truth["generation"] += 1
             frontier_cache.publish_frontier(graph, dict(truth), client=plane)
@@ -289,6 +285,9 @@ def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> di
                 stale_hits += 1
         else:
             misses += 1
+
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
+    deque(map(replay, range(replays)), maxlen=0)
     try:
         plane.delete(frontier_cache._frontier_key(graph))
     except Exception:
@@ -391,7 +390,9 @@ def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12, client: Any =
     stale_hits = 0
     index_reads = 0
     max_lag = 0  # max (truth generation - served generation) over hits
-    for i in range(replays):
+
+    def replay(i: int) -> None:
+        nonlocal hits, index_reads, max_lag, misses, stale_hits
         if i > 0 and i % bump_every == 0:
             # Wave boundary: index truth + view cache move together;
             # the process generation is stale until the mismatch read.
@@ -416,6 +417,8 @@ def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12, client: Any =
                 stale_hits += 1
         else:
             misses += 1
+
+    deque(map(replay, range(replays)), maxlen=0)
     frontier_cache.reset()
     hit_rate = hits / replays if replays else 0.0
     before_ms = replays * _SIM["index_ms"]
@@ -472,33 +475,37 @@ def bench_timescale_index(
     base = local + xpc_docs
     corpus = _scale_corpus(base, scale)
     inverted: dict[str, list[str]] = {}
-    for doc in corpus:
-        for token in doc.template:
-            inverted.setdefault(token, []).append(doc.doc_id)
+
+    def post(token: str, doc_id: str) -> None:
+        inverted.setdefault(token, []).append(doc_id)
+
+    deque(starmap(post, ((token, doc.doc_id) for doc in corpus for token in doc.template)), maxlen=0)
 
     def timed(fn: Any) -> float:
-        samples = []
-        for _ in range(5):
+        def sample(_: int) -> float:
             start = time.perf_counter()
             fn()
-            samples.append((time.perf_counter() - start) * 1000.0)
-        return sorted(samples)[len(samples) // 2]
+            return (time.perf_counter() - start) * 1000.0
+
+        samples = sorted(map(sample, range(5)))
+        return samples[len(samples) // 2]
 
     before_ms = 0.0
     after_ms = 0.0
     match_counts: list[int] = []
-    for template_text, _text in queries:
+
+    def measure(template_text: str, _text: str) -> None:
+        nonlocal after_ms, before_ms
         template = recall_blend.tokenize(template_text)
         before_ms += timed(lambda: _scan_query(corpus, template))
 
         def indexed() -> list[str]:
-            found: set[str] = set()
-            for token in template:
-                found.update(inverted.get(token, []))
-            return sorted(found)
+            return sorted(set[str]().union(*(inverted.get(token, []) for token in template)))
 
         after_ms += timed(indexed)
         match_counts.append(len(_scan_query(corpus, template)))
+
+    deque(starmap(measure, queries), maxlen=0)
     return _lever(
         "timescale_index",
         before={"scan_ms_per_query_set": round(before_ms, 4), "queries": len(queries)},
@@ -651,11 +658,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
-        for lever in report["levers"]:
+        def print_lever(lever: Any) -> None:
             print("%s: source=%s" % (lever["name"], lever["source"]))
             print("  before=%s" % lever["before"])
             print("  after=%s" % lever["after"])
             print("  %s" % lever["methodology"])
+
+        deque(map(print_lever, report["levers"]), maxlen=0)
     return 0
 
 

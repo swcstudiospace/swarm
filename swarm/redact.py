@@ -50,7 +50,10 @@ import re
 import threading
 from array import array
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterable
+from itertools import accumulate, chain, compress, islice, repeat, takewhile
+from operator import gt, itemgetter
 
 from ._native_loader import load_native, pure_python_requested
 
@@ -88,7 +91,16 @@ _PASS_CONTEXT = frozenset({"db", "database", "sql", "mysql", "pg", "postgres", "
 # Whole-word names too generic for the prose-prone `name: value` and `--flag value` forms; `=` and JSON pairs keep them.
 _WEAK_TOKENS = frozenset({"auth", "oauth", "private", "signing", "cookie", "cookies", "authentication", "authorization",
                           "authorisation", "bearer"})
+_STRICT_TOKENS = _SENSITIVE_TOKENS - _WEAK_TOKENS
+# the (previous token, token) pairs that make a credential name
+_CONTEXT_PAIRS = frozenset(
+    (before, token)
+    for contexts, tokens in ((_KEY_PREFIXES, _KEY_WORDS), (_PASS_CONTEXT, _PASS_TOKENS), (_PLURAL_CONTEXT, _PLURAL_WORDS))
+    for before in contexts
+    for token in tokens)
 _Add = Callable[[tuple[int, int]], None]  # the span sink every detector reports into (the spans list's append)
+# Runs an iterator to its end for the side effects of producing its items (`map(step, ...)`, `iter(step, False)`); keeps nothing.
+_consume: Callable[[Iterable[object]], None] = deque[object](maxlen=0).extend
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
@@ -102,22 +114,13 @@ def _name_tokens(name: str) -> list[str]:
 
 
 def _sensitive(toks: list[str], *, strict: bool) -> bool:
-    if len(toks) > 1 and toks[-1] in _PATH_TOKENS:
-        return False
-    for i, t in enumerate(toks):
-        if t in _SENSITIVE_TOKENS:
-            if not (strict and t in _WEAK_TOKENS):
-                return True
-        elif t.endswith(_SENSITIVE_SUFFIXES):
+    if len(toks) > 1:
+        if toks[-1] in _PATH_TOKENS:
+            return False
+        if not _CONTEXT_PAIRS.isdisjoint(zip(toks, toks[1:])):
             return True
-        elif i > 0:
-            if t in _KEY_WORDS and toks[i - 1] in _KEY_PREFIXES:
-                return True
-            if t in _PASS_TOKENS and toks[i - 1] in _PASS_CONTEXT:
-                return True
-            if t in _PLURAL_WORDS and toks[i - 1] in _PLURAL_CONTEXT:
-                return True
-    return False
+    return (not (_STRICT_TOKENS if strict else _SENSITIVE_TOKENS).isdisjoint(toks)
+            or any([token.endswith(_SENSITIVE_SUFFIXES) for token in toks]))
 
 
 def is_sensitive_key(name: object) -> bool:
@@ -220,35 +223,47 @@ _EOL_RE = re.compile(r"[\r\n]")
 #   * a detector that sees a quote where it expects the start of a value asks the lexer: OPEN gives the value's end, a quote the lexer takes
 #     for a CLOSE or for prose is read like an opener of its own kind that nothing in the lexer's view contradicts (the next quote of its
 #     kind, else the end of the line): over-redacting, never leaving a suffix of the value readable.
-_LEX_RE = re.compile("[\"'#]")
+_QUOTE_RE = re.compile("[\"']")
+_HASH_RE = re.compile("#")
 _COMMENT_LEAD = frozenset(" \t\r\n;&|(")
 _PROSE_FLAG = "-"
 _CONTENT, _OPEN, _CLOSE = 0, 1, 2
 _UNCLOSED, _CLOSED, _CUT = 0, 1, 2
 
 
+def _run_start(s: str, end: int, chars: str) -> int:
+    """Where the run of `chars` that ends at s[:end] starts. A short window is looked at first: the cost follows the run's length, not `end`."""
+    if end > 24:
+        kept = s[end - 24:end].rstrip(chars)
+        if kept:
+            return end - 24 + len(kept)
+        if end > 4096:
+            kept = s[end - 4096:end].rstrip(chars)
+            if kept:
+                return end - 4096 + len(kept)
+    return len(s[:end].rstrip(chars))
+
+
 def _prose_quote(s: str, p: int) -> bool:
     """Whether the plain quote at s[p] sits right after a letter or digit that is not part of a flag word (`it's`, `users'`, not `-p'x'`)."""
     if p == 0 or s[p - 1] not in _ALNUM:
         return False
-    i = p - 1
-    while i > 0 and s[i - 1] in _ALNUM:
-        i -= 1
+    kept = s[p - 24:p].rstrip(_ALNUM) if p > 24 else ""
+    i = p - 24 + len(kept) if kept else _run_start(s, p, _ALNUM)
     return not (i > 0 and s[i - 1] == _PROSE_FLAG)
+
+
+# a quote preceded by an even number of backslashes
+_PLAIN_QUOTE_RES = {q: re.compile(rf"(?<!\\)(?:\\\\)*{q}") for q in "\"'"}
 
 
 def _mate(s: str, p: int, stop: int) -> int:
     """The next PLAIN quote of s[p]'s kind before `stop` (the end of its comment line), or -1: the mate that closes a prose quote's segment."""
-    c = s[p]
-    q = s.find(c, p + 1, stop)
-    while q >= 0:
-        r = q
-        while r > 0 and s[r - 1] == "\\":
-            r -= 1
-        if (q - r) % 2 == 0:
-            return q
-        q = s.find(c, q + 1, stop)
-    return -1
+    q = s.find(s[p], p + 1, stop)
+    if q < 0 or s[q - 1] != "\\":
+        return q
+    m = _PLAIN_QUOTE_RES[s[p]].search(s, p + 1, stop)
+    return m.end() - 1 if m else -1
 
 
 def _comment_at(s: str, p: int) -> bool:
@@ -257,14 +272,18 @@ def _comment_at(s: str, p: int) -> bool:
         return True
     if s[p - 1] not in _COMMENT_LEAD:
         return False
-    r = p - 1  # an escaped blank or joiner (`\ #`, `\;#`) does not start a word
-    while r > 0 and s[r - 1] == "\\":
-        r -= 1
-    return (p - 1 - r) % 2 == 0
+    # an escaped blank or joiner (`\ #`, `\;#`) does not start a word
+    return p < 2 or s[p - 2] != "\\" or (p - 1 - _run_start(s, p - 1, "\\")) % 2 == 0
 
 
 _WORD_BREAK_RE = re.compile(r"[ \t;&]")
 _BLANK_RE = re.compile(r"[ \t]")
+
+
+def _word_break(s: str, a: int, b: int, joiners: bool) -> bool:
+    """Whether s[a:b], outside quotes, ends a value word: a blank that no backslash escapes, or (`joiners`) a `;` or `&`."""
+    pat = _WORD_BREAK_RE if joiners else _BLANK_RE
+    return any(s[m.start()] in ";&" or m.start() == 0 or s[m.start() - 1] != "\\" for m in pat.finditer(s, a, b))
 
 
 def _value_starts(line: str) -> list[tuple[int, bool]]:
@@ -272,39 +291,129 @@ def _value_starts(line: str) -> list[tuple[int, bool]]:
     of `NAME<sep>` (`=` is tested loosely, `:` strictly, as in `_scan`; a `//` after `NAME:` is a URL scheme, not a value), of a
     `"NAME": ` / `\\"NAME\\": ` pair (as in `_pair_spans`), of a `["NAME"] =` subscript, or of `--flag<blank>` (strict). A NAME or pair value stops at `;` and `&` too
     (`_NAME_BARE_RE`); a flag value does not (`_FLAG_BARE_RE`)."""
-    out: list[tuple[int, bool]] = []
-    for m in _NAME_SEP_RE.finditer(line):
-        eq = "=" in m.group(2)
-        if not eq and line.startswith("//", m.end()):
-            continue
-        if _name_hit(m.group(1), eq):
-            out.append((m.end(), True))
-    for m in _FLAG_SEP_RE.finditer(line):
-        if _name_hit(m.group(1), False):
-            out.append((m.end(), False))
-    for m in _PAIR_RE.finditer(line):
-        if is_sensitive_key(m.group("name")):
-            out.append((m.end(), True))
-    for m in _SUBSCRIPT_RE.finditer(line):
-        if is_sensitive_key(m.group(2)):
-            out.append((m.end(), True))
-    for m in _ESC_PAIR_RE.finditer(line):
-        if len(m.group("bs")) % 2 == 1 and is_sensitive_key(m.group("name")):
-            out.append((m.end(), True))
+    out = [(m.end(), True) for m in _NAME_SEP_RE.finditer(line)
+           if ("=" in m.group(2) or not line.startswith("//", m.end())) and _name_hit(m.group(1), "=" in m.group(2))]
+    out += [(m.end(), False) for m in _FLAG_SEP_RE.finditer(line) if _name_hit(m.group(1), False)]
+    out += [(m.end(), True) for m in _PAIR_RE.finditer(line) if is_sensitive_key(m.group("name"))]
+    out += [(m.end(), True) for m in _SUBSCRIPT_RE.finditer(line) if is_sensitive_key(m.group(2))]
+    out += [(m.end(), True) for m in _ESC_PAIR_RE.finditer(line)
+            if len(m.group("bs")) % 2 == 1 and is_sensitive_key(m.group("name"))]
     out.sort()
     return out
 
 
-def _word_break(s: str, a: int, b: int, joiners: bool) -> bool:
-    """Whether s[a:b], outside quotes, ends a value word: a blank that no backslash escapes, or (`joiners`) a `;` or `&`."""
-    pat = _WORD_BREAK_RE if joiners else _BLANK_RE
-    k = a
-    while (m := pat.search(s, k, b)) is not None:
-        k = m.start()
-        if s[k] in ";&" or k == 0 or s[k - 1] != "\\":
-            return True
-        k += 1
-    return False
+class _Comment:
+    """One comment of the lexer's pass: its line's end and the value word (of a sensitive name) that is open in it, if any."""
+    __slots__ = ("s", "stop", "starts", "due", "word_open", "scanned", "joins", "mate")
+
+    def __init__(self, s: str, p: int) -> None:
+        eol = _EOL_RE.search(s, p)
+        self.s = s
+        self.stop = eol.start() if eol else len(s)
+        # where each value of a sensitive name starts and whether it also ends at `;`/`&`, ascending
+        self.starts = [(p + k, joins) for k, joins in _value_starts(s[p:self.stop])]
+        self.due = 0  # the first of `starts` not yet taken up
+        self.word_open = False  # a value word is open ...
+        self.scanned = 0  # ... and the text before here is checked for the word's end (no break in it)
+        self.joins = True  # whether that word ends at a `;` or `&` as well as at a blank
+        self.mate = -1  # the mate of a prose quote that opened a quoted segment of that word: the blanks up to it are inside the quotes
+
+    def _start_value(self, start: tuple[int, bool]) -> None:
+        st, joins = start
+        if self.word_open and st > self.scanned:  # only the text past the cursor is scanned: every character of the comment is scanned once
+            self.word_open = not _word_break(self.s, self.scanned, st, self.joins)
+            self.scanned = st
+        if self.word_open:  # a second reading of the same word (`--password :;` is also `password :`): the detectors take the union, the longer word
+            self.joins = self.joins and joins
+        else:
+            self.word_open, self.scanned, self.joins = True, st, joins
+
+    def in_value(self, p: int, level: int, quoted: bool) -> bool:
+        """Whether the quote mark at s[p] lies in a value word (else it is comment prose); `quoted`: a quote is open at that point."""
+        if not self.starts:
+            return False
+        starts = self.starts
+        if self.due < len(starts) and starts[self.due][0] <= p:
+            due = bisect_right(starts, (p, True), self.due)
+            if not quoted:
+                _consume(map(self._start_value, starts[self.due:due]))
+            self.due = due
+        if self.word_open and not quoted and p > self.scanned:
+            self.word_open = not _word_break(self.s, self.scanned, p, self.joins)
+            self.scanned = p
+        if not self.word_open:
+            return False
+        if not quoted and level == 0 and p > self.mate and _prose_quote(self.s, p):
+            # `ab'c d'ef` in a comment: the prose quote opens a quoted segment that its mate on the line closes; the blanks in between are
+            # inside the quotes, so the word goes on past them (the reader's rule for the same word outside a comment)
+            mate = _mate(self.s, p, self.stop)
+            if mate >= 0:
+                self.mate = self.scanned = mate
+        if p >= self.scanned:
+            self.scanned = p + 1
+        return True
+
+
+def _uncount(cnt: dict[int, int], key: int) -> None:
+    cnt[key] -= 1
+
+
+def _end_above(depth: int, i: int, cut: bool, stack: list[int], kstack: list[int], cnt: dict[int, int], link: array[int],
+               how: bytearray) -> None:
+    """Mark i ends the open quotes above the lowest `depth` ones; `cut` records an enclosing close (else `how` stays UNCLOSED)."""
+    ended = stack[depth:]
+    _consume(map(link.__setitem__, ended, repeat(i)))
+    if cut:
+        _consume(map(how.__setitem__, ended, repeat(_CUT)))
+    _consume(map(_uncount, repeat(cnt), kstack[depth:]))
+    del stack[depth:], kstack[depth:]
+
+
+class _Comments:
+    """The `#` side of one lexer pass: which comment is running, and what its line's end does to the quotes it opened."""
+    __slots__ = ("s", "stack", "kstack", "cnt", "link", "hashes", "done", "current", "stop", "event")
+
+    def __init__(self, s: str, stack: list[int], kstack: list[int], cnt: dict[int, int], link: array[int]) -> None:
+        self.s, self.stack, self.kstack, self.cnt, self.link = s, stack, kstack, cnt, link  # the pass's own open-quote state
+        self.hashes = [m.start() for m in _HASH_RE.finditer(s)]
+        self.done = 0  # how many of `hashes` are dealt with
+        self.current: _Comment | None = None  # the latest comment, until a `#` or mark comes after its line
+        self.stop = -1  # the end of the latest comment's line
+        self.event = self.hashes[0]  # nothing but quotes happens before this position
+
+    def _end(self, i: int) -> None:
+        """Rule (a): no quote a comment opened outlives its line. Called for the first `#` or mark (number `i`) at or after that line's end."""
+        self.current = None
+        if self.stack:
+            # the mark that ends them is number `i`; `how` stays UNCLOSED, so the values they opened run to the end of their lines
+            _consume(map(self.link.__setitem__, self.stack, repeat(i)))
+            self.stack.clear()
+            self.kstack.clear()
+            self.cnt.clear()
+
+    def _hash(self, h: int, i: int) -> None:
+        if self.current is not None and h >= self.stop:
+            self._end(i)
+        if h >= self.stop and not self.stack and _comment_at(self.s, h):  # a `#` inside a comment, or inside a quote, is plain text
+            self.current = _Comment(self.s, h)
+            self.stop = self.current.stop
+
+    def take(self, due: int, i: int) -> None:
+        """Deal with the `#`s before number `due`, all of them ahead of mark `i`."""
+        _consume(map(self._hash, self.hashes[self.done:due], repeat(i)))
+        self.done = due
+
+    def advance(self, p: int, i: int) -> None:
+        """Everything that happens between the previous mark and mark `i` at s[p]: comments that start or end."""
+        hashes = self.hashes
+        due = bisect_left(hashes, p, self.done)
+        if due != self.done:
+            self.take(due, i)
+        if self.current is not None and p >= self.stop:
+            self._end(i)
+        self.event = hashes[due] if due < len(hashes) else len(self.s)
+        if self.current is not None:
+            self.event = min(self.event, self.stop)
 
 
 class _Lexer:
@@ -326,105 +435,64 @@ class _Lexer:
     nxl: array[int] | None
 
     def __init__(self, s: str) -> None:
-        pos, lvl, link = array("i"), array("i"), array("i")
-        role, how = bytearray(), bytearray()
-        pos_add, lvl_add, link_add, role_add, how_add = pos.append, lvl.append, link.append, role.append, how.append
+        # the marks are found in one go and every column starts out as "unescaped content"; the pass below only records what differs
+        pos = array("i", map(re.Match.start, _QUOTE_RE.finditer(s)))
+        n = len(pos)
+        lvl, link = array("i", [0]) * n, array("i", [-1]) * n
+        role, how = bytearray(n), bytearray(n)
         stack: list[int] = []  # the marks of the open quotes ...
         kstack: list[int] = []  # ... and their keys (`level << 1 | is_apostrophe`)
         cnt: dict[int, int] = {}
-        i = 0
-        skip_to = -1
-        starts: list[tuple[int, bool]] = []  # the value spans of the comment in progress: where each starts and whether it also ends at `;`/`&`, ascending
-        si = 0
-        vact = False  # a value word of that comment is open ...
-        vscan = 0  # ... and the text before here is checked for the word's end (no break in it); the text from here on is not yet
-        vjoin = True  # whether that word ends at a `;` or `&` as well as at a blank
-        vseg = -1  # the mate of a prose quote that opened a quoted segment of that word: the blanks up to it are inside the quotes
-        comment_open = False  # a comment began and no mark has come after its line yet: the first mark after that line closes the quotes it opened
-        for mm in _LEX_RE.finditer(s):
-            p = mm.start()
-            if comment_open and p >= skip_to:  # rule (a): the comment's line has ended; no quote it opened outlives that line
-                comment_open = False
-                for o in stack:
-                    link[o] = i  # the mark that ends it; `how` stays UNCLOSED, so the value it opened runs to the end of its line
-                stack.clear()
-                kstack.clear()
-                cnt.clear()
-            if s[p] == "#":  # a `#` inside a comment, or inside a quote, is plain text
-                if p >= skip_to and not stack and _comment_at(s, p):
-                    eol = _EOL_RE.search(s, p)
-                    skip_to = eol.start() if eol else len(s)
-                    starts = [(p + k, j) for k, j in _value_starts(s[p:skip_to])]
-                    si, vact = 0, False
-                    comment_open = True
-                continue
-            r = p
-            while r and s[r - 1] == "\\":
-                r -= 1
-            q1 = s[p] == "'"
-            level = (p - r) if (p - r) & 1 else 0
-            key = (level << 1) | q1
-            pos_add(p)
-            lvl_add(level)
-            role_add(_CONTENT)
-            link_add(-1)
-            how_add(_UNCLOSED)
-            in_comment = p < skip_to
-            if in_comment:  # a quote in a comment is prose unless it lies in the value span of a sensitive name (the rules above)
-                while si < len(starts) and starts[si][0] <= p:
-                    st, joins = starts[si]
-                    if not stack:
-                        if vact and st > vscan:  # only the text past the cursor is scanned: every character of the comment is scanned once
-                            vact = not _word_break(s, vscan, st, vjoin)
-                            vscan = st
-                        if vact:  # a second reading of the same word (`--password :;` is also `password :`): the detectors take the union, the longer word
-                            vjoin = vjoin and joins
-                        else:
-                            vact, vscan, vjoin = True, st, joins
-                    si += 1
-                if vact and not stack and p > vscan:
-                    vact = not _word_break(s, vscan, p, vjoin)
-                    vscan = p
-                if not vact:  # comment prose: a CONTENT mark, it opens and closes nothing
-                    i += 1
-                    continue
-                if not stack and level == 0 and p > vseg and _prose_quote(s, p):
-                    # `ab'c d'ef` in a comment: the prose quote opens a quoted segment that its mate on the line closes; the blanks in between are
-                    # inside the quotes, so the word goes on past them (the reader's rule for the same word outside a comment)
-                    mate = _mate(s, p, skip_to)
-                    if mate >= 0:
-                        vseg = vscan = mate
-            if level == 0:  # a plain quote ends the escaped quotes of its kind on top of the stack
-                while kstack:
-                    k = kstack[-1]
-                    if k < 2 or (k & 1) != q1:
-                        break
-                    kstack.pop()
-                    o = stack.pop()
-                    cnt[k] -= 1
-                    link[o] = i
-                    if cnt.get(key):  # the plain quote closes a quote that holds the escaped one (`"mysql -p\\"x"`); with none it ends nothing
-                        how[o] = _CUT
+        comments = _Comments(s, stack, kstack, cnt, link) if n and "#" in s else None
+        skip_to = -1  # the end of the latest comment's line
+        comment: _Comment | None = None  # that comment
+        event = comments.event if comments else len(s)  # nothing but quotes happens before this position
+
+        def mark(i: int, p: int) -> None:
+            nonlocal event, skip_to, comment
+            if comments is not None and p >= event:
+                comments.advance(p, i)
+                event, skip_to, comment = comments.event, comments.stop, comments.current
+            apostrophe = s[p] == "'"
+            before = s[p - 1] if p else ""
+            level = 0
+            if before == "\\":
+                run = 1 if p < 2 or s[p - 2] != "\\" else p - _run_start(s, p, "\\")
+                if run & 1:
+                    level = lvl[i] = run
+            key = (level << 1) | apostrophe
+            # a quote in a comment is prose unless it lies in the value span of a sensitive name (the rules above)
+            if p < skip_to and comment is not None and not comment.in_value(p, level, bool(stack)):
+                return  # comment prose: a CONTENT mark, it opens and closes nothing
+            if not level and kstack and kstack[-1] >= 2 and kstack[-1] & 1 == apostrophe:
+                # a plain quote ends the escaped quotes of its kind on top of the stack
+                escaped = sum(1 for _ in takewhile(lambda k: k >= 2 and k & 1 == apostrophe, reversed(kstack)))
+                # the plain quote closes a quote that holds the escaped one (`"mysql -p\\"x"`); with none it ends nothing
+                _end_above(len(kstack) - escaped, i, bool(cnt.get(key)), stack, kstack, cnt, link, how)
             if cnt.get(key):
-                while True:
-                    k = kstack.pop()
-                    o = stack.pop()
-                    cnt[k] -= 1
-                    link[o] = i
-                    if k == key:
-                        how[o] = _CLOSED
-                        role[i] = _CLOSE
-                        link[i] = o
-                        break
-                    how[o] = _CUT
-            elif level or not _prose_quote(s, p):
+                if kstack[-1] != key:  # this close cuts the quotes opened inside it: nearly always exactly one, ended right here
+                    cnt[kstack.pop()] -= 1
+                    cut = stack.pop()
+                    link[cut], how[cut] = i, _CUT
+                    if kstack[-1] != key:
+                        depth = next(d for d in range(len(kstack) - 2, -1, -1) if kstack[d] == key) + 1
+                        _end_above(depth, i, True, stack, kstack, cnt, link, how)
+                o = stack.pop()
+                kstack.pop()
+                cnt[key] -= 1
+                link[o] = i
+                how[o] = _CLOSED
+                role[i] = _CLOSE
+                link[i] = o
+            elif level or before not in _ALNUM or not before or not _prose_quote(s, p):
                 role[i] = _OPEN
                 stack.append(i)
                 kstack.append(key)
                 cnt[key] = cnt.get(key, 0) + 1
-            if in_comment:
-                vscan = max(vscan, p + 1)
-            i += 1
+
+        _consume(map(mark, range(n), pos))
+        if comments is not None:  # a `#` after the last mark can still end the comment that left quotes open
+            comments.take(len(comments.hashes), n)
         self.pos, self.lvl, self.role, self.link, self.how = pos, lvl, role, link, how
         self._top = self._par = self._lost = self.nx0 = self.nxl = None
 
@@ -434,14 +502,17 @@ class _Lexer:
         top, par = array("i", [-1]) * n, array("i", [-1]) * n
         role, link = self.role, self.link
         stack: list[int] = []
-        for i in range(n):
-            while stack and link[stack[-1]] == i:  # the quotes that end at mark i
-                stack.pop()
+
+        def visit(i: int) -> None:
+            if stack and link[stack[-1]] == i:  # the quotes that end at mark i
+                del stack[next((d + 1 for d in range(len(stack) - 2, -1, -1) if link[stack[d]] != i), 0):]
             if role[i] == _OPEN:
                 if stack:
                     par[i] = stack[-1]
                 stack.append(i)
             top[i] = stack[-1] if stack else -1
+
+        _consume(map(visit, range(n)))
         self._top, self._par = top, par
         return top, par
 
@@ -479,7 +550,8 @@ class _Lexer:
             last0 = [-1, -1]
             lastk: dict[int, int] = {}
             pos, lvl = self.pos, self.lvl
-            for i in range(n - 1, -1, -1):
+
+            def visit(i: int) -> None:
                 k = (lvl[i] << 1) | (1 if s[pos[i]] == "'" else 0)
                 nx0[i] = last0[k & 1]
                 nxl[i] = lastk.get(k, -1)
@@ -487,8 +559,13 @@ class _Lexer:
                     last0[k & 1] = i
                 else:
                     lastk[k] = i
+
+            _consume(map(visit, range(n - 1, -1, -1)))
             self.nx0, self.nxl = nx0, nxl
         return self.nx0, self.nxl
+
+
+_BACKSLASHES_RE = re.compile(r"\\*")
 
 
 class _Reader:
@@ -528,9 +605,11 @@ class _Reader:
             return c, j + 1 - i, 0
         if c != "\\":
             return None
-        r = j
-        while s[r:r + 1] == "\\":
-            r += 1
+        r = j + 1
+        if s[r:r + 1] == "\\":
+            backslashes = _BACKSLASHES_RE.match(s, r)
+            assert backslashes is not None  # `*` matches at every position
+            r = backslashes.end()
         run = r - j
         q = s[r:r + 1]
         if run % 2 == 1 and (q == '"' or q == "'"):
@@ -593,32 +672,42 @@ class _Reader:
                 return i, 0
             end, close = m.end(), 0
         quoted = close > 0
+        if end < len(s) and (s[end] in "\"'\\$" or (quoted and s[end] not in _GLUE_STOPS and bare_re.match(s, end))):
+            return self._read_on(end, close, quoted, bare_re)
+        return end, close
+
+    def _read_on(self, end: int, close: int, quoted: bool, bare_re: re.Pattern[str]) -> tuple[int, int]:
+        """`read` past the first segment of a word that may go on: `end`, `close` and `quoted` describe what is read so far."""
+        s = self.s
         n = len(s)
-        lex = None
         nxt = -1  # the number of the mark that follows the last segment, when that segment was a closed quote
-        while end < n:
+
+        def segment() -> bool:
+            """Take the next segment of the word; False when the word has ended."""
+            nonlocal end, close, quoted, nxt
+            if end >= n:
+                return False
             if nxt >= 0:  # the next quote starts exactly here and the lexer closes it: one step, no re-reading (`\\"a\\"\\"b\\"...`)
                 lex = self.lex
                 if nxt < len(lex.pos) and lex.pos[nxt] - lex.lvl[nxt] == end and lex.role[nxt] == _OPEN and lex.how[nxt] == _CLOSED:
                     t = lex.link[nxt]
                     end, close, nxt = lex.pos[t] + 1, (lex.lvl[nxt] + 1 if lex.lvl[nxt] else 1), t + 1
-                    continue
+                    return True
             c = s[end]
             if c == '"' or c == "'" or c == "\\" or c == "$":
                 op = self.opener(end)
                 if op is None:
                     m = bare_re.match(s, end)
                     if not m:
-                        break
+                        return False
                     end, quoted, nxt = m.end(), False, -1
-                    continue
-                if lex is None:
-                    lex = self.lex
+                    return True
+                lex = self.lex
                 qpos = end + op[1] - 1
                 k = nxt if 0 <= nxt < len(lex.pos) and lex.pos[nxt] == qpos else lex.index(qpos)
                 role = lex.role[k] if k >= 0 else _CONTENT
                 if role == _CLOSE:
-                    break
+                    return False
                 if role == _OPEN and lex.lvl[k] == op[2]:
                     if lex.how[k] == _CLOSED:
                         t = lex.link[k]
@@ -633,7 +722,10 @@ class _Reader:
             elif quoted and c not in _GLUE_STOPS and (m := bare_re.match(s, end)):
                 end, quoted, nxt = m.end(), False, -1
             else:
-                break
+                return False
+            return True
+
+        _consume(iter(segment, False))
         return end, close
 
     def prose_end(self, qpos: int) -> tuple[int, int]:
@@ -670,18 +762,21 @@ class _Reader:
         after `=` with a character right behind it is not taken for the close of the enclosing quote (`Cookie: a=1; session="x"`: it opens a
         cookie value; `'... Basic dXNlcg==' url` closes, a blank or the end of the text follows): the next enclosing quote out is tried (at
         most 4 levels, then -1: the caller reads to the end of the line)."""
-        lex, s = self.lex, self.s
+        lex = self.lex
         m = bisect_left(lex.pos, p) - 1
         o = lex.top[m] if m >= 0 else -1
-        for _ in range(4):
-            if o < 0 or lex.how[o] == _UNCLOSED:
-                return -1
-            t = lex.link[o]
-            end = lex.pos[t] - lex.lvl[t]
-            if end == 0 or s[end - 1] != "=" or s[lex.pos[t] + 1:lex.pos[t] + 2] in ("", " ", "\t"):
-                return end
-            o = lex.par[o]
-        return -1
+        return self._end_of_enclosing(o, 4)
+
+    def _end_of_enclosing(self, o: int, levels: int) -> int:
+        """`enclosing_end` from the quote of mark `o` outward, over at most `levels` quotes."""
+        lex, s = self.lex, self.s
+        if o < 0 or lex.how[o] == _UNCLOSED:
+            return -1
+        t = lex.link[o]
+        end = lex.pos[t] - lex.lvl[t]
+        if end == 0 or s[end - 1] != "=" or s[lex.pos[t] + 1:lex.pos[t] + 2] in ("", " ", "\t"):
+            return end
+        return self._end_of_enclosing(lex.par[o], levels - 1) if levels > 1 else -1
 
 
 # "name": "value", 'name': 'value', "name": 'value' (JSON, Python repr, JS).
@@ -770,7 +865,8 @@ _CLI_UID_GID_RE = re.compile(r"[0-9]{1,10}:[0-9]{1,10}")
 _CLI_OPTION_RE = re.compile(r"(?<![A-Za-z0-9-])(?:(?:--user|--proxy-user|-u)(=|(?=[ \t]))|(-pass(?:in|out)?)(?=[ \t]))")
 _CLI_CORE_RE = re.compile(r"[A-Za-z0-9_./-]+")
 _CLI_NOT_LEAD = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
-_CLI_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")  # no `_`: no command name has one, `__mysql` is emphasis
+_CLI_LEAD_RE = re.compile(r"[A-Za-z0-9-]")  # the characters of `_CLI_NOT_LEAD`
+_CLI_NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"  # no `_`: no command name has one, `__mysql` is emphasis
 _CLI_CLOSERS = frozenset("`\"')]}>*_.,;:")  # Markdown/prose closers: a word `-p` followed by only these is a flag in prose, not `-pPASSWORD`
 # the commands whose flags are checked (kind bits), the first words of a two-word command, the flag letter of each kind
 _CLI_MYSQL, _CLI_LOGIN, _CLI_REDIS, _CLI_SQLCMD, _CLI_KEYGEN = 1, 2, 4, 8, 16
@@ -813,12 +909,14 @@ def _cli_option_spans(s: str, add: _Add, rd: _Reader) -> None:
     run_from = run_to = -1  # [run_from, run_to) holds no blank, `;&|` or quote: the unquoted run every start inside it ends at
     colon_from, colon_at = 0, -1  # no ':' in [colon_from, colon_at), a ':' at colon_at (n when there is none)
     pushed_end = -1  # end of the last value reported: a later start (starts only grow) inside that run is covered
-    for m in _CLI_OPTION_RE.finditer(s):
+
+    def option(m: re.Match[str]) -> None:
+        nonlocal run_from, run_to, colon_from, colon_at, pushed_end
         blanks = _CLI_BLANKS_RE.match(s, m.end())  # `[ \t]*` matches at every position
         assert blanks is not None
         start = m.end() if m.group(1) == "=" else blanks.end()
         if start < pushed_end or start >= n or s[start] in _CLI_STOPS:
-            continue  # (a start inside a reported run is covered)
+            return  # (a start inside a reported run is covered)
         op = rd.opener(start)
         if m.group(2) is not None:  # openssl: `-passin pass:SECRET`, `-passin "pass:SECRET"`, `-passin pass:"a b"`
             if op is not None:
@@ -830,13 +928,13 @@ def _cli_option_spans(s: str, add: _Add, rd: _Reader) -> None:
                 end = rd.read(start + 5, _CLI_UNQUOTED_RE)[0]
                 if end > start + 5:
                     add((start + 5, end))
-            continue
+            return
         if op is not None:  # the whole `user:pass` is quoted
             end = rd.quoted(start, *op)[0]
             if s.find(":", start + op[1], end) >= 0:
                 add((start, end))
                 pushed_end = end
-            continue
+            return
         if not run_from <= start < run_to:
             word = _CLI_UNQUOTED_RE.match(s, start)
             assert word is not None  # the opener check above excludes every quote and quote-escaping backslash, so a word starts here
@@ -847,7 +945,7 @@ def _cli_option_spans(s: str, add: _Add, rd: _Reader) -> None:
             if colon_at < 0:
                 colon_at = n
         if start >= colon_at or colon_at >= run_to:
-            continue  # no user, or no `:` inside the word
+            return  # no user, or no `:` inside the word
         # a user, `:`, a password (both non-empty): bare, or quoted in any form (`curl -u me:'a b'`); a docker uid:gid pair is not a credential
         p = colon_at + 1
         if rd.opener(p) is not None:
@@ -855,10 +953,12 @@ def _cli_option_spans(s: str, add: _Add, rd: _Reader) -> None:
         elif p < run_to and not (colon_at - start <= 10 and run_to - colon_at <= 11 and _CLI_UID_GID_RE.fullmatch(s, start, run_to)):
             end = run_to
         else:
-            continue
+            return
         if end > p:
             add((start, end))
             pushed_end = end
+
+    _consume(map(option, _CLI_OPTION_RE.finditer(s)))
 
 
 def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -867,7 +967,9 @@ def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
     if not any(h in s for h in _CLI_COMMAND_HINTS):
         return
     active = pending = want = prev_end = 0  # command kinds seen in this segment; `login` expected; a flag's value expected
-    for m in _CLI_WORD_RE.finditer(s):
+
+    def read_word(m: re.Match[str]) -> None:
+        nonlocal active, pending, want, prev_end
         start, end = m.span()
         if (start != prev_end + 1 or s[prev_end] not in " \t") and s[prev_end:start].strip(" \t"):
             active = pending = want = 0  # a newline or `;&|`: the next command
@@ -879,8 +981,9 @@ def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
                 if value_end > start:
                     add((start, value_end))
         at = start
-        while at < end and s[at] not in _CLI_NOT_LEAD:  # `, ", (, [, <, ** ... may precede an option
-            at += 1
+        if s[at] not in _CLI_NOT_LEAD:  # `, ", (, [, <, ** ... may precede an option
+            lead = _CLI_LEAD_RE.search(s, at, end)
+            at = lead.start() if lead else end
         if at < end and s[at] == "-":
             pending = 0
             kinds = active & _CLI_FLAG_KINDS.get(s[at + 1:at + 2], 0) if active else 0
@@ -889,7 +992,7 @@ def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
                     value_end = rd.read(at + 2, _CLI_UNQUOTED_RE)[0]
                     if value_end > at + 2:
                         add((at + 2, value_end))
-                    continue
+                    return
                 if kinds != _CLI_MYSQL:  # a bare `-p` is a prompt for mysql, not for the others: the value is the next word
                     want = 1
         if pending:
@@ -900,17 +1003,16 @@ def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
                 if core and core[0] == "login":
                     active |= _CLI_LOGIN
                 pending = 0
-        base_start = end
-        floor = max(start, end - 41)
-        while base_start > floor and s[base_start - 1] in _CLI_NAME_CHARS:
-            base_start -= 1
-        if base_start < end and end - base_start <= 40:  # the command name is the last run of name characters (`/usr/bin/mysql`, `$(mysql`)
-            base = s[base_start:end]
+        tail = s[max(start, end - 41):end]
+        base = tail[len(tail.rstrip(_CLI_NAME_CHARS)):]  # the command name is the last run of name characters (`/usr/bin/mysql`, `$(mysql`)
+        if base and len(base) <= 40:
             kind = _CLI_COMMANDS.get(base)
             if kind:
                 active |= kind
             elif base in _CLI_TWO_WORD:
                 pending = _CLI_TWO_WORD[base]
+
+    _consume(map(read_word, _CLI_WORD_RE.finditer(s)))
 
 
 def _cli_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -925,6 +1027,12 @@ _YAML_BLOCK_KEY_RE = re.compile(r"""(?<![^\n])([ \t]*)(?:-[ \t]+)?["']?([A-Za-z_
 _YAML_INDICATOR_RE = re.compile(r"[|>][+-]?[0-9]?[+-]?[ \t]*(?:#[^\r\n]*)?(?=\r?\n|\Z)")
 
 
+@functools.lru_cache(maxsize=64)
+def _outdent_re(indent: int) -> re.Pattern[str]:
+    """The newline before a non-blank line that is indented by at most `indent` blanks."""
+    return re.compile(rf"\n(?=[ \t\r]*[^ \t\r\n])[ \t]{{0,{indent}}}(?![ \t])")
+
+
 def _yaml_value_end(s: str, start: int, indent: int) -> int:
     """End of the scalar that begins at s[start]: a block scalar (`|`, `>-`, ...) runs through the following lines indented deeper than
     `indent` (blank lines inside it included); any other value is the rest of its line."""
@@ -935,34 +1043,41 @@ def _yaml_value_end(s: str, start: int, indent: int) -> int:
         return eol - 1 if s[eol - 1:eol] == "\r" else eol
     end = ind.end()
     pos = s.find("\n", end)
-    while pos >= 0:
-        ls = pos + 1
-        le = s.find("\n", ls)
-        le = len(s) if le < 0 else le
-        line = s[ls:le]
-        if line.strip(" \t\r"):
-            if len(line) - len(line.lstrip(" \t")) <= indent:
-                break
-            end = le - 1 if line.endswith("\r") else le
-        pos = le if le < len(s) else -1
-    return end
+    if pos < 0:
+        return end
+    # the first non-blank line that is not indented deeper than `indent` is past the block
+    outdent = _outdent_re(indent).search(s, pos)
+    body = s[pos:outdent.start() if outdent else len(s)].rstrip(" \t\r\n")
+    if not body:
+        return end
+    le = s.find("\n", pos + len(body))
+    le = len(s) if le < 0 else le
+    return le - 1 if s[le - 1] == "\r" else le
 
 
 def _yaml_spans(s: str, add: _Add, rd: _Reader) -> None:
     if "\n" not in s or ":" not in s:
         return
-    for rx, indent_group in ((_YAML_NAME_RE, 3), (_YAML_BLOCK_KEY_RE, 1)):
-        last = 0
-        for m in rx.finditer(s):
-            if m.start() < last or not is_sensitive_key(m.group(2)):
-                continue
-            start = m.end()
-            end = _yaml_value_end(s, start, len(m.group(indent_group)))
-            if s[start] in "\"'":
-                end = max(end, rd.quoted(start, s[start], 1, 0)[0])  # a quoted scalar runs to its closing quote, across lines
-            if end > start:
-                add((start, end))
-                last = end
+    _yaml_pairs(s, add, rd, _YAML_NAME_RE, 3)
+    _yaml_pairs(s, add, rd, _YAML_BLOCK_KEY_RE, 1)
+
+
+def _yaml_pairs(s: str, add: _Add, rd: _Reader, rx: re.Pattern[str], indent_group: int) -> None:
+    last = 0
+
+    def report(m: re.Match[str]) -> None:
+        nonlocal last
+        if m.start() < last or not is_sensitive_key(m.group(2)):
+            return
+        start = m.end()
+        end = _yaml_value_end(s, start, len(m.group(indent_group)))
+        if s[start] in "\"'":
+            end = max(end, rd.quoted(start, s[start], 1, 0)[0])  # a quoted scalar runs to its closing quote, across lines
+        if end > start:
+            add((start, end))
+            last = end
+
+    _consume(map(report, rx.finditer(s)))
 
 
 def _continuation(s: str, pos: int, end: int, bare_re: re.Pattern[str], rd: _Reader) -> int:
@@ -1001,7 +1116,7 @@ def _continuation(s: str, pos: int, end: int, bare_re: re.Pattern[str], rd: _Rea
     return -1 if value_end == gap.end() else value_end
 
 
-_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
 
 
 def _tail_name_start(s: str, floor: int, end: int) -> int:
@@ -1010,80 +1125,118 @@ def _tail_name_start(s: str, floor: int, end: int) -> int:
     if i > floor and s[i - 1] in "=:":
         i -= 1
     low = max(floor, i - 130)
-    while i > low and s[i - 1] in _NAME_CHARS:
-        i -= 1
-    return i
+    return low + len(s[low:i].rstrip(_NAME_CHARS)) if i > low else i
 
 
 def _scan(s: str, sep_re: re.Pattern[str], bare_re: re.Pattern[str], eq_sep: bool, add: _Add, rd: _Reader) -> None:
     """Report the value that follows every sensitive `NAME<sep>` match of `sep_re`: one forward pass with a cursor (no
     recursion, no rescans). A benign name only moves the cursor past its separator, so what looks like its value is scanned too."""
-    pos = key_fail = 0
-    while (m := sep_re.search(s, pos)) is not None:
-        pos = m.end()
+    if sep_re.search(s) is None:
+        return
+    cursor = key_fail = 0
+
+    def step() -> bool:
+        """Handle the next match from the cursor; False when there is none."""
+        nonlocal cursor, key_fail
+        m = sep_re.search(s, cursor)
+        if m is None:
+            return False
+        cursor = pos = m.end()
         if eq_sep and "=" not in m.group(2) and s.startswith("//", pos):
-            continue  # `auth://host`, `token://x`: a URL scheme, not `NAME: value` (`PASSWORD=//x` is still a secret)
+            return True  # `auth://host`, `token://x`: a URL scheme, not `NAME: value` (`PASSWORD=//x` is still a secret)
         name = m.group(1)
         hit = _name_hit(name, eq_sep and "=" in m.group(2))
         if not hit and not _key_name(name):
-            continue
-        start = pos
+            return True
         if hit:
             end = rd.read(pos, bare_re)[0]
             if end == pos:
-                continue
-            if s.startswith(REDACTED, start) and end > start + len(REDACTED) and s[start + len(REDACTED)] not in _ALNUM:
-                end = start + len(REDACTED)  # an already-masked value (`[REDACTED],x`) ends where the mask does, like a closing quote
+                return True
+            if s.startswith(REDACTED, pos) and end > pos + len(REDACTED) and s[pos + len(REDACTED)] not in _ALNUM:
+                end = pos + len(REDACTED)  # an already-masked value (`[REDACTED],x`) ends where the mask does, like a closing quote
         else:
             if pos < key_fail:
-                continue  # inside a token run whose tail was already found not to look like a credential
+                return True  # inside a token run whose tail was already found not to look like a credential
             end, run_end = _key_value_end(s, pos)
             if end < 0:
                 key_fail = max(key_fail, run_end)
-                continue
-        while (more := _continuation(s, pos, end, bare_re, rd)) >= 0:
-            end = more
-        add((start, end))
+                return True
+        more = _continuation(s, pos, end, bare_re, rd)
+        if more >= 0:
+            ends = accumulate(repeat(more), lambda last, _: _continuation(s, pos, last, bare_re, rd), initial=more)
+            end = deque((e for e in takewhile(lambda e: e >= 0, ends)), maxlen=1)[0]
+        add((pos, end))
         # a value can end with the NAME of the next assignment (`--api-key = {--password=\"x\"`): scanning resumes where that name starts
-        pos = _tail_name_start(s, pos, end)
+        cursor = _tail_name_start(s, pos, end)
+        return True
+
+    _consume(iter(step, False))
 
 
 def _pair_spans(s: str, add: _Add, rd: _Reader) -> None:
     """`"name": "value"` / `'name': 'value'` and the twice-serialised `\\"name\\": \\"value\\"` (any odd number of backslashes before the quotes). The
     value of a credential name is read to its closing quote (to the end of the line when it never closes); a benign pair does not hide a
     pair INSIDE its value (`{"message": "login 'password': 'x'"}`): the scan goes on inside it."""
-    pos = 0
-    while (m := _PAIR_RE.search(s, pos)) is not None:
+
+    if _PAIR_RE.search(s) is None and _ESC_PAIR_RE.search(s) is None:
+        return
+    cursor = 0
+
+    def pair() -> bool:
+        nonlocal cursor
+        m = _PAIR_RE.search(s, cursor)
+        if m is None:
+            return False
         p = m.end()
         end, close = rd.quoted(p, s[p], 1, 0)
+        cursor = p + 1
         if end - close > p + 1 and _credential_pair(m.group("name"), s[p + 1:end - close]):
             add((p + 1, end - close))
-            pos = end
-        else:
-            pos = p + 1
-    pos = 0
-    while (m := _ESC_PAIR_RE.search(s, pos)) is not None:
+            cursor = end
+        return True
+
+    def escaped_pair() -> bool:
+        nonlocal cursor
+        m = _ESC_PAIR_RE.search(s, cursor)
+        if m is None:
+            return False
         p = m.end()
         run = len(m.group("bs"))
-        pos = p + run + 1
+        cursor = p + run + 1
         if run % 2 == 0 or not is_sensitive_key(m.group("name")):
-            continue
+            return True
         end, close = rd.quoted(p, '"', run + 1, run)
         if end - close > p + run + 1:
             add((p + run + 1, end - close))
-            pos = end
+            cursor = end
+        return True
+
+    _consume(iter(pair, False))
+    cursor = 0
+    _consume(iter(escaped_pair, False))
 
 
 def _subscript_spans(s: str, add: _Add, rd: _Reader) -> None:
     """The value assigned to a sensitive subscript (`["API_KEY"] = "x"`), read like any `NAME=` value."""
-    pos = 0
-    while (m := _SUBSCRIPT_RE.search(s, pos)) is not None:
-        pos = m.end()
+
+    if _SUBSCRIPT_RE.search(s) is None:
+        return
+    cursor = 0
+
+    def assignment() -> bool:
+        nonlocal cursor
+        m = _SUBSCRIPT_RE.search(s, cursor)
+        if m is None:
+            return False
+        cursor = m.end()
         if is_sensitive_key(m.group(2)):
-            end = rd.read(pos, _NAME_BARE_RE)[0]
-            if end > pos:
-                add((pos, end))
-                pos = end
+            end = rd.read(cursor, _NAME_BARE_RE)[0]
+            if end > cursor:
+                add((cursor, end))
+                cursor = end
+        return True
+
+    _consume(iter(assignment, False))
 
 
 def _header_end(rd: _Reader, value_start: int) -> int:
@@ -1096,34 +1249,41 @@ def _header_end(rd: _Reader, value_start: int) -> int:
 
 
 def _header_spans(s: str, add: _Add, rd: _Reader) -> None:
-    pos = 0
-    while (m := _HEADER_RE.search(s, pos)) is not None:
-        pos = _header_end(rd, m.end())
-        add((m.end(), pos))
+
+    if _HEADER_RE.search(s) is None:
+        return
+    cursor = 0
+
+    def header() -> bool:
+        nonlocal cursor
+        m = _HEADER_RE.search(s, cursor)
+        if m is None:
+            return False
+        cursor = _header_end(rd, m.end())
+        add((m.end(), cursor))
+        return True
+
+    _consume(iter(header, False))
+
+
+_TOKEN_SHAPE_RES = (_JWT_RE, *_TOKEN_RES)
 
 
 def _spans(s: str) -> list[tuple[int, int]]:
     """Every `(start, end)` of `s` that must disappear. EVERY detector reads the original text and only reports: nothing is rewritten
     while detecting, so no detector can measure a value another detector has already shortened, and the union below does not depend
     on the order in which they run."""
-    spans: list[tuple[int, int]] = []
+    spans = [m.span() for m in _PEM_RE.finditer(s)]
+    spans += [(m.end(1), m.end()) for rx in (_BEARER_RE, _BASIC_RE) for m in rx.finditer(s)]
+    spans += [(m.end(1), m.end() - 1) for m in _USERINFO_RE.finditer(s)]  # the '@' stays
     add = spans.append
-    for m in _PEM_RE.finditer(s):
-        add((m.start(), m.end()))
-    for rx in (_BEARER_RE, _BASIC_RE):
-        for m in rx.finditer(s):
-            add((m.end(1), m.end()))
-    for m in _USERINFO_RE.finditer(s):
-        add((m.end(1), m.end() - 1))  # the '@' stays
     rd = _Reader(s)
     _header_spans(s, add, rd)
     _cli_spans(s, add, rd)
     _yaml_spans(s, add, rd)
     _scan(s, _NAME_SEP_RE, _NAME_BARE_RE, True, add, rd)
     _scan(s, _FLAG_SEP_RE, _FLAG_BARE_RE, False, add, rd)
-    for rx in (_JWT_RE, *_TOKEN_RES):
-        for m in rx.finditer(s):
-            add((m.start(), m.end()))
+    spans += [m.span() for rx in _TOKEN_SHAPE_RES for m in rx.finditer(s)]
     _pair_spans(s, add, rd)
     _subscript_spans(s, add, rd)
     return spans
@@ -1197,17 +1357,12 @@ def redact_spans(s: str) -> list[tuple[int, int]]:
     spans = [sp for sp in _spans(s) if sp[0] < sp[1]]  # an empty span hides nothing (the TypeScript union drops it too)
     if not spans:
         return []
+    if len(spans) == 1:
+        return spans
     spans.sort()
-    merged: list[tuple[int, int]] = []
-    cur_start, cur_end = spans[0]
-    for start, end in spans:
-        if start > cur_end:
-            merged.append((cur_start, cur_end))
-            cur_start, cur_end = start, end
-        elif end > cur_end:
-            cur_end = end
-    merged.append((cur_start, cur_end))
-    return merged
+    reach = list(accumulate(map(itemgetter(1), spans), max))  # how far the union of spans[:i + 1] extends
+    gaps = list(map(gt, map(itemgetter(0), islice(spans, 1, None)), reach))  # whether span i + 1 starts a new range
+    return list(zip(compress(map(itemgetter(0), spans), chain((True,), gaps)), compress(reach, chain(gaps, (True,)))))
 
 
 def redact_text(s: str) -> str:
@@ -1216,14 +1371,8 @@ def redact_text(s: str) -> str:
     merged = redact_spans(s)
     if not merged:
         return s
-    out: list[str] = []
-    last = 0
-    for start, end in merged:
-        out.append(s[last:start])
-        out.append(REDACTED)
-        last = end
-    out.append(s[last:])
-    return "".join(out)
+    starts, ends = zip(*merged)
+    return REDACTED.join([s[a:b] for a, b in zip(chain((0,), ends), chain(starts, (len(s),)))])
 
 
 _BARE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")

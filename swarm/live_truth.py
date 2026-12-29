@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from . import telemetry
 from .atomic_file import write_text_atomic
 from .clock import SYSTEM_CLOCK, Clock
 from .paths import swarm_dir
+from .continuum import kernel
 
 log = logging.getLogger("swarm.live_truth")
 
@@ -280,14 +282,12 @@ def _graph_entry(
 
     state_of = {t["task_id"]: t["state"] for t in tasks}
     waiting_rows = waiting_mod.explain_waiting(tasks, now_s=now_s)
-    blocked: list[dict[str, Any]] = []
-    for t in tasks:
-        deps = t.get("depends_on") or []
-        unmet = [d for d in deps if state_of.get(d) not in SATISFIED_STATES]
-        if t["state"] == "BLOCKED":
-            blocked.append({"task_id": t["task_id"], "state": t["state"], "unmet_deps": unmet})
-        elif t["state"] in _DEP_WAITING_STATES and unmet:
-            blocked.append({"task_id": t["task_id"], "state": t["state"], "unmet_deps": unmet})
+    blocked = [
+        {"task_id": t["task_id"], "state": t["state"], "unmet_deps": unmet}
+        for t in tasks
+        for unmet in ([d for d in t.get("depends_on") or [] if state_of.get(d) not in SATISFIED_STATES],)
+        if t["state"] == "BLOCKED" or (t["state"] in _DEP_WAITING_STATES and unmet)
+    ]
     try:
         from . import fabric
 
@@ -312,10 +312,15 @@ def _graph_entry(
 
 
 def _counts_of(tasks: list[dict[str, Any]]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for t in tasks:
-        counts[t["state"]] = counts.get(t["state"], 0) + 1
-    return counts
+    return dict(Counter(t["state"] for t in tasks))
+
+
+def _summary_line(graph: dict[str, Any]) -> str:
+    waiting = ",".join(f"{r['task_id']}:{r['kind']}/{r['project']}" for r in graph["waiting"]) or "none"
+    return (
+        f"graph {graph['correlation_id']}: running={len(graph['running'])} waiting=[{waiting}] "
+        f"blocked={len(graph['blocked'])} fabric={graph['fabric'].get('status', 'absent')}"
+    )
 
 
 def cross_project_view(
@@ -347,15 +352,20 @@ def cross_project_view(
         try:
             all_tasks = store.list()
             by_corr: dict[str, list[dict[str, Any]]] = {}
-            for t in all_tasks:
+
+            def group_task(t: dict[str, Any]) -> None:
                 by_corr.setdefault(t["correlation_id"], []).append(t)
-            graphs = []
-            for corr in sorted(by_corr):
+
+            kernel.each(group_task, all_tasks)
+
+            def graph_for(corr: str) -> dict[str, Any]:
                 try:
                     ready_ids = [r["task_id"] for r in store.ready(corr)]
                 except Exception:  # noqa: BLE001 - ready is advisory per graph
                     ready_ids = []
-                graphs.append(_graph_entry(corr, by_corr[corr], now_s=now, ready_ids=sorted(ready_ids)))
+                return _graph_entry(corr, by_corr[corr], now_s=now, ready_ids=sorted(ready_ids))
+
+            graphs = [graph_for(corr) for corr in sorted(by_corr)]
         finally:
             store.close()
     except Exception as exc:  # noqa: BLE001 - the stale label is the honest answer
@@ -367,18 +377,11 @@ def cross_project_view(
             "graphs": [],
             "summary": "cross-project: stale (no task store)",
         }
-    lines = []
-    for g in graphs:
-        w = ",".join(f"{r['task_id']}:{r['kind']}/{r['project']}" for r in g["waiting"]) or "none"
-        lines.append(
-            f"graph {g['correlation_id']}: running={len(g['running'])} waiting=[{w}] "
-            f"blocked={len(g['blocked'])} fabric={g['fabric'].get('status', 'absent')}"
-        )
     return {
         "status": "ok",
         "stale": False,
         "stale_reason": None,
         "derived_at": now,
         "graphs": graphs,
-        "summary": "\n".join(lines) if lines else "no graphs",
+        "summary": "\n".join(map(_summary_line, graphs)) or "no graphs",
     }

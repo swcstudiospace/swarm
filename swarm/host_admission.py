@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -151,6 +152,13 @@ def _gib_from_env(name: str, default_bytes: int) -> int:
     return int(gib * BYTES_PER_GIB)
 
 
+def _int_or_zero(field: str) -> int:
+    try:
+        return int(field)
+    except ValueError:
+        return 0
+
+
 def parse_meminfo(text: str) -> dict[str, int]:
     """Parse ``/proc/meminfo`` text into KiB counters.
 
@@ -159,17 +167,12 @@ def parse_meminfo(text: str) -> dict[str, int]:
     never as an error.
     """
     out = {"MemTotal": 0, "SwapTotal": 0, "SwapFree": 0}
-    for line in text.splitlines():
-        key, sep, rest = line.partition(":")
-        if not sep or key not in out:
-            continue
-        fields = rest.split()
-        if not fields:
-            continue
-        try:
-            out[key] = int(fields[0])
-        except ValueError:
-            out[key] = 0
+    partitions = (line.partition(":") for line in text.splitlines())
+    out.update({
+        key: _int_or_zero(fields[0])
+        for key, sep, rest in partitions
+        if sep and key in out and (fields := rest.split())
+    })
     return out
 
 
@@ -328,6 +331,19 @@ def apply_throttle(effective_parallel: int, health: HostHealth, config: Admissio
     return max(effective_parallel // throttle_divisor(health, config), 1)
 
 
+def _refusal_class(item: AdmissionDecision | str) -> str | None:
+    """The reason class of a refused decision or `host-health:` reason string; None for anything else."""
+    if isinstance(item, AdmissionDecision):
+        return None if item.admit else item.reason_class
+    if isinstance(item, str):
+        parts = item.split(":")
+        return parts[1] if len(parts) >= 2 and parts[0] == "host-health" and parts[1] else None
+    reason = getattr(item, "reason_class", None)
+    if reason is None or getattr(item, "admit", False):
+        return None
+    return str(reason)
+
+
 def queue_depth_by_reason(decisions: Iterable[AdmissionDecision | str]) -> dict[str, int]:
     """Group refused decisions by reason class, for the status report.
 
@@ -337,22 +353,4 @@ def queue_depth_by_reason(decisions: Iterable[AdmissionDecision | str]) -> dict[
     ``host-health:<class>:...`` reason strings. Admitted decisions and
     non-host-health strings are ignored.
     """
-    depths: dict[str, int] = {}
-    for item in decisions:
-        reason_class: str | None = None
-        if isinstance(item, AdmissionDecision):
-            if item.admit or item.reason_class is None:
-                continue
-            reason_class = item.reason_class
-        elif isinstance(item, str):
-            parts = item.split(":")
-            if len(parts) < 2 or parts[0] != "host-health" or not parts[1]:
-                continue
-            reason_class = parts[1]
-        else:
-            reason = getattr(item, "reason_class", None)
-            if reason is None or getattr(item, "admit", False):
-                continue
-            reason_class = str(reason)
-        depths[reason_class] = depths.get(reason_class, 0) + 1
-    return depths
+    return dict(Counter(reason for item in decisions if (reason := _refusal_class(item)) is not None))

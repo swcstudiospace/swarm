@@ -45,13 +45,16 @@ import os
 import signal
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import Any, Callable, Iterable
 
 from .errors import ErrorCode, SwarmError
 from .limiter import AimdLimiter, detect_rate_limit
 from .subagent_lifecycle import agent_max_parallel, resolve_max_parallel
 from .workpool import PoolEvent, PoolState, waves_from_dependencies
+from .continuum import kernel
 
 __all__ = [
     "LaneCancelled",
@@ -328,15 +331,19 @@ class WorkpoolRuntime:
         if len(set(ids)) != len(ids):
             raise SwarmError(ErrorCode.E_INPUT, "duplicate lane task_id in run batch")
         known = set(ids)
-        for lane in lane_list:
-            unknown = [d for d in lane.depends_on if d not in known]
-            if unknown:
-                raise SwarmError(ErrorCode.E_INPUT,
-                                   f"lane {lane.task_id!r} depends on unknown lanes {unknown}")
+
+        dangling = next(
+            ((lane, unknown) for lane in lane_list
+             if (unknown := [d for d in lane.depends_on if d not in known])),
+            None,
+        )
+        if dangling is not None:
+            lane, unknown = dangling
+            raise SwarmError(ErrorCode.E_INPUT,
+                               f"lane {lane.task_id!r} depends on unknown lanes {unknown}")
         waves_from_dependencies(ids, {lane.task_id: lane.depends_on for lane in lane_list})
         self.start()
-        for lane in lane_list:
-            self.submit(lane)
+        kernel.each(self.submit, lane_list)
         result = self.join()
         self._finalise_fsm()
         return result
@@ -419,19 +426,28 @@ class WorkpoolRuntime:
         with self._cond:
             self._pool_cancelled = True
             task_ids = list(self._pending) + list(self._running)
-        for task_id in task_ids:
-            self.cancel(task_id, reason or "pool cancelled")
+
+        kernel.each(lambda task_id: self.cancel(task_id, reason or "pool cancelled"), task_ids)
+
+    def _settles_within(self, run: _LaneRun, grace_s: float) -> bool:
+        """Poll until the lane leaves the running set (True) or ``grace_s`` elapses (False)."""
+        def poll(deadline: float) -> float | kernel.Land[bool]:
+            if not time.monotonic() < deadline:
+                return kernel.Land(False)
+            with self._cond:
+                if run.task.task_id not in self._running:
+                    return kernel.Land(True)
+            time.sleep(0.02)
+            return deadline
+
+        return kernel.drive(poll, time.monotonic() + grace_s)
 
     def _escalate(self, run: _LaneRun) -> None:
         """The ladder past the cooperative flag: SIGTERM the lane's process
         group after the cancel grace, SIGKILL after the kill grace, while
         the lane is still running. Steps are appended to the lane's record."""
-        deadline = time.monotonic() + self.cancel_grace_s
-        while time.monotonic() < deadline:
-            with self._cond:
-                if run.task.task_id not in self._running:
-                    return
-            time.sleep(0.02)
+        if self._settles_within(run, self.cancel_grace_s):
+            return
         with self._cond:
             if run.task.task_id not in self._running:
                 return
@@ -440,12 +456,8 @@ class WorkpoolRuntime:
                 return  # no process group registered: the flag is the whole ladder for this lane
             run.cancel_steps.append("sigterm")
         _kill_group(pgid, signal.SIGTERM)
-        deadline = time.monotonic() + self.kill_grace_s
-        while time.monotonic() < deadline:
-            with self._cond:
-                if run.task.task_id not in self._running:
-                    return
-            time.sleep(0.02)
+        if self._settles_within(run, self.kill_grace_s):
+            return
         with self._cond:
             if run.task.task_id not in self._running:
                 return
@@ -463,67 +475,77 @@ class WorkpoolRuntime:
                 self._cond.notify_all()
 
     def _dispatch_loop_inner(self) -> None:
-        while True:
+        def launch(lane: LaneTask) -> None:
+            del self._pending[lane.task_id]
+            run = _LaneRun(task=lane, ctx=LaneContext(self, lane.task_id))
+            self._running[lane.task_id] = run
+            self.max_in_flight_observed = max(self.max_in_flight_observed, len(self._running))
+            self._fsm_lane_running()
+            self._pool_exec.submit(self._execute, run)
+
+        def dispatch_round() -> kernel.Land[None] | None:
             with self._cond:
                 if self._dispatcher is None and not self._pending and not self._running:
-                    return
+                    return kernel.Land(None)
                 self._skip_blocked_locked()
-                ready = self._ready_locked()
-                for lane in ready:
-                    del self._pending[lane.task_id]
-                    run = _LaneRun(task=lane, ctx=LaneContext(self, lane.task_id))
-                    self._running[lane.task_id] = run
-                    self.max_in_flight_observed = max(self.max_in_flight_observed, len(self._running))
-                    self._fsm_lane_running()
-                    self._pool_exec.submit(self._execute, run)
+                kernel.each(launch, self._ready_locked())
                 if not self._pending and not self._running and self._dispatcher is None:
-                    return
+                    return kernel.Land(None)
                 self._cond.wait(timeout=0.05)
+            return None
+
+        kernel.unfold(dispatch_round)
 
     def _ready_locked(self) -> list[LaneTask]:
         slots = self.effective_capacity() - len(self._running)
         if slots <= 0:
             return []
         busy_worktrees = {r.task.worktree for r in self._running.values() if r.task.worktree}
-        per_agent: dict[str, int] = {}
-        for r in self._running.values():
-            if r.task.agent_id:
-                per_agent[r.task.agent_id] = per_agent.get(r.task.agent_id, 0) + 1
+        per_agent = Counter(r.task.agent_id for r in self._running.values() if r.task.agent_id)
         ready: list[LaneTask] = []
-        for lane in self._pending.values():
-            if len(ready) >= slots:
-                break
+
+        def admit(lane: LaneTask) -> None:
             if any(dep not in self._outcomes or self._outcomes[dep].status != "completed"
                    for dep in lane.depends_on):
-                continue  # dependencies not all complete: not ready (blocked deps are skipped in _skip_blocked_locked)
+                return  # dependencies not all complete: not ready (blocked deps are skipped in _skip_blocked_locked)
             if lane.worktree and lane.worktree in busy_worktrees:
-                continue  # one worktree per lane: a sibling holds it
+                return  # one worktree per lane: a sibling holds it
             cap = self._agent_cap(lane.agent_id)
             if cap is not None and per_agent.get(lane.agent_id or "", 0) >= cap:
-                continue  # per-agent cap reached
+                return  # per-agent cap reached
             ready.append(lane)
             if lane.worktree:
                 busy_worktrees.add(lane.worktree)
             if lane.agent_id:
-                per_agent[lane.agent_id] = per_agent.get(lane.agent_id, 0) + 1
+                per_agent[lane.agent_id] += 1
+
+        kernel.each(admit, takewhile(lambda _: len(ready) < slots, self._pending.values()))
         return ready
 
     def _skip_blocked_locked(self) -> None:
         """A lane whose dependency reached a non-completed terminal state can
         never run: record it ``skipped`` with the dependency named."""
-        changed = True
-        while changed:
-            changed = False
-            for task_id, lane in list(self._pending.items()):
-                for dep in lane.depends_on:
-                    outcome = self._outcomes.get(dep)
-                    if outcome is not None and outcome.status != "completed":
-                        self._outcomes[task_id] = LaneOutcome(
-                            task_id=task_id, status="skipped",
-                            error=f"dependency {dep} {outcome.status}", finished_at=time.time())
-                        del self._pending[task_id]
-                        changed = True
-                        break
+        def skip_if_blocked(task_id: str, lane: LaneTask) -> bool:
+            blocker = next(
+                ((dep, outcome) for dep in lane.depends_on
+                 if (outcome := self._outcomes.get(dep)) is not None and outcome.status != "completed"),
+                None,
+            )
+            if blocker is None:
+                return False
+            dep, outcome = blocker
+            self._outcomes[task_id] = LaneOutcome(
+                task_id=task_id, status="skipped",
+                error=f"dependency {dep} {outcome.status}", finished_at=time.time())
+            del self._pending[task_id]
+            return True
+
+        def sweep() -> kernel.Land[None] | None:
+            # every lane is visited each sweep; a skip can block further lanes, so sweep again
+            skipped = [skip_if_blocked(task_id, lane) for task_id, lane in list(self._pending.items())]
+            return None if any(skipped) else kernel.Land(None)
+
+        kernel.unfold(sweep)
 
     def _execute(self, run: _LaneRun) -> None:
         lane = run.task
@@ -566,14 +588,19 @@ class WorkpoolRuntime:
         """Wait until every admitted lane is terminal; return the record."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
-            while self._pending or self._running:
+            def await_lanes() -> kernel.Land[None] | None:
+                if not (self._pending or self._running):
+                    return kernel.Land(None)
                 if self._dispatcher_error is not None:
                     raise SwarmError(ErrorCode.E_INTERNAL,
                                      f"workpool dispatcher failed: {self._dispatcher_error!r}")
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
-                    break
+                    return kernel.Land(None)
                 self._cond.wait(timeout=remaining if remaining is not None else 0.05)
+                return None
+
+            kernel.unfold(await_lanes)
             if not self._pending and not self._running:
                 self._finalise_fsm()
             return self.result()

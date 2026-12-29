@@ -74,6 +74,7 @@ from typing import Any
 
 from .errors import ErrorCode, SwarmError
 from .taskstore import SATISFIED_STATES, TaskStore
+from .continuum import kernel
 
 _logger = logging.getLogger(__name__)
 
@@ -209,15 +210,17 @@ class Router:
     def dispatch(
         self, ctx: AppContext, method: str, path: str, body: dict[str, Any] | None
     ) -> tuple[int, dict[str, Any]]:
-        for entry_method, _, compiled, names, handler in self._entries:
-            if entry_method != method.upper():
-                continue
-            match = compiled.match(path)
-            if match is None:
-                continue
-            params = dict(zip(names, match.groups(), strict=True))
-            return handler(ctx, params, body)
-        raise ProblemError(404, ErrorCode.E_INPUT.value, f"unknown operation: {method} {path}")
+        verb = method.upper()
+        matches = (
+            (handler, names, match)
+            for entry_method, _, compiled, names, handler in self._entries
+            if entry_method == verb and (match := compiled.match(path)) is not None
+        )
+        found = next(matches, None)
+        if found is None:
+            raise ProblemError(404, ErrorCode.E_INPUT.value, f"unknown operation: {method} {path}")
+        handler, names, match = found
+        return handler(ctx, dict(zip(names, match.groups(), strict=True)), body)
 
 
 @dataclass
@@ -295,13 +298,8 @@ def registry_counts(registry_doc: dict[str, Any] | None = None) -> tuple[int, in
     from .tool_registry import iter_entries, load_document
 
     doc = registry_doc if registry_doc is not None else load_document()
-    total = 0
-    shared = 0
-    for owner, _ in iter_entries(doc):
-        total += 1
-        if owner == "shared":
-            shared += 1
-    return total, shared
+    owners = [owner for owner, _ in iter_entries(doc)]
+    return len(owners), owners.count("shared")
 
 
 def graph_inventory(ctx: AppContext) -> dict[str, Any]:
@@ -352,15 +350,17 @@ def retry_median_divergence_ms(ctx: AppContext, samples: int = RETRY_SAMPLES) ->
         return 0
     from .retry import backoff_s
 
-    diffs_ms: list[float] = []
     rng = random.Random(42)
-    for attempt in range(1, samples + 1):
+
+    def divergence_ms(attempt: int) -> float:
         unit = rng.uniform(-1.0, 1.0)
         py_value = backoff_s(
             attempt, base=RETRY_BASE_S, cap=RETRY_CAP_S, jitter=RETRY_JITTER, rng=_FixedRng(unit * RETRY_JITTER)
         )
         native_value = float(module.sched_backoff_s(attempt, RETRY_BASE_S, RETRY_CAP_S, RETRY_JITTER, unit))
-        diffs_ms.append(abs(py_value - native_value) * 1000.0)
+        return abs(py_value - native_value) * 1000.0
+
+    diffs_ms = [divergence_ms(attempt) for attempt in range(1, samples + 1)]
     if not diffs_ms:
         return 0
     return int(round(statistics.median(diffs_ms)))
@@ -402,9 +402,11 @@ def in_flight_count(ctx: AppContext) -> int:
         except Exception:
             known = set()
         with ctx.ledger._lock:
-            for task_id, entry in ctx.ledger._records.items():
-                if task_id not in known and entry["accepted"] and not entry["completed"]:
-                    active += 1
+            active += sum(
+                1
+                for task_id, entry in ctx.ledger._records.items()
+                if task_id not in known and entry["accepted"] and not entry["completed"]
+            )
         return active
     return ctx.ledger.active_count()
 
@@ -457,15 +459,13 @@ def git_untracked_quality_tests(root: Path) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    out: list[str] = []
-    for line in proc.stdout.splitlines():
-        if not line.startswith("?? "):
-            continue
-        path = line[3:].strip().strip('"')
-        name = Path(path).name
-        if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py") or "quality" in name.lower()):
-            out.append(path)
-    return sorted(out)
+    untracked = (line[3:].strip().strip('"') for line in proc.stdout.splitlines() if line.startswith("?? "))
+    return sorted(
+        path
+        for path in untracked
+        if (name := Path(path).name).endswith(".py")
+        and (name.startswith("test_") or name.endswith("_test.py") or "quality" in name.lower())
+    )
 
 
 def git_tracked_py_count(root: Path) -> int:
@@ -483,12 +483,8 @@ def git_tracked_py_count(root: Path) -> int:
         proc = None
     if proc is not None and proc.returncode == 0 and proc.stdout.strip():
         return len([ln for ln in proc.stdout.splitlines() if ln.strip()])
-    count = 0
-    for base in ("swarm", "scripts", "tests"):
-        directory = root / base
-        if directory.is_dir():
-            count += sum(1 for _ in directory.glob("*.py"))
-    return count
+    directories = (root / base for base in ("swarm", "scripts", "tests"))
+    return sum(1 for directory in directories if directory.is_dir() for _ in directory.glob("*.py"))
 
 
 def known_crate_modules(root: Path) -> set[str]:
@@ -497,9 +493,9 @@ def known_crate_modules(root: Path) -> set[str]:
     crates = root / "crates"
     if crates.is_dir():
         try:
-            for child in sorted(crates.iterdir()):
-                if child.is_dir() and child.name.startswith("gsd-"):
-                    names.add(child.name)
+            names.update(
+                child.name for child in sorted(crates.iterdir()) if child.is_dir() and child.name.startswith("gsd-")
+            )
         except OSError:
             pass
     return names
@@ -510,12 +506,9 @@ def known_pack_ids(ctx: AppContext) -> set[str]:
     from .tool_registry import iter_entries, load_document
 
     doc = ctx.registry_doc if ctx.registry_doc is not None else load_document()
-    packs: set[str] = set()
-    for owner, tool in iter_entries(doc):
-        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
-            packs.add(str(tool["name"]))
-        if owner != "shared":
-            packs.add(str(owner))
+    entries = list(iter_entries(doc))
+    packs = {str(tool["name"]) for _, tool in entries if isinstance(tool, dict) and isinstance(tool.get("name"), str)}
+    packs.update(str(owner) for owner, _ in entries if owner != "shared")
     return packs
 
 
@@ -527,39 +520,31 @@ def _latest_gate_stats(store: TaskStore | None, gate: str) -> tuple[str, int, in
     """
     if store is None:
         return ("pending", 0, 0, 0)
-    high = cred = secret = 0
-    saw_pass = saw_fail = False
     try:
         tasks = store.list()
     except Exception:
         return ("pending", 0, 0, 0)
-    for task in tasks:
+
+    def verdicts_of(task: dict[str, Any]) -> dict[str, Any]:
         try:
-            verdicts = store.latest_verdicts(str(task["task_id"]), include_stale=False, verified_only=True)
+            return store.latest_verdicts(str(task["task_id"]), include_stale=False, verified_only=True)
         except Exception:
-            continue
-        row = verdicts.get(gate)
-        if row is None:
-            continue
-        findings = row.get("findings")
-        if not isinstance(findings, list):
-            findings = []
-        for finding in findings:
-            if not isinstance(finding, dict):
-                continue
-            if str(finding.get("severity", "")) in _HIGH_SEVERITIES:
-                high += 1
-            kind = str(finding.get("kind", "")).lower()
-            summary = str(finding.get("summary", "")).lower()
-            if kind in ("credential", "security") or "credential" in summary:
-                cred += 1
-            if kind == "secret" or "secret" in summary:
-                secret += 1
-        if str(row.get("verdict", "")) == "fail":
-            saw_fail = True
-        elif str(row.get("verdict", "")) == "pass":
-            saw_pass = True
-    status = "failed" if saw_fail else ("passed" if saw_pass else "pending")
+            return {}
+
+    rows = [row for task in tasks if (row := verdicts_of(task).get(gate)) is not None]
+    findings = [
+        finding
+        for row in rows
+        if isinstance(listed := row.get("findings"), list)
+        for finding in listed
+        if isinstance(finding, dict)
+    ]
+    labels = [(str(f.get("kind", "")).lower(), str(f.get("summary", "")).lower()) for f in findings]
+    high = sum(str(f.get("severity", "")) in _HIGH_SEVERITIES for f in findings)
+    cred = sum(kind in ("credential", "security") or "credential" in summary for kind, summary in labels)
+    secret = sum(kind == "secret" or "secret" in summary for kind, summary in labels)
+    outcomes = {str(row.get("verdict", "")) for row in rows}
+    status = "failed" if "fail" in outcomes else ("passed" if "pass" in outcomes else "pending")
     return (status, high, cred, secret)
 
 
@@ -590,11 +575,16 @@ def native_stub_count(root: Path) -> int:
         tree = ast.parse(stub.read_text(encoding="utf-8"))
     except OSError:
         return 0
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
-            if isinstance(node.value, (ast.List, ast.Tuple)):
-                return len(node.value.elts)
-    return 0
+    return next(
+        (
+            len(node.value.elts)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+            and isinstance(node.value, (ast.List, ast.Tuple))
+        ),
+        0,
+    )
 
 
 def native_symbol_count(ctx: AppContext) -> int:
@@ -671,11 +661,14 @@ def canonical_tracker_nodes() -> list[dict[str, Any]]:
 def _nodes_from_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group persisted predecessor edges into planner nodes with priorities."""
     nodes: dict[str, dict[str, Any]] = {}
-    for edge in edges:
+
+    def add_edge(edge: dict[str, Any]) -> None:
         node = nodes.setdefault(edge["node_id"], {"id": edge["node_id"], "dependencies": [], "priority": edge["priority"]})
         if edge["predecessor_id"] not in node["dependencies"]:
             node["dependencies"].append(edge["predecessor_id"])
         nodes.setdefault(edge["predecessor_id"], {"id": edge["predecessor_id"], "dependencies": [], "priority": 0.0})
+
+    kernel.each(add_edge, edges)
     return list(nodes.values())
 
 
@@ -716,8 +709,8 @@ def ready_order_body(ctx: AppContext, payload: dict[str, Any]) -> dict[str, Any]
     if node_payload is not None:
         if not isinstance(node_payload, list) or not node_payload:
             raise _e_input("nodes must be a non-empty array")
-        nodes: list[dict[str, Any]] = []
-        for item in node_payload:
+
+        def planner_node(item: Any) -> dict[str, Any]:
             if not isinstance(item, dict):
                 raise _e_input("each node must be an object")
             node_id = item.get("id")
@@ -731,7 +724,9 @@ def ready_order_body(ctx: AppContext, payload: dict[str, Any]) -> dict[str, Any]
             priority = item.get("priority", 0)
             if isinstance(priority, bool) or not isinstance(priority, (int, float)):
                 raise _e_input("each node's priority must be a number")
-            nodes.append({"id": node_id, "dependencies": list(deps), "priority": float(priority)})
+            return {"id": node_id, "dependencies": list(deps), "priority": float(priority)}
+
+        nodes = [planner_node(item) for item in node_payload]
     else:
         correlation_id = payload.get("correlation_id")
         edges: list[dict[str, Any]] = []
@@ -767,15 +762,10 @@ def binding_inventory(ctx: AppContext) -> dict[str, Any]:
     from .tool_registry import iter_entries, load_document
 
     doc = ctx.registry_doc if ctx.registry_doc is not None else load_document()
-    owners: set[str] = set()
-    total = 0
-    uncounted = 0
-    for owner, _tool in iter_entries(doc):
-        total += 1
-        owner_str = str(owner).strip()
-        owners.add(owner_str)
-        if not owner_str:
-            uncounted += 1
+    owner_names = [str(owner).strip() for owner, _tool in iter_entries(doc)]
+    owners = set(owner_names)
+    total = len(owner_names)
+    uncounted = owner_names.count("")
     native_count = native_symbol_count(ctx)
     agents = {o for o in owners if o != "shared"}
     return {

@@ -122,9 +122,13 @@ def _bundle_map(manifest: Any) -> dict[str, Any]:
 def _resolve_archetype(archetype: str, bundles: Mapping[str, Any]) -> str:
     if archetype in bundles:
         return archetype
-    for stage, playbook in STAGE_PLAYBOOKS.items():
-        if archetype == playbook and stage in bundles:
-            return stage
+
+    stage = next(
+        (stage for stage, playbook in STAGE_PLAYBOOKS.items() if archetype == playbook and stage in bundles),
+        None,
+    )
+    if stage is not None:
+        return stage
     raise SwarmError(ErrorCode.E_INPUT, f"pstack bundle: unknown archetype {archetype!r}")
 
 

@@ -21,6 +21,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import time
@@ -30,6 +31,8 @@ from typing import Protocol, cast
 
 from .errors import SwarmError, ErrorCode
 from .state_store import get_swarm_state_store
+from .continuum import kernel
+_BASE64_SHAPE = re.compile(r"([A-Za-z0-9+/]*)(=*)")
 SCHEMA_PREFIX = "swarm.v1."
 PRIORITIES = {"P0", "P1", "P2", "P3"}
 RISK_CLASSES = {"low", "medium", "high"}
@@ -157,15 +160,22 @@ def _private_seed(path: Path, *, fallback: bool) -> bytes | None:
     fd = None
     try:
         parts = path.parts[1:] if path.is_absolute() else path.parts
-        for part in parts[:-1]:
+
+        def descend(part: str) -> bool | None:
+            """Step into ``part``; True when the optional reference is simply absent."""
+            nonlocal directory
             try:
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             except FileNotFoundError:
                 if fallback:
-                    return None
+                    return True
                 raise
             os.close(directory)
             directory = child
+            return None
+
+        if kernel.first(descend, parts[:-1]):
+            return None
         try:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         except FileNotFoundError:
@@ -449,43 +459,15 @@ def _b64(data: str) -> bytes | None:
     # must end on a whole 4-group (quad == 0) unless such a completing pad was seen. These
     # explicit length/padding checks run before any stdlib decode, so 3.12.3 and newer 3.12.x
     # (stricter `validate=True`) agree without calling into the version-dependent path.
-    _alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    _values = {c: i for i, c in enumerate(_alphabet)}
-    if data.startswith("="):
+    match = _BASE64_SHAPE.fullmatch(data)
+    if match is None or data.startswith("="):
         return None
-    out = bytearray()
-    acc = 0
-    bits = 0
-    quad = 0
-    pads = 0
-    padding_started = False
-    padded = False
-    n = len(data)
-    for at, ch in enumerate(data):
-        if ch == "=":
-            padding_started = True
-            if quad >= 2:
-                pads += 1
-                if quad + pads >= 4:
-                    if at + 1 < n:
-                        return None
-                    padded = True
-                    break
-            continue
-        if padding_started:
-            return None
-        value = _values.get(ch)
-        if value is None:
-            return None
-        acc = ((acc << 6) | value) & 0x1FFF
-        bits += 6
-        if bits >= 8:
-            bits -= 8
-            out.append((acc >> bits) & 0xFF)
-        quad = (quad + 1) % 4
-    if padded or quad == 0:
-        return bytes(out)
-    return None
+    chars, pads = match.groups()
+    quad = len(chars) % 4
+    missing = -len(chars) % 4
+    if quad and (quad == 1 or len(pads) != missing):
+        return None
+    return base64.b64decode(chars + "=" * missing)
 
 
 def verify_envelope(env: dict[str, object]) -> bool:

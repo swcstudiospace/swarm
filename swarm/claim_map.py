@@ -128,12 +128,11 @@ class ClaimMap:
         Returns the node ids now present. ``None``/unheld values leave no
         entry, so the map mirrors exactly the held set of the snapshot.
         """
-        entries: dict[str, MapEntry] = {}
-        for node_id, holder in holders.items():
-            entry = normalize_holder(node_id, holder)
-            if entry is not None:
-                entries[node_id] = entry
-        self._entries = entries
+        self._entries = {
+            node_id: entry
+            for node_id, holder in holders.items()
+            if (entry := normalize_holder(node_id, holder)) is not None
+        }
         return sorted(self._entries)
 
     def lookup(self, node_id: str) -> MapEntry | None:

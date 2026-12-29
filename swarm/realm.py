@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 #: Transport: resolve a requirement to a raw Realm answer, or raise `RealmUnavailable`.
 Transport = Callable[["SandboxRequirement"], Mapping[str, Any]]
@@ -131,11 +132,7 @@ def _parse_status(stdout: str) -> Mapping[str, Any]:
 
 
 def _first_str(answer: Mapping[str, Any], *keys: str) -> str | None:
-    for key in keys:
-        value = answer.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+    return next((value.strip() for value in map(answer.get, keys) if isinstance(value, str) and value.strip()), None)
 
 
 def _answer_state(answer: Mapping[str, Any]) -> str | None:
@@ -251,10 +248,8 @@ def _mcp_is_not_active(reply: Mapping[str, Any] | None) -> bool:
     structured = result.get("structuredContent")
     if isinstance(structured, Mapping) and structured.get("code") == "REALM_NOT_ACTIVE":
         return True
-    for part in result.get("content") or []:
-        if isinstance(part, Mapping) and "REALM_NOT_ACTIVE" in str(part.get("text", "")):
-            return True
-    return False
+    return any(isinstance(part, Mapping) and "REALM_NOT_ACTIVE" in str(part.get("text", ""))
+               for part in result.get("content") or [])
 
 
 def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], timeout: float) -> dict[str, Any]:
@@ -290,6 +285,14 @@ def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], ti
     replies: dict[Any, Any] = {}
     buf = ""
 
+    def _store_reply(line: str) -> None:
+        try:
+            msg = json.loads(line.strip())
+        except ValueError:  # blank or non-JSON noise on the stream
+            return
+        if isinstance(msg, dict) and "id" in msg:
+            replies[msg["id"]] = msg
+
     def _pump(wait_s: float) -> None:
         nonlocal buf
         if proc.stdout is None:
@@ -300,18 +303,8 @@ def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], ti
         chunk = os.read(proc.stdout.fileno(), 65536).decode("utf-8", "replace")
         if not chunk:
             return
-        buf += chunk
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and "id" in msg:
-                replies[msg["id"]] = msg
+        *lines, buf = (buf + chunk).split("\n")
+        kernel.each(_store_reply, lines)
 
     def _send(obj: Mapping[str, Any]) -> None:
         assert proc.stdin is not None
@@ -319,10 +312,14 @@ def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], ti
         proc.stdin.flush()
 
     def _wait_for(request_id: int, limit: float) -> Mapping[str, Any] | None:
-        while request_id not in replies and time.monotonic() < limit:
+        def pump_until_replied() -> kernel.Land[Mapping[str, Any] | None] | None:
+            if request_id in replies or time.monotonic() >= limit:
+                reply = replies.get(request_id)
+                return kernel.Land(reply if isinstance(reply, Mapping) else None)
             _pump(min(1.0, max(0.0, limit - time.monotonic())))
-        reply = replies.get(request_id)
-        return reply if isinstance(reply, Mapping) else None
+            return None
+
+        return kernel.unfold(pump_until_replied).value
 
     try:
         _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -331,15 +328,19 @@ def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], ti
         if _wait_for(1, deadline) is None:
             raise RealmUnavailable("realm mcp exec: no initialize reply")
         _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        poll_id = 100
-        while time.monotonic() < deadline:
+
+        def settle(poll_id: int) -> int | kernel.Land[None]:
+            if time.monotonic() >= deadline:
+                return kernel.Land(None)
             _send({"jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
                    "params": {"name": "status", "arguments": {}}})
             reply = _wait_for(poll_id, min(deadline, time.monotonic() + 20.0))
             if not _mcp_is_not_active(reply):
-                break
-            poll_id += 1
+                return kernel.Land(None)
             time.sleep(1.0)
+            return poll_id + 1
+
+        kernel.drive(settle, 100)
         _send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "exec", "arguments": {"argv": list(argv)}}})
         reply = _wait_for(2, deadline)

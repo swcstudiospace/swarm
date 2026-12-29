@@ -40,9 +40,11 @@ dispatch path.
 from __future__ import annotations
 
 import time
+from collections import Counter
 from typing import Any, Mapping
 
 from . import substrate_client
+from .continuum import kernel
 
 TOOL = "graph_cost_history"
 CACHE_TTL_S = 60.0
@@ -74,11 +76,7 @@ def _sample_of(item: Any) -> dict[str, Any] | None:
         if isinstance(item, (int, float)):
             return {"seconds": float(item)} if item >= 0 else None
         if isinstance(item, Mapping):
-            seconds = None
-            for key in ("seconds", "duration", "elapsed_s"):
-                if item.get(key) is not None:
-                    seconds = item.get(key)
-                    break
+            seconds = next((v for v in map(item.get, ("seconds", "duration", "elapsed_s")) if v is not None), None)
             if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
                 return None
             sample: dict[str, Any] = {"seconds": float(seconds)}
@@ -102,26 +100,31 @@ def _parse_reply(reply: Any) -> dict[str, list[dict[str, Any]]]:
             body = reply.get("archetypes", reply)
             if not isinstance(body, Mapping):
                 return {}
-            for archetype, value in body.items():
+
+            def add_archetype(archetype: Any, value: Any) -> None:
                 if not isinstance(archetype, str) or not archetype.strip():
-                    continue
+                    return
                 items = value.get("samples") if isinstance(value, Mapping) else value
                 if not isinstance(items, (list, tuple)):
-                    continue
+                    return
                 samples = [s for s in (_sample_of(item) for item in items) if s is not None]
                 if samples:
                     out[archetype.strip()] = samples
+
+            kernel.each_star(add_archetype, body.items())
             return out
         if isinstance(reply, (list, tuple)):
-            for row in reply:
+            def add_row(row: Any) -> None:
                 if not isinstance(row, Mapping):
-                    continue
+                    return
                 archetype = row.get("archetype")
                 if not isinstance(archetype, str) or not archetype.strip():
-                    continue
+                    return
                 sample = _sample_of(row)
                 if sample is not None:
                     out.setdefault(archetype.strip(), []).append(sample)
+
+            kernel.each(add_row, reply)
             return out
         return {}
     except Exception:  # noqa: BLE001 - an unusable reply is an unavailable corpus
@@ -129,15 +132,15 @@ def _parse_reply(reply: Any) -> dict[str, list[dict[str, Any]]]:
 
 
 def _provenance(samples: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
-    prov: dict[str, dict[str, Any]] = {}
-    for archetype, items in samples.items():
-        projects: dict[str, int] = {}
-        for sample in items:
-            project = sample.get("project")
-            if isinstance(project, str) and project:
-                projects[project] = projects.get(project, 0) + 1
-        prov[archetype] = {"corpus_n": len(items), "projects": projects}
-    return prov
+    return {
+        archetype: {
+            "corpus_n": len(items),
+            "projects": dict(Counter(
+                project for sample in items if isinstance(project := sample.get("project"), str) and project
+            )),
+        }
+        for archetype, items in samples.items()
+    }
 
 
 def fetch_corpus(env: Mapping[str, str] | None = None, *, use_cache: bool = True) -> dict[str, Any]:
@@ -175,15 +178,16 @@ def _corpus_advertised(env: Mapping[str, str] | None) -> bool:
         health = substrate_client.mcp_call("graph_health", {}, env)
         if not isinstance(health, Mapping):
             return False
-        for key in ("cost_corpus", "corpus"):
-            section = health.get(key)
-            if isinstance(section, Mapping) or section is True:
-                return True
-        for key in ("tools", "surfaces"):
-            listed = health.get(key)
-            if isinstance(listed, (list, tuple)) and TOOL in listed:
-                return True
-        return False
+
+        if any(
+            isinstance(section := health.get(key), Mapping) or section is True
+            for key in ("cost_corpus", "corpus")
+        ):
+            return True
+        return any(
+            isinstance(listed := health.get(key), (list, tuple)) and TOOL in listed
+            for key in ("tools", "surfaces")
+        )
     except Exception:  # noqa: BLE001 - no advertisement readable: do not call
         return False
 
@@ -222,9 +226,10 @@ def merge_samples(
         corpus_prov = corpus.get("provenance") if isinstance(corpus, Mapping) else None
         if not isinstance(corpus_samples, Mapping):
             return merged, provenance
-        for archetype, items in corpus_samples.items():
+
+        def merge_archetype(archetype: Any, items: Any) -> None:
             if not isinstance(items, (list, tuple)) or not items:
-                continue
+                return
             merged.setdefault(archetype, []).extend(items)
             entry = corpus_prov.get(archetype) if isinstance(corpus_prov, Mapping) else None
             projects = entry.get("projects") if isinstance(entry, Mapping) else None
@@ -233,6 +238,8 @@ def merge_samples(
                 "corpus_n": len(items),
                 "projects": dict(projects) if isinstance(projects, Mapping) else {},
             }
+
+        kernel.each_star(merge_archetype, corpus_samples.items())
         return merged, provenance
     except Exception:  # noqa: BLE001 - a bad corpus merge leaves local history standing
         return {arch: list(items) for arch, items in local.items() if isinstance(items, (list, tuple))}, {}
