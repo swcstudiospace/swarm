@@ -78,6 +78,20 @@ pub(in crate::a) fn g() {}
     assert [kind for _, kind in gate.rust_loops(text)] == ["for", "while", "loop"]
 
 
+def test_rust_counts_unspaced_in_and_loops_after_an_impl_header() -> None:
+    text = """
+impl Marker for Row {}
+fn f(v: V) {
+    for x in v { g(x); }
+    while x > 0 {}
+    for i in(0..3) {}
+    for (a, b)in v {}
+    for(a, b) in&v {}
+}
+"""
+    assert gate.rust_loops(text) == [(4, "for"), (5, "while"), (6, "for"), (7, "for"), (8, "for")]
+
+
 def repo(tmp_path: Path, files: dict[str, str]) -> Path:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     for name, body in files.items():

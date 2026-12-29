@@ -127,13 +127,12 @@ class SubagentPool:
     def _accept_next(self) -> None:
         """Submit the next queued subtask; collect finished futures when the queue stays empty."""
         task_id = None
-        got = False
         try:
             task_id, subtask = self.task_queue.get(timeout=1)
-            got = True
             future = self._executor.submit(self._execute_subtask, subtask)
             with self.lock:
                 self._futures.append((task_id, future))
+            self.task_queue.task_done()
         except queue.Empty:
             self._check_futures()
         except Exception as e:
@@ -141,9 +140,6 @@ class SubagentPool:
                 self.results.append({"id": task_id or "unknown", "error": str(e)})
                 if "fatal" in str(e).lower() or not self._running:
                     self.state = PoolState.Error
-        finally:
-            if got:
-                self.task_queue.task_done()
 
     def _check_futures(self) -> None:
         """Check completed futures and collect results. Called always."""
