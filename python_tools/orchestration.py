@@ -131,6 +131,8 @@ class SubagentPool:
         try:
             task_id, subtask = self.task_queue.get(timeout=1)
             got = True
+            if not self._running:  # shutdown was requested while blocked in get(); do not submit after it
+                return
             future = self._executor.submit(self._execute_subtask, subtask)
             with self.lock:
                 self._futures.append((task_id, future))

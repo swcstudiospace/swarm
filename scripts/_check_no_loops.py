@@ -137,7 +137,9 @@ def script_loops(text: str) -> list[Loop]:
 
     def kind(index: int) -> str | None:
         word, after = words[index], words[index + 1 : index + 3]
-        if index and words[index - 1] == ".":
+        if index and words[index - 1] in (".", "?."):
+            return None
+        if index >= 2 and words[index - 2 : index] == ["?", "."]:  # `?.` tokenises as `?` + `.`
             return None
         if word == "for" and after[:1] == ["("]:
             return "for"
@@ -150,7 +152,16 @@ def script_loops(text: str) -> list[Loop]:
                 return None  # a property, shorthand or destructured name, not a statement
             if after[0] == "(":
                 end = after_parens(index)
-                return None if end is not None and end < len(words) and words[end] == "{" else "do"  # a method named do
+                if end is None or end >= len(words):
+                    return None
+                close = words[end]
+                if close == "{":
+                    return None  # a method named do
+                if close == ";" and end + 1 < len(words) and words[end + 1] == "while":
+                    return "do"  # `do (stmt); while (...)`
+                if close in (":", ";", ",", ")", "=", "=>"):
+                    return None  # a call to a helper named do, or a TS overload/interface signature
+                return "do"
             return "do"  # bare body: `do stmt; while (...)` counts too, not only `do { ... }`
         return None
 
@@ -212,8 +223,8 @@ def item_end(code: str, start: int) -> int:
     def closes(token: re.Match[str]) -> int | None:
         nonlocal depth
         char = token.group()
-        if depth == 0 and char == ";":
-            return token.end()
+        if depth == 0 and char in (";", ",", "}"):
+            return token.end()  # `,`/`}` bound a field/variant item with no `;` or body (e.g. `#[cfg(test)]` on a field)
         if depth == 0 and char == "{":
             braces = list(re.finditer(r"[{}]", code[token.start() :]))
             levels = accumulate(1 if m.group() == "{" else -1 for m in braces)
@@ -221,7 +232,7 @@ def item_end(code: str, start: int) -> int:
         depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(char, 0)
         return None
 
-    tokens = re.compile(r"[{};()\[\]]").finditer(code, start)
+    tokens = re.compile(r"[{};,()\[\]]").finditer(code, start)
     return next((end for end in map(closes, tokens) if end is not None), len(code))
 
 

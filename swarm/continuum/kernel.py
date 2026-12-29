@@ -23,7 +23,12 @@ Ts = TypeVarTuple("Ts")
 
 
 def each(apply: Callable[[T], object], items: Iterable[T]) -> None:
-    """Call ``apply(item)`` for every item of ``items``, in order."""
+    """Call ``apply(item)`` for every item of ``items``, in order.
+
+    ``items`` is iterated live, as a plain ``for`` loop would: items appended by ``apply``
+    are visited, items removed by ``apply`` may be skipped. Callers that mutate their own
+    input list must snapshot it first (``list(items)``) unless live growth is intended
+    (e.g. a breadth-first queue that grows while it is walked)."""
     deque((apply(item) for item in items), maxlen=0)
 
 
