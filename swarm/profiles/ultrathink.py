@@ -224,6 +224,7 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
             raise ValueError(f"node {node.node_id!r}: unknown wait_kind {node.wait_kind!r}")
         by_id[node.node_id] = node
 
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
     deque(map(index, nodes), maxlen=0)
     ordered: list[UpliftNode] = []
     done: set[str] = set()

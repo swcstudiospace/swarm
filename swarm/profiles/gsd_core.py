@@ -115,7 +115,7 @@ def _derived_criteria(body: str) -> tuple[str, str]:
     Criteria lines (task boxes / AC markers) win; otherwise the section's
     own stated text is the guard. Returns ``(text, guard_basis)``.
     """
-    lines = list(filter(None, map(_criterion_line, body.splitlines())))
+    lines = [line for line in map(_criterion_line, body.splitlines()) if line is not None]
     if lines:
         return "\n".join(lines), "criteria-lines"
     text = "\n".join(line.strip() for line in body.splitlines() if line.strip())
@@ -413,8 +413,9 @@ def archetype_stats(
     def add_sample(step: str, seconds: float) -> None:
         local.setdefault(step, []).append(seconds)
 
-    durations = list(filter(None, map(step_duration, events)))
-    kernel.each_star(add_sample, durations)
+    step_samples = list(filter(None, map(step_duration, events)))
+    kernel.each_star(add_sample, step_samples)
+    durations: list[float] = [seconds for _step, seconds in step_samples]
 
     corpus = fetch_corpus(env)
     unavailable_note = f"store index/corpus unavailable ({MISSING_SUBSTRATE_SURFACE}); local ledger durations used"

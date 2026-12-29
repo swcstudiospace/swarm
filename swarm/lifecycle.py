@@ -80,6 +80,7 @@ TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCE
 
 #: The run statechart: `transitions` is state -> {event: next state} (event order is table order), `waitKinds`
 #: names each wait kind's `await_*` entry event and its resolution event.
+# The chart ships inside the package (the wheel gate imports this module): a missing file is a broken install.
 _CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "run.chart.json").read_text(encoding="utf-8"))
 
 #: (state, event) -> next state. `waiting` is further constrained by `wait_kind` (see `_WAIT_KIND_REQUIRED`).

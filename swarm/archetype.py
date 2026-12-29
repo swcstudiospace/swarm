@@ -190,6 +190,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
 
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
     deque(starmap(link, edges), maxlen=0)
     stack: list[str] = []
     lowlink: dict[str, int] = {}

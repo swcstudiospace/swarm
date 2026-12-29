@@ -101,7 +101,8 @@ def _item(source: str, rank: int, entry: Any) -> dict[str, Any] | None:
 
 def _normalise(source: str, reply: Any, limit: int) -> list[dict[str, Any]]:
     candidates = (_item(source, rank, entry) for rank, entry in enumerate(_entries(reply)))
-    return list(islice((item for item in candidates if item is not None), limit))
+    # max(): a limit below one still admits the first usable item, as in docs_recall._items.
+    return list(islice((item for item in candidates if item is not None), max(limit, 1)))
 
 
 def blend_responses(responses: Mapping[str, Any], *, limit: int = MAX_PACK_ITEMS) -> dict[str, Any]:
