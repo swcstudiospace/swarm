@@ -197,4 +197,6 @@ test("the chart projects every task state, and a blocked task's wait kind, onto 
     expect(actor.send(ev("WAIT", { waitKind: kind }))).toBe("applied");
     expect(runStateOf(actor.snapshot)).toBe(`waiting_${kind}`);
   }
+  // A plain resolved value without matches() still projects its BLOCKED substate.
+  expect(runStateOf({ value: { open: { waiting: { BLOCKED: "foreign" } } } })).toBe("waiting_foreign");
 });

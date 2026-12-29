@@ -31,7 +31,9 @@ FLUSH_S = 2.0  # how long a short-lived process waits for its reports before it 
 _MAX_TOOL, _MAX_KEYS, _MAX_KEY = 200, 64, 100
 
 _lock = threading.Lock()
+_idle = threading.Condition(_lock)
 _pending: set[threading.Thread] = set()
+_pending_count = 0  # counted apart from _pending so a worker can start after the lock is released
 _dropped = 0
 
 
@@ -60,7 +62,12 @@ def _event(tool: str, agent: str, args: object, outcome: str, duration_s: float,
            surface: str) -> dict[str, Any]:
     # substrate attributes the member by tool name prefix, so every report carries `swarm_`
     name = redact_text(tool if tool.startswith("swarm_") else f"swarm_{tool}")[:_MAX_TOOL]
-    keys = [redact_text(str(key))[:_MAX_KEY] for key in sorted(args, key=str)[:_MAX_KEYS]] if isinstance(args, dict) else []
+    keys: list[str] = []
+    if isinstance(args, dict):
+        for key in sorted(args, key=str)[:_MAX_KEYS]:  # sort and name by str() alike; dedupe after redaction
+            redacted = redact_text(str(key))[:_MAX_KEY]
+            if redacted and redacted not in keys:
+                keys.append(redacted)
     duration_ms = max(0, round(duration_s * 1000))
     started = datetime.fromtimestamp(time.time() - max(0.0, duration_s), timezone.utc)
     summary = f"{name} {outcome} in {duration_ms} ms" + (f" (args: {', '.join(keys)})" if keys else "")
@@ -82,8 +89,11 @@ def _send(event: dict[str, Any], surface: str, env: Mapping[str, str]) -> None:
         if answer is None or not 200 <= answer[0] < 300:
             _drop()
     finally:
-        with _lock:
+        global _pending_count
+        with _idle:
             _pending.discard(threading.current_thread())
+            _pending_count -= 1
+            _idle.notify_all()
 
 
 def report(tool: object, agent: str, args: object, *, outcome: str, duration_s: float,
@@ -97,12 +107,22 @@ def report(tool: object, agent: str, args: object, *, outcome: str, duration_s: 
         worker = threading.Thread(
             target=_send, args=(_event(tool, agent, args, outcome, duration_s, e, surface), surface, e),
             name="swarm-tool-receipt", daemon=True)
-        with _lock:
-            full = len(_pending) >= MAX_PENDING
+        global _pending_count
+        with _idle:
+            full = _pending_count >= MAX_PENDING
             if not full:
+                _pending_count += 1
                 _pending.add(worker)
-                worker.start()
         if full:
+            _drop()
+            return
+        try:
+            worker.start()  # after releasing the lock: _send's finally needs it to discard this worker
+        except Exception:  # noqa: BLE001 - thread could not start: uncount it instead of leaking a pending slot
+            with _idle:
+                _pending.discard(worker)
+                _pending_count -= 1
+                _idle.notify_all()
             _drop()
     except Exception:  # noqa: BLE001 - capture is derived: the tool call result is the contract
         _drop()
@@ -112,9 +132,8 @@ def report(tool: object, agent: str, args: object, *, outcome: str, duration_s: 
 def flush(timeout_s: float = FLUSH_S) -> None:
     """Wait, at most `timeout_s` in total, for reports still being posted."""
     deadline = time.monotonic() + timeout_s
-    with _lock:
-        waiting = list(_pending)
-    collections.deque(map(lambda worker: worker.join(max(0.0, deadline - time.monotonic())), waiting), maxlen=0)
+    with _idle:
+        _idle.wait_for(lambda: _pending_count == 0, max(0.0, deadline - time.monotonic()))
 
 
 atexit.register(flush)

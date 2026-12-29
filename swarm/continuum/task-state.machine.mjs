@@ -77,7 +77,14 @@ export function taskStateOf(snapshot) {
 export function runStateOf(snapshot, { depsUnmet = false } = {}) {
   const state = taskStateOf(snapshot);
   if (depsUnmet && chart.runStates[state] === "queued") return "waiting_dependency";
-  const kind = WAIT_KINDS.find((each) => snapshot.matches({ open: { waiting: { BLOCKED: each } } }));
+  // A full XState snapshot answers matches(); a resolved/plain state value (as tests build with at()) may not,
+  // so fall back to walking its value to the BLOCKED substate.
+  const blockedKind = snapshot?.value?.open?.waiting?.BLOCKED ?? snapshot?.open?.waiting?.BLOCKED;
+  const kind = WAIT_KINDS.find((each) =>
+    typeof snapshot?.matches === "function"
+      ? snapshot.matches({ open: { waiting: { BLOCKED: each } } })
+      : blockedKind === each,
+  );
   return kind === undefined ? chart.runStates[state] : `waiting_${kind}`;
 }
 

@@ -171,3 +171,34 @@ def test_given_a_task_offered_to_a_realm_when_it_is_projected_then_it_waits_on_t
     plane.create("CF-SWARM-09", "fd-work-a1", {"task_id": "work"})
     snapshot = statechart.project(plane.store, "work")
     assert (snapshot.run_state, snapshot.superstate) == (RunState.WAITING_REALM, "waiting")
+
+
+def test_given_a_blocked_task_with_an_expired_foreign_lease_when_projected_then_it_waits_on_input(tmp_path):
+    plane = open_plane(tmp_path)
+    add_task(plane.store, "work", *PLANNED, "BLOCKED", notes={
+        "foreign_wait": {"state": "waiting-on-foreign", "executor": {"kind": "external"}, "lease_expires_at": 1.0}})
+    assert statechart.project(plane.store, "work").run_state is RunState.WAITING_INPUT
+
+
+def test_given_a_bus_wait_note_when_the_relay_replays_then_project_sla_and_created_survive(tmp_path):
+    plane = open_plane(tmp_path)
+    held = {"item_id": "work", "project": "orig", "sla_class": "urgent", "created_s": 42.0, "published": True}
+    add_task(plane.store, "work", *PLANNED, "BLOCKED", notes={"bus_wait": held})
+    fleet = SimpleNamespace(plane=lambda: plane, corr="run-1", project="acme/repo")
+    runner.RunnerPlane._bus_wait(fleet, SimpleNamespace(id="work", status="OPEN"))
+    assert plane.store.get("work")["notes_json"]["bus_wait"] == held
+
+
+def test_given_a_folded_chart_when_actors_are_forgotten_then_snapshots_are_cleared(tmp_path):
+    plane = open_plane(tmp_path)
+    record = statechart.start(plane, actor=HUMAN, min_transitions=1)
+    add_task(plane.store, "work", *PLANNED)
+    record = statechart.fold(plane)
+    assert record.data.get("snapshots")
+    statechart._forget_actors(plane, record)
+    assert record.data["snapshots"] == {}
+
+
+def test_given_shadow_on_a_store_without_a_connection_when_swept_then_sweep_returns(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARM_STATECHART", "shadow")
+    hooks.sweep(SimpleNamespace(conn=None))  # no _LOG NameError, no Plane construction

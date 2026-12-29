@@ -63,3 +63,8 @@ def test_given_the_server_is_broken_when_a_tool_is_called_then_the_call_answers_
     tool_receipt.flush()
     assert "state" in result
     assert tool_receipt.dropped() == before + 1
+
+
+def test_given_arg_keys_that_redact_alike_when_an_event_is_built_then_args_keys_are_deduped():
+    event = tool_receipt._event("ping", "A01", {1: "x", "1": "y", "token": "z"}, "ok", 0.0, {}, "swarm-a01-orch")
+    assert event["payload"]["args_keys"] == ["1", "token"]

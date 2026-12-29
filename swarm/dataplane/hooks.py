@@ -21,12 +21,20 @@ def _used(store: TaskStore) -> bool:
 
 
 def sweep(store: TaskStore) -> None:
-    """Time-based transitions and the shadow chart, once per scheduling pass. A failing sweep never stops dispatch."""
-    shadow = statechart_shadow() and getattr(store, "conn", None) is not None
+    """Time-based transitions and the shadow chart, once per scheduling pass. A failing sweep never stops dispatch.
+
+    With SWARM_STATECHART=shadow the first pass installs the data plane tables (Plane): the shadow's records
+    have nowhere to live otherwise, so enabling shadow is the operator's opt-in to those tables on this store.
+    Without a connection there is nowhere to record them, so shadow is skipped (loudly in the log) instead.
+    """
+    requested = statechart_shadow()
+    shadow = requested and getattr(store, "conn", None) is not None
+    if requested and not shadow:
+        _LOG.warning("SWARM_STATECHART=shadow but the store has no connection; shadow fold skipped")
     if not (shadow or _used(store)):
         return
     try:
-        plane = Plane(store)  # with the shadow switched on, this installs the tables
+        plane = Plane(store)  # installs the tables on a shadow-only store; see the docstring
     except Exception:  # noqa: BLE001 - shadow is additive; dispatch does not depend on its tables
         _LOG.warning("data plane unavailable", exc_info=True)
         return

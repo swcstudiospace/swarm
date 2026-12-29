@@ -2123,6 +2123,8 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
 
     try:
         kernel.unfold(poll_surface)
+        if result is None:  # final read after polling: a completion landing just after the last poll still resolves
+            result = surface.result_of(dispatch_id)
     finally:
         if result is None:  # wait bound, cancel or lost lease: a later worker must not run this offer
             surface.withdraw(dispatch_id, now=datetime.now(timezone.utc))
@@ -2130,8 +2132,10 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     def _text(payload: dict) -> str:
         return "foreign dispatch " + dispatch_id + "\n```json\n" + json.dumps(payload) + "\n```"
 
-    if run is not None and result is not None and result.get("state") in ("completed", "failed"):
-        run.resumed("foreign")  # a blocked or unanswered dispatch stays waiting on the foreign side
+    if result is not None and result.get("state") in ("completed", "failed"):
+        store.set_notes(tid, foreign_wait=None)  # resolved: a stale note must not re-project the task to waiting_foreign
+        if run is not None:
+            run.resumed("foreign")  # a blocked or unanswered dispatch stays waiting on the foreign side
     if result is not None and result.get("state") == "completed":
         ctx.emit("foreign.completed", {"task_id": tid, "dispatch_id": dispatch_id,
                                        "artifacts": result.get("artifacts") or []})
