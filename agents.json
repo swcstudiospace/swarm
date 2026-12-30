@@ -3833,6 +3833,294 @@
           "probe": "partial"
         }
       }
+    },
+    {
+      "name": "shared_dp_read",
+      "owner": "shared",
+      "purpose": "Read swarm coordination state on the data plane without changing it; use before acting, to find what exists and its current state. Operations: overview of all records (list), task statechart state and revision, phase stage and hold, run token budget (limit, spent, reserved), plan graph revision, why a task is quarantined, and a frame of a replayed run. Pass op and args; a wrong or missing argument answers INVALID_INPUT naming it and listing what the operation takes.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "list",
+              "chart.project",
+              "phase.regions",
+              "budget.get",
+              "plan.revision",
+              "quarantine.get",
+              "replay.frame"
+            ]
+          },
+          "args": {
+            "type": "object"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:read",
+      "examples": {
+        "success": {
+          "op": "list"
+        },
+        "invalid_input": {
+          "op": "unknown.op"
+        },
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "op": "list",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "op": "list",
+          "probe": "sleep"
+        },
+        "partial": {
+          "op": "list",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_write",
+      "owner": "shared",
+      "purpose": "Coordinate with other agents through the data plane; use when you fan out or supervise workers, spawn or adopt subagents, hand work between lanes or realms, or change a running plan. Operation families: task statechart events (chart), phase hold and verdict (phase), supervised workpool restarts (pool), subagent ownership, heartbeats and orphan adoption (subagent), coordinator snapshot and crash restore (snapshot), lane work stealing (lane), task bidding (bid), realm foreign dispatch (realm), run token budget (budget), plan amendment (plan), hedged second attempts (hedge), failure quarantine (quarantine), merge queue (merge), run replay and fork (replay). Some operations are orchestrator-only or operator-only and are refused otherwise. Pass op and args; a wrong or missing argument answers INVALID_INPUT naming it and listing what the operation takes.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "chart.start",
+              "chart.fold",
+              "chart.replay",
+              "chart.enable",
+              "chart.send",
+              "phase.hold",
+              "phase.release",
+              "phase.verdict",
+              "pool.supervise",
+              "pool.exit",
+              "pool.claim",
+              "subagent.register",
+              "subagent.heartbeat",
+              "subagent.adopt",
+              "subagent.result",
+              "subagent.orphans",
+              "snapshot.post",
+              "snapshot.save",
+              "snapshot.restore",
+              "lane.report",
+              "lane.offer",
+              "lane.accept",
+              "lane.commit",
+              "bid.request",
+              "bid.submit",
+              "bid.close",
+              "realm.announce",
+              "realm.offer",
+              "realm.accept",
+              "realm.bind",
+              "realm.return",
+              "budget.set",
+              "budget.settle",
+              "budget.release",
+              "plan.amend",
+              "plan.rebase",
+              "hedge.start",
+              "hedge.passed",
+              "hedge.failed",
+              "hedge.ack",
+              "quarantine.diagnose",
+              "quarantine.release",
+              "merge.enqueue",
+              "replay.assemble",
+              "replay.open",
+              "replay.release",
+              "replay.fork"
+            ]
+          },
+          "args": {
+            "type": "object"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:write",
+      "examples": {
+        "success": {
+          "op": "subagent.orphans"
+        },
+        "invalid_input": {
+          "op": "unknown.op"
+        },
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "op": "subagent.orphans",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "op": "subagent.orphans",
+          "probe": "sleep"
+        },
+        "partial": {
+          "op": "subagent.orphans",
+          "probe": "partial"
+        }
+      }
     }
   ],
   "agents": [

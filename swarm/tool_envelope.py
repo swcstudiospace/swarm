@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
-from itertools import accumulate, takewhile
 from xml.sax.saxutils import escape, quoteattr
 
 from .continuum import kernel
@@ -125,10 +124,9 @@ def render_envelope(
 
 def _max_depth(root: ET.Element) -> int:
     """Levels in the tree under ``root``, counted no further than ``MAX_DEPTH + 1``."""
-    levels = accumulate(
-        range(MAX_DEPTH), lambda level, _: [child for elem in level for child in elem], initial=[root]
-    )
-    return sum(1 for _ in takewhile(bool, levels))
+    level = [root]
+    # The first depth whose next level is empty; `level` moves one level down per step.
+    return next((depth for depth in range(1, MAX_DEPTH + 1) if not (level := [c for e in level for c in e])), MAX_DEPTH + 1)
 
 
 def _require_leaf(elem: ET.Element) -> None:

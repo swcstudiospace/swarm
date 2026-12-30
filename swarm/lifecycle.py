@@ -152,6 +152,10 @@ def _validate_deadline_s(wait_kind: str, value: object) -> float:
     return converted
 
 
+#: hash -> kind, for the F-43 collision refusal and the exact-match lookup in one probe.
+_KIND_BY_HASH: dict[int, str] = {hash(kind): kind for kind in WAIT_KINDS}
+
+
 def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | None:
     """Canonical plain-str wait kind for `value`, or None when unknown/exotic.
 
@@ -174,10 +178,8 @@ def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | No
         # F-43: deterministic refusal -- a hash colliding with a *different*
         # kind refuses outright, even if that hash also matches `plain`
         # (plain-string hash collision), so ordering can never alias it.
-        if any(cand != plain and value_hash == hash(cand) for cand in WAIT_KINDS):
-            return None
-        if (known := next((cand for cand in WAIT_KINDS if cand == plain), None)) is not None:
-            return known
+        if (known := _KIND_BY_HASH.get(value_hash)) is not None:
+            return known if known == plain else None
         if not allow_state:
             return None
         state = RunState(plain)

@@ -19,7 +19,8 @@ from ..errors import ErrorCode, SwarmError
 from ..lifecycle import WAIT_KIND_OF_STATE, WAIT_KIND_STATES, RunState
 from ..taskstore import SATISFIED_STATES, TaskStore
 from ..waiting import explain_task
-from .core import MAX_ITEMS, Actor, Plane, Record, each, ident
+from ..continuum.kernel import each
+from .core import MAX_ITEMS, Actor, Plane, Record, ident
 from .schema import installed
 
 FEATURE = "CF-SWARM-01"

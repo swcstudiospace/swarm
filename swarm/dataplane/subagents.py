@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..errors import ErrorCode, SwarmError
-from .core import Actor, Plane, Record, each, ident, number, text
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, ident, number, text
 
 FEATURE = "CF-SWARM-05"
 #: Without the heartbeat cache only store timestamps remain, so suspicion windows are this much longer.

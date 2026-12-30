@@ -10,7 +10,8 @@ from ..continuum.kernel import Land, drive
 from ..errors import ErrorCode, SwarmError
 from ..manifest import get_agent
 from . import statechart
-from .core import Actor, Plane, Record, bounded, each, ident, text
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, bounded, ident, text
 
 _LOG = logging.getLogger(__name__)
 

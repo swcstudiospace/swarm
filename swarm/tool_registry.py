@@ -410,7 +410,7 @@ def _call_tool(
         }
     if not isinstance(payload, dict):
         return {"state": "INVALID_INPUT", "field": "payload", "message": _untagged_payload_message(payload)}
-    field_errors = _payload_errors(tool.get("input_schema") or {}, payload)
+    field_errors = payload_errors(tool.get("input_schema") or {}, payload)
     if field_errors:
         field, message = field_errors[0]
         return {"state": "INVALID_INPUT", "field": field, "message": message}
@@ -845,10 +845,10 @@ def _check_examples(where: str, tool: dict[str, Any], agent_ids: set[object]) ->
     errors.extend(
         f"{where}: examples.{key} must satisfy input_schema"
         for key in ("success", "dependency", "timeout", "partial")
-        if not isinstance(examples[key], dict) or _payload_errors(schema, examples[key])
+        if not isinstance(examples[key], dict) or payload_errors(schema, examples[key])
     )
     invalid = examples["invalid_input"]
-    if not isinstance(invalid, dict) or not _payload_errors(schema, invalid):
+    if not isinstance(invalid, dict) or not payload_errors(schema, invalid):
         errors.append(f"{where}: examples.invalid_input must be an object that fails input_schema")
     caller = examples["unauthorized_caller"]
     permitted = tool["permitted_callers"]
@@ -860,7 +860,7 @@ def _check_examples(where: str, tool: dict[str, Any], agent_ids: set[object]) ->
     return errors
 
 
-def _payload_errors(schema: dict[str, Any], payload: dict[str, Any]) -> list[tuple[str, str]]:
+def payload_errors(schema: dict[str, Any], payload: dict[str, Any]) -> list[tuple[str, str]]:
     if schema.get("type") not in (None, "object"):
         return [("payload", "input_schema type must be object")]
     props = schema.get("properties") or {}
@@ -941,7 +941,7 @@ def _boolean_error(_spec: dict[str, Any], value: object) -> str | None:
 def _object_error(spec: dict[str, Any], value: object) -> str | None:
     if not isinstance(value, dict):
         return "expected object"
-    nested = _payload_errors(spec, value)
+    nested = payload_errors(spec, value)
     if nested:
         field, message = nested[0]
         return f"{field}: {message}"
@@ -1038,7 +1038,7 @@ def _finish_state(tool: dict[str, Any], raw: object) -> dict[str, Any]:
         return raw
     if state != "SUCCESS":
         return raw
-    output_errors = _payload_errors(tool.get("output_schema") or {}, raw)
+    output_errors = payload_errors(tool.get("output_schema") or {}, raw)
     if output_errors:
         field, message = output_errors[0]
         return {"state": "DEPENDENCY_UNAVAILABLE", "message": f"SUCCESS payload does not match output_schema ({field}: {message})"}

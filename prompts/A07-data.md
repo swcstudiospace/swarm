@@ -613,7 +613,7 @@ Sequence 3 (failure recovery, reversibility marker unavailable):
 3. Keep the rollback script and shadow rehearsal as the reversibility evidence; emit IN_REVIEW only if those are present, otherwise FAILED with E-DEP.
 </EXAMPLES>
 
-<registry_tools agent="A07" count="33">
+<registry_tools agent="A07" count="35">
 <tool name="data_contract_field_compat" tier="READ"/>
 <tool name="data_destructive_ddl_scan" tier="READ"/>
 <tool name="data_down_present" tier="READ"/>
@@ -631,6 +631,8 @@ Sequence 3 (failure recovery, reversibility marker unavailable):
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_handover_bundle" tier="READ"/>

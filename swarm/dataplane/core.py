@@ -6,18 +6,18 @@ to the run log only after the outermost commit.
 """
 from __future__ import annotations
 
-import collections
 import copy
 import json
 import logging
 import math
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any
 
 from .. import runlog
 from ..clock import SYSTEM_CLOCK, Clock
+from ..continuum.kernel import each
 from ..errors import ErrorCode, SwarmError
 from ..taskstore import TaskStore
 from .schema import SCHEMA, installed
@@ -29,12 +29,6 @@ SOURCE = "A01@dataplane"
 MAX_ID = 200
 MAX_TEXT = 4000
 MAX_ITEMS = 500
-_T = TypeVar("_T")
-
-
-def each(action: Callable[[_T], object], items: Iterable[_T]) -> None:
-    """Run `action` for its effect on every item, in order."""
-    collections.deque(map(action, items), maxlen=0)
 
 
 def _edges(*pairs: str) -> frozenset[tuple[str, str]]:

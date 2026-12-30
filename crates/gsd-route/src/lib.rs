@@ -453,11 +453,13 @@ impl Parser<'_> {
         self.eat(b'"')?;
         let mut buf: Vec<u8> = Vec::new();
         gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
-            let byte = self.peek()?;
-            self.pos += 1;
-            match byte {
-                b'"' => return Some(std::ops::ControlFlow::Break(())),
+            match self.peek()? {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(std::ops::ControlFlow::Break(()));
+                }
                 b'\\' => {
+                    self.pos += 1;
                     let escape = self.peek()?;
                     self.pos += 1;
                     match escape {
@@ -478,7 +480,15 @@ impl Parser<'_> {
                     }
                 }
                 0x00..=0x1f => return None,
-                other => buf.push(other),
+                _ => {
+                    // Copy the plain run in one go, up to the next byte that needs a decision.
+                    let rest = &self.bytes[self.pos..];
+                    let run = rest
+                        .iter()
+                        .position(|&byte| matches!(byte, b'"' | b'\\' | 0x00..=0x1f))?;
+                    buf.extend_from_slice(&rest[..run]);
+                    self.pos += run;
+                }
             }
             Some(std::ops::ControlFlow::Continue(()))
         })?;

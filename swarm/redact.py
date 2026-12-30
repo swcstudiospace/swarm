@@ -1163,8 +1163,8 @@ def _scan(s: str, sep_re: re.Pattern[str], bare_re: re.Pattern[str], eq_sep: boo
                 return True
         more = _continuation(s, pos, end, bare_re, rd)
         if more >= 0:
-            ends = accumulate(repeat(more), lambda last, _: _continuation(s, pos, last, bare_re, rd), initial=more)
-            end = deque((e for e in takewhile(lambda e: e >= 0, ends)), maxlen=1)[0]
+            end = more
+            [end := later for later in iter(lambda: _continuation(s, pos, end, bare_re, rd), -1)]  # -1: no more
         add((pos, end))
         # a value can end with the NAME of the next assignment (`--api-key = {--password=\"x\"`): scanning resumes where that name starts
         cursor = _tail_name_start(s, pos, end)

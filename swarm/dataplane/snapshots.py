@@ -12,7 +12,8 @@ from typing import Any
 
 from ..errors import ErrorCode, SwarmError
 from ..taskstore import SATISFIED_STATES, TaskState
-from .core import Actor, Plane, Record, bounded, each, ident, number
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, bounded, ident, number
 
 FEATURE = "CF-SWARM-06"
 CHART_VERSION = 1

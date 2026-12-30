@@ -129,8 +129,8 @@ def test_method_status_allowlist_per_contract():
 def test_graph_inventory_live_counts(tmp_path):
     ctx = make_ctx(tmp_path)
     body = graph_inventory(ctx)
-    assert body["principal_total"] == 394
-    assert body["shared_total"] == 25
+    assert body["principal_total"] == 396
+    assert body["shared_total"] == 27
     assert body["native_symbols"] in (0, 31)
     assert body["gaps"] == body["principal_total"] - body["native_symbols"]
     assert body["gaps"] >= 0
@@ -392,14 +392,14 @@ def test_pack_parity_zero_divergences_for_valid_packs(tmp_path):
 
 
 def test_all_principal_and_shared_packs_have_zero_divergences(tmp_path):
-    # AC-27 (30 principal packs) and AC-29 (25 shared entries).
+    # AC-27 (30 principal packs) and AC-29 (27 shared entries).
     from swarm.tool_registry import iter_entries, load_document
 
     doc = load_document()
     principal = sorted({owner for owner, _ in iter_entries(doc) if owner != "shared"})
     shared = sorted({str(tool["name"]) for owner, tool in iter_entries(doc) if owner == "shared" and isinstance(tool, dict)})
     assert len(principal) == 30
-    assert len(shared) == 25
+    assert len(shared) == 27
     ctx = make_ctx(tmp_path)
     for pack_id in principal + shared:
         status, body = handle(ctx, "GET", f"/graph/packs/{pack_id}/parity", None)
@@ -569,7 +569,7 @@ def test_http_server_serves_inventory_and_problems(tmp_path):
         with urllib.request.urlopen(f"http://{host}:{port}/graph/inventory", timeout=5) as response:
             assert response.status == 200
             payload = json.loads(response.read().decode("utf-8"))
-            assert payload["principal_total"] == 394
+            assert payload["principal_total"] == 396
         try:
             urllib.request.urlopen(f"http://{host}:{port}/graph/dispatch/nope", timeout=5)
             raise AssertionError("expected 404")

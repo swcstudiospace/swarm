@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, repeat, starmap, takewhile
@@ -56,14 +56,26 @@ _I64_MAX = 2**63 - 1
 _I32_MIN = -(2**31)
 _I32_MAX = 2**31 - 1
 
-# A quoted string (an unterminated one swallows the rest) or one container bracket.
-_DEPTH_TOKEN = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[{}\[\]]', re.DOTALL)
+# Everything but container brackets: quoted strings (an unterminated one swallows the rest) and runs of other text.
+_NOT_BRACKETS = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[^"{}\[\]]++', re.DOTALL)
 _BRACKET_STEP = {"{": 1, "[": 1, "}": -1, "]": -1}
 # Characters json.dumps(ensure_ascii=True) may write as more than one byte.
 _ESCAPED_CHARS = re.compile(r"[^ !#-\[\]-~]+")
 _ASTRAL_CHAR = re.compile("[\U00010000-\U0010ffff]")
 
 _Item = TypeVar("_Item")
+def _pending(children: Iterable[Any], depth: int) -> list[tuple[Any, int]]:
+    """``(child, depth)`` for the children a walk still has to visit; harmless scalars are dropped here."""
+    if depth > _MAX_DEPTH:
+        return [(child, depth) for child in children]
+    return [
+        (child, depth)
+        for child in children
+        # exact types by identity: no walk can fault on them, and a metaclass cannot pose as one
+        if (kind := type(child)) is not str and kind is not bool and child is not None
+        and not (kind is int and _I64_MIN <= child <= _I64_MAX)
+        and not (kind is float and math.isfinite(child))
+    ]
 
 
 def _popped(stack: list[_Item]) -> Iterator[_Item]:
@@ -199,8 +211,18 @@ def _parse_int_literal(text: str) -> Any:
     return int(text)
 
 
+def _faultless(value: Any, depth: int) -> bool:
+    """A scalar or empty list within the depth bound: no walk can fault on it, so none is set up."""
+    kind = type(value)
+    return depth <= _MAX_DEPTH and (
+        kind is str or kind is bool or value is None or (kind is list and not value)
+        or (kind is int and _I64_MIN <= value <= _I64_MAX))
+
+
 def _check_parsed_strict(value: Any, depth: int) -> None:
     """Strict raw-parse walk: depth, duplicates, i64 range and finiteness."""
+    if _faultless(value, depth):
+        return
     stack: list[tuple[Any, int]] = [(value, depth)]
 
     def check_node(item: Any, item_depth: int) -> None:
@@ -215,32 +237,29 @@ def _check_parsed_strict(value: Any, depth: int) -> None:
             if not math.isfinite(item):
                 raise OverflowError(item)
         elif isinstance(item, _RawObject):
-            seen: set[str] = set()
-
-            def push_unique(key: str, child: Any) -> None:
-                if key in seen:
-                    raise ValueError(key)
-                seen.add(key)
-                stack.append((child, item_depth + 1))
-
-            kernel.each_star(push_unique, item)
+            fields = dict(item)
+            if len(fields) != len(item):
+                raise ValueError("duplicate key")
+            stack.extend(_pending(fields.values(), item_depth + 1))
         elif isinstance(item, list):
-            stack.extend((child, item_depth + 1) for child in item)
+            stack.extend(_pending(item, item_depth + 1))
 
     kernel.each_star(check_node, _popped(stack))
 
 
 def _check_parsed_depth(value: Any, depth: int) -> None:
     """Depth-only raw-parse walk for an unknown field on the bytes path."""
+    if _faultless(value, depth):
+        return
     stack: list[tuple[Any, int]] = [(value, depth)]
 
     def check_node(item: Any, item_depth: int) -> None:
         if item_depth > _MAX_DEPTH:
             raise _TooDeep()
         if isinstance(item, _RawObject):
-            stack.extend((child, item_depth + 1) for _key, child in item)
+            stack.extend(_pending([child for _key, child in item], item_depth + 1))
         elif isinstance(item, list):
-            stack.extend((child, item_depth + 1) for child in item)
+            stack.extend(_pending(item, item_depth + 1))
 
     kernel.each_star(check_node, _popped(stack))
 
@@ -259,19 +278,28 @@ def _convert_parsed(value: Any) -> Any:
         if depth > _MAX_DEPTH:
             raise _TooDeep()
         if isinstance(item, _RawObject):
-            fields: dict[str, Any] = {}
-            kernel.each(lambda pair: fields.setdefault(*pair), item)
+            fields = dict(item)
+            if len(fields) != len(item):
+                first = dict(reversed(item))
+                fields = {key: first[key] for key, _child in item}
             if expanded:
                 converted[id(item)] = {key: converted.get(id(child), child) for key, child in fields.items()}
             else:
                 stack.append((item, depth, True))
-                stack.extend((child, depth + 1, False) for child in fields.values())
+                push(fields.values(), depth + 1)
         elif isinstance(item, list):
             if expanded:
                 converted[id(item)] = [converted.get(id(child), child) for child in item]
             else:
                 stack.append((item, depth, True))
-                stack.extend((child, depth + 1, False) for child in item)
+                push(item, depth + 1)
+
+    def push(children: Iterable[Any], depth: int) -> None:
+        # Within the bound only containers (``_RawObject`` is a list) need a visit.
+        if depth > _MAX_DEPTH:
+            stack.extend([(child, depth, False) for child in children])
+        else:
+            stack.extend([(child, depth, False) for child in children if isinstance(child, list)])
 
     kernel.each_star(convert_node, _popped(stack))
     return converted.get(id(value), value)
@@ -286,9 +314,8 @@ def _check_text_depth(text: str) -> None:
     ``_MAX_DEPTH + 1`` sits at node depth ``_MAX_DEPTH``; anything deeper is
     past the bound for every node it contains.
     """
-    steps = (_BRACKET_STEP.get(token[0], 0) for token in _DEPTH_TOKEN.finditer(text))
-    depths = accumulate(steps, lambda depth, step: max(depth + step, 0), initial=0)
-    if any(depth > _MAX_DEPTH + 1 for depth in depths):
+    brackets = _NOT_BRACKETS.sub("", text)
+    if len(brackets) > _MAX_DEPTH + 1 and max(accumulate(map(_BRACKET_STEP.__getitem__, brackets))) > _MAX_DEPTH + 1:
         raise _TooDeep()
 
 
@@ -328,6 +355,8 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
     encode path refuses non-finite floats with ``E-INPUT``, so decode refuses
     them here as invalid JSON too.
     """
+    if _faultless(value, depth):
+        return value
     stack: list[tuple[Any, int]] = [(value, depth)]
     seen: set[tuple[int, int]] = set()
 
@@ -363,7 +392,7 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
                 raise
             except Exception:
                 raise OverflowError("unreadable mapping") from None
-            stack.extend((child, depth + 1) for child in children)
+            stack.extend(_pending(children, depth + 1))
         elif isinstance(item, (list, tuple)):
             marker = (id(item), depth)
             if marker in seen:
@@ -373,7 +402,7 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
                 children = list(item)
             except Exception:
                 raise OverflowError("unreadable sequence") from None
-            stack.extend((child, depth + 1) for child in children)
+            stack.extend(_pending(children, depth + 1))
         elif item is None or isinstance(item, (str, bool)):
             pass
         else:
@@ -410,7 +439,7 @@ def _has_non_string_key(value: Any, depth: int = 0) -> bool:
                 children = list(item.values())
             except Exception:
                 return True
-            stack.extend((child, depth + 1) for child in children)
+            stack.extend(_pending(children, depth + 1))
         elif isinstance(item, (list, tuple)):
             marker = (id(item), depth)
             if marker in seen:
@@ -420,7 +449,7 @@ def _has_non_string_key(value: Any, depth: int = 0) -> bool:
                 children = list(item)
             except Exception:
                 return True
-            stack.extend((child, depth + 1) for child in children)
+            stack.extend(_pending(children, depth + 1))
         return None
 
     return kernel.first_star(is_faulty, _popped(stack)) is not None
@@ -468,7 +497,7 @@ def _check_finite_at(value: Any, depth: int) -> None:
                 raise
             except Exception:
                 raise OverflowError("unreadable mapping") from None
-            stack.extend((child, item_depth + 1) for child in children)
+            stack.extend(_pending(children, item_depth + 1))
         elif isinstance(item, (list, tuple)):
             marker = (id(item), item_depth)
             if marker in seen:
@@ -478,7 +507,7 @@ def _check_finite_at(value: Any, depth: int) -> None:
                 children = list(item)
             except Exception:
                 raise OverflowError("unreadable sequence") from None
-            stack.extend((child, item_depth + 1) for child in children)
+            stack.extend(_pending(children, item_depth + 1))
         elif item is None or isinstance(item, (str, bool)):
             pass
         else:
@@ -506,14 +535,9 @@ def _loads(
             # Preserve duplicates; _check_and_convert_request rejects only
             # those in known fields, as the Rust parser + scoped checks do.
             return _RawObject(pairs)
-        obj: dict[str, Any] = {}
-
-        def add_unique(key: str, item: Any) -> None:
-            if key in obj:
-                raise ValueError(key)
-            obj[key] = item
-
-        kernel.each_star(add_unique, pairs)
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
         return obj
 
     try:
@@ -590,7 +614,7 @@ def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
                 raise
             except Exception:
                 raise _input("invalid JSON") from None
-            stack.extend((child, item_depth + 1) for child in children)
+            stack.extend(_pending(children, item_depth + 1))
         elif isinstance(item, (list, tuple)):
             marker = (id(item), item_depth)
             if marker in seen:
@@ -600,7 +624,7 @@ def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
                 children = list(item)
             except Exception:
                 raise _input("invalid JSON") from None
-            stack.extend((child, item_depth + 1) for child in children)
+            stack.extend(_pending(children, item_depth + 1))
         else:
             raise _input("invalid JSON")
 
@@ -780,7 +804,7 @@ def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
                 return None
             seen.add(marker)
             try:
-                stack.extend((child, item_depth + 1) for child in item.values())
+                stack.extend(_pending(item.values(), item_depth + 1))
             except Exception:
                 return True
         elif isinstance(item, (list, tuple)):
@@ -789,7 +813,7 @@ def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
                 return None
             seen.add(marker)
             try:
-                stack.extend((child, item_depth + 1) for child in item)
+                stack.extend(_pending(item, item_depth + 1))
             except Exception:
                 return True
         return None

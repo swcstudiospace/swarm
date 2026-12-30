@@ -13,7 +13,8 @@ from ..errors import SwarmError
 from ..manifest import by_capability, load_manifest
 from ..taskstore import TaskStore
 from . import bids, hedge, lanes, merge_queue, supervision
-from .core import Actor, Plane, each
+from ..continuum.kernel import each
+from .core import Actor, Plane
 
 RUNNER = Actor("A01")
 BID_WINDOW_S = 0.2

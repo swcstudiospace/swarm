@@ -513,9 +513,9 @@
   "summary": {
     "agents": 30,
     "by_serving_layer": {
-      "python": 394
+      "python": 396
     },
-    "tools": 394,
+    "tools": 396,
     "unmapped": []
   },
   "tools": [
@@ -4230,6 +4230,28 @@
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:dod_check",
       "name": "shared_dod_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:read",
+      "name": "shared_dp_read",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:write",
+      "name": "shared_dp_write",
       "owners": [
         "shared"
       ],

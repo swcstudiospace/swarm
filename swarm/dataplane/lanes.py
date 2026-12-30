@@ -10,7 +10,8 @@ from typing import Any
 
 from ..errors import ErrorCode, SwarmError
 from ..manifest import get_agent
-from .core import Actor, Plane, Record, bounded, each, ident, number
+from ..continuum.kernel import each
+from .core import Actor, Plane, Record, bounded, ident, number
 
 FEATURE = "CF-SWARM-07"
 _UNSTARTED = ("CREATED", "VALIDATED", "PLANNED", "CLAIMED", "RETRY")
