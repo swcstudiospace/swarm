@@ -1558,9 +1558,9 @@ function variantSteps(seg: string): string[] {
     const end = quoted === undefined ? expansionEnd(seg, at) : quoted.onlyExpansions ? quoted.end : -1;
     if (end === -1) return true;
     const part = seg.slice(at, end);
-    // two at most: each variant is judged again, so more would fan out on nested defaults
-    const form = variants.length < 2 ? DEFAULT_FORM.exec(part) : null;
-    if (form !== null) variants.push(`${form[1]}${seg.slice(end)}`);
+    // the default words in place of the part; two forms at most, each being judged again
+    const filled = quoted?.filled ?? defaultWord(part);
+    if (filled !== "" && filled !== '""' && variants.length < 2) variants.push(`${filled}${seg.slice(end)}`);
     WORD_BLANKS.lastIndex = end;
     WORD_BLANKS.test(seg);
     const next = WORD_BLANKS.lastIndex;

@@ -478,6 +478,7 @@ describe("HOOK-02", () => {
     "${!x:-rm} -rf /etc",
     "${a[b[0]]:-rm} -rf /etc",
     "$u . /dev/stdin <<<'rm -rf /etc'",
+    '"$x${u:-rm}" -rf /etc',
   ])("a command bash runs through shell syntax is refused: %j", (command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
