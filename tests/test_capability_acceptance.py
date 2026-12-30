@@ -21,6 +21,8 @@ EXPECTED_SHARED_WRITE = frozenset({
     "shared_scratchpad_put",
     "shared_escalate",
     "shared_log_emit",
+    # data plane writes stay in the Task Store under the swarm state directory
+    "shared_dp_write",
 })
 # orch_reconcile mutates the Task Store (reopens tasks, creates gate reruns, moves tasks to DONE) and appends run-log events.
 EXPECTED_LANE_WRITE: frozenset[str] = frozenset({"orch_reconcile"})

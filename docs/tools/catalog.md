@@ -2,7 +2,7 @@
 
 # Tool catalog
 
-Registered tools: 394. Shared tools: 25.
+Registered tools: 396. Shared tools: 27.
 
 | Name | Owner | Category | Tier | Purpose | Permitted callers | Contract test |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -344,6 +344,8 @@ Registered tools: 394. Shared tools: 25.
 | `shared_cancel_check` | shared | shared | READ | Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
 | `shared_check_plan` | shared | shared | READ | Name the lint, typecheck, and test commands code_checks would run for this repo. | A05, A06, A19, A26, A29 | `tests/generated/test_tool_contracts.py` |
 | `shared_dod_check` | shared | shared | READ | Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
+| `shared_dp_read` | shared | shared | READ | Read swarm coordination state on the data plane without changing it; use before acting, to find what exists and its current state. Operations: overview of all records (list), task statechart state and revision, phase stage and hold, run token budget (limit, spent, reserved), plan graph revision, why a task is quarantined, and a frame of a replayed run. Pass op and args; a wrong or missing argument answers INVALID_INPUT naming it and listing what the operation takes. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
+| `shared_dp_write` | shared | shared | WRITE | Coordinate with other agents through the data plane; use when you fan out or supervise workers, spawn or adopt subagents, hand work between lanes or realms, or change a running plan. Operation families: task statechart events (chart), phase hold and verdict (phase), supervised workpool restarts (pool), subagent ownership, heartbeats and orphan adoption (subagent), coordinator snapshot and crash restore (snapshot), lane work stealing (lane), task bidding (bid), realm foreign dispatch (realm), run token budget (budget), plan amendment (plan), hedged second attempts (hedge), failure quarantine (quarantine), merge queue (merge), run replay and fork (replay). Some operations are orchestrator-only or operator-only and are refused otherwise. Pass op and args; a wrong or missing argument answers INVALID_INPUT naming it and listing what the operation takes. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
 | `shared_escalate` | shared | shared | WRITE | Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
 | `shared_escalation_owner` | shared | shared | READ | Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01. | A01, A02, A03, A04, A05, A06, A07, A08, A09, A10, A11, A12, A13, A14, A15, A16, A17, A18, A19, A20, A21, A22, A23, A24, A25, A26, A27, A28, A29, A30 | `tests/generated/test_tool_contracts.py` |
 | `shared_git_head` | shared | shared | READ | Return the git sha and branch that the build record hands to release. | A11, A12, A19, A26, A29 | `tests/generated/test_tool_contracts.py` |
@@ -783,6 +785,8 @@ Registered tools: 394. Shared tools: 25.
 - `shared_cancel_check` (shared)
 - `shared_check_plan` (shared)
 - `shared_dod_check` (shared)
+- `shared_dp_read` (shared)
+- `shared_dp_write` (shared)
 - `shared_escalate` (shared)
 - `shared_escalation_owner` (shared)
 - `shared_git_head` (shared)
@@ -820,7 +824,7 @@ Registered tools: 394. Shared tools: 25.
 - `orch_dispatch_batch` (A01)
 - `orch_budget_guard` (A01)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A02 `a02-requirements`
 
@@ -837,7 +841,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `req_clarification_window` (A02)
 - `req_conflict_matrix` (A02)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A03 `a03-architect`
 
@@ -854,7 +858,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `arch_breaking_readiness` (A03)
 - `arch_adr_supersession` (A03)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A04 `a04-ux-designer`
 
@@ -871,7 +875,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `ux_spec_completeness_check` (A04)
 - `ux_ac_trace_check` (A04)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A05 `a05-backend`
 
@@ -888,7 +892,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `be_route_auth_coverage` (A05)
 - `be_patch_shape_check` (A05)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
 
 ### A06 `a06-frontend`
 
@@ -905,7 +909,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `fe_cwv_budget_check` (A06)
 - `fe_client_security_scan` (A06)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
 
 ### A07 `a07-data`
 
@@ -922,7 +926,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `data_lock_risk_scan` (A07)
 - `data_explain_regression_check` (A07)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A08 `a08-qa`
 
@@ -939,7 +943,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `qa_finding_shape_check` (A08)
 - `qa_defect_dedupe` (A08)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A09 `a09-reviewer`
 
@@ -956,7 +960,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `rev_verdict_shape` (A09)
 - `rev_rule_dispute_flag` (A09)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A10 `a10-security`
 
@@ -973,7 +977,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `sec_allowlist_check` (A10)
 - `sec_sbom_diff` (A10)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A11 `a11-devops`
 
@@ -990,7 +994,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `devops_rollback_target` (A11)
 - `devops_tf_blast_radius` (A11)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A12 `a12-release`
 
@@ -1007,7 +1011,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `rel_resume_point` (A12)
 - `rel_guardrail_breaches` (A12)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A13 `a13-observability`
 
@@ -1024,7 +1028,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `obs_mitigation_gate` (A13)
 - `obs_escalation_due` (A13)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A14 `a14-maintenance`
 
@@ -1041,7 +1045,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `maint_hotfix_decision` (A14)
 - `maint_version_affected` (A14)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A15 `a15-docs`
 
@@ -1059,7 +1063,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `docs_digest_staleness` (A15)
 - `docs_terminology_drift` (A15)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A16 `a16-cloud-architect`
 
@@ -1076,7 +1080,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `cloud_replica_placement` (A16)
 - `cloud_latency_budget` (A16)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A17 `a17-platform-engineer`
 
@@ -1093,7 +1097,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `plat_api_deprecation` (A17)
 - `plat_request_guardrails` (A17)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A18 `a18-supply-chain`
 
@@ -1110,7 +1114,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `supply_retention_plan` (A18)
 - `supply_attestation_bundle` (A18)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A19 `a19-event-driven`
 
@@ -1128,7 +1132,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `event_saga_coverage` (A19)
 - `event_retention_replay` (A19)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
 
 ### A20 `a20-finops`
 
@@ -1145,7 +1149,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `finops_carbon_estimate` (A20)
 - `finops_showback` (A20)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A21 `a21-cluster-ops`
 
@@ -1162,7 +1166,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `k8s_fleet_drift` (A21)
 - `k8s_maintenance_window` (A21)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A22 `a22-gitops`
 
@@ -1180,7 +1184,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `gitops_secret_scan` (A22)
 - `gitops_repo_layout` (A22)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A23 `a23-mesh-network`
 
@@ -1198,7 +1202,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `mesh_cidr_overlap` (A23)
 - `mesh_ingress_tls` (A23)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A24 `a24-cluster-security`
 
@@ -1215,7 +1219,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `kpol_audit_policy_check` (A24)
 - `kpol_exception_register_check` (A24)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A25 `a25-resilience`
 
@@ -1232,7 +1236,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `resil_load_shed_check` (A25)
 - `resil_quorum_safety` (A25)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A26 `a26-smart-contract`
 
@@ -1250,7 +1254,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `sol_test_gate` (A26)
 - `sol_eip712_typehash` (A26)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
 
 ### A27 `a27-contract-audit`
 
@@ -1268,7 +1272,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `audit_report_completeness` (A27)
 - `audit_fix_verification` (A27)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_verdict`.
 
 ### A28 `a28-chain-infra`
 
@@ -1286,7 +1290,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `chain_network_guard` (A28)
 - `chain_mempool_privacy` (A28)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ### A29 `a29-dapp-wallet`
 
@@ -1304,7 +1308,7 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `dapp_signing_request_scan` (A29)
 - `dapp_gas_buffer_check` (A29)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_check_plan`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_git_head`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`, `shared_toolchain`.
 
 ### A30 `a30-custody-compliance`
 
@@ -1322,39 +1326,39 @@ Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_histo
 - `custody_recovery_drill` (A30)
 - `custody_secret_scan` (A30)
 
-Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
+Shared: `shared_artifact_check`, `shared_artifact_digest`, `shared_attempt_history`, `shared_cancel_check`, `shared_dod_check`, `shared_dp_read`, `shared_dp_write`, `shared_escalate`, `shared_escalation_owner`, `shared_handover_bundle`, `shared_handover_read`, `shared_handover_receipt`, `shared_handover_validate`, `shared_handover_verify`, `shared_handover_write`, `shared_lease_state`, `shared_log_emit`, `shared_open_findings`, `shared_open_questions`, `shared_route_check`, `shared_scratchpad_get`, `shared_scratchpad_put`, `shared_status_report`.
 
 ## Agents
 
 | Agent | Lane tools | Shared tools used |
 | --- | --- | --- |
-| A01 `a01-orchestrator` | 12 | 21 |
-| A02 `a02-requirements` | 12 | 22 |
-| A03 `a03-architect` | 12 | 22 |
-| A04 `a04-ux-designer` | 12 | 22 |
-| A05 `a05-backend` | 12 | 23 |
-| A06 `a06-frontend` | 12 | 23 |
-| A07 `a07-data` | 12 | 21 |
-| A08 `a08-qa` | 12 | 22 |
-| A09 `a09-reviewer` | 12 | 22 |
-| A10 `a10-security` | 12 | 22 |
-| A11 `a11-devops` | 12 | 23 |
-| A12 `a12-release` | 12 | 23 |
-| A13 `a13-observability` | 12 | 21 |
-| A14 `a14-maintenance` | 12 | 21 |
-| A15 `a15-docs` | 13 | 21 |
-| A16 `a16-cloud-architect` | 12 | 21 |
-| A17 `a17-platform-engineer` | 12 | 21 |
-| A18 `a18-supply-chain` | 12 | 22 |
-| A19 `a19-event-driven` | 13 | 24 |
-| A20 `a20-finops` | 12 | 21 |
-| A21 `a21-cluster-ops` | 12 | 21 |
-| A22 `a22-gitops` | 13 | 21 |
-| A23 `a23-mesh-network` | 13 | 21 |
-| A24 `a24-cluster-security` | 12 | 22 |
-| A25 `a25-resilience` | 12 | 21 |
-| A26 `a26-smart-contract` | 13 | 24 |
-| A27 `a27-contract-audit` | 13 | 22 |
-| A28 `a28-chain-infra` | 13 | 21 |
-| A29 `a29-dapp-wallet` | 13 | 24 |
-| A30 `a30-custody-compliance` | 13 | 21 |
+| A01 `a01-orchestrator` | 12 | 23 |
+| A02 `a02-requirements` | 12 | 24 |
+| A03 `a03-architect` | 12 | 24 |
+| A04 `a04-ux-designer` | 12 | 24 |
+| A05 `a05-backend` | 12 | 25 |
+| A06 `a06-frontend` | 12 | 25 |
+| A07 `a07-data` | 12 | 23 |
+| A08 `a08-qa` | 12 | 24 |
+| A09 `a09-reviewer` | 12 | 24 |
+| A10 `a10-security` | 12 | 24 |
+| A11 `a11-devops` | 12 | 25 |
+| A12 `a12-release` | 12 | 25 |
+| A13 `a13-observability` | 12 | 23 |
+| A14 `a14-maintenance` | 12 | 23 |
+| A15 `a15-docs` | 13 | 23 |
+| A16 `a16-cloud-architect` | 12 | 23 |
+| A17 `a17-platform-engineer` | 12 | 23 |
+| A18 `a18-supply-chain` | 12 | 24 |
+| A19 `a19-event-driven` | 13 | 26 |
+| A20 `a20-finops` | 12 | 23 |
+| A21 `a21-cluster-ops` | 12 | 23 |
+| A22 `a22-gitops` | 13 | 23 |
+| A23 `a23-mesh-network` | 13 | 23 |
+| A24 `a24-cluster-security` | 12 | 24 |
+| A25 `a25-resilience` | 12 | 23 |
+| A26 `a26-smart-contract` | 13 | 26 |
+| A27 `a27-contract-audit` | 13 | 24 |
+| A28 `a28-chain-infra` | 13 | 23 |
+| A29 `a29-dapp-wallet` | 13 | 26 |
+| A30 `a30-custody-compliance` | 13 | 23 |

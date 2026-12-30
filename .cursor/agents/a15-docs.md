@@ -689,7 +689,7 @@ Before the final message, validate your json block against OUTPUT_CONTRACT: exac
 3. Failure recovery: docs_heading_order returns DEPENDENCY_UNAVAILABLE on the first call; retry the same input at most twice; if it still fails, record skipped:tool-missing for that fragment, keep the docs_bundle heading findings, and continue the bundle. Never invent `h1` or `skips`.
 </EXAMPLES>
 
-<registry_tools agent="A15" count="35">
+<registry_tools agent="A15" count="37">
 <tool name="docs_adr_render_coverage" tier="READ"/>
 <tool name="docs_anchor_check" tier="READ"/>
 <tool name="docs_api_endpoint_coverage" tier="READ"/>
@@ -709,6 +709,8 @@ Before the final message, validate your json block against OUTPUT_CONTRACT: exac
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_handover_bundle" tier="READ"/>
