@@ -5,6 +5,7 @@ import { createTaskActor, SEEN_LIMIT } from "../../swarm/continuum/task-actor.mj
 import {
   EVENT_FOR_STATE,
   GATES,
+  runStateOf,
   WAIT_KINDS,
   stateValue,
   taskStateMachine,
@@ -177,4 +178,23 @@ test("a blocked task records what it waits on", () => {
 test("a snapshot from another chart version is refused", () => {
   const persisted = createTaskActor({ taskId: "T6", key }).persist();
   expect(() => createTaskActor({ taskId: "T6", key, persisted: { ...persisted, version: "0" } })).toThrow("task snapshot");
+});
+
+test("the chart projects every task state, and a blocked task's wait kind, onto a Python run state", () => {
+  const runs = Bun.spawnSync(
+    ["python3", "-c", "import json\nfrom swarm.lifecycle import RunState\nprint(json.dumps([s.value for s in RunState]))"],
+    { cwd: join(import.meta.dir, "..", "..") },
+  );
+  const known = JSON.parse(runs.stdout.toString()) as string[];
+  for (const state of states) expect(known).toContain(runStateOf(at(state)));
+  expect(runStateOf(at("PLANNED"), { depsUnmet: true })).toBe("waiting_dependency");
+  expect(runStateOf(at("IN_PROGRESS"), { depsUnmet: true })).toBe("running");
+
+  const actor = createTaskActor({ taskId: "T9" });
+  drive(actor, "VALIDATE", "BLOCK");
+  expect(runStateOf(actor.snapshot)).toBe("waiting_input");
+  for (const kind of ["realm", "foreign", "bus", "plane"]) {
+    expect(actor.send(ev("WAIT", { waitKind: kind }))).toBe("applied");
+    expect(runStateOf(actor.snapshot)).toBe(`waiting_${kind}`);
+  }
 });

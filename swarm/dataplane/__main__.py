@@ -1,8 +1,9 @@
 """Command surface of the data plane: `python3 -m swarm.dataplane <operation> --args '<json>'`.
 
-The caller's identity is taken from the process, never from the arguments: an agent session is its `SWARM_AGENT`. A human
-is an interactive terminal outside any agent session that also presents the operator key (`SWARM_OPERATOR_KEY`), checked
-against a digest file another account owns (`/etc/agent-swarm/operator.sha256`, or `SWARM_OPERATOR_DIGEST_FILE`).
+The caller's identity is taken from the process, never from the arguments: an agent session is its `SWARM_AGENT`, which
+is attributable, not unforgeable, among agents sharing an OS account (docs/substrate-workspace.md). A human is an
+interactive terminal outside any agent session that also presents the operator key (`SWARM_OPERATOR_KEY`), checked
+against a digest file another account owns (`/etc/agent-swarm/operator.sha256`; no variable moves it).
 """
 from __future__ import annotations
 
@@ -38,9 +39,8 @@ def _operator() -> bool:
     key = os.environ.get(OPERATOR_KEY_ENV)
     if not key:
         return False
-    path = Path(os.environ.get("SWARM_OPERATOR_DIGEST_FILE") or _OPERATOR_DIGEST)
     try:
-        with open(path, encoding="ascii") as handle:  # stat the opened file: the path can be swapped in between
+        with open(_OPERATOR_DIGEST, encoding="ascii") as handle:  # stat the opened file: it can be swapped in between
             info = os.fstat(handle.fileno())
             if info.st_uid == os.getuid() or info.st_mode & 0o022:
                 return False
@@ -65,14 +65,26 @@ Operation = Callable[[Plane, Actor, dict[str, Any]], object]
 
 
 def _controller(who: Actor) -> None:
-    """Operations that write a verdict or spend, or run a command: the orchestrator or a human only."""
-    if not (who.human or who.principal == "A01"):
+    """Operations that write a verdict or spend, run a command or take charge of dispatch: the orchestrator or a human
+    only. As for specialist assignments (scripts/orch_assign.py), a session the runner started is not the orchestrator."""
+    child = any(os.environ.get(name) == "1" for name in ("SWARM_CHILD", "SWARM_AGENT_SESSION"))
+    if not (who.human or (who.principal == "A01" and not child)):
         raise SwarmError(ErrorCode.E_POLICY, "this operation is for the orchestrator or a human")
 
 
 def _verdict(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     _controller(actor)
     return phase_regions.apply_verdict(plane, **a)
+
+
+def _hold(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)  # a hold stops the phase for everyone; phases record no owner who could also ask
+    return phase_regions.hold(plane, actor=actor, **a)
+
+
+def _unhold(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)  # a runner-started session shares the orchestrator's principal
+    return phase_regions.release(plane, actor=actor, **a)
 
 
 def _settle(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
@@ -100,6 +112,16 @@ def _snapshot(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
 def _merge_enqueue(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
     _controller(actor)
     return merge_queue.enqueue(plane, Path(a.pop("repo")), actor=actor, **a)
+
+
+def _supervise(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)  # the first supervisor of a pool is its coordinator for good
+    return supervision.supervise(plane, actor=actor, **a)
+
+
+def _hedge_start(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
+    _controller(actor)
+    return hedge.start(plane, actor=actor, **a)
 
 
 def _realm_offer(plane: Plane, actor: Actor, a: dict[str, Any]) -> object:
@@ -143,11 +165,11 @@ OPERATIONS: dict[str, Operation] = {
     "chart.enable": lambda p, who, a: statechart.enable(p, actor=who),
     "chart.send": lambda p, who, a: statechart.send(p, actor=who, **a),
     "chart.project": lambda p, who, a: statechart.project(p.store, **a),
-    "phase.hold": lambda p, who, a: phase_regions.hold(p, actor=who, **a),
-    "phase.release": lambda p, who, a: phase_regions.release(p, actor=who, **a),
+    "phase.hold": _hold,
+    "phase.release": _unhold,
     "phase.verdict": _verdict,
     "phase.regions": lambda p, who, a: phase_regions.regions(p, **a),
-    "pool.supervise": lambda p, who, a: supervision.supervise(p, actor=who, **a),
+    "pool.supervise": _supervise,
     "pool.exit": lambda p, who, a: supervision.child_exit(p, actor=who, **a),
     "pool.claim": lambda p, who, a: supervision.claim_replacement(p, actor=who, **a),
     "subagent.register": lambda p, who, a: subagents.register(p, actor=who, **a),
@@ -179,7 +201,7 @@ OPERATIONS: dict[str, Operation] = {
     "plan.amend": _amend,
     "plan.rebase": lambda p, who, a: amendments.rebase(p, actor=who, **a),
     "plan.revision": lambda p, who, a: amendments.graph_revision(p, **a),
-    "hedge.start": lambda p, who, a: hedge.start(p, actor=who, **a),
+    "hedge.start": _hedge_start,
     "hedge.passed": lambda p, who, a: hedge.passed(p, **a),
     "hedge.failed": lambda p, who, a: hedge.failed(p, actor=who, **a),
     "hedge.ack": lambda p, who, a: hedge.acknowledge_cancel(p, actor=who, **a),

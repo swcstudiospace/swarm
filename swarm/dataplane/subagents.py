@@ -40,16 +40,17 @@ def register(plane: Plane, subagent_id: str, *, actor: Actor, session: str, node
              grace_s: float = 60, adopt_deadline_s: float = 900) -> Record:
     """The parent session records ownership of a subagent it spawned (idempotent per subagent id)."""
     ident(subagent_id, "subagent_id")
-    existing = plane.get(FEATURE, subagent_id)
-    if existing is not None and (existing.data.get("principal") != ident(actor.principal, "principal")
-                                  or existing.data.get("session") != ident(session, "session")):
-        raise SwarmError(ErrorCode.E_POLICY, f"{subagent_id} is already registered to another principal/session")
-    return plane.create(FEATURE, subagent_id, {
+    principal = ident(actor.principal, "principal")
+    record = plane.create(FEATURE, subagent_id, {
         "session": ident(session, "session"), "node_id": ident(node_id, "node_id"),
-        "principal": ident(actor.principal, "principal"), "epoch": 1, "last_beat": plane.now(),
+        "principal": principal, "epoch": 1, "last_beat": plane.now(),
         "interval_s": number(interval_s, "interval_s", minimum=1), "grace_s": number(grace_s, "grace_s"),
         "adopt_deadline_s": number(adopt_deadline_s, "adopt_deadline_s", minimum=1), "result": None,
     })
+    # create returns the record that won, so ownership is checked on it: a read beforehand could be stale
+    if record.data["principal"] != principal or record.data["session"] != session:
+        raise SwarmError(ErrorCode.E_POLICY, f"{subagent_id} is already registered to another principal/session")
+    return record
 
 
 def _fence(record: Record, actor: Actor, epoch: int) -> None:

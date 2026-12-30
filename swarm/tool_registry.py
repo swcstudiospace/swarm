@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -191,6 +191,19 @@ def _plan_of(task_id: str) -> str | None:
     return _audit_id(row[0]) if row else None
 
 
+def run_ids(payload: object, env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """(correlation id, task id) of the run a call belongs to: the run's env, else the call's own identifiers, the plan of
+    that task in the Task Store, and the latest plan (an agent session inherits neither env variable)."""
+    from swarm.paths import latest_correlation
+
+    named = payload if isinstance(payload, dict) else {}
+    task = _audit_id(env.get("SWARM_TASK_ID")) or _audit_id(named.get("task_id"))
+    corr = _audit_id(env.get("SWARM_CORRELATION_ID")) or _audit_id(named.get("correlation_id"))
+    if corr is None and task is not None:
+        corr = _plan_of(task)
+    return corr or _audit_id(latest_correlation()), task
+
+
 def _audit_reason(result: object, *, registry_produced: bool = False) -> str | None:
     """The registry-generated refusal reason for the audit row, for registry-produced INVALID_INPUT / UNAUTHORIZED
     results only (refused before the handler ran): schema, envelope-parser and caller text (field names and
@@ -213,12 +226,9 @@ def _audit_reason(result: object, *, registry_produced: bool = False) -> str | N
 
 def _audit_call(name: object, caller: object, payload: object, result: object, started: float, *, registry_produced: bool = False) -> None:
     """One local-only `swarm.tool.call` run-log row per registry call (SEC-03): names, state and duration, never a payload
-    value. The ids come from the run's env (SWARM_CORRELATION_ID, SWARM_TASK_ID), which an agent session does not inherit
-    (the runner strips them), so the fallbacks are the call's own `task_id` / `correlation_id` identifiers, the plan of that
-    task in the Task Store, and the latest plan. A failure to log never changes the call result and never raises."""
+    value. The ids come from `run_ids`. A failure to log never changes the call result and never raises."""
     try:
         from swarm import runlog
-        from swarm.paths import latest_correlation
 
         state = result.get("state") if isinstance(result, dict) else None
         state = state if isinstance(state, str) else "DEPENDENCY_UNAVAILABLE"
@@ -233,13 +243,7 @@ def _audit_call(name: object, caller: object, payload: object, result: object, s
             reason = _audit_reason(result, registry_produced=registry_produced)
             if reason is not None:
                 body["reason"] = reason
-        named = payload if isinstance(payload, dict) else {}
-        task = _audit_id(os.environ.get("SWARM_TASK_ID")) or _audit_id(named.get("task_id"))
-        corr = _audit_id(os.environ.get("SWARM_CORRELATION_ID")) or _audit_id(named.get("correlation_id"))
-        if corr is None and task is not None:
-            corr = _plan_of(task)
-        if corr is None:
-            corr = _audit_id(latest_correlation())
+        corr, task = run_ids(payload, os.environ)
         runlog.emit("swarm.tool.call", body, source="registry", correlation_id=corr, task_id=task, tee=False)
     except Exception:  # noqa: BLE001 - the audit is best effort: the call result is the contract
         return
@@ -265,9 +269,22 @@ def call_tool(
     seen: dict[str, object] = {}
     result = _call_tool(name, caller, payload, timeout_s=timeout_s, path=path, data=data, seen=seen)
     result = _enforce_tagged_result(name, caller, result)
+    _capture_receipt(name, caller, payload, result, started)
     if existed or seen.get("tier") == "WRITE":  # a READ call never creates the state dir, not even for its own audit row
         _audit_call(name, caller, payload, result, started, registry_produced=not seen.get("handler_invoked"))
     return result
+
+
+def _capture_receipt(name: str, caller: str, payload: object, result: dict[str, Any], started: float) -> None:
+    """CDP-158-05: offer the call to Substrate as a `tool.receipt`; does nothing while capture is off."""
+    try:
+        from swarm import tool_receipt
+
+        state = result.get("state")
+        outcome = "ok" if state in ("SUCCESS", "PARTIAL_SUCCESS") else "denied" if state == "UNAUTHORIZED" else "error"
+        tool_receipt.report(name, caller, payload, outcome=outcome, duration_s=time.monotonic() - started)
+    except Exception:  # noqa: BLE001 - capture never changes the call result
+        return
 
 
 def _enforce_tagged_result(name: str, caller: str, result: dict[str, Any]) -> dict[str, Any]:

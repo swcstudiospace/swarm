@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("SWARM_PURE_PYTHON", "1")  # importing swarm.* must not load the native extension in this stdlib server
 from swarm.mcp_projection import PAGE_SIZE, Page, empty_page, parse_page, project_page, success_result  # noqa: E402
 from swarm.continuum import kernel  # noqa: E402
+from swarm import tool_receipt  # noqa: E402
 
 STRUCTURED_REVISION = "2025-06-18"
 PROTOCOL_VERSIONS = (STRUCTURED_REVISION, "2024-11-05")  # newest first; an unknown request is answered with the first
@@ -274,6 +275,15 @@ def _tools_call(session: Session, rid: Any, params: object) -> dict[str, Any]:
     return _result(rid, success_result(answer, session.protocol_version == STRUCTURED_REVISION))
 
 
+def _capture_receipt(params: object, reply: dict[str, Any], duration_s: float) -> None:
+    """CDP-158-05: one `tool.receipt` per call of a served tool, as the orchestrator's read surface; off by default."""
+    if not isinstance(params, dict) or params.get("name") not in (TOOL_NAME, HEALTH_TOOL_NAME, RESULTS_TOOL_NAME):
+        return
+    result = reply.get("result")
+    outcome = "ok" if isinstance(result, dict) and not result.get("isError") else "error"
+    tool_receipt.report(params["name"], "A01", params.get("arguments", {}), outcome=outcome, duration_s=duration_s)
+
+
 def _request(session: Session, rid: Any, method: str, params: object) -> dict[str, Any]:
     if method == "initialize":
         return _initialize(session, rid, params)
@@ -284,7 +294,10 @@ def _request(session: Session, rid: Any, method: str, params: object) -> dict[st
     if method == "tools/list":
         return _result(rid, {"tools": _tool_descriptors()})
     if method == "tools/call":
-        return _tools_call(session, rid, params)
+        started = time.monotonic()
+        reply = _tools_call(session, rid, params)
+        _capture_receipt(params, reply, time.monotonic() - started)
+        return reply
     return _error(rid, METHOD_NOT_FOUND, f"method not found: {method}")
 
 

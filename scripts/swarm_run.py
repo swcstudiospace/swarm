@@ -2108,6 +2108,10 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     wait_s = float(getattr(args, "foreign_wait_s", 0) or envelope["lease"]["ttl_s"])
     deadline = time.monotonic() + wait_s
     result = None
+    run = current_run()
+    if run is not None:
+        run.waiting("foreign", dispatch_id=dispatch_id, target=str(envelope["executor"].get("target") or ""))
+
     def poll_surface() -> bool | None:
         nonlocal result
         watch.check("", {})
@@ -2126,6 +2130,10 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     def _text(payload: dict) -> str:
         return "foreign dispatch " + dispatch_id + "\n```json\n" + json.dumps(payload) + "\n```"
 
+    if result is not None and result.get("state") in ("completed", "failed"):
+        store.set_notes(tid, foreign_wait=None)  # resolved: a stale note must not re-project the task to waiting_foreign
+        if run is not None:
+            run.resumed("foreign")  # a blocked or unanswered dispatch stays waiting on the foreign side
     if result is not None and result.get("state") == "completed":
         ctx.emit("foreign.completed", {"task_id": tid, "dispatch_id": dispatch_id,
                                        "artifacts": result.get("artifacts") or []})
@@ -2885,6 +2893,13 @@ class RunHandle:
 
     def activity(self, **fields) -> None:
         _safe(self.tel.activity, self.run_id, **fields)
+
+    def waiting(self, kind: str, **detail: str) -> None:
+        """running -> waiting_<kind>: the run is held by another project."""
+        _safe(self.tel.transition, self.run_id, f"await_{kind}", wait_kind=kind, wait_detail=detail or None)
+
+    def resumed(self, kind: str) -> None:
+        _safe(self.tel.transition, self.run_id, f"{kind}_resolved")
 
 
 _RUN_LOCAL = threading.local()

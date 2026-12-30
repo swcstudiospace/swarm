@@ -7,7 +7,7 @@ from typing import Any
 
 from ..taskstore import TaskStore
 from . import bids, budget, lanes, quarantine, realm, statechart, subagents, supervision
-from .config import settings
+from .config import settings, statechart_shadow
 from ..continuum.kernel import each
 from .core import Plane
 from .schema import installed
@@ -23,12 +23,19 @@ def _used(store: TaskStore) -> bool:
 
 def sweep(store: TaskStore) -> None:
     """Time-based transitions and the shadow chart, once per scheduling pass. A failing sweep never stops dispatch."""
-    if not _used(store):
+    shadow = statechart_shadow() and getattr(store, "conn", None) is not None
+    if not (shadow or _used(store)):
         return
-    plane = Plane(store)
+    try:
+        plane = Plane(store)  # with the shadow switched on, this installs the tables
+    except Exception:  # noqa: BLE001 - shadow is additive; dispatch does not depend on its tables
+        _LOG.warning("data plane unavailable", exc_info=True)
+        return
     steps: list[Callable[[], object]] = [
         lambda: subagents.sweep(plane), lambda: lanes.sweep(plane), lambda: bids.sweep(plane), lambda: realm.sweep(plane)]
-    if plane.get(statechart.FEATURE, statechart.CHART_KEY) is not None:
+    if shadow:
+        steps.append(lambda: statechart.ensure_shadow(plane))
+    if shadow or plane.get(statechart.FEATURE, statechart.CHART_KEY) is not None:
         steps.append(lambda: statechart.fold(plane))
     def run(step: Callable[[], object]) -> None:
         try:
