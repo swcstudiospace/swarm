@@ -1457,17 +1457,80 @@ function classifySegment(pieceText: string): ClassifiedSegment {
   if (info?.edit === true && seg !== "") seg = `sudoedit ${seg}`;
   return { seg, prefix, info, joined, compound, at };
 }
-/** A part of a program word that may give nothing: a cut substitution, a variable or `${…}`. */
-const EMPTIABLE = String.raw`(?:${CUT}[\uE000-\uF8FF]|\$(?:[A-Za-z_]\w*|[1-9@*!])|${BRACED})`;
-/** One such part, alone or in double quotes (`"$@"`), and the blanks after it. Sticky. */
-const LEADING_EMPTIABLE = new RegExp(String.raw`("${EMPTIABLE}+"|${EMPTIABLE})([ \t]*)`, "y");
-/** The next piece of a program word: a part that may give nothing (group 1), or literal and quoted text. Sticky. */
-const WORD_PIECE = new RegExp(
-  String.raw`("${EMPTIABLE}+"|${EMPTIABLE})|[^\s$"'\\${CUT}]+|\\.|'[^']*'|\$'(?:\\.|[^'\\])*'|\$?"(?:${EMPTIABLE}|[^"$\\${CUT}])*"`,
-  "y",
-);
-/** The expansions a double-quoted piece holds. */
-const EMPTIABLE_IN_QUOTES = new RegExp(EMPTIABLE, "g");
+/** A cut substitution or a variable, which may give nothing. `${…}` is read by bracedEnd, at any depth. Sticky. */
+const PLAIN_EXPANSION = new RegExp(String.raw`${CUT}[\uE000-\uF8FF]|\$(?:[A-Za-z_]\w*|[1-9@*!])`, "y");
+/** How bash opens a parameter expansion; the name is required, so a quoted `'${'` is none. Sticky. */
+const BRACE_OPEN = /\$\{[#!]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])/y;
+/** Literal program-word text up to a blank, a quote bash expands in, or an expansion. Sticky. */
+const LITERAL_PIECE = new RegExp(String.raw`[^\s$"'\\${CUT}]+|\\.|'[^']*'|\$'(?:\\.|[^'\\])*'`, "y");
+/** Plain text inside double quotes. Sticky. */
+const QUOTED_TEXT = new RegExp(String.raw`(?:[^"$\\${CUT}]|\\[\s\S])+`, "y");
+const WORD_BLANKS = /[ \t]*/y;
+
+/** The index after the `}` closing the `${` at `at`, quoted and escaped braces skipped; -1 when it never closes. */
+function bracedEnd(text: string, at: number): number {
+  let depth = 0;
+  let quote: string | undefined;
+  let end = -1;
+  walkIndex(at, text.length, (i) => {
+    const c = text[i];
+    if (c === "\\" && quote !== "'") return i + 2;
+    if (quote !== undefined) {
+      if (c === quote) quote = undefined;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "$" && text[i + 1] === "{") {
+      depth++;
+      return i + 2;
+    } else if (c === "}" && --depth === 0) {
+      end = i + 1;
+      return undefined;
+    }
+    return i + 1;
+  });
+  return end;
+}
+
+/** The index after the expansion at `at` (`$name`, `$@`, `${…}`, a cut substitution), or -1. */
+function expansionEnd(text: string, at: number): number {
+  PLAIN_EXPANSION.lastIndex = at;
+  if (PLAIN_EXPANSION.test(text)) return PLAIN_EXPANSION.lastIndex;
+  BRACE_OPEN.lastIndex = at;
+  return BRACE_OPEN.test(text) ? bracedEnd(text, at) : -1;
+}
+
+/** The word a default form leaves when its variable is unset; any other expansion leaves nothing. */
+const defaultWord = (expansion: string): string => DEFAULT_FORM.exec(expansion)?.[1] ?? "";
+
+/**
+ * The double-quoted part at `at` (`"…"`, `$"…"`): where it ends, its text with the expansions dropped (`kept`) or each
+ * default form's word in place (`filled`), and whether it holds expansions only.
+ */
+function quotedPiece(text: string, at: number): { end: number; kept: string; filled: string; onlyExpansions: boolean } | undefined {
+  const open = text[at] === "$" ? at + 1 : at;
+  if (text[open] !== '"') return undefined;
+  const head = text.slice(at, open + 1);
+  const kept = [head];
+  const filled = [head];
+  let literals = false;
+  let end = open + 1;
+  unfold(() => {
+    const expansion = expansionEnd(text, end);
+    if (expansion !== -1) {
+      filled.push(defaultWord(text.slice(end, expansion)));
+      end = expansion;
+      return;
+    }
+    QUOTED_TEXT.lastIndex = end;
+    if (!QUOTED_TEXT.test(text)) return true;
+    const literal = text.slice(end, QUOTED_TEXT.lastIndex);
+    kept.push(literal);
+    filled.push(literal);
+    literals = true;
+    end = QUOTED_TEXT.lastIndex;
+  });
+  if (text[end] !== '"') return undefined;
+  return { end: end + 1, kept: `${kept.join("")}"`, filled: `${filled.join("")}"`, onlyExpansions: !literals && end > open + 1 };
+}
 /** `${x:-word}`, `${x-word}`, `${x:=word}` or `${x:+word}`, alone or quoted; the group is `word`. */
 const DEFAULT_FORM = /^"?\$\{(?:!|[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+|[@*]):?[-=+]([\s\S]*)\}"?$/;
 /** `${x:-word}`, `${x:=word}` with a literal start and `${x:?…}`: a part that can never come to nothing. */
@@ -1485,16 +1548,19 @@ function variantSteps(seg: string): string[] {
   let at = 0;
   let stays = false; // the program word cannot vanish: `"$x" rm` runs `""`, `${x:-echo} rm` never runs rm
   unfold(() => {
-    LEADING_EMPTIABLE.lastIndex = at;
-    const m = LEADING_EMPTIABLE.exec(seg);
-    if (m === null) return true;
-    const next = LEADING_EMPTIABLE.lastIndex;
+    const quoted = quotedPiece(seg, at);
+    const end = quoted === undefined ? expansionEnd(seg, at) : quoted.onlyExpansions ? quoted.end : -1;
+    if (end === -1) return true;
+    const part = seg.slice(at, end);
     // two at most: each variant is judged again, so more would fan out on nested defaults
-    const form = variants.length < 2 ? DEFAULT_FORM.exec(m[1]) : null;
-    if (form !== null) variants.push(`${form[1]}${m[2]}${seg.slice(next)}`);
+    const form = variants.length < 2 ? DEFAULT_FORM.exec(part) : null;
+    if (form !== null) variants.push(`${form[1]}${seg.slice(end)}`);
+    WORD_BLANKS.lastIndex = end;
+    WORD_BLANKS.test(seg);
+    const next = WORD_BLANKS.lastIndex;
     // a quoted expansion that is a whole word is one word even when empty, unless it expands to each of `@`
-    const wholeQuoted = m[1].startsWith('"') && (m[2] !== "" || next === seg.length) && !/\$\{?@|\[@\]/.test(m[1]);
-    stays = wholeQuoted || NEVER_EMPTY.test(m[1]);
+    const wholeQuoted = quoted !== undefined && (next > end || next === seg.length) && !/\$\{?@|\[@\]/.test(part);
+    stays = wholeQuoted || NEVER_EMPTY.test(part);
     if (stays) return true;
     at = next;
   });
@@ -1503,16 +1569,25 @@ function variantSteps(seg: string): string[] {
   const filled: string[] = []; // the same, with each default form's word in its place
   let end = at;
   unfold(() => {
-    WORD_PIECE.lastIndex = end;
-    const m = WORD_PIECE.exec(seg);
-    if (m === null) return true;
-    if (m[1] !== undefined) filled.push(DEFAULT_FORM.exec(m[1])?.[1] ?? "");
-    else {
-      const literal = /^\$?"/.test(m[0]) ? m[0].replace(EMPTIABLE_IN_QUOTES, "") : m[0];
-      kept.push(literal);
-      filled.push(literal);
+    const quoted = quotedPiece(seg, end);
+    if (quoted !== undefined) {
+      kept.push(quoted.kept);
+      filled.push(quoted.filled);
+      end = quoted.end;
+      return;
     }
-    end = WORD_PIECE.lastIndex;
+    const expansion = expansionEnd(seg, end);
+    if (expansion !== -1) {
+      filled.push(defaultWord(seg.slice(end, expansion)));
+      end = expansion;
+      return;
+    }
+    LITERAL_PIECE.lastIndex = end;
+    if (!LITERAL_PIECE.test(seg)) return true;
+    const literal = seg.slice(end, LITERAL_PIECE.lastIndex);
+    kept.push(literal);
+    filled.push(literal);
+    end = LITERAL_PIECE.lastIndex;
   });
   const word = kept.join("");
   const bare = `${word}${seg.slice(end)}`;
@@ -1523,16 +1598,16 @@ function variantSteps(seg: string): string[] {
 }
 
 /**
- * The distinct forms variantSteps leads to from `seg` (which is judged as written). Only final forms are returned, each
- * once, so nested defaults cannot multiply the judging of a long tail; past 16 forms the rest are judged unexpanded.
+ * The distinct final forms variantSteps leads to from `seg` (which is judged as written), each once, so nested defaults
+ * cannot multiply the judging of a long tail. undefined past 16 forms, which no real command has.
  */
-function programVariants(seg: string): string[] {
+function programVariants(seg: string): string[] | undefined {
   const seen = new Set([seg]);
   const queue = [seg];
   const final: string[] = [];
   walkIndex(0, Infinity, (i) => {
-    if (i >= queue.length) return undefined;
-    const steps = queue.length < 16 ? variantSteps(queue[i]) : [];
+    if (i >= queue.length || queue.length > 16) return undefined;
+    const steps = variantSteps(queue[i]);
     if (i > 0 && steps.length === 0) final.push(queue[i]);
     each(steps, (next) => {
       if (seen.has(next)) return;
@@ -1541,7 +1616,7 @@ function programVariants(seg: string): string[] {
     });
     return i + 1;
   });
-  return final;
+  return queue.length > 16 ? undefined : final;
 }
 
 /** The subshell payloads of one stripped segment body, plus whether it is refused as unjudged (TS-04). */
@@ -1549,7 +1624,7 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
   let payload: Normalized[] = [];
   // TS-04: past the depth cap a shell body is not unwrapped; the segment is marked unjudged and refused, never passed on
   const shellLines = seg === "" ? undefined : shellDashC(seg);
-  const unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0);
+  let unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0);
   if (seg !== "" && depth < MAX_LITERAL_DEPTH) {
     if (shellLines !== undefined) {
       // a literal `-c` body runs with the shell's stdin: the pipe, and `< file` / `0<file` (not `bash -c "$VAR"`)
@@ -1568,7 +1643,9 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
     }
     if (joined !== undefined) payload.push(...normalizeSegments(joined, depth + 1, cuts));
     if (/^(?:\S*\/)?find\s/.test(seg)) payload.push(...findCommands(seg, depth, cuts));
-    each(programVariants(seg), (variant) => {
+    const variants = programVariants(seg);
+    if (variants === undefined) unjudged = true; // too many forms to judge: refused, never passed in part
+    each(variants ?? [], (variant) => {
       // with the prefix, so `KUBECONFIG=` and stdin redirections count; a chdir prefix already applies to the payload
       const line = /(?:^|\s)(?:-C|-D|--chdir)/.test(prefix) ? variant : `${prefix}${variant}`;
       // the segment itself already judges its substitution bodies: judging them per variant would fan out exponentially

@@ -473,6 +473,8 @@ describe("HOOK-02", () => {
     "a[1<<2]=x\nrm -rf /etc",
     "[[ a =~ (<<y) ]]\nrm -rf /etc",
     "if true; then { rm -rf /etc; }; fi",
+    "${a:-${b:-${c:-${d:-rm}}}} -rf /etc",
+    '"r${u:-m}" -rf /etc',
   ])("a command bash runs through shell syntax is refused: %j", (command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
@@ -494,6 +496,11 @@ describe("HOOK-02", () => {
     'cd "$(git rev-parse --show-toplevel)" && ls',
   ])("an ordinary command with expansions stays allowed: %j", (command) => {
     expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
+  test("a program word with more forms than can be judged is refused, not judged in part", () => {
+    const command = `${"${a:-".repeat(20)}ls${"}".repeat(20)}`;
+    expect(guardToolCall(bash(command), inside())?.reason).toBe("BLOCKED needs: human-approval (eval: nested-shell-depth)");
   });
 
   test("a continued line that an unquoted heredoc swallows stays data", () => {
