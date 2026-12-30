@@ -12,6 +12,7 @@ no signing surface exists in the package module.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -152,3 +153,92 @@ def test_no_signing_surface_in_package_module():
     src = open(mod.__file__, encoding="utf-8").read().lower()
     for forbidden in ("sign(", "keypair", "solders", "web3", "private_key", "submit_transaction"):
         assert forbidden not in src, forbidden
+
+
+# --- review round 1: truncation, duplicates, reconciled coverage, inspect semantics ---------------
+
+
+class _RefuseSecondTee:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, record, ctx_root=None, *, env=None):
+        self.calls += 1
+        return self.calls != 2
+
+
+def test_truncated_trace_verifies_broken(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    assert transition_ledger.verify_trace(got["trace"][:-1], state_dir=state_dir)["status"] == "broken"
+    assert transition_ledger.verify_trace(
+        [], correlation_id=CORR, state_dir=state_dir)["status"] == "broken"
+
+
+def test_partially_refused_trace_intact_but_package_not_reconciled(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(
+        CORR, state_dir=state_dir, tee_fn=_RefuseSecondTee())
+    assert got["ledgered"] == 2 and got["refused"] == 1
+    # the refused transition is excluded from the expected ledgered seqs
+    assert transition_ledger.verify_trace(got["trace"], state_dir=state_dir)["status"] == "intact"
+    assert transition_ledger.verify_trace(
+        got["trace"][:-1], state_dir=state_dir)["status"] == "broken"
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=_RefuseSecondTee())
+    assert pkg["counts"]["transitions_refused"] == 1
+    # the root covers only the ledgered subset, so coverage is not reconciled
+    assert pkg["reconciled"] is False
+
+
+def test_verify_trace_duplicate_msg_id_in_runlog_does_not_shadow_first(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    events_path = state_dir / "events.jsonl"
+    first = json.loads(events_path.read_text(encoding="utf-8").splitlines()[0])
+    first["type"] = "note.added"  # same msg_id, later seq, not a transition
+    with events_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(first) + "\n")
+    assert transition_ledger.verify_trace(got["trace"], state_dir=state_dir)["status"] == "intact"
+
+
+def test_verify_trace_duplicate_citation_in_trace_is_broken(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    dup = dict(got["trace"][0])
+    dup["index"] = 1
+    assert transition_ledger.verify_trace(
+        [got["trace"][0], dup], state_dir=state_dir)["status"] == "broken"
+
+
+def test_inspect_payload_root_compared_to_recomputed_root(state_dir):
+    _seed(state_dir)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    pkg["root"] = "forged"
+    pkg["payload"]["root"] = "forged"
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    checked = anchor_package.inspect_package(pkg, got["trace"])
+    assert checked["ok"] is False
+    assert checked["checks"]["root_recomputes"] is False
+    assert checked["checks"]["payload_root_matches"] is False
+
+
+def test_inspect_rejects_non_transition_trace_entries(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    polluted = list(got["trace"]) + [
+        {"index": 3, "type": "note.added", "msg_id": "x", "citation": {}, "chain": "abc"}]
+    position = anchor_proof.anchor_position(
+        CORR, hour="2026-12-31T00:00Z", events=polluted)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    pkg["root"] = position["root"]
+    pkg["payload"]["root"] = position["root"]
+    pkg["payload"]["event_count"] = position["event_count"]
+    pkg["counts"]["root_event_count"] = position["event_count"]
+    pkg["trace_head"] = "abc"
+    checked = anchor_package.inspect_package(pkg, polluted)
+    assert checked["checks"]["root_recomputes"] is True
+    assert checked["checks"]["count_matches_trace"] is False
+    assert checked["ok"] is False

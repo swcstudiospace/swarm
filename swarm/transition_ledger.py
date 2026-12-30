@@ -25,8 +25,10 @@ transitions — and adds the trace a Phase 6 audit needs:
    (ADR 0004), exactly as :mod:`swarm.ledger_proof` states.
 
 :func:`verify_trace` re-derives the chain from the runlog records the
-citations name: any missing record, digest mismatch, broken link, or
-reordering verifies as ``broken-at-<index>`` / ``event-mismatch`` —
+citations name: any missing record, digest mismatch, broken link,
+reordering, duplicate citation, or truncation (a trace shorter than the
+correlation's ledgered transitions, refusals excluded) verifies as
+``broken-at-<index>`` / ``event-mismatch`` / ``truncated-at-<n>`` —
 never ``intact`` on partial evidence.
 """
 
@@ -145,32 +147,59 @@ def verify_trace(
     *,
     root: str | Path | None = None,
     state_dir: str | Path | None = None,
+    correlation_id: str | None = None,
 ) -> dict[str, Any]:
     """Re-derive a trace chain from the runlog and check every link.
 
     ``intact`` only when every cited record is still in the runlog,
     digest-equal to its citation, in citation order, and every chain
-    link recomputes. Anything else names the first failing index.
+    link recomputes. The cited record is located by the citation's
+    ``seq``, never by ``msg_id`` alone, so a duplicate ``msg_id`` later
+    in the runlog cannot shadow the record a citation names; a repeated
+    ``msg_id`` *within the trace* is a duplicate citation, not a second
+    entry. Completeness is checked too: the cited seqs must be exactly
+    the correlation's ledgered transition seqs (its transition records
+    minus those named by a ``ledger.refused`` record), so a truncated
+    trace — a deleted suffix included — verifies as broken, never
+    intact. ``correlation_id`` names the correlation when the trace
+    itself is empty; otherwise it is inferred from the cited records.
+    Anything else names the first failing index.
     """
     records = runlog.read_events(root=root, state_dir=state_dir)
-    by_msg_id = {rec.get("msg_id"): (i, rec) for i, rec in enumerate(records)}
     chain = GENESIS
     last_seq = -1
+    seen_msg_ids: set[Any] = set()
+    cited_seqs: list[int] = []
+    inferred = correlation_id
     for position, entry in enumerate(trace):
         citation = entry.get("citation") or {}
         msg_id = entry.get("msg_id")
-        held = by_msg_id.get(msg_id)
-        if held is None:
+        if msg_id is not None and msg_id in seen_msg_ids:
+            return {"status": "broken", "detail": f"duplicate-at-{position}",
+                    "reason": "trace cites the same msg_id twice"}
+        if msg_id is not None:
+            seen_msg_ids.add(msg_id)
+        seq = citation.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or not 0 <= seq < len(records):
             return {"status": "broken", "detail": f"broken-at-{position}",
                     "reason": "cited record absent from the ledger"}
-        seq, record = held
-        if citation.get("seq") != seq or citation.get("digest") != ledger_gates.record_digest(record):
+        record = records[seq]
+        if (record.get("msg_id") != msg_id
+                or (citation.get("msg_id") is not None and citation.get("msg_id") != msg_id)
+                or citation.get("digest") != ledger_gates.record_digest(record)):
             return {"status": "broken", "detail": f"event-mismatch-at-{position}",
                     "reason": "citation does not match the ledger record it names"}
+        rec_corr = record.get("correlation_id")
+        if inferred is None:
+            inferred = rec_corr if isinstance(rec_corr, str) else None
+        elif rec_corr is not None and rec_corr != inferred:
+            return {"status": "broken", "detail": f"broken-at-{position}",
+                    "reason": "trace entries span more than one correlation"}
         if seq <= last_seq:
             return {"status": "broken", "detail": f"out-of-order-at-{position}",
                     "reason": "trace entries are not in ledger order"}
         last_seq = seq
+        cited_seqs.append(seq)
         chain = _chain_link(chain, citation["digest"])
         if entry.get("chain") != chain:
             return {"status": "broken", "detail": f"broken-at-{position}",
@@ -178,5 +207,22 @@ def verify_trace(
         if entry.get("index") != position:
             return {"status": "broken", "detail": f"broken-at-{position}",
                     "reason": "trace index does not match its position"}
+    if inferred is not None:
+        refused_ids = set()
+        for rec in records:
+            if rec.get("type") == "ledger.refused" and rec.get("correlation_id") == inferred:
+                payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
+                if payload.get("msg_id") is not None:
+                    refused_ids.add(payload.get("msg_id"))
+        expected_seqs = [
+            i for i, rec in enumerate(records)
+            if rec.get("correlation_id") == inferred
+            and rec.get("type") in TRANSITION_TYPES
+            and rec.get("msg_id") not in refused_ids
+        ]
+        if cited_seqs != expected_seqs:
+            return {"status": "broken", "detail": f"truncated-at-{len(trace)}",
+                    "reason": f"trace has {len(trace)} entries but correlation "
+                              f"{inferred!r} has {len(expected_seqs)} ledgered transitions"}
     return {"status": "intact", "detail": f"{len(trace)} transitions chained",
             "head": chain if trace else GENESIS}

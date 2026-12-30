@@ -8,11 +8,11 @@ transition trace (:mod:`swarm.transition_ledger`):
   over the trace entries, so the root is the existing U28 dry-run
   computation (``dry-run-anchor:``-prefixed, deterministic), never a
   fabricated live root.
-- ``counts`` — reconciled three ways before the package is issued:
-  transitions found in the runlog, transitions ledgered into the
-  trace, and trace entries the root was computed over. A package whose
-  counts disagree is issued with ``reconciled: False`` and the
-  disagreement named — never silently normalised.
+- ``counts`` — reconciled before the package is issued: transitions
+  found must equal ledgered plus refused, and the root must have been
+  computed over every transition found (so any refusal, which the root
+  cannot cover, leaves the package ``reconciled: False``) — never
+  silently normalised.
 - ``payload`` — the devnet submit payload *shape* (root, counts, hour,
   correlation), produced and inspected here, and explicitly
   **unexecuted**: ``submit.executed`` is ``False`` and
@@ -66,7 +66,16 @@ def build_package(
         "transitions_refused": ledgered["refused"],
         "root_event_count": position["event_count"],
     }
-    reconciled = counts["transitions_ledgered"] == counts["root_event_count"]
+    # Reconciled only when every transition found is accounted for
+    # (ledgered + refused) *and* the root covers all of them: with any
+    # refusal the root was computed over a subset trace, so
+    # ledgered == root_event_count alone would mask incomplete coverage.
+    reconciled = (
+        counts["transitions_found"]
+        == counts["transitions_ledgered"] + counts["transitions_refused"]
+        and counts["transitions_ledgered"] == counts["root_event_count"]
+        and counts["transitions_found"] == counts["root_event_count"]
+    )
     return {
         "mode": "dry-run",
         "correlation_id": correlation_id,
@@ -99,18 +108,40 @@ def inspect_package(
 ) -> dict[str, Any]:
     """Check a package against the trace it claims to summarise.
 
-    Recomputes the dry-run root over ``trace`` and compares root, event
-    count, and trace head. Returns ``{ok, checks}`` with each check
+    Recomputes the dry-run root over ``trace`` and compares the package
+    root, the payload root, and the root event count against that
+    recomputation (not against each other, so two equally forged roots
+    cannot pass), and requires every trace entry to be a well-formed
+    transition trace entry. Returns ``{ok, checks}`` with each check
     named, so an inspector sees exactly which claim failed.
     """
     position = anchor_proof.anchor_position(
         str(package.get("correlation_id", "")), hour=package.get("hour"), events=list(trace),
     )
+
+    def _is_transition_entry(entry: Any) -> bool:
+        return (
+            isinstance(entry, Mapping)
+            and entry.get("type") in transition_ledger.TRANSITION_TYPES
+            and isinstance(entry.get("msg_id"), str) and bool(entry.get("msg_id"))
+            and isinstance(entry.get("citation"), Mapping)
+            and entry.get("chain") is not None
+        )
+
+    head = None
+    if trace:
+        head = trace[-1].get("chain") if isinstance(trace[-1], Mapping) else None
+    else:
+        head = transition_ledger.GENESIS
     checks = {
         "root_recomputes": package.get("root") == position["root"],
-        "payload_root_matches": (package.get("payload") or {}).get("root") == package.get("root"),
-        "count_matches_trace": (package.get("counts") or {}).get("root_event_count") == len(trace),
-        "trace_head_matches": package.get("trace_head") == (trace[-1]["chain"] if trace else transition_ledger.GENESIS),
+        "payload_root_matches": (package.get("payload") or {}).get("root") == position["root"],
+        "count_matches_trace": (
+            (package.get("counts") or {}).get("root_event_count") == position["event_count"]
+            and len(trace) == position["event_count"]
+            and all(_is_transition_entry(entry) for entry in trace)
+        ),
+        "trace_head_matches": package.get("trace_head") == head,
         "submit_unexecuted": (package.get("submit") or {}).get("executed") is False,
         "submit_gate_named": (package.get("submit") or {}).get("gate") == SUBMIT_GATE,
     }
