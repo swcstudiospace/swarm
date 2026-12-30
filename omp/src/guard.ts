@@ -264,10 +264,9 @@ export function guardBashRules(event: ToolCallEvent, facts: GuardFacts): ToolCal
   // the bash tool's `cwd` is where the command starts; an internal URL (`local://…`) is a directory the guard cannot place
   const cwd = "cwd" in input && typeof input.cwd === "string" ? input.cwd.trim() : "";
   const start = cwd === "" ? facts.cwd : /^[a-z][\w+.-]*:\/\//i.test(cwd) ? undefined : resolvePath(cwd, shellFacts);
-  // The command is also judged with every backslash-newline read as a blank. That reading only ever adds refusals.
-  const hit =
-    matchRule(command, shellFacts, start) ??
-    (/\\\r?\n/.test(command) ? matchRule(command.replace(/\\\r?\n/g, " "), shellFacts, start) : undefined);
+  // Besides the guard's own reading: every backslash-newline as a blank, and `bashReading`. Each only adds refusals.
+  const readings = new Set([command, command.replace(/\\\r?\n/g, " "), bashReading(joinContinuations(command))]);
+  const hit = first(readings, (reading) => matchRule(reading, shellFacts, start));
   return hit === undefined ? undefined : { block: true, reason: ruleReason(hit) };
 }
 
@@ -905,13 +904,19 @@ function otherCommandLines(seg: string): string[] {
   return [];
 }
 
-/** A heredoc operator and its delimiter word (`<<EOF`, `<<-'EOF'`, `<< "EOF"`); sticky, positioned by splitTopLevel. */
-const HEREDOC = /<<-?[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s<>|&;()]+))/y;
+/**
+ * A heredoc operator and its delimiter word, quoted and escaped parts and all (`<<EOF`, `<<-'EOF'`, `<<\E"O"F`); only
+ * space, tab, newline and operators end it (bash keeps a CR in it). Sticky, positioned by splitTopLevel.
+ */
+const HEREDOC = /<<-?[ \t]*((?:\\[^\n]|\$?'[^'\n]*'|\$?"(?:\\[^\n]|[^"\\\n])*"|[^ \t\n<>|&;()'"\\])+)/y;
 /** Hoisted out of splitTopLevel's loop: a regex literal there is a new object per evaluation. Stateless (no g/y flag). */
 const SPLIT_SPACE = /\s/;
 const SPLIT_EXTGLOB_OPEN = /[@!+*?]/;
 const SPLIT_BRACE_BEFORE = /[\s;]/;
 const SPLIT_BRACE_AFTER = /[\s;&|)]/;
+/** A `{` after keywords or `function NAME` in command position: a group opener, though not its segment's first word. */
+const SPLIT_KEYWORD_BRACE =
+  /\{(?<=(?:^|[;&|()\n])[ \t]*(?:(?:then|do|else|elif|if|while|until|!|time(?:[ \t]+-p)?|coproc(?:[ \t]+[A-Za-z_]\w*)?|function[ \t]+[^\s;&|()]+)[ \t]+)+\{)/y;
 
 /** The shell operator that ends a split piece; a newline reads as `;`, the end of the text as `""`. */
 type Op = ";" | "&&" | "||" | "|" | "&" | "(" | ")" | "{" | "}" | "";
@@ -991,10 +996,11 @@ function stepSplitUnquoted(scan: SplitScan, text: string, i: number, quotesOn: b
     // a comment runs to the end of the line; the newline itself is the segment boundary
     const nl = text.indexOf("\n", i);
     i = (nl === -1 ? text.length : nl) - 1;
-  } else if (c === "<" && text[i + 1] === "<" && text[i + 2] !== "<") {
+  } else if (c === "<" && text[i + 1] === "<" && text[i + 2] !== "<" && before !== "<") {
+    // a heredoc, not the tail of a `<<<` here-string (whose word is data); after `\<` the `<<` is a heredoc
     const hm = splitHeredocAt(text, i);
     if (hm !== null) {
-      scan.heredoc = hm[1] ?? hm[2] ?? hm[3];
+      scan.heredoc = unquote(hm[1]);
       scan.blank = false;
       i += hm[0].length - 1;
       scan.to = i + 1;
@@ -1036,7 +1042,7 @@ function stepSplitUnquoted(scan: SplitScan, text: string, i: number, quotesOn: b
   } else if (c === "(" || c === ")") {
     // a subshell `( … )`: its body is its own segment list (`$(…)` was cut out before the split)
     splitPushBoundary(scan, text, c, i + 1);
-  } else if (c === "{" && scan.blank && (i + 1 === text.length || SPLIT_SPACE.test(text[i + 1]))) {
+  } else if (c === "{" && (i + 1 === text.length || SPLIT_SPACE.test(text[i + 1])) && (scan.blank || ((SPLIT_KEYWORD_BRACE.lastIndex = i), SPLIT_KEYWORD_BRACE.test(text)))) {
     // a brace group `{ …; }` opener as a word of its own (`${VAR}` and `{a,b}` are glued, never split)
     splitPushBoundary(scan, text, "{", i + 1);
   } else if (c === "}" && (i === 0 || SPLIT_BRACE_BEFORE.test(text[i - 1])) && (i + 1 === text.length || SPLIT_BRACE_AFTER.test(text[i + 1]))) {
@@ -1167,6 +1173,8 @@ export function normalize(command: string): string[] {
 
 /** A cut substitution in normalized text: CUT and a private-use character naming its body in the command's cut table. */
 const CUT_TOKEN = /\u0001([\uE000-\uF8FF])/g;
+/** A cut substitution whose body is judged elsewhere: its index is past MAX_CUTS, so no body is found for it. */
+const SPENT_CUT = `${CUT}\uF8FF`;
 /** Substitutions cut per command (the private-use range holds 6400). */
 const MAX_CUTS = 4096;
 
@@ -1250,8 +1258,9 @@ interface PendingHeredoc {
   tabs: boolean;
 }
 
-/** `<<<`, or `<<`/`<<-` with its WORD, with the line continuations bash removes allowed between and inside them. */
-const CONTINUED_REDIRECT = /<(?:\\\n)*<(?:((?:\\\n)*<)|(?:\\\n)*-?(?:[ \t]|\\\n)*(?:"([^"\n]*)"|'([^'\n]*)'|((?:\\\n|\\[^\n]|[^\s<>|&;()\\])+)))/y;
+/** `<<<`, or `<<`/`<<-` with its WORD (HEREDOC's grammar), allowing the line continuations bash removes throughout. */
+const CONTINUED_REDIRECT =
+  /<(?:\\\n)*<(?:((?:\\\n)*<)|(?:\\\n)*-?(?:[ \t]|\\\n)*((?:\\\n|\\[^\n]|\$?'[^'\n]*'|\$?"(?:\\[\s\S]|[^"\\\n])*"|[^ \t\n<>|&;()'"\\])+))/y;
 
 /** What an unquoted `(`, `$(` or backtick opened: the quoting to return to, and whether it is arithmetic. */
 interface ContinuationFrame {
@@ -1295,6 +1304,7 @@ function joinContinuations(command: string): string {
   const frames: ContinuationFrame[] = [];
   const heredocs: PendingHeredoc[] = [];
   let quote: string | undefined; // `'`, `$'` or `"`
+  let nextTick = 0; // the first backtick at or after the last comment in a backtick body; -1: none left
   const open = (arithmetic: boolean, backtick: boolean) => {
     frames.push({ quote, arithmetic, backtick });
     quote = undefined;
@@ -1333,7 +1343,8 @@ function joinContinuations(command: string): string {
     else if (c === "#" && !arithmetic && (i === 0 || /[\s;&|()<>`]/.test(command[i - 1]))) {
       // a comment ends at the newline (or the closing backtick); its own backslash-newline continues nothing
       const newline = command.indexOf("\n", i);
-      const tick = top?.backtick ? command.indexOf("`", i) : -1;
+      if (top?.backtick && nextTick !== -1 && nextTick < i) nextTick = command.indexOf("`", i);
+      const tick = top?.backtick ? nextTick : -1;
       const end = newline === -1 ? command.length : newline;
       return tick === -1 ? end : Math.min(tick, end);
     } else if (c === "<" && !arithmetic && command[i - 1] !== "<") {
@@ -1342,10 +1353,8 @@ function joinContinuations(command: string): string {
       if (m === null) return i + 1;
       each(m[0].matchAll(/\\\n/g), (joint) => cuts.push(i + joint.index));
       if (m[1] === undefined) {
-        const bare = m[4]?.replaceAll("\\\n", "");
-        const word = m[2] ?? m[3] ?? bare ?? "";
-        const literal = bare === undefined || /[\\"']/.test(bare);
-        heredocs.push({ delimiter: word.replace(/[\\"']/g, ""), literal, tabs: m[0].replaceAll("\\\n", "")[2] === "-" });
+        const spelled = m[2].replaceAll("\\\n", "");
+        heredocs.push({ delimiter: unquote(spelled), literal: /[\\"']/.test(spelled), tabs: m[0].replaceAll("\\\n", "")[2] === "-" });
       }
       return i + m[0].length;
     } else if (c === "\n" && heredocs.length > 0) {
@@ -1360,6 +1369,42 @@ function joinContinuations(command: string): string {
   if (cuts.length === 0) return command;
   const kept = cuts.map((cut, n) => command.slice(n === 0 ? 0 : cuts[n - 1] + 2, cut));
   return kept.join("") + command.slice(cuts[cuts.length - 1] + 2);
+}
+
+/** One part of a `${…}` body on its line: an escape, a quoted run or a plain character (a lone `{` counts for bash). */
+const BRACE_UNIT = String.raw`\\[\s\S]|'[^'\n]*'|"(?:[^"\\\n]|\\[\s\S])*"|[^}'"\\$\n]|\$(?!\{)`;
+/**
+ * A `${name…}` expansion on one line, holding two nested levels at most. The whole name is required, so a quoted `'${'`
+ * is none and an unclosed one is not retried at every length.
+ */
+const BRACED = String.raw`\$\{[#!]?(?:[A-Za-z_]\w*(?!\w)|\d+(?!\d)|[@*#?$!-])(?:${BRACE_UNIT}|\$\{(?:${BRACE_UNIT}|\$\{(?:${BRACE_UNIT})*\})*\})*\}`;
+/** One part of an arithmetic or test expression: an escape, a quoted run on its line, or a character that is no paren. */
+const EXPR_UNIT = String.raw`\\[\s\S]|'[^'\n]*'|"[^"\n]*"|[^()'"\\\n]`;
+/**
+ * Spans where bash reads no heredoc and no comment: `((…))` where a command or `$` may start it, `$[…]`, `${…}`, a
+ * subscript before `=`, and `[[ … ]]`. Each must close on its line, so `grep '((' f` starts nothing.
+ */
+const NON_SHELL_SPAN = new RegExp(
+  [
+    String.raw`\(\((?<=(?:^|[\s;&|(){}$!'"\x60]|(?<![\w$])(?:for|if|elif|while|until|then|do|else))\(\()(?:${EXPR_UNIT}|\((?:${EXPR_UNIT}|\((?:${EXPR_UNIT}|\((?:${EXPR_UNIT})*\))*\))*\))*\)\)`,
+    String.raw`\$\[(?:\\[\s\S]|'[^'\n]*'|"[^"\n]*"|[^[\]'"\\\n]|\[[^[\]'"\\\n]*\])*\]`,
+    BRACED,
+    String.raw`\[(?<=[A-Za-z_(]\[)(?:[^[\]'"\n]|'[^'\n]*'|"[^"\n]*"|\[[^[\]'"\n]*\])*\](?=\+?=)`,
+    // `]]` ends the test only as a word of its own. Each character has one reading, and a new `[[ ` ends the scan, so
+    // unclosed openers stay linear
+    String.raw`\[\[(?=\s)(?:\\[\s\S]|'[^'\n]*'|"[^"\n]*"|(?!\[\[[ \t])[^\]\\'"\n]|\](?!(?<=[ \t]\])\]))*\]\](?<=[ \t]\]\])`,
+  ].join("|"),
+  "g",
+);
+
+/**
+ * `command` as bash can also read it: blanks bash keeps in words (a CR not at a line end, VT, FF) are word characters,
+ * and the NON_SHELL_SPAN spans hold no heredoc or comment.
+ */
+function bashReading(command: string): string {
+  return command
+    .replace(/[^\S \t\n\r]|\r(?!\n|$)/g, "_")
+    .replace(NON_SHELL_SPAN, (span) => span.replace(/[<>#]/g, "_"));
 }
 
 /** Line continuations joined as bash joins them, and `${IFS}`/`$IFS` as the blanks they expand to. */
@@ -1412,6 +1457,71 @@ function classifySegment(pieceText: string): ClassifiedSegment {
   if (info?.edit === true && seg !== "") seg = `sudoedit ${seg}`;
   return { seg, prefix, info, joined, compound, at };
 }
+/** A part of a program word that may give nothing: a cut substitution, a variable or `${…}`. */
+const EMPTIABLE = String.raw`(?:${CUT}[\uE000-\uF8FF]|\$(?:[A-Za-z_]\w*|[1-9@*!])|${BRACED})`;
+/** One such part, alone or in double quotes (`"$@"`), and the blanks after it. Sticky. */
+const LEADING_EMPTIABLE = new RegExp(String.raw`("${EMPTIABLE}+"|${EMPTIABLE})([ \t]*)`, "y");
+/** The next piece of a program word: a part that may give nothing (group 1), or literal and quoted text. Sticky. */
+const WORD_PIECE = new RegExp(
+  String.raw`("${EMPTIABLE}+"|${EMPTIABLE})|[^\s$"'\\${CUT}]+|\\.|'[^']*'|\$'(?:\\.|[^'\\])*'|\$?"(?:${EMPTIABLE}|[^"$\\${CUT}])*"`,
+  "y",
+);
+/** The expansions a double-quoted piece holds. */
+const EMPTIABLE_IN_QUOTES = new RegExp(EMPTIABLE, "g");
+/** `${x:-word}`, `${x-word}`, `${x:=word}` or `${x:+word}`, alone or quoted; the group is `word`. */
+const DEFAULT_FORM = /^"?\$\{(?:!|[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+|[@*]):?[-=+]([\s\S]*)\}"?$/;
+/** `${x:-word}`, `${x:=word}` with a literal start and `${x:?…}`: a part that can never come to nothing. */
+const NEVER_EMPTY = /^"?\$\{(?:!?[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+):(?:[-=][^$"'}\u0001]|\?)/;
+/** `.` (or `eval .`) left as the program with no script it could run: `$JQ . <<<"$json"` sources nothing. */
+const BARE_DOT = /^[ \t]*(?:eval[ \t]+)?\.(?!\S)(?![\s\S]*(?:\/(?:dev|proc)\/|<[ \t]*$))/;
+
+/**
+ * `seg` as bash can also run it: without the expansions that give nothing before or inside its program word (`$u rm`,
+ * `"$@" rm`, `"r$(x)m"`), and with a default form's word in its place (`${u:-rm}`, `r${u:-m}`). The segment itself is
+ * still judged as written; operands are never touched.
+ */
+function programVariants(seg: string): string[] {
+  const variants: string[] = [];
+  let at = 0;
+  let stays = false; // the program word cannot vanish: `"$x" rm` runs `""`, `${x:-echo} rm` never runs rm
+  unfold(() => {
+    LEADING_EMPTIABLE.lastIndex = at;
+    const m = LEADING_EMPTIABLE.exec(seg);
+    if (m === null) return true;
+    const next = LEADING_EMPTIABLE.lastIndex;
+    // two at most: each variant is judged again, so more would fan out on nested defaults
+    const form = variants.length < 2 ? DEFAULT_FORM.exec(m[1]) : null;
+    if (form !== null) variants.push(`${form[1]}${m[2]}${seg.slice(next)}`);
+    // a quoted expansion that is a whole word is one word even when empty, unless it expands to each of `@`
+    const wholeQuoted = m[1].startsWith('"') && (m[2] !== "" || next === seg.length) && !/\$\{?@|\[@\]/.test(m[1]);
+    stays = wholeQuoted || NEVER_EMPTY.test(m[1]);
+    if (stays) return true;
+    at = next;
+  });
+  if (stays) return variants;
+  const kept: string[] = []; // the program word's literal pieces
+  const filled: string[] = []; // the same, with each default form's word in its place
+  let end = at;
+  unfold(() => {
+    WORD_PIECE.lastIndex = end;
+    const m = WORD_PIECE.exec(seg);
+    if (m === null) return true;
+    if (m[1] !== undefined) filled.push(DEFAULT_FORM.exec(m[1])?.[1] ?? "");
+    else {
+      const literal = /^\$?"/.test(m[0]) ? m[0].replace(EMPTIABLE_IN_QUOTES, "") : m[0];
+      kept.push(literal);
+      filled.push(literal);
+    }
+    end = WORD_PIECE.lastIndex;
+  });
+  const word = kept.join("");
+  const bare = `${word}${seg.slice(end)}`;
+  if ((at > 0 || word.length !== end - at) && !BARE_DOT.test(bare)) variants.push(bare);
+  const other = filled.join("");
+  if (other !== word) variants.push(`${other}${seg.slice(end)}`);
+  return variants;
+}
+
 /** The subshell payloads of one stripped segment body, plus whether it is refused as unjudged (TS-04). */
 function buildSegmentPayload(seg: string, prefix: string, joined: string | undefined, depth: number, cuts: string[], pipeIn: boolean): { payload: Normalized[]; unjudged: boolean } {
   let payload: Normalized[] = [];
@@ -1436,6 +1546,13 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
     }
     if (joined !== undefined) payload.push(...normalizeSegments(joined, depth + 1, cuts));
     if (/^(?:\S*\/)?find\s/.test(seg)) payload.push(...findCommands(seg, depth, cuts));
+    each(programVariants(seg), (variant) => {
+      // with the prefix, so `KUBECONFIG=` and stdin redirections count; a chdir prefix already applies to the payload
+      const line = /(?:^|\s)(?:-C|-D|--chdir)/.test(prefix) ? variant : `${prefix}${variant}`;
+      // the segment itself already judges its substitution bodies: judging them per variant would fan out exponentially
+      const bare = normalizeSegments(line.replace(CUT_TOKEN, SPENT_CUT), depth + 1, cuts);
+      payload.push(...(pipeIn ? inheritPipe(bare) : bare));
+    });
   }
   return { payload, unjudged };
 }

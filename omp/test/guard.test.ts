@@ -436,6 +436,66 @@ describe("HOOK-02", () => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
 
+  test.each([
+    "$(x)rm -rf /etc",
+    "`x`rm -rf /etc",
+    "$u rm -rf /etc",
+    "${u}rm -rf /etc",
+    '"$(x)"rm -rf /etc',
+    "${u:-rm} -rf /etc",
+    "<<<y\nrm -rf /etc",
+    "<<<\r rm -rf /etc",
+    "echo $((1<<2))\nrm -rf /etc",
+    "(( x = 1 # )); rm -rf /etc",
+    "echo $[1<<2]\nrm -rf /etc",
+    "echo ${x:- # y}; rm -rf /etc",
+    "cat <<EOF\r\nfoo\r\nEOF\r\nrm -rf /etc",
+    "echo $($u rm -rf /etc)",
+    'cat <<<"$($u rm -rf /etc)"',
+    "$!rm -rf /etc",
+    "$\\\nu rm -rf /etc",
+    "<\\\n<<y\nrm -rf /etc",
+    "(\\\n( x # )); rm -rf /etc",
+    "${u:-$v}rm -rf /etc",
+    "${u:-${v:-rm}} -rf /etc",
+    "${1:-rm} -rf /etc",
+    "u=1; ${u:+rm} -rf /etc",
+    "echo $($(:)rm -rf /etc)",
+    '"$@" rm -rf /etc',
+    "$TMPDIR rm -rf /etc",
+    "r$(x)m -rf /etc",
+    '${x#"$prefix"}rm -rf /etc',
+    "${a[0]-rm} -rf /etc",
+    "${u:+x}rm -rf /etc",
+    "cat <<\\EOF\nfoo\nEOF\nrm -rf /etc",
+    'cat <<E"OF"\nfoo\nEOF\nrm -rf /etc',
+    "echo \\<<<EOF\ndon't\nEOF\nrm -rf /etc\necho 'done'",
+    "a[1<<2]=x\nrm -rf /etc",
+    "[[ a =~ (<<y) ]]\nrm -rf /etc",
+    "if true; then { rm -rf /etc; }; fi",
+  ])("a command bash runs through shell syntax is refused: %j", (command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
+  test.each([
+    'rm -rf "$TMPDIR/build"',
+    'git push origin "$BRANCH"',
+    'cat <<<"$json" | jq .',
+    "cat <<< '/nonexistent/.config/agent-swarm/signing-key.hex'",
+    'echo "${FOO:?missing}"; sleep 1 & echo $!',
+    'git push origin "$TICKET-fix"',
+    'cd $REPO && rg -n TODO; grep -rn TODO "$REPO/"',
+    "bash $SCRIPT </dev/null",
+    'docker run --rm alpine sh -c "echo \\$HOSTNAME" && git push -u origin "$BRANCH"',
+    "$PYTHON -m pytest -q",
+    "grep -rn '\\${' src/; grep -n '((' a.c; cat > doc.md <<'EOF'\nrm -rf /etc\nEOF",
+    "cat > a.sh <<\\EOF\nrm -rf /etc\nEOF",
+    'echo $((a<<2)) > out.txt',
+    'cd "$(git rev-parse --show-toplevel)" && ls',
+  ])("an ordinary command with expansions stays allowed: %j", (command) => {
+    expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
   test("a continued line that an unquoted heredoc swallows stays data", () => {
     expect(guardToolCall(bash("cat <<EOF\nfoo\\\nEOF\nrm -rf /etc\nEOF"), inside())).toBeUndefined();
   });
