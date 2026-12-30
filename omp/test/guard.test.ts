@@ -475,6 +475,9 @@ describe("HOOK-02", () => {
     "if true; then { rm -rf /etc; }; fi",
     "${a:-${b:-${c:-${d:-rm}}}} -rf /etc",
     '"r${u:-m}" -rf /etc',
+    "${!x:-rm} -rf /etc",
+    "${a[b[0]]:-rm} -rf /etc",
+    "$u . /dev/stdin <<<'rm -rf /etc'",
   ])("a command bash runs through shell syntax is refused: %j", (command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
@@ -490,6 +493,7 @@ describe("HOOK-02", () => {
     "bash $SCRIPT </dev/null",
     'docker run --rm alpine sh -c "echo \\$HOSTNAME" && git push -u origin "$BRANCH"',
     "$PYTHON -m pytest -q",
+    'cat p.json | $JQ . 2>/dev/null; echo "$r" | $YQ eval . -',
     "grep -rn '\\${' src/; grep -n '((' a.c; cat > doc.md <<'EOF'\nrm -rf /etc\nEOF",
     "cat > a.sh <<\\EOF\nrm -rf /etc\nEOF",
     'echo $((a<<2)) > out.txt',

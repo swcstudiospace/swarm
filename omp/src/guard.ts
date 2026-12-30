@@ -1531,12 +1531,18 @@ function quotedPiece(text: string, at: number): { end: number; kept: string; fil
   if (text[end] !== '"') return undefined;
   return { end: end + 1, kept: `${kept.join("")}"`, filled: `${filled.join("")}"`, onlyExpansions: !literals && end > open + 1 };
 }
+/** The parameter a default form names: `x`, `x[subscript]`, `!x`, `!` or a position. */
+const PARAMETER = String.raw`!?[A-Za-z_]\w*(?:\[(?:[^[\]]|\[[^[\]]*\])*\])?|!|\d+`;
 /** `${x:-word}`, `${x-word}`, `${x:=word}` or `${x:+word}`, alone or quoted; the group is `word`. */
-const DEFAULT_FORM = /^"?\$\{(?:!|[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+|[@*]):?[-=+]([\s\S]*)\}"?$/;
+const DEFAULT_FORM = new RegExp(String.raw`^"?\$\{(?:${PARAMETER}|[@*]):?[-=+]([\s\S]*)\}"?$`);
 /** `${x:-word}`, `${x:=word}` with a literal start and `${x:?…}`: a part that can never come to nothing. */
-const NEVER_EMPTY = /^"?\$\{(?:!?[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+):(?:[-=][^$"'}\u0001]|\?)/;
-/** `.` (or `eval .`) left as the program with no script it could run: `$JQ . <<<"$json"` sources nothing. */
-const BARE_DOT = /^[ \t]*(?:eval[ \t]+)?\.(?!\S)(?![\s\S]*(?:\/(?:dev|proc)\/|<[ \t]*$))/;
+const NEVER_EMPTY = new RegExp(String.raw`^"?\$\{(?:${PARAMETER}):(?:[-=][^$"'}\u0001]|\?)`);
+/**
+ * `.` (or `eval .`) left as the program with no script to source, only `-` and redirections (`$JQ . <<<"$json"`); a
+ * process substitution (`. <(…)`, split at its paren) is a script.
+ */
+const BARE_DOT =
+  /^[ \t]*(?:eval[ \t]+)?\.(?![^ \t<>])(?:[ \t]+-(?![^ \t<>]))?(?:[ \t]*(?:<<<[ \t]*(?:"[^"]*"|'[^']*'|[^\s"'<>]*(?![^\s"'<>]))|\d*(?:<<-?|>>?|<(?![<(]))[ \t]*[^\s<>]+(?![^\s<>])))*[ \t]*$/;
 
 /**
  * One step from `seg` to how bash can also run it: without the expansions that give nothing before or inside its program
