@@ -479,6 +479,7 @@ describe("HOOK-02", () => {
     "${a[b[0]]:-rm} -rf /etc",
     "$u . /dev/stdin <<<'rm -rf /etc'",
     '"$x${u:-rm}" -rf /etc',
+    "${c:-r$s}m -rf /etc",
   ])("a command bash runs through shell syntax is refused: %j", (command) => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
@@ -501,6 +502,11 @@ describe("HOOK-02", () => {
     'cd "$(git rev-parse --show-toplevel)" && ls',
   ])("an ordinary command with expansions stays allowed: %j", (command) => {
     expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
+  test("a program word hidden at the shell depth cap is refused", () => {
+    const command = "bash -c \"bash -c \\\"bash -c '\\$u rm -rf /etc'\\\"\"";
+    blockedWith(guardToolCall(bash(command), inside()), "eval");
   });
 
   test("a program word with more forms than can be judged is refused, not judged in part", () => {

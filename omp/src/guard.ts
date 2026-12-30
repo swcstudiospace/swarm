@@ -1498,8 +1498,14 @@ function expansionEnd(text: string, at: number): number {
   return BRACE_OPEN.test(text) ? bracedEnd(text, at) : -1;
 }
 
-/** The word a default form leaves when its variable is unset; any other expansion leaves nothing. */
-const defaultWord = (expansion: string): string => DEFAULT_FORM.exec(expansion)?.[1] ?? "";
+/**
+ * The word a default form leaves when its variable is unset; any other expansion leaves nothing. `""` ends a word that
+ * ends in a variable, so what follows it (`${c:-r$s}m`) is not read into the name.
+ */
+const defaultWord = (expansion: string): string => {
+  const word = DEFAULT_FORM.exec(expansion)?.[1] ?? "";
+  return /\$\w+$/.test(word) ? `${word}""` : word;
+};
 
 /**
  * The double-quoted part at `at` (`"…"`, `$"…"`): where it ends, its text with the expansions dropped (`kept`) or each
@@ -1630,7 +1636,7 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
   let payload: Normalized[] = [];
   // TS-04: past the depth cap a shell body is not unwrapped; the segment is marked unjudged and refused, never passed on
   const shellLines = seg === "" ? undefined : shellDashC(seg);
-  let unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0);
+  let unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0 || programVariants(seg)?.length !== 0);
   if (seg !== "" && depth < MAX_LITERAL_DEPTH) {
     if (shellLines !== undefined) {
       // a literal `-c` body runs with the shell's stdin: the pipe, and `< file` / `0<file` (not `bash -c "$VAR"`)
