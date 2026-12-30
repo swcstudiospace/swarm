@@ -71,7 +71,7 @@ jobs:
       # `muse-disposition` comments from repo admins and maintainers and keeps
       # closed notes closed. Its ai-security stage runs on Muse only, so a run
       # that falls back past Muse is capped below a passing score.
-      REVIEWER_REF: "440ff779cba2a922ae46d8e6516e0741fd61e567"
+      REVIEWER_REF: "aa65293ccc1069cd371b7158a594ee31d0d3ed46"
     steps:
       - name: Resolve pull request
         id: pr
