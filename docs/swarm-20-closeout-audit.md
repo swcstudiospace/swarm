@@ -73,8 +73,8 @@ with evidence on file. Where no live proof is on file, live is stated as
 
 **Count, honestly:** 19 of the specified 20 have builds (E1–E18, E20).
 E19 does not, and per the owner's 2026-12-31 ruling (§4.2) it will not be
-recovered or backfilled: the enhancement set stands at 18 (E1–E18) as the
-built Wave 5 set, with E20 delivered as the Phase 6 units. The set is not
+recovered or backfilled: the enhancement set stands at 19 (E1–E18 as the
+built Wave 5 set, plus E20 delivered as the Phase 6 units). The set is not
 padded (owner Q3: shrink, never pad).
 
 ---
@@ -138,7 +138,7 @@ retired. The "recover the E19 spec via Notion re-login" path is
 therefore CLOSED.** Recorded as decided: E19's specification was held
 only in the retired Notion mirror (the Phase 3 specification mirror)
 and is unrecoverable under the owner's 2026-12-31 Plane ruling; the
-enhancement set stands at 18 (E1–E18) under the owner's Q3 ruling
+enhancement set stands at 19 (E1–E18 plus E20) under the owner's Q3 ruling
 (shrink, never pad). No Notion access or re-auth was attempted by this
 lane. If the owner later names E19 from memory via the main seat, that
 arrives as a separate instruction. With this record landed, Wave 5's
@@ -177,6 +177,14 @@ E14's real run proof used the runner's dry-run canned agent result (no
 live model session, no subscription tokens burned) — stated in its
 evidence file and in §2.
 
+### 4.7 Closeout statement
+Phases 1–4 Done; Phase 6 Done (this lane, PR #283, green-CI gate,
+programme policy applied); Phase 7's four units are this record.
+**The programme is ready for final disposition**: the E19 switch is
+decided (§4.2, owner ruling 2026-12-31 06:22 AEDT); Wave 5's tick is
+filed by the main seat on this record, and programme close follows it.
+No other work in the composed plan is outstanding.
+
 ### 4.8 Review-policy deviation (repo automation)
 The programme policy on SPE-47341 skips Muse Code Review for
 P-SPE-20. The repo's review workflow nevertheless ran on PR #283 and its bot
@@ -199,14 +207,6 @@ it (wheel had already succeeded); the merge therefore rests on the
 wheel-green SHA plus this lane's local gate evidence, recorded here
 rather than claimed as a full green run. Recorded because the branch
 history shows review activity the programme policy did not call for.
-
-### 4.7 Closeout statement
-Phases 1–4 Done; Phase 6 Done (this lane, PR #283, green-CI gate,
-programme policy applied); Phase 7's four units are this record.
-**The programme is ready for final disposition**: the E19 switch is
-decided (§4.2, owner ruling 2026-12-31 06:22 AEDT); Wave 5's tick is
-filed by the main seat on this record, and programme close follows it.
-No other work in the composed plan is outstanding.
 
 ---
 
