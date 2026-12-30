@@ -1476,11 +1476,11 @@ const NEVER_EMPTY = /^"?\$\{(?:!?[A-Za-z_]\w*(?:\[[^[\]]*\])?|\d+):(?:[-=][^$"'}
 const BARE_DOT = /^[ \t]*(?:eval[ \t]+)?\.(?!\S)(?![\s\S]*(?:\/(?:dev|proc)\/|<[ \t]*$))/;
 
 /**
- * `seg` as bash can also run it: without the expansions that give nothing before or inside its program word (`$u rm`,
- * `"$@" rm`, `"r$(x)m"`), and with a default form's word in its place (`${u:-rm}`, `r${u:-m}`). The segment itself is
- * still judged as written; operands are never touched.
+ * One step from `seg` to how bash can also run it: without the expansions that give nothing before or inside its program
+ * word (`$u rm`, `"$@" rm`, `"r$(x)m"`), and with a default form's word in its place (`${u:-rm}`, `r${u:-m}`).
+ * Operands are never touched.
  */
-function programVariants(seg: string): string[] {
+function variantSteps(seg: string): string[] {
   const variants: string[] = [];
   let at = 0;
   let stays = false; // the program word cannot vanish: `"$x" rm` runs `""`, `${x:-echo} rm` never runs rm
@@ -1520,6 +1520,28 @@ function programVariants(seg: string): string[] {
   const other = filled.join("");
   if (other !== word) variants.push(`${other}${seg.slice(end)}`);
   return variants;
+}
+
+/**
+ * The distinct forms variantSteps leads to from `seg` (which is judged as written). Only final forms are returned, each
+ * once, so nested defaults cannot multiply the judging of a long tail; past 16 forms the rest are judged unexpanded.
+ */
+function programVariants(seg: string): string[] {
+  const seen = new Set([seg]);
+  const queue = [seg];
+  const final: string[] = [];
+  walkIndex(0, Infinity, (i) => {
+    if (i >= queue.length) return undefined;
+    const steps = queue.length < 16 ? variantSteps(queue[i]) : [];
+    if (i > 0 && steps.length === 0) final.push(queue[i]);
+    each(steps, (next) => {
+      if (seen.has(next)) return;
+      seen.add(next);
+      queue.push(next);
+    });
+    return i + 1;
+  });
+  return final;
 }
 
 /** The subshell payloads of one stripped segment body, plus whether it is refused as unjudged (TS-04). */
