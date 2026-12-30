@@ -99,14 +99,18 @@ def ledger_transitions(
     results: list[dict[str, Any]] = []
     chain = GENESIS
     for record, outcome in zip(found, outcomes):
+        # A ledgered claim with no citation cannot be traced, so it is
+        # reported (and counted) as not ledgered: results, counts, and
+        # the trace must agree about every record.
+        traced = bool(outcome.ledgered and outcome.citation is not None)
         results.append({
             "msg_id": record.get("msg_id"),
             "type": record.get("type"),
-            "ledgered": outcome.ledgered,
+            "ledgered": traced,
             "status": outcome.status,
             "detail": outcome.detail,
         })
-        if not outcome.ledgered or outcome.citation is None:
+        if not traced:
             continue
         chain = _chain_link(chain, outcome.citation["digest"])
         trace.append({
@@ -119,8 +123,8 @@ def ledger_transitions(
     return {
         "correlation_id": correlation_id,
         "transitions_found": len(found),
-        "ledgered": len(trace),
-        "refused": len(found) - len(trace),
+        "ledgered": sum(1 for r in results if r["ledgered"]),
+        "refused": sum(1 for r in results if not r["ledgered"]),
         "trace": trace,
         "results": results,
     }
@@ -172,7 +176,11 @@ def verify_trace(
     cited_seqs: list[int] = []
     inferred = correlation_id
     for position, entry in enumerate(trace):
-        citation = entry.get("citation") or {}
+        if not isinstance(entry, Mapping):
+            return {"status": "broken", "detail": f"broken-at-{position}",
+                    "reason": "trace entry is not a mapping"}
+        raw_citation = entry.get("citation")
+        citation = raw_citation if isinstance(raw_citation, Mapping) else {}
         msg_id = entry.get("msg_id")
         if msg_id is not None and msg_id in seen_msg_ids:
             return {"status": "broken", "detail": f"duplicate-at-{position}",
@@ -207,22 +215,52 @@ def verify_trace(
         if entry.get("index") != position:
             return {"status": "broken", "detail": f"broken-at-{position}",
                     "reason": "trace index does not match its position"}
-    if inferred is not None:
-        refused_ids = set()
-        for rec in records:
-            if rec.get("type") == "ledger.refused" and rec.get("correlation_id") == inferred:
-                payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
-                if payload.get("msg_id") is not None:
-                    refused_ids.add(payload.get("msg_id"))
-        expected_seqs = [
-            i for i, rec in enumerate(records)
-            if rec.get("correlation_id") == inferred
-            and rec.get("type") in TRANSITION_TYPES
-            and rec.get("msg_id") not in refused_ids
-        ]
-        if cited_seqs != expected_seqs:
-            return {"status": "broken", "detail": f"truncated-at-{len(trace)}",
-                    "reason": f"trace has {len(trace)} entries but correlation "
-                              f"{inferred!r} has {len(expected_seqs)} ledgered transitions"}
+    if inferred is None:
+        # No correlation supplied and none inferable (empty trace, or
+        # cited records carrying none): completeness cannot be
+        # established, so never intact on partial evidence.
+        return {"status": "broken", "detail": f"truncated-at-{len(trace)}",
+                "reason": "trace carries no correlation_id and none could be "
+                          "inferred from its cited records"}
+    transition_seqs = [
+        i for i, rec in enumerate(records)
+        if rec.get("correlation_id") == inferred and rec.get("type") in TRANSITION_TYPES
+    ]
+    # One refusal excludes exactly one seq, chosen by record identity:
+    # a payload ``seq`` when present, else the earliest uncited,
+    # unexcluded transition matching its msg_id/swarm_type. A cited
+    # seq is never excluded, so a refused duplicate cannot exclude (or
+    # be masked by) a ledgered duplicate sharing its msg_id.
+    cited_set = set(cited_seqs)
+    refused_seqs: set[int] = set()
+    for rec in records:
+        if rec.get("type") != "ledger.refused" or rec.get("correlation_id") != inferred:
+            continue
+        payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
+        target: int | None = None
+        hinted = payload.get("seq")
+        if (isinstance(hinted, int) and not isinstance(hinted, bool)
+                and hinted in transition_seqs and hinted not in cited_set
+                and hinted not in refused_seqs):
+            target = hinted
+        else:
+            for seq in transition_seqs:
+                if seq in cited_set or seq in refused_seqs:
+                    continue
+                candidate = records[seq]
+                if candidate.get("msg_id") != payload.get("msg_id"):
+                    continue
+                swarm_type = payload.get("swarm_type")
+                if swarm_type is not None and candidate.get("type") != swarm_type:
+                    continue
+                target = seq
+                break
+        if target is not None:
+            refused_seqs.add(target)
+    expected_seqs = [i for i in transition_seqs if i not in refused_seqs]
+    if cited_seqs != expected_seqs:
+        return {"status": "broken", "detail": f"truncated-at-{len(trace)}",
+                "reason": f"trace has {len(trace)} entries but correlation "
+                          f"{inferred!r} has {len(expected_seqs)} ledgered transitions"}
     return {"status": "intact", "detail": f"{len(trace)} transitions chained",
             "head": chain if trace else GENESIS}

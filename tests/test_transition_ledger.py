@@ -126,7 +126,7 @@ def test_anchor_package_reconciles_and_inspects(state_dir):
     assert pkg["counts"] == {"transitions_found": 3, "transitions_ledgered": 3,
                              "transitions_refused": 0, "root_event_count": 3}
     got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
-    assert anchor_package.inspect_package(pkg, got["trace"])["ok"] is True
+    assert anchor_package.inspect_package(pkg, got["trace"], state_dir=state_dir)["ok"] is True
 
 
 def test_anchor_package_is_deterministic(state_dir):
@@ -242,3 +242,81 @@ def test_inspect_rejects_non_transition_trace_entries(state_dir):
     assert checked["checks"]["root_recomputes"] is True
     assert checked["checks"]["count_matches_trace"] is False
     assert checked["ok"] is False
+
+
+# --- review round 2: empty-trace completeness, duplicate-msg_id refusals, forged/malformed inspection, count consistency ---
+
+
+def test_empty_trace_without_correlation_is_broken(state_dir):
+    _seed(state_dir)
+    assert transition_ledger.verify_trace([], state_dir=state_dir)["status"] == "broken"
+    assert transition_ledger.verify_trace(
+        [], correlation_id="corr-without-transitions", state_dir=state_dir)["status"] == "intact"
+
+
+def test_refused_duplicate_msg_id_does_not_exclude_ledgered_duplicate(state_dir):
+    _seed(state_dir)
+    events_path = state_dir / "events.jsonl"
+    first = json.loads(events_path.read_text(encoding="utf-8").splitlines()[0])
+    dup = dict(first)
+    dup["payload"] = {"state": "duplicate-refused"}
+    with events_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(dup) + "\n")
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    assert got["refused"] == 1 and got["ledgered"] == 3
+    assert transition_ledger.verify_trace(got["trace"], state_dir=state_dir)["status"] == "intact"
+    assert transition_ledger.verify_trace(
+        got["trace"][:-1], state_dir=state_dir)["status"] == "broken"
+
+
+def test_inspect_forged_trace_fails_despite_recomputed_root(state_dir):
+    import copy
+    import hashlib
+
+    _seed(state_dir)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    forged = copy.deepcopy(got["trace"])
+    forged[0]["citation"] = {**forged[0]["citation"], "digest": "0" * 64}
+    chain = transition_ledger.GENESIS
+    for entry in forged:
+        chain = hashlib.sha256(f"{chain}:{entry['citation']['digest']}".encode()).hexdigest()
+        entry["chain"] = chain
+    position = anchor_proof.anchor_position(CORR, hour=pkg["hour"], events=forged)
+    pkg["root"] = pkg["payload"]["root"] = position["root"]
+    pkg["counts"]["root_event_count"] = position["event_count"]
+    pkg["trace_head"] = forged[-1]["chain"]
+    checked = anchor_package.inspect_package(pkg, forged, state_dir=state_dir)
+    assert checked["ok"] is False
+    assert checked["checks"]["trace_verifies"] is False
+
+
+def test_inspect_malformed_package_reports_not_raises(state_dir):
+    _seed(state_dir)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    for mutated in ({"payload": "junk"}, {"counts": "junk"}, {"submit": "junk"}):
+        bad = dict(pkg)
+        bad.update(mutated)
+        assert anchor_package.inspect_package(bad, got["trace"], state_dir=state_dir)["ok"] is False
+    assert anchor_package.inspect_package(pkg, ["junk"], state_dir=state_dir)["ok"] is False
+    assert anchor_package.inspect_package({}, [], state_dir=state_dir)["ok"] is False
+    assert anchor_package.inspect_package("junk", got["trace"], state_dir=state_dir)["ok"] is False
+
+
+def test_ledgered_without_citation_counts_consistently(state_dir, monkeypatch):
+    from swarm import verified_ledger
+
+    _seed(state_dir)
+
+    def fake(records, **kwargs):
+        return [verified_ledger.LedgerResult(
+            ledgered=True, status="verified", detail="ok", citation=None) for _ in records]
+
+    monkeypatch.setattr(transition_ledger.verified_ledger, "ledger_records", fake)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    assert got["trace"] == []
+    assert got["ledgered"] == 0 and got["refused"] == got["transitions_found"] == 3
+    assert [r["ledgered"] for r in got["results"]] == [False] * 3

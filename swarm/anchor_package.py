@@ -105,19 +105,53 @@ def build_package(
 def inspect_package(
     package: Mapping[str, Any],
     trace: list[Mapping[str, Any]],
+    *,
+    root: str | Path | None = None,
+    state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Check a package against the trace it claims to summarise.
 
     Recomputes the dry-run root over ``trace`` and compares the package
     root, the payload root, and the root event count against that
     recomputation (not against each other, so two equally forged roots
-    cannot pass), and requires every trace entry to be a well-formed
-    transition trace entry. Returns ``{ok, checks}`` with each check
-    named, so an inspector sees exactly which claim failed.
+    cannot pass), requires every trace entry to be a well-formed
+    transition trace entry, and verifies the trace itself against the
+    runlog/ledger (:func:`swarm.transition_ledger.verify_trace`), so a
+    forged package+trace pair whose root merely recomputes over its own
+    fabricated citations still fails. Malformed untrusted input is
+    reported as ``{ok: False, ...}``, never raised. Returns
+    ``{ok, checks}`` with each check named, so an inspector sees
+    exactly which claim failed.
     """
-    position = anchor_proof.anchor_position(
-        str(package.get("correlation_id", "")), hour=package.get("hour"), events=list(trace),
+    check_names = (
+        "root_recomputes", "payload_root_matches", "count_matches_trace",
+        "trace_verifies", "trace_head_matches", "submit_unexecuted",
+        "submit_gate_named",
     )
+
+    def _failed() -> dict[str, Any]:
+        return {"ok": False, "checks": dict.fromkeys(check_names, False)}
+
+    if not isinstance(package, Mapping) or not isinstance(trace, (list, tuple)):
+        return _failed()
+
+    def _sub(key: str) -> Mapping[str, Any]:
+        value = package.get(key)
+        return value if isinstance(value, Mapping) else {}
+
+    payload, counts, submit = _sub("payload"), _sub("counts"), _sub("submit")
+    correlation_id = package.get("correlation_id")
+    if not isinstance(correlation_id, str) or not correlation_id.strip():
+        return _failed()
+    raw_hour = package.get("hour")
+    if raw_hour is not None and not (isinstance(raw_hour, str) and raw_hour.strip()):
+        return _failed()
+    try:
+        position = anchor_proof.anchor_position(
+            correlation_id, hour=raw_hour, events=list(trace),
+        )
+    except (ValueError, TypeError, AttributeError):
+        return _failed()
 
     def _is_transition_entry(entry: Any) -> bool:
         return (
@@ -128,6 +162,29 @@ def inspect_package(
             and entry.get("chain") is not None
         )
 
+    trace_verifies = False
+    if trace and all(isinstance(entry, Mapping) for entry in trace):
+        try:
+            verdict = transition_ledger.verify_trace(
+                list(trace), root=root, state_dir=state_dir,
+                correlation_id=correlation_id,
+            )
+            trace_verifies = (
+                isinstance(verdict, Mapping) and verdict.get("status") == "intact"
+            )
+        except Exception:  # noqa: BLE001 - malformed traces report, never raise
+            trace_verifies = False
+    elif not trace:
+        try:
+            verdict = transition_ledger.verify_trace(
+                [], root=root, state_dir=state_dir, correlation_id=correlation_id,
+            )
+            trace_verifies = (
+                isinstance(verdict, Mapping) and verdict.get("status") == "intact"
+            )
+        except Exception:  # noqa: BLE001 - malformed input reports, never raises
+            trace_verifies = False
+
     head = None
     if trace:
         head = trace[-1].get("chain") if isinstance(trace[-1], Mapping) else None
@@ -135,14 +192,15 @@ def inspect_package(
         head = transition_ledger.GENESIS
     checks = {
         "root_recomputes": package.get("root") == position["root"],
-        "payload_root_matches": (package.get("payload") or {}).get("root") == position["root"],
+        "payload_root_matches": payload.get("root") == position["root"],
         "count_matches_trace": (
-            (package.get("counts") or {}).get("root_event_count") == position["event_count"]
+            counts.get("root_event_count") == position["event_count"]
             and len(trace) == position["event_count"]
             and all(_is_transition_entry(entry) for entry in trace)
         ),
+        "trace_verifies": trace_verifies,
         "trace_head_matches": package.get("trace_head") == head,
-        "submit_unexecuted": (package.get("submit") or {}).get("executed") is False,
-        "submit_gate_named": (package.get("submit") or {}).get("gate") == SUBMIT_GATE,
+        "submit_unexecuted": submit.get("executed") is False,
+        "submit_gate_named": submit.get("gate") == SUBMIT_GATE,
     }
     return {"ok": all(checks.values()), "checks": checks}
