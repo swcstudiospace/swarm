@@ -264,8 +264,10 @@ export function guardBashRules(event: ToolCallEvent, facts: GuardFacts): ToolCal
   // the bash tool's `cwd` is where the command starts; an internal URL (`local://…`) is a directory the guard cannot place
   const cwd = "cwd" in input && typeof input.cwd === "string" ? input.cwd.trim() : "";
   const start = cwd === "" ? facts.cwd : /^[a-z][\w+.-]*:\/\//i.test(cwd) ? undefined : resolvePath(cwd, shellFacts);
-  // Besides the guard's own reading: every backslash-newline as a blank, and `bashReading`. Each only adds refusals.
-  const readings = new Set([command, command.replace(/\\\r?\n/g, " "), bashReading(joinContinuations(command))]);
+  // Besides the guard's own reading: every backslash-newline as a blank, `bashReading`, and the paren substitutions
+  // emptied. Each only adds refusals.
+  const joined = joinContinuations(command);
+  const readings = new Set([command, command.replace(/\\\r?\n/g, " "), bashReading(joined), emptySubstitutions(joined)]);
   const hit = first(readings, (reading) => matchRule(reading, shellFacts, start));
   return hit === undefined ? undefined : { block: true, reason: ruleReason(hit) };
 }
@@ -542,7 +544,7 @@ export interface Segment {
   cwd: string | undefined;
   /** Set past MAX_LITERAL_DEPTH on a segment whose shell body (`sh -c`, su/trap/alias/env -S) is not unwrapped: nothing judges it. */
   unjudged?: true;
-  /** Set when a substitution stayed uncut past the cut cap: nothing judges its text, so the unjudged-substitution rule refuses it. */
+  /** Set when a substitution stayed uncut past the cut cap, or nests or repeats past what is judged: the unjudged-substitution rule refuses it. */
   uncut?: true;
 }
 type Matcher = (seg: Segment, facts: GuardFacts, command: string) => boolean;
@@ -1269,8 +1271,11 @@ interface ContinuationFrame {
   backtick: boolean;
 }
 
-/** The index after the terminator line of the heredoc body at `from`; the continuations of an unquoted body go to `cuts`. */
-function continuationHeredocEnd(text: string, from: number, doc: PendingHeredoc, cuts: number[]): number {
+/**
+ * The index after the terminator line of the heredoc body at `from`; the continuations of an unquoted body go to `cuts`.
+ * In a `$(…)` (`substitution`) bash also ends the body at `EOF)`, and reading resumes at that `)`.
+ */
+function continuationHeredocEnd(text: string, from: number, doc: PendingHeredoc, cuts: number[], substitution = false): number {
   let logical = "";
   let after = text.length;
   walkIndex(from, text.length, (at) => {
@@ -1283,8 +1288,13 @@ function continuationHeredocEnd(text: string, from: number, doc: PendingHeredoc,
       return end + 1;
     }
     logical += line;
-    if ((doc.tabs ? logical.replace(/^\t+/, "") : logical) === doc.delimiter) {
+    const content = doc.tabs ? logical.replace(/^\t+/, "") : logical;
+    if (content === doc.delimiter) {
       after = Math.min(end + 1, text.length);
+      return undefined;
+    }
+    if (substitution && content.startsWith(`${doc.delimiter})`)) {
+      after = end - content.length + doc.delimiter.length;
       return undefined;
     }
     logical = "";
@@ -1371,6 +1381,280 @@ function joinContinuations(command: string): string {
   return kept.join("") + command.slice(cuts[cuts.length - 1] + 2);
 }
 
+/** What an unquoted `(`, `$(`, `${` or backtick opened in parenSubstitutions. */
+interface ShellFrame {
+  /** The quoting to return to. */
+  quote: string | undefined;
+  /** Where its `(` is; -1 for a backtick or `${`. */
+  paren: number;
+  /** `((…))` and `${…}` read no comment, heredoc or `case`. */
+  arithmetic: boolean;
+  backtick: boolean;
+  /** A `$(…)`. */
+  substitution: boolean;
+  /** A `${…}`: its parens are characters and `}` closes it. */
+  braced: boolean;
+  /** A `${…}` inside double quotes: there `'…'` quotes for bash's matching, and what it holds still expands. */
+  literal: boolean;
+  /** `$[…]` and a `name[…]` where a command starts: arithmetic that `]` closes. */
+  bracket: boolean;
+  /** A `${…}` with a `[`: quotes in a subscript do not stop `$(…)`. */
+  subscript?: boolean;
+  /** `case` words open in it: a `)` there ends a pattern. */
+  cases: number;
+}
+
+/** A `$(…)` holding parens of its own: its `$` is at `at`, and bash runs `body`. */
+interface ParenSubstitution {
+  at: number;
+  body: string;
+}
+
+/** `case` where bash reads a command word: at a command's start, or after reserved words that start one. Sticky. */
+const CASE_WORD = /(?<=(?:^|[;&|()\n\x60])(?:[ \t]*(?:\{|!|if|then|else|elif|while|until|do|time(?:[ \t]+-p)?(?:[ \t]+--)?|coproc(?:[ \t]+[A-Za-z_]\w*)?|function[ \t]+[^\s;&|()<>]+)(?=[ \t]))*[ \t]*)case(?![\w$.-])/y;
+/** `esac` where it closes a `case`. Read narrowly: a doubtful one leaves the `case` open, so more is judged. Sticky. */
+const ESAC_WORD = /(?<=(?:(?<!\\)[;&\n][ \t]*(?:(?:fi|done|esac|\})[ \t]+)?|(?<![\w$.-])in[ \t]+))esac(?![\w$.-])/y;
+/** A `[` that opens arithmetic: `$[`, or a subscript of a name where a command starts. Sticky. */
+const ARITHMETIC_BRACKET = /\[(?<=(?:\$|(?:^|[;&|()\n])[ \t]*[A-Za-z_]\w*)\[)/y;
+/** Deepest `$(…)` nesting, and most paren substitutions in one text, that are judged; past either it is refused. */
+const MAX_SUBSTITUTION_NESTING = 8;
+const MAX_PAREN_SUBSTITUTIONS = 256;
+/** A `$((…))` body that runs no command: its outer parens pair and it holds no substitution. */
+const PURE_ARITHMETIC = /^\((?:[^()`$]|\$(?!\()|\([^()`$]*\))*\)$/;
+/**
+ * Per cut table: the paren-substitution bodies and the cuts made inside them. The level that made one judges it; a level
+ * above must not judge it again as an orphan (in an unknown directory, and once per level: exponential).
+ */
+const sealedCuts = new WeakMap<string[], Set<number>>();
+function seal(cuts: string[], n: number): void {
+  const set = sealedCuts.get(cuts);
+  if (set === undefined) sealedCuts.set(cuts, new Set([n]));
+  else set.add(n);
+}
+
+/**
+ * The outermost `$(…)` of `text` whose body holds a paren that is not a nested `$(…)`'s own (a subshell, a function, a
+ * `case` pattern, a quoted or escaped paren), read as bash reads quotes, comments, heredocs, `case`, `${…}` and
+ * backticks. `lost`: the text ends inside something (bash rejects it, or it was misread). `undefined`: it nests or
+ * repeats past what is judged.
+ */
+function parenSubstitutions(text: string): { found: ParenSubstitution[]; lost: boolean } | undefined {
+  const frames: ShellFrame[] = [];
+  const heredocs: PendingHeredoc[] = [];
+  const found: ParenSubstitution[] = [];
+  let quote: string | undefined; // `'`, `$'`, `"`, `~` (a `'…'` that still expands) or `<<` (an unquoted heredoc body)
+  let nextTick = 0; // the first backtick at or after the last comment in a backtick body; -1: none left
+  let depth = 0; // the `$(…)` open
+  let outer = 0; // the `$` of the outermost one
+  let nested = 0; // those opened inside it
+  let ticks = 0; // the backticks open
+  let deepest = 0; // the most `$(…)` open at once in the outermost one
+  let wordEnd = -1; // right after an escape or an expansion: a `#` there is part of the word
+  let wordNext = -1; // the first non-blank after it: a `case` there is an argument
+  let refused = false;
+  let lost = false;
+  const glue = (end: number) => {
+    wordEnd = end;
+    WORD_BLANKS.lastIndex = end;
+    WORD_BLANKS.test(text);
+    wordNext = WORD_BLANKS.lastIndex;
+  };
+  const open = (paren: number, arithmetic: boolean, kind?: "backtick" | "substitution" | "braced" | "bracket") => {
+    const top = frames.at(-1);
+    const braced = kind === "braced";
+    const literal = braced && (quote === '"' || (top?.braced === true && top.literal));
+    frames.push({ quote, paren, arithmetic, backtick: kind === "backtick", substitution: kind === "substitution", braced, literal, bracket: kind === "bracket", cases: 0 });
+    quote = undefined;
+  };
+  const close = (end: number) => {
+    quote = frames.pop()?.quote;
+    glue(end);
+  };
+  const substitute = (at: number): number => {
+    if (depth === 0) {
+      outer = at;
+      nested = 0;
+      deepest = 0;
+    } else nested++;
+    deepest = Math.max(deepest, ++depth);
+    open(at + 1, text[at + 2] === "(", "substitution");
+    return at + 2;
+  };
+  /** Records the outermost substitution, whose body ends at `end`, when a paren in it is not a nested one's. */
+  const record = (end: number, arithmetic: boolean) => {
+    const body = text.slice(outer + 2, end);
+    if ((body.match(/[()]/g)?.length ?? 0) <= 2 * nested || PURE_ARITHMETIC.test(body)) return;
+    // judging it nests as deep, and each one costs a judging
+    if (deepest > MAX_SUBSTITUTION_NESTING || found.length === MAX_PAREN_SUBSTITUTIONS) refused = true;
+    // `'` does not stop bash expanding inside `$((…))`, and the body is judged without its `$((`
+    else found.push({ at: outer, body: arithmetic ? body.replaceAll("'", " ") : body });
+  };
+  /** bash ends a backtick body at its first unescaped backtick, inside quotes or a `$(` too. */
+  const closeBacktick = (i: number): number => {
+    const at = frames.map((f) => f.backtick).lastIndexOf(true);
+    // whatever is still open inside it is broken: bash reports it and runs on
+    lost ||= quote !== undefined || at !== frames.length - 1;
+    depth -= frames.slice(at + 1).filter((f) => f.substitution).length;
+    frames.length = at + 1;
+    close(i + 1);
+    ticks--;
+    return i + 1;
+  };
+  /** Walks an unquoted heredoc body, where quotes are text and `$(…)` runs. */
+  const expand = (from: number, to: number) => {
+    const held = frames.length;
+    quote = "<<";
+    walkIndex(from, to, step);
+    lost ||= depth > 0;
+    depth = 0;
+    frames.length = held;
+    quote = undefined;
+  };
+  const step = (i: number): number => {
+    const c = text[i];
+    if (ticks > 0 && quote !== "<<") {
+      if (c === "`") return closeBacktick(i);
+      if (quote === "'" && c === "\\" && (text[i + 1] === "`" || text[i + 1] === "\\")) return i + 2;
+    }
+    if (quote === "'" || quote === "$'") {
+      if (c === "\\" && quote === "$'") return i + 2;
+      if (c === "'") quote = undefined;
+      return i + 1;
+    }
+    if (c === "\\") {
+      // inside backticks bash drops the backslash before `$`: what follows it runs
+      if (ticks > 0 && text[i + 1] === "$") return i + 1;
+      glue(i + 2);
+      return i + 2;
+    }
+    if (c === "$") {
+      // `$$` is the PID: what follows it opens nothing
+      if (text[i + 1] === "$") return i + 2;
+      if (text[i + 1] === "(") return substitute(i);
+      if (text[i + 1] === "{" && quote !== "<<" && quote !== "~") {
+        open(-1, true, "braced");
+        return i + 2;
+      }
+    }
+    if (quote === "<<") return i + 1;
+    if (quote === "~") {
+      if (c === "'") quote = undefined;
+      return i + 1;
+    }
+    if (c === "`") {
+      open(-1, false, "backtick");
+      ticks++;
+      return i + 1;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = undefined;
+      return i + 1;
+    }
+    const top = frames.at(-1);
+    const arithmetic = top?.arithmetic ?? false;
+    // where `'…'` quotes for matching but what it holds still expands
+    const expands = top?.subscript === true || (arithmetic && !top?.braced);
+    if (c === "'") quote = top?.literal || expands ? "~" : "'";
+    else if (c === '"') quote = '"';
+    else if (c === "$" && (text[i + 1] === "'" || text[i + 1] === '"') && !top?.literal) {
+      quote = text[i + 1] === '"' ? '"' : expands ? "~" : "$'";
+      return i + 2;
+    } else if (top?.braced && !(c === "(" && (text[i - 1] === "<" || text[i - 1] === ">"))) {
+      // in `${…}` only `}` closes; a process substitution in it is a command again
+      if (c === "}") close(i + 1);
+      else if (c === "[") top.subscript = true;
+    } else if (c === "[") {
+      ARITHMETIC_BRACKET.lastIndex = i;
+      if (top?.bracket || ARITHMETIC_BRACKET.test(text)) open(i, true, "bracket");
+    } else if (c === "]" && top?.bracket) close(i + 1);
+    else if (c === "(") {
+      // `((`, a group within it and an extglob group read no comment; a `$(…)` inside them is a command again
+      open(i, text[i + 1] === "(" || /[@!?*+]/.test(text[i - 1] ?? "") || (arithmetic && !top?.braced && text[i - 1] !== "$"));
+    } else if (c === ")") {
+      // a `)` in backticks is the backtick body's own, and one in a `case` ends a pattern
+      if (top === undefined || top.backtick || top.bracket || top.cases > 0) return i + 1;
+      frames.pop();
+      quote = top.quote;
+      // after an expansion, array or glob group the word goes on
+      if (/[$<>=@!?*+]/.test(text[top.paren - 1] ?? "")) glue(i + 1);
+      // a `((` closed by a lone `)` was two subshells, not arithmetic: its comments are comments
+      const around = frames.at(-1);
+      if (around !== undefined && top.paren === around.paren + 1 && text[i + 1] !== ")" && text[top.paren - 2] !== "(" && (around.substitution || !frames.at(-2)?.arithmetic)) {
+        around.arithmetic = false;
+      }
+      if (top.substitution && --depth === 0) record(i, top.arithmetic);
+    } else if ((c === "c" || c === "e") && top !== undefined && !arithmetic) {
+      const word = c === "c" ? CASE_WORD : ESAC_WORD;
+      word.lastIndex = i;
+      if ((c === "c" && i === wordNext) || !word.test(text)) return i + 1;
+      top.cases = Math.max(0, top.cases + (c === "c" ? 1 : -1));
+      return i + 4;
+    } else if (c === "#" && !arithmetic && i !== wordEnd && (i === 0 || /[\s;&|()<>`]/.test(text[i - 1]))) {
+      // a comment ends at the newline (or the closing backtick)
+      const newline = text.indexOf("\n", i);
+      if (top?.backtick && nextTick !== -1 && nextTick < i) nextTick = text.indexOf("`", i);
+      const tick = top?.backtick ? nextTick : -1;
+      const end = newline === -1 ? text.length : newline;
+      return tick === -1 ? end : Math.min(tick, end);
+    } else if (c === "<" && !arithmetic && text[i - 1] !== "<") {
+      CONTINUED_REDIRECT.lastIndex = i;
+      const m = CONTINUED_REDIRECT.exec(text);
+      if (m === null) return i + 1;
+      // none in `name=(…)`: bash rejects the array and runs the next line
+      if (m[1] === undefined && !(top !== undefined && text[top.paren - 1] === "=")) heredocs.push({ delimiter: unquote(m[2]), literal: /[\\"']/.test(m[2]), tabs: m[0][2] === "-" });
+      return i + m[0].length;
+    } else if (c === "\n" && heredocs.length > 0) {
+      let after = i + 1;
+      each(heredocs.splice(0), (doc) => {
+        const from = after;
+        after = continuationHeredocEnd(text, from, doc, [], depth > 0);
+        if (!doc.literal && depth === 0) expand(from, after);
+      });
+      return after;
+    }
+    return i + 1;
+  };
+  walkIndex(0, text.length, step);
+  // a stray plain `(` (`[[ $x =~ [(] ]]`) is not a lost walk
+  lost ||= depth > 0 || quote !== undefined || frames.some((f) => f.braced || f.backtick || f.bracket);
+  return refused ? undefined : { found, lost };
+}
+
+/**
+ * cutSubstitutions pairs parens without reading quotes, so a `$(…)` with parens of its own is left in place, or cut
+ * short; inside double quotes or a heredoc body nothing then judges what it runs. Each is cut here as well, its marker
+ * before its `$`. The text itself stays, so everything judged without this is still judged. A command (`entry`) that
+ * ends inside a quote or substitution is refused: bash rejects it, or this misread it.
+ */
+function cutParenSubstitutions(text: string, cuts: string[], entry: boolean): { marked: string; refused: boolean } {
+  if (!text.includes("$(")) return { marked: text, refused: false };
+  const scan = parenSubstitutions(text);
+  if (scan === undefined || cuts.length + scan.found.length >= MAX_CUTS) return { marked: text, refused: true };
+  let from = 0;
+  const parts = scan.found.map(({ at, body }) => {
+    seal(cuts, cuts.length);
+    const part = text.slice(from, at) + cutBody(cuts, body);
+    from = at;
+    return part;
+  });
+  return { marked: parts.join("") + text.slice(from), refused: entry && scan.lost };
+}
+
+/**
+ * `command` with each paren substitution as one that gives nothing, so a program word it hides in is read
+ * (`"$( (:) )"rm`). Their bodies are judged in the other readings.
+ */
+function emptySubstitutions(command: string): string {
+  if (!command.includes("$(")) return command;
+  let from = 0;
+  const parts = (parenSubstitutions(command)?.found ?? []).map(({ at, body }) => {
+    const part = `${command.slice(from, at)}$(:)`;
+    from = at + body.length + "$()".length;
+    return part;
+  });
+  return parts.join("") + command.slice(from);
+}
+
 /** One part of a `${…}` body on its line: an escape, a quoted run or a plain character (a lone `{` counts for bash). */
 const BRACE_UNIT = String.raw`\\[\s\S]|'[^'\n]*'|"(?:[^"\\\n]|\\[\s\S])*"|[^}'"\\$\n]|\$(?!\{)`;
 /**
@@ -1407,10 +1691,9 @@ function bashReading(command: string): string {
     .replace(NON_SHELL_SPAN, (span) => span.replace(/[<>#]/g, "_"));
 }
 
-/** Line continuations joined as bash joins them, and `${IFS}`/`$IFS` as the blanks they expand to. */
-function cutInput(command: string): string {
-  // `${IFS}` / `$IFS` separate words exactly like a blank
-  return joinContinuations(command).replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
+/** `${IFS}` / `$IFS` as the blanks they expand to: they separate words exactly like one. */
+function expandIfs(text: string): string {
+  return text.replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
 }
 /** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
 function attachCutPayload(item: Normalized, text: string, depth: number, cuts: string[], attached: Set<number>): void {
@@ -1419,7 +1702,7 @@ function attachCutPayload(item: Normalized, text: string, depth: number, cuts: s
     const n = m[1].charCodeAt(0) - 0xe000;
     attached.add(n);
     if (n < cuts.length) {
-      item.payload.push(...normalizeSegments(cuts[n], depth, cuts).map((sub) => ({ ...sub, substitution: true })));
+      item.payload.push(...normalizeSegments(cuts[n], depth, cuts, true, sealedCuts.get(cuts)?.has(n)).map((sub) => ({ ...sub, substitution: true })));
     }
   });
 }
@@ -1661,33 +1944,42 @@ function buildSegmentPayload(seg: string, prefix: string, joined: string | undef
       // with the prefix, so `KUBECONFIG=` and stdin redirections count; a chdir prefix already applies to the payload
       const line = /(?:^|\s)(?:-C|-D|--chdir)/.test(prefix) ? variant : `${prefix}${variant}`;
       // the segment itself already judges its substitution bodies: judging them per variant would fan out exponentially
-      const bare = normalizeSegments(line.replace(CUT_TOKEN, SPENT_CUT), depth + 1, cuts);
+      const bare = normalizeSegments(line.replace(CUT_TOKEN, SPENT_CUT), depth + 1, cuts, false);
       payload.push(...(pipeIn ? inheritPipe(bare) : bare));
     });
   }
   return { payload, unjudged };
 }
-/** Normalized bodies no piece holds (heredoc bodies are their piece's; comments are none): they run unknown. */
-function collectOrphanCuts(cuts: string[], from: number, depth: number, attached: Set<number>): Normalized[] {
+/**
+ * Normalized bodies no piece holds (heredoc bodies are their piece's; comments are none): they run unknown. `own` is the
+ * end of the cuts this level made itself; the later ones were made by the levels below it.
+ */
+function collectOrphanCuts(cuts: string[], from: number, own: number, depth: number, attached: Set<number>): Normalized[] {
   const extra: Normalized[] = [];
   // `cuts` grows while its bodies are normalized, so its length is read at every step
   walkIndex(from, Infinity, (n) => {
     if (n >= cuts.length) return undefined;
-    if (!attached.has(n) && (cutHolders.get(cuts)?.get(n) ?? -1) < from) {
-      normalizeSegments(cuts[n], depth, cuts).forEach((item) => extra.push({ ...item, chdirs: [CUT, ...item.chdirs] }));
+    const sealed = sealedCuts.get(cuts)?.has(n) ?? false;
+    if (!attached.has(n) && !(sealed && n >= own) && (cutHolders.get(cuts)?.get(n) ?? -1) < from) {
+      normalizeSegments(cuts[n], depth, cuts, true, sealed).forEach((item) => extra.push({ ...item, chdirs: [CUT, ...item.chdirs] }));
     }
     return n + 1;
   });
   return extra;
 }
-function normalizeSegments(command: string, depth: number, cuts: string[]): Normalized[] {
-  const input = cutInput(command);
+function normalizeSegments(command: string, depth: number, cuts: string[], parens = true, sealed = false): Normalized[] {
+  const joined = joinContinuations(command);
   const from = cuts.length;
-  const { rest, count: n } = cutSubstitutions(input, cuts);
+  // parens are read before `$IFS` becomes a blank, which would start a comment after it; a variant of a segment
+  // (`parens` false) holds only substitutions the segment already had judged
+  const { marked, refused } = parens ? cutParenSubstitutions(joined, cuts, depth === 0 && from === 0) : { marked: joined, refused: false };
+  const { rest, count: n } = cutSubstitutions(expandIfs(marked), cuts);
+  const own = cuts.length;
+  if (sealed) walkIndex(from, own, (at) => (seal(cuts, at), at + 1));
   // OSA-01: past the cut cap a substitution left in the text is unjudged: every item of this level is refused.
   // The cut loop ends on no match (none left) or on a cap, so the cap state alone says whether one was left. Exactly
   // 256 cuts also refuse, which is fail-closed (a 257th may follow unseen). Constant time per level.
-  const uncut = n >= 256 || cuts.length >= MAX_CUTS;
+  const uncut = refused || n >= 256 || cuts.length >= MAX_CUTS;
   const items: Normalized[] = [];
   const attached = new Set<number>();
   // stdin of the current piece is a pipe: the previous piece ended in `|`/`|&` (a `(`/`{` opener in between keeps it)
@@ -1705,7 +1997,7 @@ function normalizeSegments(command: string, depth: number, cuts: string[]): Norm
     items.push(item);
     pipeIn = piece.end === "|" || (pipeIn && seg === "" && (piece.end === "(" || piece.end === "{"));
   });
-  const extra = collectOrphanCuts(cuts, from, depth, attached);
+  const extra = collectOrphanCuts(cuts, from, own, depth, attached);
   return [...extra.reverse(), ...items];
 }
 

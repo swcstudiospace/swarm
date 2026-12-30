@@ -436,6 +436,81 @@ describe("HOOK-02", () => {
     blockedWith(guardToolCall(bash(command), inside()), "destructive");
   });
 
+  // SPE-54103: a `$(…)` with parens of its own, where the splitter does not split it (quotes, heredoc bodies)
+  test.each([
+    ["a subshell in a quoted substitution", 'echo "$( (true); rm -rf /etc)"'],
+    ["a function in a quoted substitution", 'echo "$(f() { rm -rf /etc; }; f)"'],
+    ["a case pattern in a quoted substitution", 'x="$(case a in a) rm -rf /etc;; esac)"'],
+    ["a quoted paren that cuts the substitution short", 'echo $(echo ")" ; rm -rf /etc; echo ")")'],
+    ["a quoted paren before the command", "echo \"$(printf ')' ; rm -rf /etc)\""],
+    ["a nested quote", 'echo "$(echo "a" ; (true); rm -rf /etc)"'],
+    ["a comment holding a paren", 'echo "$( (true) # )\nrm -rf /etc)"'],
+    ["a heredoc holding a paren", 'echo "$(cat <<EOF\n)\nEOF\nrm -rf /etc)"'],
+    ["an unquoted heredoc body", "cat <<EOF\n$( (true); rm -rf /etc)\nEOF"],
+    ["a default word", 'echo "${x:-$( (true); rm -rf /etc)}"'],
+    ["arithmetic around it", 'echo "$(( $( (true); rm -rf /etc; echo 1) ))"'],
+    ["a shell -c line", 'bash -c "echo \\"$( (true); rm -rf /etc)\\""'],
+    ["a heredoc ended by `EOF)`", "echo \"$(cat <<'E'\nx\nE)\"\necho \"$( (true); rm -rf /etc)\""],
+    ["a `#` after an expansion, which is no comment", 'echo $(:)# "$( (true); rm -rf /etc)"'],
+    ["a `#` after `$IFS`", 'echo a$IFS# "$( (true); rm -rf /etc)"'],
+    ["`case` after `if`", 'echo "$( if case x in x) true;; esac; then rm -rf /etc; fi )"'],
+    ["`esac` as a case pattern", 'echo "$( case x in x|esac) rm -rf /etc;; esac )"'],
+    ["a `)` inside backticks", 'echo "$( : `echo \\"))\\"`; rm -rf /etc )"'],
+    ["an escaped `$` inside backticks", 'echo "`echo "\\$( (true); rm -rf /etc)"`"'],
+    ["a quote inside arithmetic", 'echo "$(( \'$( (true); rm -rf /etc)\' ))"'],
+    ["a quote inside a nested `${…}`", 'echo "${a:-${b:-\'$( (true); rm -rf /etc)\'}}"'],
+    ["`((` that is two subshells", 'echo "$( ((true); : # )\n); rm -rf /etc )"'],
+    ["an empty substitution before the program word", '"$( (true) )"rm -rf /etc'],
+    ["an unterminated quote after a substitution", 'echo "$( (true); echo ok)" "$(date)'],
+    ["a backtick that ends inside a quote", 'echo `echo \\\'`; echo "$( (:); rm -rf /etc)"; echo `echo \\\'`'],
+    ["a `#` in a subscript", 'a[ #]"$( (:); rm -rf /etc)"'],
+    ["quotes in a `((…))` command", "(($'$( (:); rm -rf /etc)'))"],
+    ["quotes in `$[…]`", "echo $[ '$( (:); rm -rf /etc)' ]"],
+    ["quotes in an array subscript", "a[$'$( (:); rm -rf /etc)']+=1"],
+    ["an extglob group holding `#`", 'shopt -s extglob\necho @(#) "$( (:); rm -rf /etc)"'],
+    ["`time -- case`", "echo \"$(time -- case a in a) echo '\\\"';; esac)\"; echo \"$( (:); rm -rf /etc)\" # '"],
+    ["a heredoc word in a broken array", 'a=(<<"")\necho "$( (:); rm -rf /etc)"'],
+  ])("%s", (_name, command) => {
+    expect(guardToolCall(bash(command), inside())?.block).toBe(true);
+  });
+
+  test.each([
+    ["a quoted heredoc message", "git commit -m \"$(cat <<'EOF'\nfix (guard): no rm -rf /etc\nEOF\n)\""],
+    ["a directory change inside nested substitutions", 'echo "$(cd web && echo "$( (rm -rf dist) )")"'],
+    ["arithmetic nested in substitutions", 'x=$(echo $(( (1+2) * 3 )))'],
+    ["many arithmetic expansions", `echo ${'"$((n+1))"'.repeat(257)}`],
+    ["a bracket class holding a paren", "x=$(date); [[ $y =~ [(] ]] && echo ok"],
+    ["`case` as an argument", "x=$(echo what to do case by case); echo $(date) case"],
+    ["a last case arm ending in a brace group", "x=$(case a in a) { date; } esac); echo $x"],
+    ["a shift grouped inside arithmetic", "echo $(echo $(( 1 + ((2)<<8) ))\ndate)"],
+    ["deep nesting with no parens", `echo ${"$(echo ".repeat(10)}x${")".repeat(10)}; date`],
+    ["an escaped substitution", 'echo "\\$( (x); rm -rf /etc )"'],
+    ["single quotes", "echo '$( (true); rm -rf /etc)'"],
+    ["a quoted heredoc body", "cat <<'EOF'\n$( (true); rm -rf /etc)\nEOF"],
+    ["a comment", 'echo done # "$( (true); rm -rf /etc)"'],
+    ["arithmetic", 'echo "$((1+2))" "$((x<<2))"'],
+    ["a case statement", 'echo "$(case $x in a) echo ok;; esac)"'],
+    ["a later quoted mention", "echo \"$(awk '{print $(NF)}' f)\" && grep \"rm -rf /etc\" notes.txt"],
+  ])("%s stays data", (_name, command) => {
+    expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
+  test("a paren substitution nested past what is judged is refused unjudged", () => {
+    const nested = (levels: number): string => (levels === 0 ? "ls" : `"$( (x); echo ${nested(levels - 1)} )"`);
+    blockedWith(guardToolCall(bash(`echo ${nested(9)}`), inside()), "eval");
+    expect(guardToolCall(bash(`echo ${nested(3)}`), inside())).toBeUndefined();
+  });
+
+  // the continuation reading is unchanged by the scanner above: `case`, `${…}` and `$$` must not move a comment or quote
+  test.each([
+    'x="$(case $y in esac)" ; echo \'"\'; r\\\nm -rf /etc',
+    'echo "$(echo ! case)" "\'"; r\\\nm -rf /etc',
+    'echo "${x-\'$\'}"; r\\\nm -rf /etc',
+    "echo ${x:-<(echo # '\n)} ; r\\\nm -rf /etc",
+  ])("a continued program word after shell syntax is still read: %j", (command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
   test.each([
     "$(x)rm -rf /etc",
     "`x`rm -rf /etc",
