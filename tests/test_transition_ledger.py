@@ -320,3 +320,75 @@ def test_ledgered_without_citation_counts_consistently(state_dir, monkeypatch):
     assert got["trace"] == []
     assert got["ledgered"] == 0 and got["refused"] == got["transitions_found"] == 3
     assert [r["ledgered"] for r in got["results"]] == [False] * 3
+
+
+# --- round 3: hinted-refusal identity, entry type/ledger, msg_id handling, inspect robustness/payload ---
+
+
+def test_hinted_refusal_seq_must_match_refusal_identity(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    # Forged refusal naming (via seq hint) the last ledgered transition,
+    # but with a different msg_id/swarm_type: must not exclude it, so a
+    # trace truncated by that transition still verifies broken.
+    runlog.emit("ledger.refused",
+                {"action": "ledger.refused", "msg_id": "forged",
+                 "swarm_type": "task.transition", "seq": got["trace"][-1]["citation"]["seq"],
+                 "status": "mismatch", "detail": "forged"},
+                source="verified_ledger", correlation_id=CORR, task_id="T1",
+                state_dir=state_dir, tee=False)
+    assert transition_ledger.verify_trace(got["trace"], state_dir=state_dir)["status"] == "intact"
+    assert transition_ledger.verify_trace(got["trace"][:-1], state_dir=state_dir)["status"] == "broken"
+
+
+def test_verify_trace_rejects_forged_entry_type_and_citation_ledger(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    forged_type = [dict(e) for e in got["trace"]]
+    forged_type[0]["type"] = "note.added"
+    assert transition_ledger.verify_trace(forged_type, state_dir=state_dir)["status"] == "broken"
+    forged_ledger = [dict(e) for e in got["trace"]]
+    forged_ledger[0]["citation"] = {**forged_ledger[0]["citation"], "ledger": "forged"}
+    assert transition_ledger.verify_trace(forged_ledger, state_dir=state_dir)["status"] == "broken"
+
+
+def test_verify_trace_missing_or_unhashable_msg_id_is_broken_not_raised(state_dir):
+    _seed(state_dir)
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    for bad_msg_id in (None, ["unhashable"], {"x": 1}):
+        forged = [dict(e) for e in got["trace"]]
+        forged[0]["msg_id"] = bad_msg_id
+        assert transition_ledger.verify_trace(forged, state_dir=state_dir)["status"] == "broken"
+
+
+def test_inspect_malformed_trace_entry_reports_not_raises(state_dir, monkeypatch):
+    _seed(state_dir)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    assert anchor_package.inspect_package(pkg, [{"index": 0}], state_dir=state_dir)["ok"] is False
+
+    def _keyerror(*args, **kwargs):
+        raise KeyError("citation")
+
+    monkeypatch.setattr(anchor_package.anchor_proof, "anchor_position", _keyerror)
+    assert anchor_package.inspect_package(pkg, got["trace"], state_dir=state_dir)["ok"] is False
+
+
+def test_inspect_checks_payload_event_count_hour_and_mode(state_dir):
+    _seed(state_dir)
+    pkg = anchor_package.build_package(CORR, hour="2026-12-31T00:00Z",
+                                       state_dir=state_dir, tee_fn=RecordingTee())
+    got = transition_ledger.ledger_transitions(CORR, state_dir=state_dir, tee_fn=RecordingTee())
+    for mutate in (
+        lambda p: p["payload"].update(event_count=999),
+        lambda p: p["payload"].update(hour="1999-01-01T00:00Z"),
+        lambda p: p.update(hour="1999-01-01T00:00Z"),
+        lambda p: p.update(mode="live"),
+    ):
+        import copy
+        bad = copy.deepcopy(pkg)
+        mutate(bad)
+        # hour forged only in package/payload (root recomputed over it would
+        # differ too) still must not inspect ok
+        assert anchor_package.inspect_package(bad, got["trace"], state_dir=state_dir)["ok"] is False

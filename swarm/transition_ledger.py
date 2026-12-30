@@ -172,7 +172,7 @@ def verify_trace(
     records = runlog.read_events(root=root, state_dir=state_dir)
     chain = GENESIS
     last_seq = -1
-    seen_msg_ids: set[Any] = set()
+    seen_msg_ids: set[str] = set()
     cited_seqs: list[int] = []
     inferred = correlation_id
     for position, entry in enumerate(trace):
@@ -182,17 +182,24 @@ def verify_trace(
         raw_citation = entry.get("citation")
         citation = raw_citation if isinstance(raw_citation, Mapping) else {}
         msg_id = entry.get("msg_id")
-        if msg_id is not None and msg_id in seen_msg_ids:
+        if not isinstance(msg_id, str) or not msg_id:
+            return {"status": "broken", "detail": f"broken-at-{position}",
+                    "reason": "trace entry carries no usable msg_id"}
+        if msg_id in seen_msg_ids:
             return {"status": "broken", "detail": f"duplicate-at-{position}",
                     "reason": "trace cites the same msg_id twice"}
-        if msg_id is not None:
-            seen_msg_ids.add(msg_id)
+        seen_msg_ids.add(msg_id)
         seq = citation.get("seq")
         if not isinstance(seq, int) or isinstance(seq, bool) or not 0 <= seq < len(records):
             return {"status": "broken", "detail": f"broken-at-{position}",
                     "reason": "cited record absent from the ledger"}
         record = records[seq]
+        entry_type = entry.get("type")
         if (record.get("msg_id") != msg_id
+                or not isinstance(entry_type, str)
+                or entry_type not in TRANSITION_TYPES
+                or entry_type != record.get("type")
+                or citation.get("ledger") != "runlog"
                 or (citation.get("msg_id") is not None and citation.get("msg_id") != msg_id)
                 or citation.get("digest") != ledger_gates.record_digest(record)):
             return {"status": "broken", "detail": f"event-mismatch-at-{position}",
@@ -224,7 +231,8 @@ def verify_trace(
                           "inferred from its cited records"}
     transition_seqs = [
         i for i, rec in enumerate(records)
-        if rec.get("correlation_id") == inferred and rec.get("type") in TRANSITION_TYPES
+        if rec.get("correlation_id") == inferred
+        and isinstance(rec.get("type"), str) and rec.get("type") in TRANSITION_TYPES
     ]
     # One refusal excludes exactly one seq, chosen by record identity:
     # a payload ``seq`` when present, else the earliest uncited,
@@ -242,8 +250,17 @@ def verify_trace(
         if (isinstance(hinted, int) and not isinstance(hinted, bool)
                 and hinted in transition_seqs and hinted not in cited_set
                 and hinted not in refused_seqs):
-            target = hinted
-        else:
+            # The hint is trusted only when it names this refusal's own
+            # record (same msg_id/swarm_type guard as the fallback below);
+            # otherwise it could exclude a different, ledgered transition
+            # and mask a truncated trace.
+            hinted_record = records[hinted]
+            hinted_swarm_type = payload.get("swarm_type")
+            if (hinted_record.get("msg_id") == payload.get("msg_id")
+                    and (hinted_swarm_type is None
+                         or hinted_record.get("type") == hinted_swarm_type)):
+                target = hinted
+        if target is None:
             for seq in transition_seqs:
                 if seq in cited_set or seq in refused_seqs:
                     continue

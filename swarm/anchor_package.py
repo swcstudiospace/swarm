@@ -150,12 +150,13 @@ def inspect_package(
         position = anchor_proof.anchor_position(
             correlation_id, hour=raw_hour, events=list(trace),
         )
-    except (ValueError, TypeError, AttributeError):
+    except Exception:  # noqa: BLE001 - malformed input reports, never raises
         return _failed()
 
     def _is_transition_entry(entry: Any) -> bool:
         return (
             isinstance(entry, Mapping)
+            and isinstance(entry.get("type"), str)
             and entry.get("type") in transition_ledger.TRANSITION_TYPES
             and isinstance(entry.get("msg_id"), str) and bool(entry.get("msg_id"))
             and isinstance(entry.get("citation"), Mapping)
@@ -191,11 +192,20 @@ def inspect_package(
     else:
         head = transition_ledger.GENESIS
     checks = {
-        "root_recomputes": package.get("root") == position["root"],
-        "payload_root_matches": payload.get("root") == position["root"],
+        "root_recomputes": (
+            package.get("root") == position.get("root")
+            and package.get("hour") == position.get("hour")
+            and package.get("mode") == position.get("mode")
+        ),
+        "payload_root_matches": (
+            payload.get("root") == position.get("root")
+            and payload.get("hour") == position.get("hour")
+            and payload.get("correlation_id") == correlation_id
+        ),
         "count_matches_trace": (
-            counts.get("root_event_count") == position["event_count"]
-            and len(trace) == position["event_count"]
+            counts.get("root_event_count") == position.get("event_count")
+            and payload.get("event_count") == position.get("event_count")
+            and len(trace) == position.get("event_count")
             and all(_is_transition_entry(entry) for entry in trace)
         ),
         "trace_verifies": trace_verifies,
