@@ -73,8 +73,8 @@ with evidence on file. Where no live proof is on file, live is stated as
 
 **Count, honestly:** 19 of the specified 20 have builds (E1–E18, E20).
 E19 does not, and per the owner's 2026-12-31 ruling (§4.2) it will not be
-recovered or backfilled: the enhancement set stands at 19 (E1–E18 as the
-built Wave 5 set, plus E20 delivered as the Phase 6 units). The set is not
+recovered or backfilled: the enhancement set stands at 18 (E1–E18) as the
+built Wave 5 set, with E20 delivered as the Phase 6 units. The set is not
 padded (owner Q3: shrink, never pad).
 
 ---
@@ -138,7 +138,7 @@ retired. The "recover the E19 spec via Notion re-login" path is
 therefore CLOSED.** Recorded as decided: E19's specification was held
 only in the retired Notion mirror (the Phase 3 specification mirror)
 and is unrecoverable under the owner's 2026-12-31 Plane ruling; the
-enhancement set stands at 19 (E1–E18 plus E20) under the owner's Q3 ruling
+enhancement set stands at 18 (E1–E18) under the owner's Q3 ruling
 (shrink, never pad). No Notion access or re-auth was attempted by this
 lane. If the owner later names E19 from memory via the main seat, that
 arrives as a separate instruction. With this record landed, Wave 5's
