@@ -3833,6 +3833,6302 @@
           "probe": "partial"
         }
       }
+    },
+    {
+      "name": "shared_dp_list",
+      "owner": "shared",
+      "purpose": "Data plane list. Data plane overview: list every record key and state across all swarm features. Use first to find existing pools, offers, budgets, replay sessions or quarantined tasks.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:list_records",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_start",
+      "owner": "shared",
+      "purpose": "Data plane chart.start. Task statechart (CF-SWARM-01): begin shadow mode of the chart switch. Operator only: an agent call is refused, ask a human to run it.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "min_transitions": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_start",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_fold",
+      "owner": "shared",
+      "purpose": "Data plane chart.fold. Task statechart (CF-SWARM-01): fold new task transitions into the shadow chart. Use to check whether the chart still agrees with the Task Store.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_fold",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_replay",
+      "owner": "shared",
+      "purpose": "Data plane chart.replay. Task statechart (CF-SWARM-01): return a diverged chart to shadow after a fix. Operator only: an agent call is refused.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_replay",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_enable",
+      "owner": "shared",
+      "purpose": "Data plane chart.enable. Task statechart (CF-SWARM-01): switch chart enforcement on. Operator only: an agent call is refused.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_enable",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_send",
+      "owner": "shared",
+      "purpose": "Data plane chart.send. Task statechart (CF-SWARM-01): move your own task by a chart event (CLAIM, START, SUBMIT, ...). Use when you hold the lane lease and know the task revision.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "event",
+          "revision"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "event": {
+            "type": "string",
+            "minLength": 1
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_send",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "event": "CLAIM",
+          "revision": 0
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "event": "CLAIM",
+          "revision": 0,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "event": "CLAIM",
+          "revision": 0,
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "event": "CLAIM",
+          "revision": 0,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_chart_project",
+      "owner": "shared",
+      "purpose": "Data plane chart.project. Task statechart (CF-SWARM-01): read one task state, run state, wait reason and revision. Use before sending a chart event.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_project",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_phase_hold",
+      "owner": "shared",
+      "purpose": "Data plane phase.hold. Phase hold (CF-SWARM-02): put a running phase on hold without moving its stage. Use to pause a phase while something is checked.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "phase_id",
+          "delivery_id"
+        ],
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "delivery_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_hold",
+      "examples": {
+        "success": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-1"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-1",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-1",
+          "probe": "sleep"
+        },
+        "partial": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-1",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_phase_release",
+      "owner": "shared",
+      "purpose": "Data plane phase.release. Phase hold (CF-SWARM-02): release a hold you placed and resume the phase.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "phase_id",
+          "delivery_id"
+        ],
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "delivery_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_release",
+      "examples": {
+        "success": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-2"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-2",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-2",
+          "probe": "sleep"
+        },
+        "partial": {
+          "phase_id": "P-dp",
+          "delivery_id": "d-2",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_phase_verdict",
+      "owner": "shared",
+      "purpose": "Data plane phase.verdict. Phase hold (CF-SWARM-02): record a phase verdict. Orchestrator only; use after verification of a phase.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "phase_id",
+          "verdict",
+          "correlation_id",
+          "delivery_id"
+        ],
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verdict": {
+            "type": "string",
+            "minLength": 1
+          },
+          "correlation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "delivery_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_digest": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_verdict",
+      "examples": {
+        "success": {
+          "phase_id": "P-dp",
+          "verdict": "passed",
+          "correlation_id": "corr-dp",
+          "delivery_id": "d-3"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "phase_id": "P-dp",
+          "verdict": "passed",
+          "correlation_id": "corr-dp",
+          "delivery_id": "d-3",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "phase_id": "P-dp",
+          "verdict": "passed",
+          "correlation_id": "corr-dp",
+          "delivery_id": "d-3",
+          "probe": "sleep"
+        },
+        "partial": {
+          "phase_id": "P-dp",
+          "verdict": "passed",
+          "correlation_id": "corr-dp",
+          "delivery_id": "d-3",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_phase_regions",
+      "owner": "shared",
+      "purpose": "Data plane phase.regions. Phase hold (CF-SWARM-02): read a phase stage, verdict and hold. Use to see whether a phase is held and by whom.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "phase_id"
+        ],
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_regions",
+      "examples": {
+        "success": {
+          "phase_id": "P-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "phase_id": "P-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "phase_id": "P-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "phase_id": "P-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_pool_supervise",
+      "owner": "shared",
+      "purpose": "Data plane pool.supervise. Supervised workpool (CF-SWARM-04): take charge of a pool children with a restart strategy and budget. Use when you coordinate a fan-out that must survive failures.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pool_id"
+        ],
+        "properties": {
+          "pool_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "strategy": {
+            "type": "string",
+            "minLength": 1
+          },
+          "max_restarts": {
+            "type": "integer"
+          },
+          "window_s": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_supervise",
+      "examples": {
+        "success": {
+          "pool_id": "W-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "pool_id": "W-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "pool_id": "W-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "pool_id": "W-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_pool_exit",
+      "owner": "shared",
+      "purpose": "Data plane pool.exit. Supervised workpool (CF-SWARM-04): report that a supervised child finished or failed, so the supervisor can restart or escalate.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pool_id",
+          "child_id",
+          "epoch",
+          "ok"
+        ],
+        "properties": {
+          "pool_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "child_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "result": {
+            "type": "string"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_exit",
+      "examples": {
+        "success": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "ok": true
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "ok": true,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "ok": true,
+          "probe": "sleep"
+        },
+        "partial": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "ok": true,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_pool_claim",
+      "owner": "shared",
+      "purpose": "Data plane pool.claim. Supervised workpool (CF-SWARM-04): claim the replacement of a restarted child before you spawn it again.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pool_id",
+          "child_id",
+          "epoch"
+        ],
+        "properties": {
+          "pool_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "child_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_claim",
+      "examples": {
+        "success": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "probe": "sleep"
+        },
+        "partial": {
+          "pool_id": "W-dp",
+          "child_id": "T-dp",
+          "epoch": 1,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_subagent_register",
+      "owner": "shared",
+      "purpose": "Data plane subagent.register. Subagent ownership (CF-SWARM-05): record a subagent you spawned so it can be adopted if you die.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subagent_id",
+          "session",
+          "node_id"
+        ],
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1
+          },
+          "node_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "interval_s": {
+            "type": "number"
+          },
+          "grace_s": {
+            "type": "number"
+          },
+          "adopt_deadline_s": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_register",
+      "examples": {
+        "success": {
+          "subagent_id": "sub-dp",
+          "session": "sess-1",
+          "node_id": "node-1"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "subagent_id": "sub-dp",
+          "session": "sess-1",
+          "node_id": "node-1",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "subagent_id": "sub-dp",
+          "session": "sess-1",
+          "node_id": "node-1",
+          "probe": "sleep"
+        },
+        "partial": {
+          "subagent_id": "sub-dp",
+          "session": "sess-1",
+          "node_id": "node-1",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_subagent_heartbeat",
+      "owner": "shared",
+      "purpose": "Data plane subagent.heartbeat. Subagent ownership (CF-SWARM-05): send the heartbeat of a subagent you own, at its current epoch.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subagent_id",
+          "epoch"
+        ],
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_heartbeat",
+      "examples": {
+        "success": {
+          "subagent_id": "sub-dp",
+          "epoch": 1
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "subagent_id": "sub-dp",
+          "epoch": 1,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "subagent_id": "sub-dp",
+          "epoch": 1,
+          "probe": "sleep"
+        },
+        "partial": {
+          "subagent_id": "sub-dp",
+          "epoch": 1,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_subagent_adopt",
+      "owner": "shared",
+      "purpose": "Data plane subagent.adopt. Subagent ownership (CF-SWARM-05): adopt an orphaned subagent after a restart of its parent.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subagent_id",
+          "session",
+          "node_id",
+          "expected_epoch"
+        ],
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1
+          },
+          "node_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_epoch": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_adopt",
+      "examples": {
+        "success": {
+          "subagent_id": "sub-dp",
+          "session": "sess-2",
+          "node_id": "node-1",
+          "expected_epoch": 1
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "subagent_id": "sub-dp",
+          "session": "sess-2",
+          "node_id": "node-1",
+          "expected_epoch": 1,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "subagent_id": "sub-dp",
+          "session": "sess-2",
+          "node_id": "node-1",
+          "expected_epoch": 1,
+          "probe": "sleep"
+        },
+        "partial": {
+          "subagent_id": "sub-dp",
+          "session": "sess-2",
+          "node_id": "node-1",
+          "expected_epoch": 1,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_subagent_result",
+      "owner": "shared",
+      "purpose": "Data plane subagent.result. Subagent ownership (CF-SWARM-05): store the result of a subagent you own; a stale epoch is refused.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subagent_id",
+          "result",
+          "epoch"
+        ],
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "result": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_result",
+      "examples": {
+        "success": {
+          "subagent_id": "sub-dp",
+          "result": "done",
+          "epoch": 1
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "subagent_id": "sub-dp",
+          "result": "done",
+          "epoch": 1,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "subagent_id": "sub-dp",
+          "result": "done",
+          "epoch": 1,
+          "probe": "sleep"
+        },
+        "partial": {
+          "subagent_id": "sub-dp",
+          "result": "done",
+          "epoch": 1,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_subagent_orphans",
+      "owner": "shared",
+      "purpose": "Data plane subagent.orphans. Subagent ownership (CF-SWARM-05): sweep missed heartbeats and list orphaned subagents. Use to find work to adopt.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_orphans",
+      "examples": {
+        "success": {},
+        "invalid_input": {
+          "unexpected": 1
+        },
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "probe": "dependency"
+        },
+        "timeout": {
+          "probe": "sleep"
+        },
+        "partial": {
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_snapshot_post",
+      "owner": "shared",
+      "purpose": "Data plane snapshot.post. Coordinator snapshot (CF-SWARM-06): append a message (child_joined, timer_set) to your coordinator durable mailbox.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "actor_id",
+          "message"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "object"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_post",
+      "examples": {
+        "success": {
+          "actor_id": "coord-dp",
+          "message": {
+            "type": "child_joined",
+            "child": "T-dp"
+          }
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "actor_id": "coord-dp",
+          "message": {
+            "type": "child_joined",
+            "child": "T-dp"
+          },
+          "probe": "dependency"
+        },
+        "timeout": {
+          "actor_id": "coord-dp",
+          "message": {
+            "type": "child_joined",
+            "child": "T-dp"
+          },
+          "probe": "sleep"
+        },
+        "partial": {
+          "actor_id": "coord-dp",
+          "message": {
+            "type": "child_joined",
+            "child": "T-dp"
+          },
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_snapshot_save",
+      "owner": "shared",
+      "purpose": "Data plane snapshot.save. Coordinator snapshot (CF-SWARM-06): save your pending joins and timers so a crashed coordinator can be restored. The first save is for the orchestrator.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "actor_id",
+          "mailbox_seq",
+          "pending_joins"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mailbox_seq": {
+            "type": "integer"
+          },
+          "pending_joins": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "chart_version": {
+            "type": "integer"
+          },
+          "timers": {
+            "type": "array",
+            "items": {
+              "type": "array"
+            }
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_save",
+      "examples": {
+        "success": {
+          "actor_id": "coord-dp",
+          "mailbox_seq": 0,
+          "pending_joins": [
+            "T-dp"
+          ]
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "actor_id": "coord-dp",
+          "mailbox_seq": 0,
+          "pending_joins": [
+            "T-dp"
+          ],
+          "probe": "dependency"
+        },
+        "timeout": {
+          "actor_id": "coord-dp",
+          "mailbox_seq": 0,
+          "pending_joins": [
+            "T-dp"
+          ],
+          "probe": "sleep"
+        },
+        "partial": {
+          "actor_id": "coord-dp",
+          "mailbox_seq": 0,
+          "pending_joins": [
+            "T-dp"
+          ],
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_snapshot_restore",
+      "owner": "shared",
+      "purpose": "Data plane snapshot.restore. Coordinator snapshot (CF-SWARM-06): restore your coordinator state after a crash or restart.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "actor_id",
+          "boot_id",
+          "pool_id"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "boot_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "pool_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_restore",
+      "examples": {
+        "success": {
+          "actor_id": "coord-dp",
+          "boot_id": "boot-1",
+          "pool_id": "W-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "actor_id": "coord-dp",
+          "boot_id": "boot-1",
+          "pool_id": "W-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "actor_id": "coord-dp",
+          "boot_id": "boot-1",
+          "pool_id": "W-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "actor_id": "coord-dp",
+          "boot_id": "boot-1",
+          "pool_id": "W-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_lane_report",
+      "owner": "shared",
+      "purpose": "Data plane lane.report. Lane work stealing (CF-SWARM-07): report your lane and capabilities so idle lanes can be offered work.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "correlation_id",
+          "capabilities"
+        ],
+        "properties": {
+          "correlation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_report",
+      "examples": {
+        "success": {
+          "correlation_id": "corr-dp",
+          "capabilities": []
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "correlation_id": "corr-dp",
+          "capabilities": [],
+          "probe": "dependency"
+        },
+        "timeout": {
+          "correlation_id": "corr-dp",
+          "capabilities": [],
+          "probe": "sleep"
+        },
+        "partial": {
+          "correlation_id": "corr-dp",
+          "capabilities": [],
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_lane_offer",
+      "owner": "shared",
+      "purpose": "Data plane lane.offer. Lane work stealing (CF-SWARM-07): offer unstarted tasks of loaded lanes to idle lanes. Use to rebalance a skewed run.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "correlation_id"
+        ],
+        "properties": {
+          "correlation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "skew": {
+            "type": "integer"
+          },
+          "ttl_s": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_offer",
+      "examples": {
+        "success": {
+          "correlation_id": "corr-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "correlation_id": "corr-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "correlation_id": "corr-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "correlation_id": "corr-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_lane_accept",
+      "owner": "shared",
+      "purpose": "Data plane lane.accept. Lane work stealing (CF-SWARM-07): accept a task offered to your lane.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_accept",
+      "examples": {
+        "success": {
+          "key": "offer:T-dp:0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "key": "offer:T-dp:0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "key": "offer:T-dp:0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "key": "offer:T-dp:0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_lane_commit",
+      "owner": "shared",
+      "purpose": "Data plane lane.commit. Lane work stealing (CF-SWARM-07): take over an accepted offered task with a new lease.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_commit",
+      "examples": {
+        "success": {
+          "key": "offer:T-dp:0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "key": "offer:T-dp:0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "key": "offer:T-dp:0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "key": "offer:T-dp:0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_bid_request",
+      "owner": "shared",
+      "purpose": "Data plane bid.request. Task bidding (CF-SWARM-08): open a bidding round so the best eligible agent is chosen for a task.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window_s": {
+            "type": "number"
+          },
+          "claim_within_s": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_request",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_bid_submit",
+      "owner": "shared",
+      "purpose": "Data plane bid.submit. Task bidding (CF-SWARM-08): bid on a task you are able to do.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_submit",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_bid_close",
+      "owner": "shared",
+      "purpose": "Data plane bid.close. Task bidding (CF-SWARM-08): close the bidding window and award the task, or fall back to static routing.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_close",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_realm_announce",
+      "owner": "shared",
+      "purpose": "Data plane realm.announce. Realm foreign dispatch (CF-SWARM-09): announce a live receiver; needs a signature made with the realm key.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "realm",
+          "at",
+          "signature"
+        ],
+        "properties": {
+          "realm": {
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "type": "integer"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_announce",
+      "examples": {
+        "success": {
+          "realm": "sandbox",
+          "at": 0,
+          "signature": "unsigned"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "realm": "sandbox",
+          "at": 0,
+          "signature": "unsigned",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "realm": "sandbox",
+          "at": 0,
+          "signature": "unsigned",
+          "probe": "sleep"
+        },
+        "partial": {
+          "realm": "sandbox",
+          "at": 0,
+          "signature": "unsigned",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_realm_offer",
+      "owner": "shared",
+      "purpose": "Data plane realm.offer. Realm foreign dispatch (CF-SWARM-09): offer a leased task to a live remote realm. Orchestrator only.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "realm",
+          "workspace"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "realm": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workspace": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ack_within_s": {
+            "type": "number"
+          },
+          "deadline_s": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_offer",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "realm": "sandbox",
+          "workspace": "ws-1"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "task_id": "T-dp",
+          "realm": "sandbox",
+          "workspace": "ws-1",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "realm": "sandbox",
+          "workspace": "ws-1",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "realm": "sandbox",
+          "workspace": "ws-1",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_realm_accept",
+      "owner": "shared",
+      "purpose": "Data plane realm.accept. Realm foreign dispatch (CF-SWARM-09): accept an offered dispatch as the receiving realm, signed with its key.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dispatch_id",
+          "epoch",
+          "signature"
+        ],
+        "properties": {
+          "dispatch_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_accept",
+      "examples": {
+        "success": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "probe": "sleep"
+        },
+        "partial": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_realm_bind",
+      "owner": "shared",
+      "purpose": "Data plane realm.bind. Realm foreign dispatch (CF-SWARM-09): bind an accepted dispatch to the sandbox that runs it, signed with the realm key.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dispatch_id",
+          "epoch",
+          "sandbox_id",
+          "signature"
+        ],
+        "properties": {
+          "dispatch_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "sandbox_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_bind",
+      "examples": {
+        "success": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "sandbox_id": "box",
+          "signature": "unsigned"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "sandbox_id": "box",
+          "signature": "unsigned",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "sandbox_id": "box",
+          "signature": "unsigned",
+          "probe": "sleep"
+        },
+        "partial": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "sandbox_id": "box",
+          "signature": "unsigned",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_realm_return",
+      "owner": "shared",
+      "purpose": "Data plane realm.return. Realm foreign dispatch (CF-SWARM-09): return the result and evidence of a dispatch, signed with the realm key.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dispatch_id",
+          "epoch",
+          "signature",
+          "result"
+        ],
+        "properties": {
+          "dispatch_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epoch": {
+            "type": "integer"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 1
+          },
+          "result": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "workspace",
+              "summary",
+              "evidence"
+            ],
+            "properties": {
+              "workspace": {
+                "type": "string",
+                "minLength": 1
+              },
+              "summary": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "digest": {
+                "type": "string"
+              },
+              "checks": {
+                "type": "object"
+              }
+            }
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_return",
+      "examples": {
+        "success": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "result": {
+            "workspace": "ws-1",
+            "summary": "done",
+            "evidence": [
+              "artifact://report"
+            ]
+          }
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "result": {
+            "workspace": "ws-1",
+            "summary": "done",
+            "evidence": [
+              "artifact://report"
+            ]
+          },
+          "probe": "dependency"
+        },
+        "timeout": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "result": {
+            "workspace": "ws-1",
+            "summary": "done",
+            "evidence": [
+              "artifact://report"
+            ]
+          },
+          "probe": "sleep"
+        },
+        "partial": {
+          "dispatch_id": "D-dp",
+          "epoch": 1,
+          "signature": "unsigned",
+          "result": {
+            "workspace": "ws-1",
+            "summary": "done",
+            "evidence": [
+              "artifact://report"
+            ]
+          },
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_budget_set",
+      "owner": "shared",
+      "purpose": "Data plane budget.set. Run token budget (CF-SWARM-14): set or raise a run limit. Operator only: an agent call is refused, ask a human.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "limit"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "soft_fraction": {
+            "type": "number"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_set",
+      "examples": {
+        "success": {
+          "run_id": "corr-dp",
+          "limit": 1000
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "run_id": "corr-dp",
+          "limit": 1000,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "run_id": "corr-dp",
+          "limit": 1000,
+          "probe": "sleep"
+        },
+        "partial": {
+          "run_id": "corr-dp",
+          "limit": 1000,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_budget_get",
+      "owner": "shared",
+      "purpose": "Data plane budget.get. Run token budget (CF-SWARM-14): read limit, spent and reserved tokens of a run. Use before starting expensive work.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_get",
+      "examples": {
+        "success": {
+          "run_id": "corr-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "run_id": "corr-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "run_id": "corr-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "run_id": "corr-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_budget_settle",
+      "owner": "shared",
+      "purpose": "Data plane budget.settle. Run token budget (CF-SWARM-14): charge a reservation with reported usage. Orchestrator only.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "key"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "used": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_settle",
+      "examples": {
+        "success": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_budget_release",
+      "owner": "shared",
+      "purpose": "Data plane budget.release. Run token budget (CF-SWARM-14): give back the reservation of an attempt that never started. Orchestrator only.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "key"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_release",
+      "examples": {
+        "success": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "run_id": "corr-dp",
+          "key": "T-dp:1:0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_plan_amend",
+      "owner": "shared",
+      "purpose": "Data plane plan.amend. Plan amendment (CF-SWARM-15): add, remove or rewire tasks of a running plan atomically. Use when the plan must change mid-run; needs the planner role.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "amendment_id",
+          "correlation_id",
+          "base_revision"
+        ],
+        "properties": {
+          "amendment_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "correlation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "base_revision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "task_id",
+                "capability"
+              ],
+              "properties": {
+                "task_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "capability": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "title": {
+                  "type": "string"
+                },
+                "depends_on": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "rewire": {
+            "type": "object"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_amend",
+      "examples": {
+        "success": {
+          "amendment_id": "am-dp",
+          "correlation_id": "corr-dp",
+          "base_revision": "0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "amendment_id": "am-dp",
+          "correlation_id": "corr-dp",
+          "base_revision": "0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "amendment_id": "am-dp",
+          "correlation_id": "corr-dp",
+          "base_revision": "0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "amendment_id": "am-dp",
+          "correlation_id": "corr-dp",
+          "base_revision": "0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_plan_rebase",
+      "owner": "shared",
+      "purpose": "Data plane plan.rebase. Plan amendment (CF-SWARM-15): take your rejected amendment back to proposed so you can resubmit it.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "amendment_id"
+        ],
+        "properties": {
+          "amendment_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_rebase",
+      "examples": {
+        "success": {
+          "amendment_id": "am-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "amendment_id": "am-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "amendment_id": "am-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "amendment_id": "am-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_plan_revision",
+      "owner": "shared",
+      "purpose": "Data plane plan.revision. Plan amendment (CF-SWARM-15): read the current graph revision of a run. Use before proposing an amendment.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "correlation_id"
+        ],
+        "properties": {
+          "correlation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_revision",
+      "examples": {
+        "success": {
+          "correlation_id": "corr-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "correlation_id": "corr-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "correlation_id": "corr-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "correlation_id": "corr-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_hedge_start",
+      "owner": "shared",
+      "purpose": "Data plane hedge.start. Hedged attempt (CF-SWARM-16): race a second attempt against a late critical task in its own worktree.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "agent_id",
+          "worktree"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "agent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "worktree": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_start",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "agent_id": "A06",
+          "worktree": "hedge-tree"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "agent_id": "A06",
+          "worktree": "hedge-tree",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "agent_id": "A06",
+          "worktree": "hedge-tree",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "agent_id": "A06",
+          "worktree": "hedge-tree",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_hedge_passed",
+      "owner": "shared",
+      "purpose": "Data plane hedge.passed. Hedged attempt (CF-SWARM-16): settle a race with a signed passing gate verdict of one attempt.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "attempt_id",
+          "envelope"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "envelope": {
+            "type": "object"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_passed",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "envelope": {}
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "envelope": {},
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "envelope": {},
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "envelope": {},
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_hedge_failed",
+      "owner": "shared",
+      "purpose": "Data plane hedge.failed. Hedged attempt (CF-SWARM-16): report that your racing attempt failed.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "attempt_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_failed",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_hedge_ack",
+      "owner": "shared",
+      "purpose": "Data plane hedge.ack. Hedged attempt (CF-SWARM-16): acknowledge the cancellation of your losing attempt.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "attempt_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_ack",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "attempt_id": "hedge-1",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_quarantine_diagnose",
+      "owner": "shared",
+      "purpose": "Data plane quarantine.diagnose. Failure quarantine (CF-SWARM-17): record why a repeatedly failing task fails.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "diagnosis"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "diagnosis": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_diagnose",
+      "examples": {
+        "success": {
+          "task_id": "T-dp",
+          "diagnosis": "missing fixture"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "diagnosis": "missing fixture",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "diagnosis": "missing fixture",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "diagnosis": "missing fixture",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_quarantine_release",
+      "owner": "shared",
+      "purpose": "Data plane quarantine.release. Failure quarantine (CF-SWARM-17): release a diagnosed task for retry after its input or contract changed.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_release",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_quarantine_get",
+      "owner": "shared",
+      "purpose": "Data plane quarantine.get. Failure quarantine (CF-SWARM-17): read why a task is quarantined. Use when a failing task is no longer retried.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_get",
+      "examples": {
+        "success": {
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_merge_enqueue",
+      "owner": "shared",
+      "purpose": "Data plane merge.enqueue. Merge queue (CF-SWARM-19): queue the branch of an approved task for a gated merge. Orchestrator only.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "branch",
+          "task_id"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string",
+            "minLength": 1
+          },
+          "task_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:merge_enqueue",
+      "examples": {
+        "success": {
+          "branch": "dp-example-branch",
+          "task_id": "T-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "branch": "dp-example-branch",
+          "task_id": "T-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "branch": "dp-example-branch",
+          "task_id": "T-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "branch": "dp-example-branch",
+          "task_id": "T-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_replay_assemble",
+      "owner": "shared",
+      "purpose": "Data plane replay.assemble. Run replay (CF-SWARM-21): assemble the ordered history of a run. Use to debug what happened in a run.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_assemble",
+      "examples": {
+        "success": {
+          "run_id": "corr-dp"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "run_id": "corr-dp",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "run_id": "corr-dp",
+          "probe": "sleep"
+        },
+        "partial": {
+          "run_id": "corr-dp",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_replay_open",
+      "owner": "shared",
+      "purpose": "Data plane replay.open. Run replay (CF-SWARM-21): open a cursor on an assembled replay session.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_open",
+      "examples": {
+        "success": {
+          "session_id": "corr-dp:0.0.0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_replay_frame",
+      "owner": "shared",
+      "purpose": "Data plane replay.frame. Run replay (CF-SWARM-21): read one frame and the task states at that point of a replayed run.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id",
+          "index"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "index": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "idempotent",
+      "side_effect_tier": "READ",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_frame",
+      "examples": {
+        "success": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "sleep"
+        },
+        "partial": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_replay_release",
+      "owner": "shared",
+      "purpose": "Data plane replay.release. Run replay (CF-SWARM-21): release the replay cursor when done.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_release",
+      "examples": {
+        "success": {
+          "session_id": "corr-dp:0.0.0"
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "ghost-agent",
+        "dependency": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "dependency"
+        },
+        "timeout": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "sleep"
+        },
+        "partial": {
+          "session_id": "corr-dp:0.0.0",
+          "probe": "partial"
+        }
+      }
+    },
+    {
+      "name": "shared_dp_replay_fork",
+      "owner": "shared",
+      "purpose": "Data plane replay.fork. Run replay (CF-SWARM-21): fork a new run from a replay frame holding the unfinished work. Orchestrator only.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id",
+          "index"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "index": {
+            "type": "integer"
+          },
+          "probe": {
+            "type": "string",
+            "enum": [
+              "dependency",
+              "partial",
+              "sleep"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "result"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCESS",
+              "INVALID_INPUT",
+              "UNAUTHORIZED",
+              "DEPENDENCY_UNAVAILABLE"
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        }
+      },
+      "errors": [
+        "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "DEPENDENCY_UNAVAILABLE",
+        "TIMEOUT",
+        "PARTIAL_SUCCESS"
+      ],
+      "timeout_s": 30,
+      "idempotency": "at-least-once",
+      "side_effect_tier": "WRITE",
+      "permitted_callers": [
+        "A01"
+      ],
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_fork",
+      "examples": {
+        "success": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0
+        },
+        "invalid_input": {},
+        "unauthorized_caller": "A02",
+        "dependency": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "dependency"
+        },
+        "timeout": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "sleep"
+        },
+        "partial": {
+          "session_id": "corr-dp:0.0.0",
+          "index": 0,
+          "probe": "partial"
+        }
+      }
     }
   ],
   "agents": [

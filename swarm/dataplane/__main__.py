@@ -198,10 +198,18 @@ OPERATIONS: dict[str, Operation] = {
 }
 
 
-def _plain(value: object) -> object:
+def plain(value: object) -> object:
+    """`json.dumps` default for what operations return."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return dataclasses.asdict(value)
     raise TypeError(f"not serialisable: {type(value).__name__}")
+
+
+def run_operation(plane: Plane, actor: Actor, name: str, args: dict[str, Any]) -> object:
+    """One operation (or `list`) as `actor`; the entrypoint decides who that is."""
+    if name == "list":
+        return {f: [{"key": key, "state": state} for key, state in plane.summaries(f)] for f in CHARTS}
+    return OPERATIONS[name](plane, actor, args)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,13 +225,8 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(args, dict):
             raise SwarmError(ErrorCode.E_INPUT, "--args must be a JSON object")
         with TaskStore(root=options.root) as store:
-            plane = Plane(store)
-            if options.operation == "list":
-                out: object = {f: [{"key": key, "state": state} for key, state in plane.summaries(f)]
-                               for f in CHARTS}
-            else:
-                out = OPERATIONS[options.operation](plane, current_actor(), args)
-        print(json.dumps({"status": "ok", "result": out}, default=_plain))
+            out = run_operation(Plane(store), current_actor(), options.operation, args)
+        print(json.dumps({"status": "ok", "result": out}, default=plain))
         return 0
     except SwarmError as exc:
         print(json.dumps({"status": "error", "error": exc.to_dict()}))

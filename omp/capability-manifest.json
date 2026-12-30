@@ -513,9 +513,9 @@
   "summary": {
     "agents": 30,
     "by_serving_layer": {
-      "python": 394
+      "python": 448
     },
-    "tools": 394,
+    "tools": 448,
     "unmapped": []
   },
   "tools": [
@@ -4230,6 +4230,600 @@
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:dod_check",
       "name": "shared_dod_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_close",
+      "name": "shared_dp_bid_close",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_request",
+      "name": "shared_dp_bid_request",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:bid_submit",
+      "name": "shared_dp_bid_submit",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_get",
+      "name": "shared_dp_budget_get",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_release",
+      "name": "shared_dp_budget_release",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_set",
+      "name": "shared_dp_budget_set",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:budget_settle",
+      "name": "shared_dp_budget_settle",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_enable",
+      "name": "shared_dp_chart_enable",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_fold",
+      "name": "shared_dp_chart_fold",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_project",
+      "name": "shared_dp_chart_project",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_replay",
+      "name": "shared_dp_chart_replay",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_send",
+      "name": "shared_dp_chart_send",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:chart_start",
+      "name": "shared_dp_chart_start",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_ack",
+      "name": "shared_dp_hedge_ack",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_failed",
+      "name": "shared_dp_hedge_failed",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_passed",
+      "name": "shared_dp_hedge_passed",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:hedge_start",
+      "name": "shared_dp_hedge_start",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_accept",
+      "name": "shared_dp_lane_accept",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_commit",
+      "name": "shared_dp_lane_commit",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_offer",
+      "name": "shared_dp_lane_offer",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:lane_report",
+      "name": "shared_dp_lane_report",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:list_records",
+      "name": "shared_dp_list",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:merge_enqueue",
+      "name": "shared_dp_merge_enqueue",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_hold",
+      "name": "shared_dp_phase_hold",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_regions",
+      "name": "shared_dp_phase_regions",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_release",
+      "name": "shared_dp_phase_release",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:phase_verdict",
+      "name": "shared_dp_phase_verdict",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_amend",
+      "name": "shared_dp_plan_amend",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_rebase",
+      "name": "shared_dp_plan_rebase",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:plan_revision",
+      "name": "shared_dp_plan_revision",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_claim",
+      "name": "shared_dp_pool_claim",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_exit",
+      "name": "shared_dp_pool_exit",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:pool_supervise",
+      "name": "shared_dp_pool_supervise",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_diagnose",
+      "name": "shared_dp_quarantine_diagnose",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_get",
+      "name": "shared_dp_quarantine_get",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:quarantine_release",
+      "name": "shared_dp_quarantine_release",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_accept",
+      "name": "shared_dp_realm_accept",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_announce",
+      "name": "shared_dp_realm_announce",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_bind",
+      "name": "shared_dp_realm_bind",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_offer",
+      "name": "shared_dp_realm_offer",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:realm_return",
+      "name": "shared_dp_realm_return",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_assemble",
+      "name": "shared_dp_replay_assemble",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_fork",
+      "name": "shared_dp_replay_fork",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_frame",
+      "name": "shared_dp_replay_frame",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_open",
+      "name": "shared_dp_replay_open",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:replay_release",
+      "name": "shared_dp_replay_release",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_post",
+      "name": "shared_dp_snapshot_post",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_restore",
+      "name": "shared_dp_snapshot_restore",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:snapshot_save",
+      "name": "shared_dp_snapshot_save",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_adopt",
+      "name": "shared_dp_subagent_adopt",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_heartbeat",
+      "name": "shared_dp_subagent_heartbeat",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_orphans",
+      "name": "shared_dp_subagent_orphans",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_register",
+      "name": "shared_dp_subagent_register",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/dataplane_tools.py",
+      "handler": "swarm.tools.dataplane_tools:subagent_result",
+      "name": "shared_dp_subagent_result",
       "owners": [
         "shared"
       ],
