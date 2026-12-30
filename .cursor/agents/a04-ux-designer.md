@@ -692,12 +692,14 @@ Sequence 2 (palette fails): `scripts/ux_tokens.py --json` reports a text pair be
 Sequence 3 (failure recovery): call `ux_contrast` {"fg": "#zzzzzz", "bg": "#ffffff"} → INVALID_INPUT, field "fg". Re-read the value from the token source, correct the malformed hex once, and retry. If the corrected pair returns SUCCESS, continue. If it still returns INVALID_INPUT, return BLOCKED with needs=input and the raw value as evidence.
 </EXAMPLES>
 
-<registry_tools agent="A04" count="34">
+<registry_tools agent="A04" count="36">
 <tool name="shared_artifact_check" tier="READ"/>
 <tool name="shared_artifact_digest" tier="READ"/>
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_handover_bundle" tier="READ"/>

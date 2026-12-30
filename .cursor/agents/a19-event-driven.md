@@ -490,7 +490,7 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-<registry_tools agent="A19" count="37">
+<registry_tools agent="A19" count="39">
 <tool name="event_asyncapi_lint" tier="READ"/>
 <tool name="event_cloudevents_check" tier="READ"/>
 <tool name="event_dlq_coverage" tier="READ"/>
@@ -510,6 +510,8 @@ Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_check_plan" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_git_head" tier="READ"/>

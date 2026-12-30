@@ -7,7 +7,8 @@ import pytest
 
 from dataplane_harness import PLANNED, add_task
 from swarm.taskstore import TaskStore
-from swarm.tool_registry import call_tool
+from swarm.tool_registry import call_tool, find_tool, load_document
+from swarm.tools.dataplane_tools import READ_OPERATIONS, WRITE_OPERATIONS
 
 
 @pytest.fixture(autouse=True)
@@ -25,8 +26,9 @@ def task(_state):
     return "work"
 
 
-def call(operation: str, caller: str = "A05", **payload: Any) -> dict[str, Any]:
-    return call_tool(f"shared_dp_{operation.replace('.', '_')}", caller, payload)
+def call(operation: str, caller: str = "A05", **args: Any) -> dict[str, Any]:
+    tool = "shared_dp_read" if operation in READ_OPERATIONS else "shared_dp_write"
+    return call_tool(tool, caller, {"op": operation, "args": args})
 
 
 def test_each_feature_is_driven_through_the_registry(task):
@@ -57,12 +59,42 @@ def test_the_actor_is_the_authorized_caller(task, monkeypatch):
     assert call("subagent.register", "A05", subagent_id="sub", session="s", node_id="n")["result"]["data"]["principal"] == "A05"
     assert call("subagent.heartbeat", "A06", subagent_id="sub", epoch=1)["state"] == "UNAUTHORIZED"
     assert call("snapshot.post", "A05", actor_id="coord", message={})["state"] == "UNAUTHORIZED"
-    assert call("subagent.register", "A05", subagent_id="x", session="s", node_id="n", actor="A01")["state"] == "INVALID_INPUT"
+    forged = call("subagent.register", "A05", subagent_id="x", session="s", node_id="n", actor="A01")
+    assert (forged["state"], forged["field"]) == ("INVALID_INPUT", "args.actor")
 
 
-def test_controller_and_human_operations_stay_closed(task):
-    assert call("budget.set", "A01", run_id="run-1", limit=10)["state"] == "UNAUTHORIZED"
-    assert call("chart.enable", "A01")["state"] == "UNAUTHORIZED"
+@pytest.mark.parametrize(("caller", "operation", "args"), [
+    ("A01", "budget.set", {"run_id": "run-1", "limit": 10}),
+    ("A01", "chart.start", {}),
+    ("A01", "chart.replay", {}),
+    ("A01", "chart.enable", {}),
+    ("A05", "phase.verdict", {"phase_id": "p", "verdict": "pass", "correlation_id": "c", "delivery_id": "d"}),
+    ("A05", "realm.offer", {"task_id": "work", "realm": "sandbox", "workspace": "ws"}),
+    ("A05", "budget.settle", {"run_id": "run-1", "key": "k"}),
+    ("A05", "budget.release", {"run_id": "run-1", "key": "k"}),
+    ("A05", "merge.enqueue", {"branch": "b", "task_id": "work"}),
+    ("A05", "replay.fork", {"session_id": "s", "index": 0}),
+])
+def test_controller_and_human_operations_stay_closed(task, caller, operation, args):
+    assert call(operation, caller, **args)["state"] == "UNAUTHORIZED"
+
+
+@pytest.mark.parametrize(("payload", "field"), [
+    ({"op": "chart.project"}, "args.task_id"),
+    ({"op": "replay.frame", "args": {"session_id": "s", "index": "0"}}, "args.index"),
+    ({"op": "budget.get", "args": {"run_id": "run-1", "extra": 1}}, "args.extra"),
+    ({"op": "subagent.orphans"}, "op"),  # a write operation is not reachable through the read tool
+])
+def test_invalid_arguments_name_the_field(task, payload, field):
+    result = call_tool("shared_dp_read", "A05", payload)
+    assert (result["state"], result["field"]) == ("INVALID_INPUT", field), result
+
+
+def test_each_tool_offers_exactly_its_operations():
+    for name, operations in (("shared_dp_read", READ_OPERATIONS), ("shared_dp_write", WRITE_OPERATIONS)):
+        tool = find_tool(load_document(), name)
+        assert tool is not None
+        assert tool["input_schema"]["properties"]["op"]["enum"] == list(operations)
 
 
 def test_a_read_on_a_fresh_workspace_creates_no_store(_state):

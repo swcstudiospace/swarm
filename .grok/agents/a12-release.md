@@ -680,7 +680,7 @@ failed: taxonomy error in JSON (E-INPUT, E-TIMEOUT, E-DEP, E-CAPACITY, E-CONTRAC
 escalated: third gate failure or poison task — do not retry; report for A01
 </states>
 
-<registry_tools agent="A12" count="35">
+<registry_tools agent="A12" count="37">
 <tool name="rel_canary_steps" tier="READ"/>
 <tool name="rel_canary_verdict" tier="READ"/>
 <tool name="rel_change_failure_rate" tier="READ"/>
@@ -698,6 +698,8 @@ escalated: third gate failure or poison task — do not retry; report for A01
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_git_head" tier="READ"/>

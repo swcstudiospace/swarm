@@ -697,7 +697,7 @@ Sequence 3 (failure recovery):
 3. Still unavailable: record the spec as skipped:tool-missing, mark the dependent patch.task `needs-triage`, and do not assign a pin class.
 </EXAMPLES>
 
-<registry_tools agent="A14" count="33">
+<registry_tools agent="A14" count="35">
 <tool name="maint_changelog_check" tier="READ"/>
 <tool name="maint_debt_priority" tier="READ"/>
 <tool name="maint_eol_distance" tier="READ"/>
@@ -715,6 +715,8 @@ Sequence 3 (failure recovery):
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_handover_bundle" tier="READ"/>

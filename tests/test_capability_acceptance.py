@@ -21,16 +21,8 @@ EXPECTED_SHARED_WRITE = frozenset({
     "shared_scratchpad_put",
     "shared_escalate",
     "shared_log_emit",
-    # data plane tools: their writes stay in the Task Store under the swarm state directory
-    *(f"shared_dp_{op}" for op in (
-        "bid_close bid_request bid_submit budget_release budget_set budget_settle chart_enable chart_fold "
-        "chart_replay chart_send chart_start hedge_ack hedge_failed hedge_passed hedge_start lane_accept lane_commit "
-        "lane_offer lane_report merge_enqueue phase_hold phase_release phase_verdict plan_amend plan_rebase "
-        "pool_claim pool_exit pool_supervise quarantine_diagnose quarantine_release realm_accept realm_announce "
-        "realm_bind realm_offer realm_return replay_assemble replay_fork replay_open replay_release snapshot_post "
-        "snapshot_restore snapshot_save subagent_adopt subagent_heartbeat subagent_orphans subagent_register "
-        "subagent_result "
-    ).split()),
+    # data plane writes stay in the Task Store under the swarm state directory
+    "shared_dp_write",
 })
 # orch_reconcile mutates the Task Store (reopens tasks, creates gate reruns, moves tasks to DONE) and appends run-log events.
 EXPECTED_LANE_WRITE: frozenset[str] = frozenset({"orch_reconcile"})

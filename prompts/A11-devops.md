@@ -653,7 +653,7 @@ Sequence 3, failure recovery (git head unavailable):
 3. Return FAILED with E-DEP, record shared_git_head as skipped:tool-missing, and do not emit a build.artifact with an invented sha.
 </EXAMPLES>
 
-<registry_tools agent="A11" count="35">
+<registry_tools agent="A11" count="37">
 <tool name="devops_build_systems" tier="READ"/>
 <tool name="devops_change_gate" tier="READ"/>
 <tool name="devops_ci_kind" tier="READ"/>
@@ -671,6 +671,8 @@ Sequence 3, failure recovery (git head unavailable):
 <tool name="shared_attempt_history" tier="READ"/>
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_git_head" tier="READ"/>
