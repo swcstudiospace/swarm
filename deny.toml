@@ -11,6 +11,8 @@ yanked = "deny"
 # Six advisories are ignored under D-P23 (user, 2026-10-28), each time-boxed: cargo-deny has no expiry key, so every reason ends in
 # `expires YYYY-MM-DD` and scripts/_check_deny_ignores.py (run first by scripts/ci_cargo_deny.sh) fails the job once the date has
 # passed or when it lies more than 120 days ahead. Renewing an entry needs a new decision by the user.
+# Renewed by user decision on 2027-01-01 (D-P23 renewal): every expiry below moved to 2027-04-01, the same
+# 90-day horizon as the original grant (2026-10-28 to 2027-01-26); no entry added, no scope changed.
 ignore = [
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained (no vulnerability); it is a direct dependency of gsd-serde, which only calls bincode::serialize/deserialize on Vec<u8>, so nothing in it is reachable as a flaw; fix: move gsd-serde to postcard, wincode or bitcode; expires 2027-04-01" },
     { id = "RUSTSEC-2026-0215", reason = "smallstr 0.3.1 is unmaintained (no vulnerability); it is pulled in only by yrs 0.23.5 (gsd-nexus, gsd-scheduler), our code never names it; fix: a yrs release without smallstr, or replacing yrs; expires 2027-04-01" },
