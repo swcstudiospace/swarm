@@ -20,6 +20,9 @@ import json
 import os
 import re
 import sys
+from functools import reduce
+from itertools import repeat, takewhile
+from operator import methodcaller
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -27,6 +30,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools.a24_tools import pss_check, rbac_risk_scan, sa_token_audit  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 2000
@@ -36,7 +40,7 @@ MAX_SERVICE_ACCOUNTS = 200
 SKIP_DIRS = frozenset({".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".swarm", "vendor", "dist", "build"})
 EXTENSIONS = (".json", ".yaml", ".yml")
 SEVERITY_RANK = {"info": 0, "minor": 1, "major": 2, "blocker": 3}
-WORKLOAD_KINDS = frozenset({"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController", "Job", "CronJob"})
+WORKLOAD_KINDS = frozenset({"Pod", "PodTemplate", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController", "Job", "CronJob", "Rollout"})
 ROLE_KINDS = frozenset({"Role", "ClusterRole"})
 BINDING_KINDS = frozenset({"RoleBinding", "ClusterRoleBinding"})
 DRY_RUN = {
@@ -80,9 +84,9 @@ def _at(where: str, step: str) -> str:
 def _reaches_object(value) -> bool:
     """True when a Kubernetes object sits in value on the paths the scan descends: lists, and the items of a mapping that is not
     itself an object. A depth limit cuts off only what this finds, so generic data never records a limit."""
-    stack = [value]
-    while stack:
-        current = stack.pop()
+    queue = [value]
+
+    def is_object(current) -> bool | None:
         if isinstance(current, dict):
             if _is_candidate(current):
                 return True
@@ -90,8 +94,10 @@ def _reaches_object(value) -> bool:
             if isinstance(current, dict):
                 current = [current]
         if isinstance(current, list):
-            stack.extend(current)
-    return False
+            queue.extend(current)  # walked later by the same pass
+        return None
+
+    return kernel.first(is_object, queue) is not None
 
 
 def _reason(rel: str, text: str, where: str) -> str:
@@ -123,10 +129,8 @@ def _list_item(item, rel: str, skipped: list[str], where: str, depth: int) -> li
             skipped.append(_reason(rel, "list-nesting-limit:2", where))
         return []
     if isinstance(item, list):
-        out: list[dict] = []
-        for index, element in enumerate(item):
-            out.extend(_list_item(element, rel, skipped, _at(where, f"[{index}]"), depth + 1))
-        return out
+        return [found for index, element in enumerate(item)
+                for found in _list_item(element, rel, skipped, _at(where, f"[{index}]"), depth + 1)]
     if not isinstance(item, dict):
         skipped.append(_reason(rel, "list-item-not-object", where))
         return []
@@ -142,10 +146,8 @@ def _list_item(item, rel: str, skipped: list[str], where: str, depth: int) -> li
             if _reaches_object(nested):
                 skipped.append(_reason(rel, "list-nesting-limit:2", _at(where, "items")))
             return []
-        found: list[dict] = []
-        for index, element in enumerate(nested):
-            found.extend(_list_item(element, rel, skipped, _element_path(where, index, single), depth + 1))
-        return found
+        return [found for index, element in enumerate(nested)
+                for found in _list_item(element, rel, skipped, _element_path(where, index, single), depth + 1)]
     return _flatten(item, rel, skipped, depth, where)
 
 
@@ -166,10 +168,8 @@ def _flatten(doc, rel: str, skipped: list[str], depth: int = 0, where: str = "")
             if _reaches_object(doc):
                 skipped.append(_reason(rel, "list-nesting-limit:2", where))
             return []
-        out: list[dict] = []
-        for index, element in enumerate(doc):
-            out.extend(_flatten(element, rel, skipped, depth + 1, _at(where, f"[{index}]")))
-        return out
+        return [found for index, element in enumerate(doc)
+                for found in _flatten(element, rel, skipped, depth + 1, _at(where, f"[{index}]"))]
     if not isinstance(doc, dict):
         return []
     if not _is_candidate(doc):
@@ -183,10 +183,8 @@ def _flatten(doc, rel: str, skipped: list[str], depth: int = 0, where: str = "")
             if _reaches_object(items):
                 skipped.append(_reason(rel, "list-nesting-limit:2", _at(where, "items")))
             return []
-        out: list[dict] = []
-        for index, element in enumerate(items):
-            out.extend(_flatten(element, rel, skipped, depth + 1, _element_path(where, index, single)))
-        return out
+        return [found for index, element in enumerate(items)
+                for found in _flatten(element, rel, skipped, depth + 1, _element_path(where, index, single))]
     kind = doc.get("kind")
     if not isinstance(kind, str) or not kind:
         skipped.append(_reason(rel, "missing-kind", where))
@@ -200,10 +198,8 @@ def _flatten(doc, rel: str, skipped: list[str], depth: int = 0, where: str = "")
             if _reaches_object(items):
                 skipped.append(_reason(rel, "list-nesting-limit:2", _at(where, "items")))
             return []
-        found: list[dict] = []
-        for index, element in enumerate(items):
-            found.extend(_candidate_item(element, rel, skipped, _element_path(where, index, single), depth + 1))
-        return found
+        return [found for index, element in enumerate(items)
+                for found in _candidate_item(element, rel, skipped, _element_path(where, index, single), depth + 1)]
     version = doc.get("apiVersion")
     if not isinstance(version, str) or not version:
         skipped.append(_reason(rel, "missing-apiVersion", where))
@@ -216,10 +212,8 @@ def _flatten(doc, rel: str, skipped: list[str], depth: int = 0, where: str = "")
         if depth >= 2:  # a List is a Kubernetes object itself, so its own cut-off is always reported
             skipped.append(_reason(rel, "list-nesting-limit:2", where))
             return []
-        out: list[dict] = []
-        for index, item in enumerate(doc["items"]):
-            out.extend(_list_item(item, rel, skipped, _at(where, f"items[{index}]"), depth + 1))
-        return out
+        return [found for index, item in enumerate(doc["items"])
+                for found in _list_item(item, rel, skipped, _at(where, f"items[{index}]"), depth + 1)]
     return [doc]
 
 
@@ -238,27 +232,29 @@ def _candidates(target: Path, root: Path) -> tuple[list[Path], list[str], list[s
     def walk_error(error: OSError) -> None:
         skipped.append(f"{_rel(Path(error.filename or target), root)}: unreadable-directory")
 
-    for current, dirs, names in os.walk(target, followlinks=False, onerror=walk_error):
-        for d in dirs:
-            if d in SKIP_DIRS:
-                continue
-            if (Path(current) / d).is_symlink():
-                skipped.append(f"{_rel(Path(current) / d, root)}: symlink-directory")
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(current) / d).is_symlink())
-        for name in sorted(names):
-            path = Path(current) / name
-            if path.suffix.lower() not in EXTENSIONS:
-                continue
-            if path.is_symlink():
-                skipped.append(f"{_rel(path, root)}: symlink")
-                continue
-            if not path.is_file():  # a FIFO or socket named *.yaml would block the read forever
-                skipped.append(f"{_rel(path, root)}: not-a-regular-file")
-                continue
-            if len(files) >= MAX_FILES:
-                limits.append(f"max-files:{MAX_FILES}")
-                return files, skipped, limits
+    def take_file(path: Path) -> bool | None:
+        """True once the file limit stops the walk."""
+        if path.suffix.lower() not in EXTENSIONS:
+            return None
+        if path.is_symlink():
+            skipped.append(f"{_rel(path, root)}: symlink")
+        elif not path.is_file():  # a FIFO or socket named *.yaml would block the read forever
+            skipped.append(f"{_rel(path, root)}: not-a-regular-file")
+        elif len(files) >= MAX_FILES:
+            limits.append(f"max-files:{MAX_FILES}")
+            return True
+        else:
             files.append(path)
+        return None
+
+    def walk_directory(current: str, dirs: list[str], names: list[str]) -> bool | None:
+        here = Path(current)
+        skipped.extend(f"{_rel(here / d, root)}: symlink-directory"
+                       for d in dirs if d not in SKIP_DIRS and (here / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (here / d).is_symlink())
+        return kernel.first(take_file, (here / name for name in sorted(names)))
+
+    kernel.first_star(walk_directory, os.walk(target, followlinks=False, onerror=walk_error))
     return files, skipped, limits
 
 
@@ -299,22 +295,26 @@ def _expanded_nodes(root) -> int:
     once built). Counted on the node graph, so nothing is built; a recursive anchor raises ValueError."""
     memo: dict[int, int] = {}
     active: set[int] = set()
-    stack = [(root, False)]
-    while stack:
-        node, done = stack.pop()
+
+    def count(stack: tuple):
+        """One step of a post-order walk over a linked stack of ((node, children_done), rest)."""
+        if not stack:
+            return kernel.Land(memo[id(root)])
+        (node, done), below = stack
         key = id(node)
         if done:
             active.discard(key)
             memo[key] = min(1 + sum(memo[id(child)] for child in _children(node)), MAX_YAML_NODES + 1)
-            continue
+            return below
         if key in memo:
-            continue
+            return below
         if key in active:
             raise ValueError("recursive-anchor")
         active.add(key)
-        stack.append((node, True))
-        stack.extend((child, False) for child in _children(node) if id(child) not in memo)
-    return memo[id(root)]
+        return reduce(lambda rest, child: ((child, False), rest),
+                      (child for child in _children(node) if id(child) not in memo), ((node, True), below))
+
+    return kernel.drive(count, ((root, False), ()))
 
 
 def _plain(value):
@@ -331,15 +331,15 @@ def _plain(value):
 def _yaml_documents(text: str, yaml) -> list:
     loader = yaml.SafeLoader(text)
     try:
-        documents = []
-        while loader.check_node():
-            node = loader.get_node()
+
+        def construct(node):
             if _expanded_nodes(node) > MAX_YAML_NODES:
                 raise ValueError("too-many-nodes")
-            document = loader.construct_document(node)
-            if document is not None:
-                documents.append(_plain(document))
-        return documents
+            return loader.construct_document(node)
+
+        # get_node recurses per nesting level: call it from C so the depth that hits the recursion limit does not shrink
+        nodes = map(methodcaller("get_node"), takewhile(methodcaller("check_node"), repeat(loader)))
+        return [_plain(document) for node in nodes if (document := construct(node)) is not None]
     finally:
         loader.dispose()
 
@@ -358,11 +358,10 @@ def _documents(path: Path, text: str, yaml) -> list:
 def _add(findings: list[dict], result: dict, location: str, key_to_file: dict[str, set[str]] | None = None) -> None:
     """Append a tool result's findings. With key_to_file the file is found through the object key in the finding id; an object
     key defined in several files lists all of them."""
-    for finding in result.get("findings", []):
-        place = location
-        if key_to_file is not None:
-            place = ", ".join(sorted(key_to_file.get(finding["id"].partition(":")[2].partition("#")[0], ())))
-        findings.append({**finding, "location": place})
+    findings.extend(
+        {**finding, "location": location if key_to_file is None else
+         ", ".join(sorted(key_to_file.get(finding["id"].partition(":")[2].partition("#")[0], ())))}
+        for finding in result.get("findings", []))
 
 
 def _call(handler, payload: dict, label: str, skipped: list[str]) -> dict:
@@ -388,34 +387,39 @@ def scan(root: Path, target: Path, level: str) -> dict:
     accounts: list[dict] = []
     token_secrets: list[dict] = []
     key_to_file: dict[str, set[str]] = {}
-    scanned = skipped_yaml = 0
-    for path in files:
+
+    def scan_file(path: Path) -> bool:
+        """Sort one file's objects by kind; False when the file is skipped."""
         rel = _rel(path, root)
         if path.suffix.lower() != ".json" and yaml is None:
-            skipped_yaml += 1
             skipped.append(f"{rel}: tool-missing")
-            continue
+            return False
         try:
             text = _read(path)
             documents = _documents(path, text, yaml)
         except (OSError, ValueError) as exc:
             skipped.append(f"{rel}: {exc}")
-            continue
-        scanned += 1
-        for document in documents:
-            for manifest in _flatten(document, rel, skipped):
-                kind = manifest["kind"]
-                key_to_file.setdefault(_object_key(manifest), set()).add(rel)
-                if kind in WORKLOAD_KINDS:
-                    workloads.append((rel, manifest))
-                elif kind in ROLE_KINDS:
-                    roles.append(manifest)
-                elif kind in BINDING_KINDS:
-                    bindings.append(manifest)
-                elif kind == "ServiceAccount":
-                    accounts.append(manifest)
-                elif kind == "Secret" and manifest.get("type") == "kubernetes.io/service-account-token":
-                    token_secrets.append(manifest)
+            return False
+
+        def classify(manifest: dict) -> None:
+            kind = manifest["kind"]
+            key_to_file.setdefault(_object_key(manifest), set()).add(rel)
+            if kind in WORKLOAD_KINDS:
+                workloads.append((rel, manifest))
+            elif kind in ROLE_KINDS:
+                roles.append(manifest)
+            elif kind in BINDING_KINDS:
+                bindings.append(manifest)
+            elif kind == "ServiceAccount":
+                accounts.append(manifest)
+            elif kind == "Secret" and manifest.get("type") == "kubernetes.io/service-account-token":
+                token_secrets.append(manifest)
+
+        kernel.each(classify, (manifest for document in documents for manifest in _flatten(document, rel, skipped)))
+        return True
+
+    scanned = sum(map(scan_file, files))
+    skipped_yaml = sum(path.suffix.lower() != ".json" for path in files) if yaml is None else 0
     if skipped_yaml:
         findings.append({"id": "skipped:tool-missing", "severity": "info", "location": "",
                          "summary": f"PyYAML is not importable: {skipped_yaml} YAML file(s) were not scanned; JSON manifests were"})
@@ -423,9 +427,12 @@ def scan(root: Path, target: Path, level: str) -> dict:
     shared_accounts = accounts[:MAX_SERVICE_ACCOUNTS]
     if len(accounts) > MAX_SERVICE_ACCOUNTS:
         limits.append(f"max-service-accounts:{MAX_SERVICE_ACCOUNTS}")
-    for rel, manifest in workloads:
+
+    def audit_workload(rel: str, manifest: dict) -> None:
         _add(findings, _call(pss_check, {"workloads": [manifest], "level": level}, f"{rel} pss", problems), rel)
         _add(findings, _call(sa_token_audit, {"workloads": [manifest], "service_accounts": shared_accounts}, f"{rel} sa", problems), rel)
+
+    kernel.each_star(audit_workload, workloads)
     if len(token_secrets) > MAX_SERVICE_ACCOUNTS:
         limits.append(f"max-token-secrets:{MAX_SERVICE_ACCOUNTS}")
     if token_secrets:

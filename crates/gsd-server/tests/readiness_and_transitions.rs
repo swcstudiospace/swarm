@@ -1,6 +1,7 @@
 //! Readiness vs liveness (`/ready`, `/health`) and the swarm transition route.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,14 +46,14 @@ struct Scratch {
     surface: Arc<SwarmSurface>,
 }
 
+/// Keeps scratch directories distinct: parallel tests can read the same clock value.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 async fn scratch() -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "gsd-server-readiness-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let agents_path = dir.join("agents.json");
@@ -267,6 +268,91 @@ async fn transition_route_validates_auth_and_applies_legal_moves() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "IN_PROGRESS");
     let _ = s.dir;
+}
+
+#[tokio::test]
+async fn transition_route_never_approves_or_bypasses_taskstore_guards() {
+    let s = scratch().await;
+    let router = router_with_swarm(
+        pool(),
+        Some(Arc::new("test-token".to_string())),
+        ServerConfig::default(),
+        Some(s.surface.clone()),
+    );
+    let mut body = dispatch_body("SWU-gd-1");
+    body["risk_class"] = json!("high");
+    let (status, _) = call(router.clone(), "POST", "/swarm/dispatch", Some(body), true).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = "/swarm/tasks/SWU-gd-1/transition";
+    let go = |to: &str, reason: &str| {
+        call(
+            router.clone(),
+            "POST",
+            path,
+            Some(json!({"to_state": to, "reason": reason})),
+            true,
+        )
+    };
+    // Each claim consumes an attempt (max 3).
+    for attempt in 1..=3 {
+        let (status, body) = go("CLAIMED", "claim").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attempt"], attempt);
+        assert_eq!(go("BLOCKED", "wait").await.0, StatusCode::OK);
+    }
+    let (status, body) = go("CLAIMED", "claim").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_POLICY");
+
+    assert_eq!(go("PLANNED", "again").await.0, StatusCode::OK);
+    let (status, body) = go("FAILED", "retry budget exhausted").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "E_CONTRACT");
+    assert_eq!(go("FAILED", "broke").await.0, StatusCode::OK);
+    let (status, body) = go("RETRY", "again").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_POLICY");
+
+    let mut body = dispatch_body("SWU-gd-2");
+    body["risk_class"] = json!("high");
+    body["initial_transition"] = json!("CLAIMED");
+    let (status, _) = call(router.clone(), "POST", "/swarm/dispatch", Some(body), true).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let go = |to: &str| {
+        call(
+            router.clone(),
+            "POST",
+            "/swarm/tasks/SWU-gd-2/transition",
+            Some(json!({"to_state": to})),
+            true,
+        )
+    };
+    assert_eq!(go("IN_PROGRESS").await.0, StatusCode::OK);
+    assert_eq!(go("IN_REVIEW").await.0, StatusCode::OK);
+    for guarded in ["APPROVED", "CHANGES_REQUESTED"] {
+        let (status, body) = go(guarded).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{guarded}");
+        assert_eq!(body["code"], "E_POLICY");
+    }
+    let (_, body) = call(router.clone(), "GET", "/swarm/tasks/SWU-gd-2", None, true).await;
+    assert_eq!(body["state"], "IN_REVIEW");
+    assert_eq!(body["attempt"], 1);
+}
+
+#[tokio::test]
+async fn dispatch_accepts_the_field_sizes_the_planner_emits() {
+    let s = scratch().await;
+    let router = router_with_swarm(
+        pool(),
+        Some(Arc::new("test-token".to_string())),
+        ServerConfig::default(),
+        Some(s.surface.clone()),
+    );
+    let mut body = dispatch_body("SWU-big-1");
+    body["title"] = json!("x".repeat(743));
+    body["acceptance"] = json!(vec!["y".repeat(1500); 11]);
+    let (status, _) = call(router, "POST", "/swarm/dispatch", Some(body), true).await;
+    assert_eq!(status, StatusCode::CREATED);
 }
 
 #[tokio::test]

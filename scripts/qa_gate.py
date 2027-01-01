@@ -13,6 +13,8 @@ import os
 import re
 import shutil
 import sys
+from functools import reduce
+from itertools import groupby, pairwise, takewhile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -20,6 +22,7 @@ from swarm.script_base import AgentScript, sh, which  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import check_per_target_keys, gate_risk_class, gate_verdict, issue_gate, load_per_target  # noqa: E402
 from scripts._dotnet_quality import project_files, run_dotnet  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 TIERS_BY_RISK = {"low": ["unit"], "medium": ["unit", "integration"],
                  "high": ["unit", "integration", "e2e", "perf"]}
@@ -37,65 +40,42 @@ _NODE_METADATA = re.compile(
 )
 
 
+_SHELL_TOKEN = re.compile(
+    r"""(?P<blank>[ \t]+)
+    | (?P<and>&&)
+    | '(?P<single>[^']*)'
+    | "(?P<double>(?:[^"\\$`]|\\.)*)"
+    | \\(?P<escape>.)
+    | (?P<plain>[^ \t'"\\;|&<>()$`\#~*?\[\]{}\x00-\x1f\x7f-\x9f]+)
+    | (?P<unsupported>.)""",
+    re.VERBOSE,
+)
+
+
+def _literal_text(token: re.Match[str]) -> str:
+    text = token[token.lastgroup]
+    return re.sub(r'\\([$`"\\])', r"\1", text) if token.lastgroup == "double" else text
+
+
+def _literal_words(tokens: list[re.Match[str]]) -> list[str]:
+    """Blank-separated words of one simple command; adjacent quoted and plain pieces join."""
+    return [
+        "".join(map(_literal_text, pieces))
+        for blank, pieces in groupby(tokens, key=lambda token: token.lastgroup == "blank")
+        if not blank
+    ]
+
+
 def _literal_script_commands(script: str) -> list[list[str]] | None:
     """Decode only literal SIMPLE (&& SIMPLE)*, never interpret or execute shell text."""
     if any(c in script for c in "\0\r\n"):
         return None
-    commands, words, word = [], [], []
-    quote, started, i = "", False, 0
-    while i < len(script):
-        c = script[i]
-        if quote == "'":
-            if c == "'":
-                quote = ""
-            else:
-                word.append(c)
-        elif c == "\\":
-            if i + 1 == len(script):
-                return None
-            following = script[i + 1]
-            if quote == '"' and following not in '$`"\\':
-                word.append(c)
-            else:
-                i += 1
-                word.append(following)
-            started = True
-        elif quote == '"':
-            if c == '"':
-                quote = ""
-            elif c in "$`":
-                return None
-            else:
-                word.append(c)
-        elif c in "'\"":
-            quote, started = c, True
-        elif c in " \t":
-            if started:
-                words.append("".join(word))
-                word, started = [], False
-        elif c == "&" and script[i:i + 2] == "&&":
-            if started:
-                words.append("".join(word))
-                word, started = [], False
-            if not words:
-                return None
-            commands.append(words)
-            words = []
-            i += 1
-        elif c in ";|&<>()$`#~*?[]{}" or ord(c) < 32 or 127 <= ord(c) <= 159:
-            return None
-        else:
-            word.append(c)
-            started = True
-        i += 1
-    if quote:
+    tokens = list(_SHELL_TOKEN.finditer(script))
+    if any(token.lastgroup == "unsupported" for token in tokens):
         return None
-    if started:
-        words.append("".join(word))
-    if not words:
-        return None
-    commands.append(words)
-    if any(not cmd[0] or "=" in cmd[0] or cmd[0].rsplit("/", 1)[-1] in _SHELL_HEADS for cmd in commands):
+    cuts = [-1, *(i for i, token in enumerate(tokens) if token.lastgroup == "and"), len(tokens)]
+    commands = [_literal_words(tokens[start + 1 : end]) for start, end in pairwise(cuts)]
+    if any(not cmd or not cmd[0] or "=" in cmd[0] or cmd[0].rsplit("/", 1)[-1] in _SHELL_HEADS for cmd in commands):
         return None
     return commands
 
@@ -106,48 +86,38 @@ def _is_node_test_script(script: object) -> bool:
     commands = _literal_script_commands(script)
     if not commands or commands[-1][0] != "node":
         return False
-    args = commands[-1][1:]
-    test, reporter, filenames = False, False, False
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if not filenames and arg == "--test" and not test:
-            test = True
-        elif not filenames and not reporter and arg in ("--test-reporter=tap", "--test-reporter=spec"):
-            reporter = True
-        elif not filenames and not reporter and arg == "--test-reporter":
-            i += 1
-            if i == len(args) or args[i] not in ("tap", "spec"):
-                return False
-            reporter = True
-        elif arg.startswith("-"):
-            return False
-        else:
-            if not test:
-                return False
-            filenames = True
-        i += 1
-    return test
+    remaining = iter(commands[-1][1:])
+    args = [f"{arg}={next(remaining, '')}" if arg == "--test-reporter" else arg for arg in remaining]
+    options = list(takewhile(lambda arg: arg.startswith("-"), args))
+    reporters = [option for option in options if option != "--test"]
+    return (
+        options.count("--test") == 1
+        and len(reporters) <= 1
+        and all(reporter in ("--test-reporter=tap", "--test-reporter=spec") for reporter in reporters)
+        and not any(filename.startswith("-") for filename in args[len(options) :])
+    )
+
+
+def _fold_node_metadata(state: tuple[dict | None, bool], line: str) -> tuple[dict | None, bool]:
+    """Advance (latest metadata block, whether it is still open) by one output line."""
+    candidate, active = state
+    match = _NODE_METADATA.fullmatch(line)
+    if match is None:
+        return candidate, False
+    style = match["style"]
+    key = match["count"] or ("duration_ms" if match["duration_ms"] is not None else
+                             "duration" if match["duration"] is not None else match["stamp"])
+    if not active or candidate["style"] != style or key in candidate["seen"]:
+        candidate = {"style": style, "seen": set(), "passed": 0, "failed": 0}
+    candidate["seen"].add(key)
+    if key in ("pass", "fail"):
+        candidate["passed" if key == "pass" else "failed"] = int(match["n"])
+    return candidate, True
 
 
 def _node_stream_evidence(text: str) -> dict | None:
     """The last top-level metadata block wins, including an incomplete one."""
-    candidate, active = None, False
-    for line in _NODE_ANSI.sub("", text).splitlines():
-        match = _NODE_METADATA.fullmatch(line)
-        if match is None:
-            active = False
-            continue
-        style = match["style"]
-        key = match["count"] or ("duration_ms" if match["duration_ms"] is not None else
-                                 "duration" if match["duration"] is not None else match["stamp"])
-        if not active or candidate["style"] != style or key in candidate["seen"]:
-            candidate = {"style": style, "seen": set(), "passed": 0, "failed": 0}
-        active = True
-        candidate["seen"].add(key)
-        if key in ("pass", "fail"):
-            candidate["passed" if key == "pass" else "failed"] = int(match["n"])
-    return candidate
+    return reduce(_fold_node_metadata, _NODE_ANSI.sub("", text).splitlines(), (None, False))[0]
 
 
 def _node_test_evidence(stdout: str, stderr: str) -> tuple[int, int, bool]:
@@ -205,11 +175,44 @@ def detect_runners(root: Path) -> list[dict]:
 
 
 def _count(pattern: str, text: str) -> int:
-    total = 0
-    for m in re.finditer(pattern, text, re.M):
-        groups = [g for g in m.groups() if g] if m.groups() else ["1"]
-        total += int(groups[0]) if groups and groups[0].isdigit() else 1
-    return total
+    """Sum the number captured by each match (its first non-empty group), counting other matches as one."""
+    captured = (next(filter(None, m.groups()), "") for m in re.finditer(pattern, text, re.M))
+    return sum(int(value) if value.isdigit() else 1 for value in captured)
+
+
+def _run_runner(r: dict, args, ctx) -> tuple[dict, tuple[str, str, str] | None]:
+    """Run one detected runner: its execution record and, when it failed, (category, summary, evidence)."""
+    if r["name"] == "dotnet":
+        execution = run_dotnet(
+            ctx.root, target=getattr(args, "dotnet_target", None),
+            configuration=getattr(args, "dotnet_configuration", "Release"),
+            runtime_version=getattr(args, "dotnet_runtime_version", None),
+            required_modules=getattr(args, "dotnet_required_test_module", []),
+            timeout=args.timeout,
+        )
+        if execution["ok"]:
+            return execution, None
+        return execution, ("infrastructure" if execution["returncode"] is None else "functional",
+                           f"dotnet {execution['stage']} failed: {execution['reason']}", execution["tail"][-800:])
+    proc = sh(r["cmd"], cwd=ctx.root, timeout=args.timeout)
+    out = proc.stdout + proc.stderr
+    missing_node_evidence = False
+    if r.get("node_test"):
+        passed, failed, complete = _node_test_evidence(proc.stdout, proc.stderr)
+        missing_node_evidence = not complete or passed == 0
+        ok = proc.returncode == 0 and complete and passed > 0 and failed == 0
+    else:
+        passed, failed = _count(r["pass_re"], out), _count(r["fail_re"], out)
+        ok = proc.returncode == 0 and failed == 0
+    execution = {"runner": r["name"], "returncode": proc.returncode, "passed": passed, "failed": failed,
+                 "tail": out[-1500:]}
+    if r.get("node_test"):
+        execution["evidence_complete"] = complete
+    if ok:
+        return execution, None
+    summary = ("npm test missing Node test evidence (complete pass/fail aggregate with passed > 0 required)"
+               if missing_node_evidence and proc.returncode == 0 else f"{r['name']} failed ({failed} failing)")
+    return execution, ("functional", summary, out[-800:])
 
 
 def run(args, ctx) -> dict:
@@ -229,59 +232,28 @@ def run(args, ctx) -> dict:
         findings.append(make_finding("QF-000", "major" if risk != "low" else "minor", "coverage",
                                      "no test runner detected in repository", evidence=str(ctx.root),
                                      owner_suggestion="A05"))
-        for t in tiers:
-            runs[t] = "skipped:infra"
+        runs.update(dict.fromkeys(tiers, "skipped:infra"))
     else:
-        for r in runners:
-            if r["name"] == "dotnet":
-                execution = run_dotnet(
-                    ctx.root, target=getattr(args, "dotnet_target", None),
-                    configuration=getattr(args, "dotnet_configuration", "Release"),
-                    runtime_version=getattr(args, "dotnet_runtime_version", None),
-                    required_modules=getattr(args, "dotnet_required_test_module", []),
-                    timeout=args.timeout,
-                )
-                ok = execution["ok"]
-                executed.append(execution)
-                if not ok:
-                    findings.append(make_finding(
-                        f"QF-{len(findings)+1:03d}", "major",
-                        "infrastructure" if execution["returncode"] is None else "functional",
-                        f"dotnet {execution['stage']} failed: {execution['reason']}",
-                        evidence=execution["tail"][-800:], owner_suggestion="A05"))
-            else:
-                proc = sh(r["cmd"], cwd=ctx.root, timeout=args.timeout)
-                out = proc.stdout + proc.stderr
-                missing_node_evidence = False
-                if r.get("node_test"):
-                    passed, failed, complete = _node_test_evidence(proc.stdout, proc.stderr)
-                    missing_node_evidence = not complete or passed == 0
-                    ok = proc.returncode == 0 and complete and passed > 0 and failed == 0
-                else:
-                    passed, failed = _count(r["pass_re"], out), _count(r["fail_re"], out)
-                    ok = proc.returncode == 0 and failed == 0
-                execution = {"runner": r["name"], "returncode": proc.returncode, "passed": passed, "failed": failed,
-                             "tail": out[-1500:]}
-                if r.get("node_test"):
-                    execution["evidence_complete"] = complete
-                executed.append(execution)
-                if not ok:
-                    summary = ("npm test missing Node test evidence (complete pass/fail aggregate with passed > 0 required)"
-                               if missing_node_evidence and proc.returncode == 0 else f"{r['name']} failed ({failed} failing)")
-                    findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", "functional",
-                                                 summary, evidence=out[-800:],
-                                                 owner_suggestion="A05"))
+        def record_runner(r: dict) -> None:
+            execution, failure = _run_runner(r, args, ctx)
+            executed.append(execution)
+            if failure is not None:
+                category, summary, evidence = failure
+                findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", category, summary,
+                                             evidence=evidence, owner_suggestion="A05"))
             # A later passing runner must never overwrite an earlier tier failure.
-            for tier in ("unit", "integration"):
-                if tier in tiers:
-                    runs[tier] = "pass" if ok and runs[tier] != "fail" else "fail"
-        for t in ("e2e", "perf"):
-            if t in tiers:
-                runs[t] = "skipped:infra"
-                if risk == "high":
-                    findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", t,
-                                                 f"{t} tier required for risk_class=high but no harness configured",
-                                                 owner_suggestion="A11"))
+            runs.update({tier: "pass" if failure is None and runs[tier] != "fail" else "fail"
+                         for tier in ("unit", "integration") if tier in tiers})
+
+        kernel.each(record_runner, runners)
+        unharnessed = [t for t in ("e2e", "perf") if t in tiers]
+        runs.update(dict.fromkeys(unharnessed, "skipped:infra"))
+        if risk == "high":
+            findings.extend(
+                make_finding(f"QF-{number:03d}", "major", t,
+                             f"{t} tier required for risk_class=high but no harness configured",
+                             owner_suggestion="A11")
+                for number, t in enumerate(unharnessed, len(findings) + 1))
 
     # optional coverage (pytest-cov) threshold
     if args.min_coverage and any(e["runner"] == "pytest" for e in executed):

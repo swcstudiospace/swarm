@@ -10,7 +10,7 @@
 # identical edits in every caller repo.
 #
 # Mechanics follow the W1 reference workflow in ultrathink (the CI driver
-# src/ship/muse-ci.ts: review, cap-10 fix loop, verdict check run, GitHub
+# src/ship/muse-ci.ts: review, fix loop, verdict check run, GitHub
 # auto-merge), which supersedes the pre-W1 blueprint step list in two named
 # ways: the driver's write grants (contents: write for fix pushes, checks:
 # write for the verdict, pull-requests: write for merge arming) sit at job
@@ -66,9 +66,12 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "d88edb35086d20a50f5220ab277cd56d753d76ef"
-      # Three-bot hierarchy driver (ultrathink PRs #499+#500, merged 2026-12-10,
-      # live-proven on PR #500): Muse > Qwen > OpenRouter on any failure.
+      # The same driver ultrathink's own workflow pins (branch
+      # pin/reviewer-c197f778-settle keeps it reachable): it honours
+      # `muse-disposition` comments from repo admins and maintainers and keeps
+      # closed notes closed. Its ai-security stage runs on Muse only, so a run
+      # that falls back past Muse is capped below a passing score.
+      REVIEWER_REF: "aa65293ccc1069cd371b7158a594ee31d0d3ed46"
     steps:
       - name: Resolve pull request
         id: pr
@@ -225,23 +228,33 @@ jobs:
       # actions/install-qwen-cli, actions/install-omp-cli and actions/qwen-auth
       # for org workflows that check out ./.org-ci. Nothing these steps write
       # lands in the workspace, so the exclude list above needs no additions.
+      # Both fallback CLIs run in a job that holds write grants, so each is
+      # pinned by version AND artifact hash, like Muse: nothing is executed
+      # before its bytes match. Bump version and hash together.
       - name: Install Qwen CLI
         env:
           QWEN_VERSION: "0.28.6"
+          QWEN_SHA512: "f20537496559b27ed89c3565bdd0efdea3dbd1b0d4c5d59fab77963cb0cf35282a8204db338795b5c91c01dc452a1fc99992948acefa9bb62e5909d4bcfd5cc3"
         run: |
           set -euo pipefail
-          npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
+          tarball="$RUNNER_TEMP/qwen-code.tgz"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$tarball" "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-${QWEN_VERSION}.tgz"
+          echo "${QWEN_SHA512}  ${tarball}" | sha512sum -c -
+          npm install -g --ignore-scripts "$tarball"
           qwen --version
 
-      # Pinned binary install: the installer verifies the sha256 against
-      # the release signed manifest for v19.4.11 before installing.
       - name: Install Omp CLI
+        env:
+          OMP_VERSION: "v19.4.11"
+          OMP_SHA256: "677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7"
         run: |
           set -euo pipefail
-          curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          omp --version
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/omp-download" "https://github.com/can1357/oh-my-pi/releases/download/${OMP_VERSION}/omp-linux-x64"
+          echo "${OMP_SHA256}  ${RUNNER_TEMP}/omp-download" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/omp-download" "$RUNNER_TEMP/bin/omp"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/omp" --version
 
       # Subscription auth for the headless CLI is its credentials FILE: the
       # muse CLI reads ~/.config/muse/auth.json and does not read
@@ -310,6 +323,22 @@ jobs:
           PY
           echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."
 
+      # The driver grades `git diff origin/<base>...<head>`, which is empty once
+      # the head is in the base: every review leg then fails with "empty diff"
+      # and no score. Name that case here. Checked after the installs, so a pull
+      # request merged while the job was setting up is caught too.
+      - name: Require an open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)"
+          if [ "$state" != "OPEN" ]; then
+            echo "::error::PR #$PR_NUMBER is $state, so it was not reviewed. Merge only after this check passes."
+            exit 1
+          fi
+
       # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
       # cwd = this repository's root): review, fix loop to 5/5 with pushes to
       # the PR branch, verdict check run, then GitHub auto-merge. Exit 0 only
@@ -329,18 +358,15 @@ jobs:
           # can land before the secrets do.
           MUSE_BOT_APP_ID: ${{ secrets.MUSE_BOT_APP_ID }}
           MUSE_BOT_PRIVATE_KEY: ${{ secrets.MUSE_BOT_PRIVATE_KEY }}
-          # Three-bot review hierarchy (swcstudiospace/.github
-          # docs/three-bot-review.md): Muse > Qwen > OpenRouter; any
-          # transport failure falls through, sticky per run. Inert until
-          # REVIEWER_REF points at a driver commit that reads these.
-          # QWEN_AUTH_JSON is consumed by its own install step above.
+          # Review hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter. A
+          # failed leg falls through to the next, and the winning leg is tried
+          # first for the rest of the run. Claude and DeepSeek call their APIs,
+          # Qwen reads the credentials its own step installs above, OpenRouter
+          # runs through omp, and a leg with no credentials is skipped. It
+          # covers the review only: the ai-security stage stays on Muse.
           ULTRATHINK_REVIEW_HIERARCHY: "on"
           ULTRATHINK_OPENROUTER_MODEL: ${{ vars.ULTRATHINK_OPENROUTER_MODEL || 'meta/muse-ember-1.1:free' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Five-bot hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter. Claude
-          # and DeepSeek call their APIs; a leg whose secret is absent skips cleanly,
-          # so this lands safely before the org secrets are granted to a repo.
-          MUSE_SECURITY_AI_HIERARCHY: "on"
           ULTRATHINK_CLAUDE_REVIEW_MODEL: ${{ vars.ULTRATHINK_CLAUDE_REVIEW_MODEL || 'claude-haiku-5-5' }}
           ULTRATHINK_DEEPSEEK_REVIEW_MODEL: ${{ vars.ULTRATHINK_DEEPSEEK_REVIEW_MODEL || 'deepseek-v4-flash-vision-exp' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

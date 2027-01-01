@@ -48,10 +48,13 @@ import math
 import re
 import string as _string
 import sys
+from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
+from itertools import combinations, islice
 from typing import Any, TypeVar
 
+from swarm.continuum import kernel
 from swarm.errors import ErrorCode, SwarmError
 from swarm.redact import redact_text
 from swarm.tools.support import respond
@@ -246,32 +249,40 @@ def _push_size(reserve: Decimal, deviation: Decimal, fee: Decimal) -> Decimal:
 # ===================================================================================================================
 
 
+def _observation_fault(observations: list[dict[str, Any]]) -> str | None:
+    """Message for the first observation with a repeated id or an unknown signal, or None."""
+    seen: set[str] = set()
+
+    def fault(index: int, observation: dict[str, Any]) -> str | None:
+        if observation["id"] in seen:
+            return f"duplicate observation id {observation['id']!r} at index {index}"
+        seen.add(observation["id"])
+        if observation["signal"] not in SWC_TABLE:
+            return f"unknown signal {observation['signal']!r} at index {index}"
+        return None
+
+    return kernel.first_star(fault, enumerate(observations))
+
+
 def classify_vulnerability(payload: dict[str, Any]) -> dict[str, Any]:
     """Map code signals to SWC registry classes with a default severity; counts by severity and a verdict."""
 
     def work() -> dict[str, Any]:
         observations = payload["observations"]
-        seen: set[str] = set()
-        counts = dict.fromkeys(SEVERITIES, 0)
-        swc_ids: set[str] = set()
-        findings = []
-        for index, observation in enumerate(observations):
-            if observation["id"] in seen:
-                return _invalid("observations", f"duplicate observation id {observation['id']!r} at index {index}")
-            seen.add(observation["id"])
-            row = SWC_TABLE.get(observation["signal"])
-            if row is None:
-                return _invalid("observations", f"unknown signal {observation['signal']!r} at index {index}")
-            swc, title, severity = row
-            counts[severity] += 1
-            swc_ids.add(swc)
-            where = observation.get("location")
-            findings.append(_finding(observation["id"], severity, f"{swc} {title}" + (f" at {where}" if where else "")))
+        fault = _observation_fault(observations)
+        if fault is not None:
+            return _invalid("observations", fault)
+        classified = [(observation, *SWC_TABLE[observation["signal"]]) for observation in observations]
+        tally = Counter(severity for _, _, _, severity in classified)
+        findings = [
+            _finding(observation["id"], severity, f"{swc} {title}" + (f" at {where}" if (where := observation.get("location")) else ""))
+            for observation, swc, title, severity in classified
+        ]
         return {
             "state": "SUCCESS",
             "total": len(observations),
-            "counts": counts,
-            "swc_ids": sorted(swc_ids),
+            "counts": {severity: tally[severity] for severity in SEVERITIES},
+            "swc_ids": sorted({swc for _, swc, _, _ in classified}),
             "findings": _ordered(findings),
             "verdict": _verdict(findings),
         }
@@ -330,6 +341,39 @@ def score_severity(payload: dict[str, Any]) -> dict[str, Any]:
 # ===================================================================================================================
 
 
+def _is_untrusted_call(step: dict[str, Any]) -> bool:
+    return step["kind"] == "interaction" and step.get("trusted") is not True
+
+
+def _cei_findings(fn: dict[str, Any], guarded: dict[str, bool], touched: dict[str, set[str]]) -> list[dict[str, Any]]:
+    """Findings for every state target `fn` writes after its first untrusted call; empty means CEI compliant."""
+    name, steps = fn["name"], fn["steps"]
+    first_call = next((index for index, step in enumerate(steps) if _is_untrusted_call(step)), None)
+    if first_call is None:
+        return []
+    call = steps[first_call]["target"]
+    checked_before_call = {step["target"] for step in islice(steps, first_call) if step["kind"] == "check"}
+    written_after = dict.fromkeys(  # ordered set: one report per target, at its first write
+        step["target"] for step in islice(steps, first_call + 1, None) if step["kind"] not in ("check", "interaction")
+    )
+
+    def report(target: str) -> list[dict[str, Any]]:
+        stale = target in checked_before_call
+        severity = "low" if guarded[name] else "high" if stale else "medium"
+        how = "checked before the external call and written after it (stale check)" if stale else "written after the external call"
+        guard = "; nonReentrant guard present" if guarded[name] else ""
+        found = [_finding(f"REENT-{name}-{target}", severity, f"{name}: state {target} {how} ({call}){guard}")]
+        # One shared lock: a nonReentrant function rejects a nested call only while the lock is held, and only a
+        # nonReentrant `name` holds it during its external call. So g is shielded only when both are guarded.
+        others = sorted(g for g in touched[target] if g != name and not (guarded[name] and guarded[g]))
+        if others:
+            shown = ", ".join(f"unguarded {g}" if not guarded[g] else f"{g} (nonReentrant, but {name} holds no lock)" for g in others[:5])
+            found.append(_finding(f"REENT-X-{name}-{target}", "high", f"cross-function reentrancy: {shown} can read or write {target} during {name}"))
+        return found
+
+    return [finding for target in written_after for finding in report(target)]
+
+
 def reentrancy_order(payload: dict[str, Any]) -> dict[str, Any]:
     """Checks-effects-interactions: a state write after an untrusted external call; stale checks and cross-function reach."""
 
@@ -340,49 +384,18 @@ def reentrancy_order(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("functions", "function names must be unique")
         guarded = {fn["name"]: fn["non_reentrant"] for fn in functions}
         touched: dict[str, set[str]] = {}
-        for fn in functions:
-            for step in fn["steps"]:
-                if step["kind"] in ("check", "effect"):
-                    touched.setdefault(step["target"], set()).add(fn["name"])
-        findings: list[dict[str, Any]] = []
-        untrusted = 0
-        compliant = 0
-        for fn in sorted(functions, key=lambda item: item["name"]):
-            name = fn["name"]
-            checked: set[str] = set()
-            checked_before_call: set[str] | None = None
-            call = ""
-            violated: set[str] = set()
-            for step in fn["steps"]:
-                kind, target = step["kind"], step["target"]
-                if kind == "check":
-                    checked.add(target)
-                elif kind == "interaction":
-                    if step.get("trusted") is True:
-                        continue
-                    untrusted += 1
-                    if checked_before_call is None:
-                        checked_before_call, call = set(checked), target
-                elif checked_before_call is not None and target not in violated:
-                    violated.add(target)
-                    stale = target in checked_before_call
-                    severity = "low" if guarded[name] else "high" if stale else "medium"
-                    how = "checked before the external call and written after it (stale check)" if stale else "written after the external call"
-                    guard = "; nonReentrant guard present" if guarded[name] else ""
-                    findings.append(_finding(f"REENT-{name}-{target}", severity, f"{name}: state {target} {how} ({call}){guard}"))
-                    # One shared lock: a nonReentrant function rejects a nested call only while the lock is held, and only a
-                    # nonReentrant `name` holds it during its external call. So g is shielded only when both are guarded.
-                    others = sorted(g for g in touched[target] if g != name and not (guarded[name] and guarded[g]))
-                    if others:
-                        shown = ", ".join(f"unguarded {g}" if not guarded[g] else f"{g} (nonReentrant, but {name} holds no lock)" for g in others[:5])
-                        findings.append(_finding(f"REENT-X-{name}-{target}", "high", f"cross-function reentrancy: {shown} can read or write {target} during {name}"))
-            if not violated:
-                compliant += 1
+
+        def record_touch(name: str, step: dict[str, Any]) -> None:
+            touched.setdefault(step["target"], set()).add(name)
+
+        kernel.each_star(record_touch, ((fn["name"], step) for fn in functions for step in fn["steps"] if step["kind"] in ("check", "effect")))
+        per_function = [_cei_findings(fn, guarded, touched) for fn in sorted(functions, key=lambda item: item["name"])]
+        findings = [finding for found in per_function for finding in found]
         return {
             "state": "SUCCESS",
             "functions_checked": len(functions),
-            "cei_compliant": compliant,
-            "untrusted_interactions": untrusted,
+            "cei_compliant": sum(1 for found in per_function if not found),
+            "untrusted_interactions": sum(1 for fn in functions for step in fn["steps"] if _is_untrusted_call(step)),
             "findings": _ordered(findings),
             "verdict": _verdict(findings),
         }
@@ -407,9 +420,10 @@ def oracle_risk(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         kind = payload["oracle_type"]
-        for field in _ORACLE_REQUIRED[kind]:
-            if field not in payload:
-                return _invalid(field, f"{field} is required for oracle_type {kind}")
+
+        missing = next((field for field in _ORACLE_REQUIRED[kind] if field not in payload), None)
+        if missing is not None:
+            return _invalid(missing, f"{missing} is required for oracle_type {kind}")
         findings: list[dict[str, Any]] = []
         capital = cost = gain = Decimal(0)
         feasible = profitable = modelled = False
@@ -530,6 +544,17 @@ def flashloan_profit(payload: dict[str, Any]) -> dict[str, Any]:
 # ===================================================================================================================
 
 
+def _invariant_fault(invariant: dict[str, Any], known_vars: set[str], functions: dict[str, set[str]]) -> str | None:
+    """Message for an invariant that references an unknown state variable or function, or None."""
+    unknown_vars = sorted(set(invariant["variables"]) - known_vars)
+    if unknown_vars:
+        return f"{invariant['id']} references unknown state variable {unknown_vars[0]!r}"
+    unknown_fns = sorted(set(invariant["functions"]) - set(functions))
+    if unknown_fns:
+        return f"{invariant['id']} references unknown function {unknown_fns[0]!r}"
+    return None
+
+
 def invariant_coverage(payload: dict[str, Any]) -> dict[str, Any]:
     """Coverage of mutable state variables and state-changing functions by the invariant suite."""
 
@@ -541,35 +566,33 @@ def invariant_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         if len(functions) != len(payload["functions"]):
             return _invalid("functions", "function names must be unique")
         known_vars = set(variables)
-        for name, writes in functions.items():
-            unknown = sorted(writes - known_vars)
-            if unknown:
-                return _invalid("functions", f"{name} writes unknown state variable {unknown[0]!r}")
-        invariant_ids = [inv["id"] for inv in payload["invariants"]]
+        stray = next(((name, unknown) for name, writes in functions.items() if (unknown := sorted(writes - known_vars))), None)
+        if stray is not None:
+            name, unknown = stray
+            return _invalid("functions", f"{name} writes unknown state variable {unknown[0]!r}")
+        invariants = payload["invariants"]
+        invariant_ids = [inv["id"] for inv in invariants]
         if len(set(invariant_ids)) != len(invariant_ids):
             return _invalid("invariants", "invariant ids must be unique")
-        covered_vars: set[str] = set()
-        covered_fns: set[str] = set()
-        for inv in payload["invariants"]:
-            unknown_vars = sorted(set(inv["variables"]) - known_vars)
-            if unknown_vars:
-                return _invalid("invariants", f"{inv['id']} references unknown state variable {unknown_vars[0]!r}")
-            unknown_fns = sorted(set(inv["functions"]) - set(functions))
-            if unknown_fns:
-                return _invalid("invariants", f"{inv['id']} references unknown function {unknown_fns[0]!r}")
-            covered_vars.update(inv["variables"])
-            covered_fns.update(inv["functions"])
+        fault = kernel.first(lambda inv: _invariant_fault(inv, known_vars, functions), invariants)
+        if fault is not None:
+            return _invalid("invariants", fault)
+        covered_vars = {variable for inv in invariants for variable in inv["variables"]}
+        covered_fns = {name for inv in invariants for name in inv["functions"]}
         mutable = sorted(set().union(*functions.values())) if functions else []
         changing = sorted(name for name, writes in functions.items() if writes)
         uncovered_vars = [v for v in mutable if v not in covered_vars]
         uncovered_fns = [name for name in changing if name not in covered_fns]
         findings = [_finding(f"INV-VAR-{v}", "medium", f"state variable {v} is written but no invariant constrains it") for v in uncovered_vars]
-        for name in uncovered_fns:
+
+        def unexercised(name: str) -> dict[str, Any]:
             risky = sorted(v for v in functions[name] if v in uncovered_vars)
             severity = "medium" if risky else "low"
             extra = f" (writes uncovered {', '.join(risky[:5])})" if risky else ""
-            findings.append(_finding(f"INV-FN-{name}", severity, f"state-changing function {name} is not exercised by any invariant{extra}"))
-        if payload["holds_funds"] and not any(inv["kind"] in ("conservation", "solvency") and inv["variables"] for inv in payload["invariants"]):
+            return _finding(f"INV-FN-{name}", severity, f"state-changing function {name} is not exercised by any invariant{extra}")
+
+        findings.extend(unexercised(name) for name in uncovered_fns)
+        if payload["holds_funds"] and not any(inv["kind"] in ("conservation", "solvency") and inv["variables"] for inv in invariants):
             findings.append(_finding("INV-SOLVENCY", "high", "contract holds funds but no conservation or solvency invariant over a state variable exists"))
         n_mutable, n_changing = len(mutable), len(changing)
         return {
@@ -622,13 +645,14 @@ def fuzz_adequacy(payload: dict[str, Any]) -> dict[str, Any]:
                 ratio = _dec(payload["revert_ratio_pct"])
                 checks.append((ratio <= REVERT_RATIO_MAX, "medium", "FUZZ-REVERTS", f"{ratio}% of calls revert, policy maximum {REVERT_RATIO_MAX}%"))
         checks.append((payload["distinct_seeds"] >= FUZZ_SEEDS_MIN, "low", "FUZZ-SEEDS", f"{payload['distinct_seeds']} distinct seeds, policy minimum {FUZZ_SEEDS_MIN}"))
-        for key, label, minimum in (
-            ("line_coverage_pct", "FUZZ-LINE", LINE_COVERAGE_MIN),
-            ("branch_coverage_pct", "FUZZ-BRANCH", BRANCH_COVERAGE_MIN),
-        ):
+
+        def coverage_check(key: str, label: str, minimum: Decimal) -> tuple[bool, str, str, str]:
             value = _dec(payload[key])
             severity = "high" if value < minimum - COVERAGE_HIGH_SLACK else "medium"
-            checks.append((value >= minimum, severity, label, f"{key} {value}%, policy minimum {minimum}%"))
+            return value >= minimum, severity, label, f"{key} {value}%, policy minimum {minimum}%"
+
+        checks.append(coverage_check("line_coverage_pct", "FUZZ-LINE", LINE_COVERAGE_MIN))
+        checks.append(coverage_check("branch_coverage_pct", "FUZZ-BRANCH", BRANCH_COVERAGE_MIN))
         total, exercised = payload["functions_total"], payload["functions_exercised"]
         severity = "medium" if exercised * 10 >= total * 9 else "high"
         checks.append((exercised >= total, severity, "FUZZ-FUNCTIONS", f"{exercised} of {total} functions exercised"))
@@ -703,6 +727,47 @@ def signature_replay(payload: dict[str, Any]) -> dict[str, Any]:
 # ===================================================================================================================
 
 
+def _multisig_fault(role: dict[str, Any]) -> str | None:
+    """Message for a multisig role whose threshold or signer count is absent or inconsistent, or None."""
+    if role["holder"] != "multisig":
+        return None
+    threshold, signers = role.get("multisig_threshold"), role.get("multisig_signers")
+    if threshold is None or signers is None:
+        return f"role {role['name']!r}: multisig needs multisig_threshold and multisig_signers"
+    if threshold > signers:
+        return f"role {role['name']!r}: multisig_threshold must not exceed multisig_signers"
+    return None
+
+
+def _role_findings(role: dict[str, Any]) -> list[dict[str, Any]]:
+    """One finding per privileged power of a role that passed _multisig_fault."""
+    holder, name = role["holder"], role["name"]
+    if holder == "renounced":
+        return []
+    steps = 0
+    notes = [holder]
+    if holder == "multisig":
+        threshold, signers = role["multisig_threshold"], role["multisig_signers"]
+        notes[0] = f"{threshold}-of-{signers} multisig"
+        if threshold >= STRONG_MULTISIG_MIN_THRESHOLD and signers >= STRONG_MULTISIG_MIN_SIGNERS and 2 * threshold > signers:
+            steps += 1
+    elif holder == "governance":
+        steps += 1
+    delay = role.get("timelock_delay_s", 0)
+    if delay >= TIMELOCK_MIN_S and not role.get("bypasses_timelock", False):
+        steps += 1
+        notes.append(f"timelock {delay}s")
+    elif delay and role.get("bypasses_timelock", False):
+        notes.append("timelock bypassable")
+
+    def exposure(power: str) -> dict[str, Any]:
+        base = POWER_SEVERITY[power]
+        effective = SEVERITIES[max(0, _RANK[base] - steps)]
+        return _finding(f"ROLE-{name}-{power}", effective, f"{name} ({', '.join(notes)}) can {power}: base {base}, effective {effective}")
+
+    return [exposure(power) for power in sorted(set(role["powers"]))]
+
+
 def role_centralization(payload: dict[str, Any]) -> dict[str, Any]:
     """Effective severity of each privileged power after multisig strength, timelock delay and governance mitigation."""
 
@@ -711,41 +776,16 @@ def role_centralization(payload: dict[str, Any]) -> dict[str, Any]:
         names = [role["name"] for role in roles]
         if len(set(names)) != len(names):
             return _invalid("roles", "role names must be unique")
-        findings: list[dict[str, Any]] = []
-        powers = 0
-        for role in sorted(roles, key=lambda item: item["name"]):
-            holder, name = role["holder"], role["name"]
-            if holder == "renounced":
-                continue
-            steps = 0
-            notes = [holder]
-            if holder == "multisig":
-                threshold, signers = role.get("multisig_threshold"), role.get("multisig_signers")
-                if threshold is None or signers is None:
-                    return _invalid("roles", f"role {name!r}: multisig needs multisig_threshold and multisig_signers")
-                if threshold > signers:
-                    return _invalid("roles", f"role {name!r}: multisig_threshold must not exceed multisig_signers")
-                notes[0] = f"{threshold}-of-{signers} multisig"
-                if threshold >= STRONG_MULTISIG_MIN_THRESHOLD and signers >= STRONG_MULTISIG_MIN_SIGNERS and 2 * threshold > signers:
-                    steps += 1
-            elif holder == "governance":
-                steps += 1
-            delay = role.get("timelock_delay_s", 0)
-            if delay >= TIMELOCK_MIN_S and not role.get("bypasses_timelock", False):
-                steps += 1
-                notes.append(f"timelock {delay}s")
-            elif delay and role.get("bypasses_timelock", False):
-                notes.append("timelock bypassable")
-            for power in sorted(set(role["powers"])):
-                powers += 1
-                base = POWER_SEVERITY[power]
-                effective = SEVERITIES[max(0, _RANK[base] - steps)]
-                findings.append(_finding(f"ROLE-{name}-{power}", effective, f"{name} ({', '.join(notes)}) can {power}: base {base}, effective {effective}"))
+        ranked_roles = sorted(roles, key=lambda item: item["name"])
+        fault = kernel.first(_multisig_fault, ranked_roles)
+        if fault is not None:
+            return _invalid("roles", fault)
+        findings = [finding for role in ranked_roles for finding in _role_findings(role)]
         top = max((f["severity"] for f in findings), key=_RANK.__getitem__, default="none")
         return {
             "state": "SUCCESS",
             "roles_assessed": len(roles),
-            "powers_assessed": powers,
+            "powers_assessed": len(findings),
             "critical_exposures": sum(1 for f in findings if f["severity"] == "critical"),
             "highest_severity": top,
             "findings": _ordered(findings),
@@ -827,14 +867,27 @@ def vault_inflation(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _path(value: str) -> str:
-    text = value.strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    return text
+    return re.sub(r"^(?:\./)+", "", value.strip().replace("\\", "/"))
 
 
 def _tokens(title: str) -> frozenset[str]:
     return frozenset(re.findall(r"[a-z0-9]+", title.lower()))
+
+
+def _dedupe_key(item: dict[str, Any]) -> tuple[str, str, str, frozenset[str]]:
+    """(category, file, root cause or function, title tokens), normalised for comparison."""
+    anchor = (item.get("root_cause") or item.get("function") or "").strip().lower()
+    return item["category"].strip().lower(), _path(item["file"]), anchor, _tokens(item["title"])
+
+
+def _same_issue(left: tuple[str, str, str, frozenset[str]], right: tuple[str, str, str, frozenset[str]]) -> bool:
+    (cat_l, file_l, anchor_l, tok_l), (cat_r, file_r, anchor_r, tok_r) = left, right
+    if cat_l != cat_r or file_l != file_r:
+        return False
+    union = len(tok_l | tok_r)
+    same_anchor = anchor_l != "" and anchor_l == anchor_r
+    similar_title = union > 0 and len(tok_l & tok_r) * 5 >= union * 4
+    return same_anchor or similar_title
 
 
 def dedupe_findings(payload: dict[str, Any]) -> dict[str, Any]:
@@ -847,47 +900,46 @@ def dedupe_findings(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("findings", "finding ids must be unique")
         parent = list(range(len(items)))
 
-        def find(i: int) -> int:
-            while parent[i] != i:
-                parent[i] = parent[parent[i]]
-                i = parent[i]
-            return i
+        def halve(node: int) -> int | kernel.Land[int]:
+            if parent[node] == node:
+                return kernel.Land(node)
+            parent[node] = parent[parent[node]]
+            return parent[node]
 
-        keys = []
-        for item in items:
-            anchor = (item.get("root_cause") or item.get("function") or "").strip().lower()
-            keys.append((item["category"].strip().lower(), _path(item["file"]), anchor, _tokens(item["title"])))
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                (cat_i, file_i, anchor_i, tok_i), (cat_j, file_j, anchor_j, tok_j) = keys[i], keys[j]
-                if cat_i != cat_j or file_i != file_j:
-                    continue
-                union = len(tok_i | tok_j)
-                same_anchor = anchor_i != "" and anchor_i == anchor_j
-                similar_title = union > 0 and len(tok_i & tok_j) * 5 >= union * 4
-                if same_anchor or similar_title:
-                    parent[find(j)] = find(i)
+        def find(i: int) -> int:
+            return kernel.drive(halve, i)
+
+        def link(left: tuple[int, tuple[str, str, str, frozenset[str]]], right: tuple[int, tuple[str, str, str, frozenset[str]]]) -> None:
+            if _same_issue(left[1], right[1]):
+                parent[find(right[0])] = find(left[0])
+
+        keys = [_dedupe_key(item) for item in items]
+        kernel.each_star(link, combinations(enumerate(keys), 2))
         members: dict[int, list[dict[str, Any]]] = {}
-        for index, item in enumerate(items):
+
+        def join_group(index: int, item: dict[str, Any]) -> None:
             members.setdefault(find(index), []).append(item)
-        groups, findings = [], []
-        for group in members.values():
-            if len(group) < 2:
-                continue
-            ranked = sorted(group, key=lambda item: (-_RANK[item["severity"]], item["id"]))
-            primary = ranked[0]
-            conflict = len({item["severity"] for item in group}) > 1
-            groups.append(
-                {
-                    "primary_id": _clean(primary["id"]),
-                    "duplicate_ids": [_clean(i) for i in sorted(item["id"] for item in ranked[1:])],
-                    "severity": primary["severity"],
-                    "severity_conflict": conflict,
-                }
-            )
-            if conflict:
-                severities = ", ".join(sorted({item["severity"] for item in group}, key=_RANK.__getitem__))
-                findings.append(_finding(f"DEDUP-{primary['id']}", "medium", f"duplicates of {primary['id']} disagree on severity ({severities}); resolving needs L3 approval"))
+
+        kernel.each_star(join_group, enumerate(items))
+        clusters = [
+            sorted(group, key=lambda item: (-_RANK[item["severity"]], item["id"])) for group in members.values() if len(group) >= 2
+        ]
+        groups = [
+            {
+                "primary_id": _clean(ranked[0]["id"]),
+                "duplicate_ids": [_clean(i) for i in sorted(item["id"] for item in islice(ranked, 1, None))],
+                "severity": ranked[0]["severity"],
+                "severity_conflict": ranked[0]["severity"] != ranked[-1]["severity"],
+            }
+            for ranked in clusters
+        ]
+
+        def conflict_finding(ranked: list[dict[str, Any]]) -> dict[str, Any]:
+            primary_id = ranked[0]["id"]
+            severities = ", ".join(sorted({item["severity"] for item in ranked}, key=_RANK.__getitem__))
+            return _finding(f"DEDUP-{primary_id}", "medium", f"duplicates of {primary_id} disagree on severity ({severities}); resolving needs L3 approval")
+
+        findings = [conflict_finding(ranked) for ranked in clusters if ranked[0]["severity"] != ranked[-1]["severity"]]
         if items:
             top = max((item["severity"] for item in items), key=_RANK.__getitem__)
             if _RANK[top] >= _RANK["medium"]:
@@ -913,6 +965,40 @@ def dedupe_findings(payload: dict[str, Any]) -> dict[str, Any]:
 # ===================================================================================================================
 
 
+def _is_serious(item: dict[str, Any]) -> bool:
+    return item["severity"] in ("critical", "high")
+
+
+def _needs_acceptance(item: dict[str, Any]) -> bool:
+    return _is_serious(item) and item["fix_status"] in ("acknowledged", "wontfix")
+
+
+def _is_incomplete(item: dict[str, Any]) -> bool:
+    return not item["has_location"] or not item["has_recommendation"] or (_is_serious(item) and not item["has_poc"])
+
+
+def _report_item_findings(item: dict[str, Any], final: bool) -> list[dict[str, Any]]:
+    """What one reported finding still lacks before the report can ship."""
+    found: list[dict[str, Any]] = []
+    if not item["has_location"]:
+        found.append(_finding(f"REP-{item['id']}-location", "medium", f"{item['id']} has no code location"))
+    if not item["has_recommendation"]:
+        found.append(_finding(f"REP-{item['id']}-recommendation", "medium", f"{item['id']} has no recommendation"))
+    if not _is_serious(item):
+        return found
+    if not item["has_poc"]:
+        found.append(_finding(f"REP-{item['id']}-poc", "high", f"{item['severity']} finding {item['id']} has no proof of concept"))
+    if _needs_acceptance(item):
+        found.append(_finding(f"REP-{item['id']}-acceptance", "medium", f"{item['id']} is {item['fix_status']}: needs an L4 risk acceptance"))
+    elif item["fix_status"] == "open":
+        if final:
+            open_severity = "critical" if item["severity"] == "critical" else "high"
+            found.append(_finding(f"REP-{item['id']}-open", open_severity, f"final report lists {item['severity']} finding {item['id']} as open"))
+        else:
+            found.append(_finding(f"REP-{item['id']}-open", "medium", f"draft lists {item['severity']} finding {item['id']} as open; fix, mitigate or accept it before the final report"))
+    return found
+
+
 def report_completeness(payload: dict[str, Any]) -> dict[str, Any]:
     """Required sections, a proof of concept for every high or critical finding, recommendation, location and fix status."""
 
@@ -926,41 +1012,18 @@ def report_completeness(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("findings", "finding ids must be unique")
         present = set(payload["sections"])
         missing = [section for section in REQUIRED_SECTIONS if section not in present]
-        findings = []
-        for section in missing:
-            findings.append(_finding(f"REP-SECTION-{section}", "high" if section == "findings_detail" else "medium", f"required section {section} is missing"))
-        checks_total = len(REQUIRED_SECTIONS)
-        checks_passed = checks_total - len(missing)
-        poc_missing = acceptances = incomplete = 0
+        findings: list[dict[str, Any]] = [
+            _finding(f"REP-SECTION-{section}", "high" if section == "findings_detail" else "medium", f"required section {section} is missing")
+            for section in missing
+        ]
         final = payload["stage"] == "final"
-        for item in sorted(items, key=lambda entry: entry["id"]):
-            serious = item["severity"] in ("critical", "high")
-            problems = 0
-            checks_total += 2 + (1 if serious else 0)
-            checks_passed += (1 if item["has_location"] else 0) + (1 if item["has_recommendation"] else 0)
-            if not item["has_location"]:
-                problems += 1
-                findings.append(_finding(f"REP-{item['id']}-location", "medium", f"{item['id']} has no code location"))
-            if not item["has_recommendation"]:
-                problems += 1
-                findings.append(_finding(f"REP-{item['id']}-recommendation", "medium", f"{item['id']} has no recommendation"))
-            if serious:
-                if item["has_poc"]:
-                    checks_passed += 1
-                else:
-                    problems += 1
-                    poc_missing += 1
-                    findings.append(_finding(f"REP-{item['id']}-poc", "high", f"{item['severity']} finding {item['id']} has no proof of concept"))
-                if item["fix_status"] in ("acknowledged", "wontfix"):
-                    acceptances += 1
-                    findings.append(_finding(f"REP-{item['id']}-acceptance", "medium", f"{item['id']} is {item['fix_status']}: needs an L4 risk acceptance"))
-                elif item["fix_status"] == "open":
-                    if final:
-                        open_severity = "critical" if item["severity"] == "critical" else "high"
-                        findings.append(_finding(f"REP-{item['id']}-open", open_severity, f"final report lists {item['severity']} finding {item['id']} as open"))
-                    else:
-                        findings.append(_finding(f"REP-{item['id']}-open", "medium", f"draft lists {item['severity']} finding {item['id']} as open; fix, mitigate or accept it before the final report"))
-            incomplete += 1 if problems else 0
+        findings.extend(
+            finding for item in sorted(items, key=lambda entry: entry["id"]) for finding in _report_item_findings(item, final)
+        )
+        checks_total = len(REQUIRED_SECTIONS) + sum(2 + _is_serious(item) for item in items)
+        checks_passed = len(REQUIRED_SECTIONS) - len(missing) + sum(
+            bool(item["has_location"]) + bool(item["has_recommendation"]) + bool(_is_serious(item) and item["has_poc"]) for item in items
+        )
         ordered = _ordered(findings)
         if len(ordered) > REPORT_FINDINGS_CAP:  # the registered output_schema allows this many; the verdict below still uses every finding
             omitted = len(ordered) - (REPORT_FINDINGS_CAP - 1)
@@ -971,9 +1034,9 @@ def report_completeness(payload: dict[str, Any]) -> dict[str, Any]:
             "state": "SUCCESS",
             "sections_missing": missing,
             "findings_total": len(items),
-            "findings_incomplete": incomplete,
-            "poc_missing": poc_missing,
-            "risk_acceptances_needed": acceptances,
+            "findings_incomplete": sum(1 for item in items if _is_incomplete(item)),
+            "poc_missing": sum(1 for item in items if _is_serious(item) and not item["has_poc"]),
+            "risk_acceptances_needed": sum(1 for item in items if _needs_acceptance(item)),
             "completeness_pct": _f(Decimal(checks_passed) * 100 / checks_total, 2),
             "findings": ordered,
             "verdict": _verdict(findings),
@@ -987,6 +1050,24 @@ def report_completeness(payload: dict[str, Any]) -> dict[str, Any]:
 # ===================================================================================================================
 
 
+def _assess_fix(item: dict[str, Any]) -> tuple[str, Decimal, str]:
+    """(count bucket, residual risk factor, reason) for one finding's fix."""
+    status = item["fix_status"]
+    if status in ("fixed", "mitigated"):
+        evidence = ((bool(item["fix_commit"]), "no fix commit"), (item["regression_test"], "no regression test"), (item["reaudited"], "not re-audited"))
+        lacking = [text for ok, text in evidence if not ok]
+        if lacking:
+            return "unverified", _FIX_FACTOR["unverified"], f"{status} but not verified: {', '.join(lacking)}"
+        if status == "fixed":
+            return "verified_fixed", _FIX_FACTOR["verified_fixed"], ""
+        return "verified_mitigated", _FIX_FACTOR["verified_mitigated"], "mitigated, not fixed: residual risk remains"
+    if status == "open":
+        return "open", _FIX_FACTOR["unresolved"], "open"
+    if item["severity"] in ("high", "critical"):
+        return "accepted", _FIX_FACTOR["unresolved"], f"{status}: needs an L4 risk acceptance"
+    return "accepted", _FIX_FACTOR["unresolved"], f"{status}: the risk is unresolved, not fixed"
+
+
 def fix_verification(payload: dict[str, Any]) -> dict[str, Any]:
     """A fix counts as verified only with a commit, a regression test and a re-audit; residual risk is severity-weighted."""
 
@@ -995,38 +1076,17 @@ def fix_verification(payload: dict[str, Any]) -> dict[str, Any]:
         ids = [item["id"] for item in items]
         if len(set(ids)) != len(ids):
             return _invalid("findings", "finding ids must be unique")
-        counts = {"verified_fixed": 0, "verified_mitigated": 0, "unverified": 0, "open": 0, "accepted": 0}
-        findings: list[dict[str, Any]] = []
-        residual = weight_total = Decimal(0)
-        worst = -1
-        for item in sorted(items, key=lambda entry: entry["id"]):
-            status, severity, commit = item["fix_status"], item["severity"], item["fix_commit"]
-            if commit and not _is_commit(commit):
-                return _invalid("findings", f"{item['id']}: fix_commit is not a git object id")
-            weight = Decimal(SEVERITY_WEIGHT[severity])
-            weight_total += weight
-            if status in ("fixed", "mitigated"):
-                lacking = [text for ok, text in ((bool(commit), "no fix commit"), (item["regression_test"], "no regression test"), (item["reaudited"], "not re-audited")) if not ok]
-                if lacking:
-                    counts["unverified"] += 1
-                    factor, reason = _FIX_FACTOR["unverified"], f"{status} but not verified: {', '.join(lacking)}"
-                elif status == "fixed":
-                    counts["verified_fixed"] += 1
-                    factor, reason = _FIX_FACTOR["verified_fixed"], ""
-                else:
-                    counts["verified_mitigated"] += 1
-                    factor, reason = _FIX_FACTOR["verified_mitigated"], "mitigated, not fixed: residual risk remains"
-            elif status == "open":
-                counts["open"] += 1
-                factor, reason = _FIX_FACTOR["unresolved"], "open"
-            else:
-                counts["accepted"] += 1
-                reason = f"{status}: needs an L4 risk acceptance" if severity in ("high", "critical") else f"{status}: the risk is unresolved, not fixed"
-                factor = _FIX_FACTOR["unresolved"]
-            residual += weight * factor
-            if factor > 0:
-                worst = max(worst, _RANK[severity])
-                findings.append(_finding(f"FIX-{item['id']}", severity, f"{item['id']} {reason}"))
+        by_id = sorted(items, key=lambda entry: entry["id"])
+        bad_commit = next((item for item in by_id if item["fix_commit"] and not _is_commit(item["fix_commit"])), None)
+        if bad_commit is not None:
+            return _invalid("findings", f"{bad_commit['id']}: fix_commit is not a git object id")
+        assessed = [(item, Decimal(SEVERITY_WEIGHT[item["severity"]]), *_assess_fix(item)) for item in by_id]
+        counts = Counter(bucket for _, _, bucket, _, _ in assessed)
+        weight_total = sum((weight for _, weight, _, _, _ in assessed), Decimal(0))
+        residual = sum((weight * factor for _, weight, _, factor, _ in assessed), Decimal(0))
+        outstanding = [(item, reason) for item, _, _, factor, reason in assessed if factor > 0]
+        worst = max((_RANK[item["severity"]] for item, _ in outstanding), default=-1)
+        findings = [_finding(f"FIX-{item['id']}", item["severity"], f"{item['id']} {reason}") for item, reason in outstanding]
         return {
             "state": "SUCCESS",
             "verified_fixed": counts["verified_fixed"],

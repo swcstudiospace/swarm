@@ -1,0 +1,3 @@
+# gsd-ipc: no Bazel targets at introduction.
+#
+# Excluded upstream in the cargo workspace itself (incomplete module tree).

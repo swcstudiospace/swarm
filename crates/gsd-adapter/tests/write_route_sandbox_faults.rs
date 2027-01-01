@@ -2248,7 +2248,7 @@ mod real_guest {
                 tally(Ended::Refused),
                 tally(Ended::NotStarted)
             ),
-            (121, 196, 34)
+            (118, 196, 37)
         );
     }
 

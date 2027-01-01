@@ -24,10 +24,12 @@ import sys
 import tempfile
 import unicodedata
 from bisect import bisect_left
+from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swarm.continuum import kernel  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.script_base import AgentScript, check_task_id  # noqa: E402
@@ -42,6 +44,9 @@ UNBADGED = "no severity badge; treated as major"
 _BY_PRIORITY = ("blocker", "major", "minor")  # P0, P1, P2; P3 and lower are info
 
 # The badge is the first element of a Greptile comment: <a href="#"><img alt="P1" src=...></a> **Title**
+_LINK_TOKEN = re.compile(r"\\.|.", re.S)  # one character, or a backslash plus the next one
+_URL_TOKEN = re.compile(r"\\[^\n]|[()\n]")  # what matters inside a link URL; \) and \( are literal, a newline is never escaped
+_ESCAPED_BRACKET = re.compile(r"\\([\[\]])")
 _BADGE = re.compile(r"""\s*(?:<a\b[^>]*>\s*)?<img\b[^>]*?\balt\s*=\s*["']P(\d+)["']""", re.I)
 _DETAILS = re.compile(r"<details\b.*?(?:</details\s*>|\Z)", re.I | re.S)
 _META_LINES = re.compile(r"^[ \t]*\*\*(?:Knowledge Base|Sources?) Used:?\*\*:?[^\n]*(?:\n[ \t]*[-*][^\n]*)*", re.I | re.M)
@@ -95,9 +100,10 @@ def _read_thread(node: object, index: int) -> _Thread:
     where = f"thread {index}"
     if not isinstance(node, dict):
         raise _fail(f"{where} is not an object")
-    for key in ("isResolved", "isOutdated"):
-        if key in node and not isinstance(node[key], bool):
-            raise _fail(f"{where}: {key} must be true or false")
+
+    bad = next((key for key in ("isResolved", "isOutdated") if key in node and not isinstance(node[key], bool)), None)
+    if bad is not None:
+        raise _fail(f"{where}: {bad} must be true or false")
     path = node.get("path")
     if path is not None and not isinstance(path, str):
         raise _fail(f"{where}: path must be text")
@@ -189,23 +195,7 @@ def _clip(text: str, limit: int) -> str:
 
 def _unescape_label(label: str) -> str:
     """`\\[` and `\\]` in a link label are literal brackets. One pass, and only those two escapes."""
-    parts: list[str] = []
-    i = start = 0
-    n = len(label)
-    while i < n:
-        if label[i] == "\\" and i + 1 < n and label[i + 1] in "[]":
-            if start < i:
-                parts.append(label[start:i])
-            parts.append(label[i + 1])
-            i += 2
-            start = i
-        else:
-            i += 1
-    if start == 0:
-        return label
-    if start < n:
-        parts.append(label[start:n])
-    return "".join(parts)
+    return _ESCAPED_BRACKET.sub(r"\1", label)
 
 
 def _label_closers(text: str) -> dict[int, int]:
@@ -219,16 +209,13 @@ def _label_closers(text: str) -> dict[int, int]:
     if "[" not in text:
         return {}
     n = len(text)
-    starts: list[int] = []
-    p = 0
-    while p < n:
-        starts.append(p)
-        p += 2 if text[p] == "\\" and p + 1 < n else 1
+    starts = [token.start() for token in _LINK_TOKEN.finditer(text)]
     m = len(starts)
     top = [-1] * (m + 1)  # token t: the nearest unmatched "]" at or after t, or -1
     newline = [m] * (m + 1)  # token t: the first unescaped newline at or after t, or m
     pending: list[int] = []
-    for t in range(m - 1, -1, -1):
+
+    def pair_bracket(t: int) -> None:
         ch = text[starts[t]]
         if ch == "]":
             pending.append(t)
@@ -236,18 +223,34 @@ def _label_closers(text: str) -> dict[int, int]:
             pending.pop()
         top[t] = pending[-1] if pending else -1
         newline[t] = t if ch == "\n" else newline[t + 1]
-    closers: dict[int, int] = {}
-    for b, ch in enumerate(text):
-        if ch != "[" or b + 1 >= n:
-            continue
-        t = bisect_left(starts, b + 1)  # b + 1 always starts a token: a non-backslash character ends one
+
+    kernel.each(pair_bracket, range(m - 1, -1, -1))
+
+    def closer(opening: int) -> int | None:
+        t = bisect_left(starts, opening + 1)  # opening + 1 always starts a token: a non-backslash character ends one
         c = top[t]
         if c < 0 or c == t or c - t > _LABEL_TOKENS or newline[t] < c:
-            continue
+            return None
         pos = starts[c]
-        if pos + 1 < n and text[pos + 1] == "(":
-            closers[b] = pos
-    return closers
+        return pos if pos + 1 < n and text[pos + 1] == "(" else None
+
+    openings = (b for b, ch in enumerate(text) if ch == "[" and b + 1 < n)
+    return {b: pos for b in openings if (pos := closer(b)) is not None}
+
+
+def _url_end(text: str, start: int) -> tuple[int, bool]:
+    """Scan a link URL whose `(` ends just before `start`: (the position after its closing `)`, True), or, when a newline or
+    the end of the text comes first, (that position, False)."""
+    depth = 1
+
+    def end_at(token: re.Match[str]) -> tuple[int, bool] | None:
+        nonlocal depth
+        if token[0] == "\n":
+            return token.start(), False
+        depth += (token[0] == "(") - (token[0] == ")")  # an escaped pair changes nothing
+        return (token.end(), True) if depth == 0 else None
+
+    return kernel.first(end_at, _URL_TOKEN.finditer(text, start)) or (len(text), False)
 
 
 def _strip_links(text: str) -> str:
@@ -261,38 +264,27 @@ def _strip_links(text: str) -> str:
     written back without the backslash."""
     closers = _label_closers(text)
     out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
+    n = len(text)
+
+    def copy_next(i: int) -> int | kernel.Land[None]:
+        """Copy up to and including the next `[` or link; the answer is the position to continue at."""
+        if i >= n:
+            return kernel.Land(None)
         bracket = text.find("[", i)
         if bracket < 0:
             out.append(text[i:])
-            break
+            return kernel.Land(None)
         out.append(text[i:bracket])
         j = closers.get(bracket)
         if j is None:
             out.append("[")
-            i = bracket + 1
-            continue
-        k, paren = j + 2, 1
-        while k < n and paren > 0:
-            ch = text[k]
-            if ch == "\\" and k + 1 < n and text[k + 1] != "\n":  # \) and \( are literal; a newline still ends the URL
-                k += 2
-                continue
-            if ch == "\n":
-                break
-            if ch == "(":
-                paren += 1
-            elif ch == ")":
-                paren -= 1
-            k += 1
-        if paren != 0:
-            end = k if k < n else n  # k is the newline, or the end: copy this line once, do not scan it again
-            out.append(text[bracket:end])
-            i = end
-            continue
-        out.append(_unescape_label(text[bracket + 1:j]))
-        i = k  # k already stepped past the closing ")"
+            return bracket + 1
+        end, closed = _url_end(text, j + 2)
+        # an unclosed URL: copy this line once, do not scan it again
+        out.append(_unescape_label(text[bracket + 1:j]) if closed else text[bracket:end])
+        return end
+
+    kernel.drive(copy_next, 0)
     return "".join(out)
 
 
@@ -308,7 +300,9 @@ def _protect_code(text: str) -> tuple[str, list[str]]:
 
     out: list[str] = []
     fence, block = "", []
-    for line in text.split("\n"):
+
+    def take_line(line: str) -> None:
+        nonlocal block, fence
         bare = line.strip(" \t")
         if not fence:
             opening = _FENCE_TICK.match(line) or _FENCE_TILDE.match(line)
@@ -316,11 +310,13 @@ def _protect_code(text: str) -> tuple[str, list[str]]:
                 fence, block = opening.group(1), [line]
             else:
                 out.append(line)
-            continue
+            return
         block.append(line)
         if bare and set(bare) == {fence[0]} and len(bare) >= len(fence):  # the closing fence: the same character, as long
             out.append(keep("\n".join(block)))
             fence, block = "", []
+
+    kernel.each(take_line, text.split("\n"))
     if fence:
         out.append(keep("\n".join(block)))
     return _INLINE_CODE.sub(lambda m: keep(m.group(0)), "\n".join(out)), saved
@@ -376,11 +372,17 @@ def _attribute(items: list[tuple[dict, str | None]], targets: list[str], mapping
     """Each finding goes to the targets whose globs match its path; with no map, no path or no match it goes to every
     target (fail closed: a finding is never silently lost)."""
     out: dict[str, list[dict]] = {t: [] for t in targets}
-    for finding, path in items:
+
+    def route(finding: dict, path: str | None) -> None:
         hit = [t for t in targets if mapping and path is not None
                and any(fnmatch.fnmatchcase(path, glob) for glob in mapping.get(t, ()))]
-        for target in hit or targets:
+
+        def deliver(target: str) -> None:
             out[target].append(dict(finding))
+
+        kernel.each(deliver, hit or targets)
+
+    kernel.each_star(route, items)
     return out
 
 
@@ -400,9 +402,8 @@ def _write_atomic(path: str, payload: dict) -> None:
 
 
 def _counts(threads: int, findings: list[dict], resolved: int, outdated: int, other: int) -> dict:
-    by_severity = {s: 0 for s in SEVERITIES}
-    for f in findings:
-        by_severity[f["severity"]] += 1
+    seen = Counter(f["severity"] for f in findings)
+    by_severity = {s: seen[s] for s in SEVERITIES}
     return {"threads": threads, "findings": len(findings), "by_severity": by_severity,
             "dropped": {"resolved": resolved, "outdated": outdated, "not_greptile": other}}
 
@@ -422,18 +423,18 @@ def run(args, ctx) -> dict:
     mapping = _load_map(args.map, targets) if args.map else None
 
     nodes = _thread_nodes(_load_file(args.threads) if args.threads else _fetch(args.pr))
-    resolved = outdated = other = 0
-    kept: list[_Thread] = []
-    for index, node in enumerate(nodes):
-        thread = _read_thread(node, index)
+    def disposition(thread: _Thread) -> str:
         if thread.resolved:
-            resolved += 1
-        elif thread.outdated:
-            outdated += 1
-        elif thread.login not in authors:
-            other += 1
-        else:
-            kept.append(thread)
+            return "resolved"
+        if thread.outdated:
+            return "outdated"
+        return "kept" if thread.login in authors else "other"
+
+    threads = [_read_thread(node, index) for index, node in enumerate(nodes)]
+    fates = [disposition(thread) for thread in threads]
+    tally = Counter(fates)
+    resolved, outdated, other = tally["resolved"], tally["outdated"], tally["other"]
+    kept = [thread for thread, fate in zip(threads, fates) if fate == "kept"]
 
     findings = [_finding(n, t) for n, t in enumerate(kept, 1)]
     per_target = _attribute([(f, t.path) for f, t in zip(findings, kept)], targets, mapping)

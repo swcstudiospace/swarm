@@ -87,9 +87,9 @@ export function createQualityGateClient({ baseUrl, fetchImpl = fetch }) {
     const res = await fetchImpl(`${root}${def.path(arg)}`, init);
     if (!res.ok) throw new ContractError(`${op} failed: HTTP ${res.status}`);
     const body = await res.json();
-    for (const field of def.required) {
+    def.required.forEach((field) => {
       if (!(field in body)) throw new ContractError(`${op} response missing required field: ${field}`);
-    }
+    });
     return body;
   }
   return Object.freeze({

@@ -13,11 +13,13 @@ import os
 import stat
 import subprocess
 import time
+from functools import reduce
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from .atomic_file import write_text_atomic
 from .paths import swarm_dir
+from .continuum import kernel
 
 # Mirror of IDLE_THRESHOLD_SECS in the Rust audit half.
 IDLE_THRESHOLD_SECS = 7 * 24 * 3600
@@ -50,11 +52,11 @@ def _effective_live(entry: Mapping[str, Any], live_cwd_paths: Optional[Iterable[
         return True
     if live_cwd_paths:
         path = str(entry.get("path") or "")
-        for cwd in live_cwd_paths:
-            cwd_s = str(cwd)
-            # Injected set may name the worktree itself or a cwd inside it.
-            if path and cwd_s and (_is_inside(path, cwd_s) or _is_inside(cwd_s, path)):
-                return True
+        # Injected set may name the worktree itself or a cwd inside it.
+        return any(
+            path and cwd_s and (_is_inside(path, cwd_s) or _is_inside(cwd_s, path))
+            for cwd_s in map(str, live_cwd_paths)
+        )
     return False
 
 
@@ -138,17 +140,11 @@ def _git(cwd: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _parse_worktree_list(text: str) -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
-    for block in text.split("\n\n"):
-        fields: dict[str, str] = {}
-        for line in block.splitlines():
-            if not line.strip():
-                continue
-            key, _, value = line.partition(" ")
-            fields[key] = value
-        if fields.get("worktree"):
-            out.append(fields)
-    return out
+    blocks = (
+        {key: value for key, _, value in (line.partition(" ") for line in block.splitlines() if line.strip())}
+        for block in text.split("\n\n")
+    )
+    return [fields for fields in blocks if fields.get("worktree")]
 
 
 def _default_ref(repo: Path) -> str | None:
@@ -159,19 +155,62 @@ def _default_ref(repo: Path) -> str | None:
     return None
 
 
+def _process_cwd(process: Path) -> str | None:
+    try:
+        return str((process / "cwd").resolve())
+    except OSError:
+        return None
+
+
 def _live_cwds() -> set[str]:
-    cwds: set[str] = set()
     proc = Path("/proc")
     if not proc.is_dir():
-        return cwds
-    for child in proc.iterdir():
-        if not child.name.isdigit():
-            continue
-        try:
-            cwds.add(str((child / "cwd").resolve()))
-        except OSError:
-            continue
-    return cwds
+        return set()
+    return {
+        cwd for child in proc.iterdir()
+        if child.name.isdigit() and (cwd := _process_cwd(child)) is not None
+    }
+
+
+_DirStack = Optional[tuple[Path, "_DirStack"]]
+
+
+class _SizeWalk(NamedTuple):
+    pending: _DirStack
+    total: int
+    errors: int
+
+
+def _entry_lstat(entry: os.DirEntry[str]) -> os.stat_result | None:
+    try:
+        return entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def _scan_directory(directory: Path) -> tuple[list[Path], int, int]:
+    """(subdirectories, file bytes, errors) directly inside ``directory``."""
+    try:
+        with os.scandir(directory) as it:
+            entries = list(it)
+    except OSError:
+        return [], 0, 1
+    probed = [(entry, _entry_lstat(entry)) for entry in entries if entry.name != ".git"]
+    subdirs = [
+        Path(entry.path) for entry, st in probed
+        if st is not None and stat.S_ISDIR(st.st_mode) and not entry.is_symlink()
+    ]
+    size = sum(st.st_size for _, st in probed if st is not None and stat.S_ISREG(st.st_mode))
+    return subdirs, size, sum(st is None for _, st in probed)
+
+
+def _size_step(walk: _SizeWalk) -> _SizeWalk | kernel.Land[tuple[int, int]]:
+    if walk.pending is None:
+        return kernel.Land((walk.total, walk.errors))
+    directory, rest = walk.pending
+    subdirs, size, errors = _scan_directory(directory)
+    pending = reduce(lambda stack, subdir: (subdir, stack), subdirs, rest)
+    return _SizeWalk(pending, walk.total + size, walk.errors + errors)
 
 
 def dir_size_bytes(path: str | Path) -> tuple[int, int]:
@@ -181,29 +220,7 @@ def dir_size_bytes(path: str | Path) -> tuple[int, int]:
     the directory in the main worktree) is skipped entirely, so the
     shared git dir is never counted, let alone double-counted.
     """
-    total, errors = 0, 0
-    stack: list[Path] = [Path(path)]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except OSError:
-            errors += 1
-            continue
-        for entry in entries:
-            if entry.name == ".git":
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                errors += 1
-                continue
-            if stat.S_ISDIR(st.st_mode) and not entry.is_symlink():
-                stack.append(Path(entry.path))
-            elif stat.S_ISREG(st.st_mode):
-                total += st.st_size
-    return total, errors
+    return kernel.drive(_size_step, _SizeWalk((Path(path), None), 0, 0))
 
 
 def probe_worktrees(repo: str | Path, *, now: float | None = None,
@@ -217,8 +234,7 @@ def probe_worktrees(repo: str | Path, *, now: float | None = None,
     default_ref = _default_ref(repo_path)
     live_set = set(_live_cwds() if live_cwd_paths is None else (str(p) for p in live_cwd_paths))
 
-    entries: list[dict[str, Any]] = []
-    for fields in _parse_worktree_list(listed.stdout):
+    def probe(fields: dict[str, str]) -> dict[str, Any]:
         wt = Path(fields["worktree"])
         head = fields.get("HEAD", "")
         branch = fields.get("branch", "")
@@ -226,14 +242,11 @@ def probe_worktrees(repo: str | Path, *, now: float | None = None,
             branch = branch[len("refs/heads/"):]
 
         status = _git(wt, "status", "--porcelain=v1", "--untracked-files=normal")
-        clean_tracked, untracked = False, []
-        if status.returncode == 0:
-            clean_tracked = True
-            for line in status.stdout.splitlines():
-                if line.startswith("??"):
-                    untracked.append(line[3:].strip().strip('"'))
-                elif line.strip():
-                    clean_tracked = False
+        lines = status.stdout.splitlines() if status.returncode == 0 else []
+        untracked = [line[3:].strip().strip('"') for line in lines if line.startswith("??")]
+        clean_tracked = status.returncode == 0 and not any(
+            line.strip() and not line.startswith("??") for line in lines
+        )
 
         merged = False
         if default_ref and head:
@@ -252,7 +265,7 @@ def probe_worktrees(repo: str | Path, *, now: float | None = None,
 
         size_bytes, size_errors = dir_size_bytes(wt)
         wt_s = str(wt)
-        entries.append({
+        return {
             "path": wt_s,
             "repo": str(repo_path),
             "branch": branch,
@@ -266,7 +279,9 @@ def probe_worktrees(repo: str | Path, *, now: float | None = None,
             "size_bytes": size_bytes,
             "size_errors": size_errors,
             "idle_secs": max(0, now_epoch - last_activity) if last_activity else now_epoch,
-        })
+        }
+
+    entries = [probe(fields) for fields in _parse_worktree_list(listed.stdout)]
     entries.sort(key=lambda e: e["path"])
     return entries
 
@@ -290,43 +305,40 @@ def reap_eligible(repo: str | Path, paths: Iterable[str | Path], *, now: float |
     """
     repo_path = Path(repo).resolve()
     now_epoch = int(time.time()) if now is None else int(now)
-    results: list[dict[str, Any]] = []
-    any_removed = False
-    for raw in paths:
+
+    def reap(raw: str | Path) -> dict[str, Any]:
         requested = str(Path(raw).resolve())
+
+        def skipped(reason: str) -> dict[str, Any]:
+            return {"path": requested, "removed": False, "reason": reason}
+
         listed = _git(repo_path, "worktree", "list", "--porcelain")
         listed_paths = ([str(Path(f["worktree"]).resolve())
                          for f in _parse_worktree_list(listed.stdout)]
                         if listed.returncode == 0 else [])
         primary = listed_paths[0] if listed_paths else str(repo_path)
         if requested == primary:
-            results.append({"path": requested, "removed": False, "reason": REASON_PRIMARY})
-            continue
+            return skipped(REASON_PRIMARY)
         if requested not in listed_paths:
-            results.append({"path": requested, "removed": False, "reason": REASON_NOT_REGISTERED})
-            continue
+            return skipped(REASON_NOT_REGISTERED)
         # Re-probe and re-classify this entry at removal time.
         probed = {e["path"]: e for e in probe_worktrees(
             repo_path, now=now_epoch, live_cwd_paths=live_cwd_paths)}
         entry = probed.get(requested)
         if entry is None:
-            results.append({"path": requested, "removed": False, "reason": REASON_NOT_REGISTERED})
-            continue
+            return skipped(REASON_NOT_REGISTERED)
         classified = classify(entry, now_epoch, idle_threshold_secs,
                               live_cwd_paths=live_cwd_paths)
         if classified["decision"] != "eligible":
-            reason = ",".join(classified.get("reasons") or []) or "not-eligible"
-            results.append({"path": requested, "removed": False, "reason": reason})
-            continue
+            return skipped(",".join(classified.get("reasons") or []) or "not-eligible")
         removed = _git(repo_path, "worktree", "remove", requested)
         if removed.returncode != 0:
             detail = (removed.stderr or removed.stdout or "").strip()
-            reason = f"remove-failed: {detail}" if detail else "remove-failed"
-            results.append({"path": requested, "removed": False, "reason": reason})
-            continue
-        any_removed = True
-        results.append({"path": requested, "removed": True, "reason": ""})
-    if any_removed:
+            return skipped(f"remove-failed: {detail}" if detail else "remove-failed")
+        return {"path": requested, "removed": True, "reason": ""}
+
+    results = [reap(raw) for raw in paths]
+    if any(result["removed"] for result in results):
         _git(repo_path, "worktree", "prune")
     return results
 
@@ -361,19 +373,19 @@ def build_registry(repo: str | Path, entries: Iterable[Mapping[str, Any]], *,
         try:
             existing = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(existing, dict) and existing.get("schema") == REGISTRY_SCHEMA:
-                for row in existing.get("worktrees") or []:
-                    if isinstance(row, dict) and row.get("path"):
-                        prior[str(row["path"])] = row
+                prior = {
+                    str(row["path"]): row for row in existing.get("worktrees") or []
+                    if isinstance(row, dict) and row.get("path")
+                }
         except (OSError, ValueError):
             prior = {}
 
-    worktrees: list[dict[str, Any]] = []
-    for entry in entries:
+    def registry_row(entry: Mapping[str, Any]) -> dict[str, Any]:
         classified = (dict(entry) if entry.get("decision") in ("eligible", "hold")
                       else classify(entry, now_epoch, idle_threshold_secs))
         path = str(classified.get("path") or "")
         created = prior.get(path, {}).get("created_at")
-        worktrees.append({
+        return {
             "path": path,
             "repo": str(classified.get("repo") or repo_path),
             "branch": str(classified.get("branch") or ""),
@@ -382,7 +394,9 @@ def build_registry(repo: str | Path, entries: Iterable[Mapping[str, Any]], *,
             "last_heartbeat": now_epoch,
             "state": _registry_state(classified),
             "correlation_id": None,
-        })
+        }
+
+    worktrees = [registry_row(entry) for entry in entries]
     worktrees.sort(key=lambda r: r["path"])
 
     doc: dict[str, Any] = {

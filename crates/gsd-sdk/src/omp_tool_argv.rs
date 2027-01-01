@@ -134,9 +134,12 @@ pub fn plan_args(root: &str, params: &PlanParams<'_>) -> Vec<String> {
     push_set(&mut args, "--prefix=", params.prefix);
     push_set(&mut args, "--correlation-id=", params.correlation_id);
     push_set(&mut args, "--priority=", params.priority);
-    for item in params.acceptance {
-        args.push(format!("--acceptance={item}"));
-    }
+    args.extend(
+        params
+            .acceptance
+            .iter()
+            .map(|item| format!("--acceptance={item}")),
+    );
     if !params.slices.is_empty() {
         args.push(format!(
             "--slices-json={}",
@@ -435,10 +438,10 @@ pub fn tool_result_text(exit: i32, summary: &str, extra: &[String]) -> String {
     } else {
         summary.to_owned()
     };
-    for line in extra {
+    extra.iter().for_each(|line| {
         text.push('\n');
         text.push_str(line);
-    }
+    });
     text
 }
 
@@ -584,13 +587,17 @@ fn write_js(
         Value::String(text) => write_js_string(text, out, cap)?,
         Value::Array(items) => {
             out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                break_line(pretty, depth + 1, out);
-                write_js(item, pretty, depth + 1, out, cap)?;
-            }
+            items
+                .iter()
+                .enumerate()
+                .try_for_each(|(index, item)| -> Result<(), OverCap> {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    break_line(pretty, depth + 1, out);
+                    write_js(item, pretty, depth + 1, out, cap)?;
+                    Ok(())
+                })?;
             if !items.is_empty() {
                 break_line(pretty, depth, out);
             }
@@ -598,15 +605,18 @@ fn write_js(
         }
         Value::Object(map) => {
             out.push('{');
-            for (index, (key, item)) in map.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                break_line(pretty, depth + 1, out);
-                write_js_string(key, out, cap)?;
-                out.push_str(if pretty { ": " } else { ":" });
-                write_js(item, pretty, depth + 1, out, cap)?;
-            }
+            map.iter()
+                .enumerate()
+                .try_for_each(|(index, (key, item))| -> Result<(), OverCap> {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    break_line(pretty, depth + 1, out);
+                    write_js_string(key, out, cap)?;
+                    out.push_str(if pretty { ": " } else { ":" });
+                    write_js(item, pretty, depth + 1, out, cap)?;
+                    Ok(())
+                })?;
             if !map.is_empty() {
                 break_line(pretty, depth, out);
             }
@@ -628,7 +638,7 @@ fn break_line(pretty: bool, depth: usize, out: &mut String) {
 /// `cap` bytes, so an oversize string is never escaped in full.
 fn write_js_string(text: &str, out: &mut String, cap: usize) -> Result<(), OverCap> {
     out.push('"');
-    for ch in text.chars() {
+    text.chars().try_for_each(|ch| -> Result<(), OverCap> {
         room(out, cap)?;
         match ch {
             '"' => out.push_str("\\\""),
@@ -643,7 +653,8 @@ fn write_js_string(text: &str, out: &mut String, cap: usize) -> Result<(), OverC
             }
             other => out.push(other),
         }
-    }
+        Ok(())
+    })?;
     out.push('"');
     Ok(())
 }

@@ -19,11 +19,10 @@ def verdict(payload: dict[str, Any]) -> dict[str, Any]:
         severities = payload["severities"]
         if not isinstance(severities, list):
             return {"state": "INVALID_INPUT", "field": "severities", "message": "severities must be a list"}
-        findings = []
-        for severity in severities:
-            if not isinstance(severity, str) or severity not in _SEVERITIES:
-                return {"state": "INVALID_INPUT", "field": "severities", "message": f"unknown severity {severity!r}"}
-            findings.append({"severity": severity})
+        bad = next((i for i, severity in enumerate(severities) if not isinstance(severity, str) or severity not in _SEVERITIES), None)
+        if bad is not None:
+            return {"state": "INVALID_INPUT", "field": "severities", "message": f"unknown severity {severities[bad]!r}"}
+        findings = [{"severity": severity} for severity in severities]
         return {"state": "SUCCESS", "verdict": derive_verdict(findings)}
 
     return respond(payload, work)

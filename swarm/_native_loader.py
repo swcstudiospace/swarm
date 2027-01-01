@@ -161,19 +161,22 @@ def _elf_has_debug_sections(path: Path) -> bool:
             names = fh.read(shstr_size)
             fh.seek(shoff)
             headers = fh.read(shnum * shentsize)
-            for index in range(shnum):
+
+            def section_verdict(index: int) -> bool | None:
+                """True for a debug section, False for a truncated header, None to keep looking."""
                 entry = headers[index * shentsize : index * shentsize + 64]
                 if len(entry) < 64:
                     return False
                 name_off = struct.unpack_from("<I", entry, 0)[0]
                 section_size = struct.unpack_from("<Q", entry, 0x20)[0]
                 if section_size == 0 or name_off >= len(names):
-                    continue
+                    return None
                 end = names.find(b"\x00", name_off)
                 name = names[name_off:end if end >= 0 else len(names)]
-                if name.startswith(b".debug_") or name.startswith(b".zdebug_"):
-                    return True
-            return False
+                return True if name.startswith((b".debug_", b".zdebug_")) else None
+
+            # No package import: this file is also exec'd standalone, outside `swarm`.
+            return next((v for v in map(section_verdict, range(shnum)) if v is not None), False)
     except (OSError, struct.error):
         return False
 

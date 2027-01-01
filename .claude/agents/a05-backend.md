@@ -708,7 +708,7 @@ Sequence 2 (implement and gate). After code and unit tests are written, run code
 Sequence 3 (failure recovery). shared_toolchain returns DEPENDENCY_UNAVAILABLE. Retry the same input at most twice. If it still fails, record the toolchain check as skipped:tool-missing, run code_checks.py directly, and continue. If a route normalization call returns TIMEOUT, retry once, then report E-TIMEOUT for that route comparison.
 </EXAMPLES>
 
-<registry_tools agent="A05" count="35">
+<registry_tools agent="A05" count="37">
 <tool name="be_acceptance_coverage" tier="READ"/>
 <tool name="be_coverage_delta" tier="READ"/>
 <tool name="be_dependency_class" tier="READ"/>
@@ -727,6 +727,8 @@ Sequence 3 (failure recovery). shared_toolchain returns DEPENDENCY_UNAVAILABLE. 
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_check_plan" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_handover_bundle" tier="READ"/>

@@ -3,6 +3,7 @@
 //! refusal, and the fail-closed paths — all in-process over a scratch store.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,14 +44,14 @@ struct Scratch {
     router: Router,
 }
 
+/// Keeps scratch directories distinct: parallel tests can read the same clock value.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 async fn scratch(max_in_flight: u32) -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "gsd-server-swarm-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let agents_path = dir.join("agents.json");
@@ -225,7 +226,7 @@ async fn malformed_body_is_a_typed_recorded_refusal() {
         .refusal_log()
         .iter()
         .any(|r| r.contains("E_INPUT")));
-    assert_eq!(s.surface.health().refusals, 2);
+    assert_eq!(s.surface.health().await.refusals, 2);
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
@@ -299,7 +300,7 @@ async fn transition_helper_enforces_fsm_and_audits() {
         .await
         .expect("legal move");
     assert_eq!(task.state, "CLAIMED");
-    assert_eq!(task.attempt, 0); // attempt bookkeeping stays with the Python store's claim path
+    assert_eq!(task.attempt, 1); // a claim consumes an attempt, as in `TaskStore.transition`
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
@@ -362,7 +363,7 @@ async fn capacity_bound_refuses_beyond_limit() {
     assert!(ok == 1, "exactly one dispatch fits");
     assert!(refused >= 1, "dispatches beyond the bound are refused");
     assert_eq!(ok + refused, 8, "no other refusal kind leaks in");
-    assert_eq!(s.surface.health().max_in_flight, 1);
+    assert_eq!(s.surface.health().await.max_in_flight, 1);
     assert!(
         s.surface
             .refusal_log()

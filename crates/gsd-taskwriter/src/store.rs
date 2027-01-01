@@ -5,6 +5,7 @@
 //! mode: sqlx sets none unless asked, so a WAL store (`SWARM_TASKSTORE_WAL=1`) stays WAL and a rollback-journal store stays
 //! one. `transitions`, `verdicts` and `artifacts` are written by `INSERT` only; there is no `UPDATE` or `DELETE` path for them.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -165,42 +166,46 @@ pub async fn open_for_write(config: &WriterConfig) -> Result<WriteStore, WriterE
 
 /// Describes the first missing table or columns, or none when the schema is complete.
 async fn schema_problem(pool: &SqlitePool) -> Result<Option<String>, WriterError> {
-    for (table, required) in REQUIRED_SCHEMA {
-        let rows = sqlx::query("SELECT name FROM pragma_table_info(?)")
-            .bind(table)
-            .fetch_all(pool)
-            .await
-            .map_err(|error| {
+    let problem = gsd_continuum::try_fold_async(
+        REQUIRED_SCHEMA,
+        (),
+        move |(), (table, required)| async move {
+            let read_failed = |error: sqlx::Error| {
                 WriterError::not_started(
                     ErrorKind::Database,
                     format!("task store schema check of {table}: {error}"),
                 )
-            })?;
-        if rows.is_empty() {
-            return Ok(Some(format!("task store table {table} is missing")));
-        }
-        let mut present: Vec<String> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            present.push(row.try_get::<String, _>(0).map_err(|error| {
-                WriterError::not_started(
-                    ErrorKind::Database,
-                    format!("task store schema check of {table}: {error}"),
-                )
-            })?);
-        }
-        let missing: Vec<&str> = required
-            .iter()
-            .copied()
-            .filter(|column| !present.iter().any(|name| name == column))
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Some(format!(
-                "task store table {table} lacks column(s) {}",
-                missing.join(", ")
-            )));
-        }
-    }
-    Ok(None)
+            };
+            let rows = sqlx::query("SELECT name FROM pragma_table_info(?)")
+                .bind(table)
+                .fetch_all(pool)
+                .await
+                .map_err(read_failed)?;
+            if rows.is_empty() {
+                return Ok(ControlFlow::Break(format!(
+                    "task store table {table} is missing"
+                )));
+            }
+            let present = rows
+                .iter()
+                .map(|row| row.try_get::<String, _>(0).map_err(read_failed))
+                .collect::<Result<Vec<_>, _>>()?;
+            let missing: Vec<&str> = required
+                .iter()
+                .copied()
+                .filter(|column| !present.iter().any(|name| name == column))
+                .collect();
+            if !missing.is_empty() {
+                return Ok(ControlFlow::Break(format!(
+                    "task store table {table} lacks column(s) {}",
+                    missing.join(", ")
+                )));
+            }
+            Ok::<_, WriterError>(ControlFlow::Continue(()))
+        },
+    )
+    .await?;
+    Ok(problem.break_value())
 }
 
 impl WriteStore {
@@ -455,21 +460,26 @@ impl Tx {
     /// `rowcount != 1` is `E-CONTRACT concurrent transition on <task>: expected <from>` (final). The caller rolls back
     /// by dropping or calling [`Tx::rollback`]. Legality of the change is the caller's business.
     pub async fn apply_state(&mut self, change: &StateChange<'_>) -> Result<(), WriterError> {
-        for (index, column) in change.columns.iter().enumerate() {
-            if change.columns[..index]
-                .iter()
-                .any(|earlier| earlier.column() == column.column())
-            {
-                return Err(failure(
-                    self.wrote,
-                    ErrorKind::Unsupported,
-                    format!("column {} is set twice", column.column()),
-                ));
-            }
+        let twice = change
+            .columns
+            .iter()
+            .enumerate()
+            .find_map(|(index, column)| {
+                change.columns[..index]
+                    .iter()
+                    .any(|earlier| earlier.column() == column.column())
+                    .then(|| column.column())
+            });
+        if let Some(column) = twice {
+            return Err(failure(
+                self.wrote,
+                ErrorKind::Unsupported,
+                format!("column {column} is set twice"),
+            ));
         }
         let mut qb = sqlx::QueryBuilder::new("UPDATE tasks SET state=");
         qb.push_bind(change.to);
-        for column in change.columns {
+        change.columns.iter().for_each(|column| {
             qb.push(", ");
             qb.push(column.column());
             qb.push("=");
@@ -477,7 +487,7 @@ impl Tx {
                 PlanColumn::Attempt(value) | PlanColumn::ReworkLoops(value) => qb.push_bind(*value),
                 PlanColumn::Notes(text) => qb.push_bind(*text),
             };
-        }
+        });
         qb.push(", updated_at=");
         qb.push_bind(change.updated_at);
         qb.push(" WHERE task_id=");
@@ -707,42 +717,43 @@ impl Tx {
                 format!("verdicts of {task_id}: {problem}"),
             )
         };
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let fields = row_fields(row).map_err(unsupported)?;
-            let text = |name: &str| match fields.iter().find(|(column, _)| column == name) {
-                Some((_, Json::Str(value))) => Ok(Some(value.clone())),
-                Some((_, Json::Null)) => Ok(None),
-                _ => Err(format!("column {name} is not text")),
-            };
-            let number = match fields.iter().find(|(column, _)| column == "ts") {
-                Some((_, Json::Float(value))) => *value,
-                Some((_, Json::Int(value))) => *value as f64,
-                _ => return Err(unsupported("column ts is not a number".to_string())),
-            };
-            let id = match fields.iter().find(|(column, _)| column == "id") {
-                Some((_, Json::Int(value))) => *value,
-                _ => return Err(unsupported("column id is not an integer".to_string())),
-            };
-            match text("findings").map_err(unsupported)? {
-                Some(findings) if parse_json(&findings).is_ok() => {}
-                Some(_) => return Err(unsupported("column findings is not JSON".to_string())),
-                None => return Err(unsupported("column findings is NULL".to_string())),
-            }
-            // A NULL gate is a key no required gate (a string) can equal, so Python's dict never offers it to `_check_row`.
-            let Some(gate) = text("gate").map_err(unsupported)? else {
-                continue;
-            };
-            out.push(VerdictRow {
-                id,
-                task_id: task_id.to_string(),
-                gate,
-                verdict: text("verdict").map_err(unsupported)?,
-                envelope_json: text("envelope_json").map_err(unsupported)?,
-                ts: number,
-            });
-        }
-        Ok(out)
+        rows.iter()
+            .map(|row| -> Result<Option<VerdictRow>, WriterError> {
+                let fields = row_fields(row).map_err(unsupported)?;
+                let text = |name: &str| match fields.iter().find(|(column, _)| column == name) {
+                    Some((_, Json::Str(value))) => Ok(Some(value.clone())),
+                    Some((_, Json::Null)) => Ok(None),
+                    _ => Err(format!("column {name} is not text")),
+                };
+                let number = match fields.iter().find(|(column, _)| column == "ts") {
+                    Some((_, Json::Float(value))) => *value,
+                    Some((_, Json::Int(value))) => *value as f64,
+                    _ => return Err(unsupported("column ts is not a number".to_string())),
+                };
+                let id = match fields.iter().find(|(column, _)| column == "id") {
+                    Some((_, Json::Int(value))) => *value,
+                    _ => return Err(unsupported("column id is not an integer".to_string())),
+                };
+                match text("findings").map_err(unsupported)? {
+                    Some(findings) if parse_json(&findings).is_ok() => {}
+                    Some(_) => return Err(unsupported("column findings is not JSON".to_string())),
+                    None => return Err(unsupported("column findings is NULL".to_string())),
+                }
+                // A NULL gate is a key no required gate (a string) can equal, so Python's dict never offers it to `_check_row`.
+                let Some(gate) = text("gate").map_err(unsupported)? else {
+                    return Ok(None);
+                };
+                Ok(Some(VerdictRow {
+                    id,
+                    task_id: task_id.to_string(),
+                    gate,
+                    verdict: text("verdict").map_err(unsupported)?,
+                    envelope_json: text("envelope_json").map_err(unsupported)?,
+                    ts: number,
+                }))
+            })
+            .filter_map(Result::transpose)
+            .collect()
     }
 
     // ---- the reads of the ingest snapshot (`TaskStoreWriter::ingest`, U3.5e part 1) -------------------------------------------
@@ -845,28 +856,26 @@ impl Tx {
                 format!("task store claim read of {task_id}: {error}"),
             )
         })?;
-        let mut stamps = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let fields = row_fields(row).map_err(|problem| {
-                failure(
-                    wrote,
-                    ErrorKind::Unsupported,
-                    format!("a claim of {task_id}: {problem}"),
-                )
-            })?;
-            match fields.first() {
-                Some((_, Json::Float(value))) => stamps.push(*value),
-                Some((_, Json::Int(value))) => stamps.push(*value as f64),
-                _ => {
-                    return Err(failure(
+        rows.iter()
+            .map(|row| {
+                let fields = row_fields(row).map_err(|problem| {
+                    failure(
+                        wrote,
+                        ErrorKind::Unsupported,
+                        format!("a claim of {task_id}: {problem}"),
+                    )
+                })?;
+                match fields.first() {
+                    Some((_, Json::Float(value))) => Ok(*value),
+                    Some((_, Json::Int(value))) => Ok(*value as f64),
+                    _ => Err(failure(
                         wrote,
                         ErrorKind::Unsupported,
                         format!("a claim of {task_id}: ts is not a number"),
-                    ))
+                    )),
                 }
-            }
-        }
-        Ok(stamps)
+            })
+            .collect()
     }
 
     /// `TaskStore.gate_verdict_value_since`'s query: `SELECT envelope_json FROM verdicts WHERE task_id=? AND gate=? ORDER BY id`, as the
@@ -902,88 +911,93 @@ impl Tx {
                 format!("verdicts of {task_id}: {problem}"),
             )
         };
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let fields = row_fields(row).map_err(unsupported)?;
-            let text = |name: &str| match fields.iter().find(|(column, _)| column == name) {
-                Some((_, Json::Str(value))) => Ok(Some(value.clone())),
-                Some((_, Json::Null)) => Ok(None),
-                _ => Err(format!("column {name} is not text")),
-            };
-            let ts = match fields.iter().find(|(column, _)| column == "ts") {
-                Some((_, Json::Float(value))) => *value,
-                Some((_, Json::Int(value))) => *value as f64,
-                _ => return Err(unsupported("column ts is not a number".to_string())),
-            };
-            let id = match fields.iter().find(|(column, _)| column == "id") {
-                Some((_, Json::Int(value))) => *value,
-                _ => return Err(unsupported("column id is not an integer".to_string())),
-            };
-            out.push(VerdictRow {
-                id,
-                task_id: task_id.to_string(),
-                gate: gate.to_string(),
-                verdict: text("verdict").map_err(unsupported)?,
-                envelope_json: text("envelope_json").map_err(unsupported)?,
-                ts,
-            });
-        }
-        Ok(out)
+        rows.iter()
+            .map(|row| {
+                let fields = row_fields(row).map_err(unsupported)?;
+                let text = |name: &str| match fields.iter().find(|(column, _)| column == name) {
+                    Some((_, Json::Str(value))) => Ok(Some(value.clone())),
+                    Some((_, Json::Null)) => Ok(None),
+                    _ => Err(format!("column {name} is not text")),
+                };
+                let ts = match fields.iter().find(|(column, _)| column == "ts") {
+                    Some((_, Json::Float(value))) => *value,
+                    Some((_, Json::Int(value))) => *value as f64,
+                    _ => return Err(unsupported("column ts is not a number".to_string())),
+                };
+                let id = match fields.iter().find(|(column, _)| column == "id") {
+                    Some((_, Json::Int(value))) => *value,
+                    _ => return Err(unsupported("column id is not an integer".to_string())),
+                };
+                Ok(VerdictRow {
+                    id,
+                    task_id: task_id.to_string(),
+                    gate: gate.to_string(),
+                    verdict: text("verdict").map_err(unsupported)?,
+                    envelope_json: text("envelope_json").map_err(unsupported)?,
+                    ts,
+                })
+            })
+            .collect()
     }
 }
 
 /// One SQLite row as ordered fields typed by the stored value (Python `dict(row)`).
 fn row_fields(row: &SqliteRow) -> Result<Fields, String> {
-    let mut fields = Vec::with_capacity(row.columns().len());
-    for (index, column) in row.columns().iter().enumerate() {
-        let raw = row.try_get_raw(index).map_err(|error| error.to_string())?;
-        let value = if raw.is_null() {
-            Json::Null
-        } else {
-            match raw.type_info().name() {
-                "INTEGER" | "BOOLEAN" => Json::Int(
-                    row.try_get::<i64, _>(index)
-                        .map_err(|error| error.to_string())?,
-                ),
-                "REAL" | "NUMERIC" => Json::Float(
-                    row.try_get::<f64, _>(index)
-                        .map_err(|error| error.to_string())?,
-                ),
-                "TEXT" => Json::Str(
-                    row.try_get::<String, _>(index)
-                        .map_err(|error| error.to_string())?,
-                ),
-                other => {
-                    return Err(format!(
-                        "column {} has unsupported type {other}",
-                        column.name()
-                    ))
+    row.columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let raw = row.try_get_raw(index).map_err(|error| error.to_string())?;
+            let value = if raw.is_null() {
+                Json::Null
+            } else {
+                match raw.type_info().name() {
+                    "INTEGER" | "BOOLEAN" => Json::Int(
+                        row.try_get::<i64, _>(index)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    "REAL" | "NUMERIC" => Json::Float(
+                        row.try_get::<f64, _>(index)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    "TEXT" => Json::Str(
+                        row.try_get::<String, _>(index)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    other => {
+                        return Err(format!(
+                            "column {} has unsupported type {other}",
+                            column.name()
+                        ))
+                    }
                 }
-            }
-        };
-        fields.push((column.name().to_string(), value));
-    }
-    Ok(fields)
+            };
+            Ok((column.name().to_string(), value))
+        })
+        .collect()
 }
 
 /// `TaskStore._row`: parses the JSON columns in place and appends `notes_json` (an object, `{}` for anything else).
 fn python_dict(mut fields: Fields) -> Result<Fields, String> {
-    for (column, default) in JSON_COLUMNS {
-        let slot = fields
-            .iter_mut()
-            .find(|(name, _)| name == column)
-            .ok_or_else(|| format!("row has no column {column}"))?;
-        let text = match &slot.1 {
-            Json::Null => default,
-            Json::Str(text) if text.is_empty() => default,
-            Json::Str(text) => text.as_str(),
-            _ => return Err(format!("{column} is not text")),
-        };
-        let parsed = parse_json(text).map_err(|_| {
-            format!("{column} is not JSON that Rust can prove Python parses the same way")
+    JSON_COLUMNS
+        .into_iter()
+        .try_for_each(|(column, default)| -> Result<(), String> {
+            let slot = fields
+                .iter_mut()
+                .find(|(name, _)| name == column)
+                .ok_or_else(|| format!("row has no column {column}"))?;
+            let text = match &slot.1 {
+                Json::Null => default,
+                Json::Str(text) if text.is_empty() => default,
+                Json::Str(text) => text.as_str(),
+                _ => return Err(format!("{column} is not text")),
+            };
+            let parsed = parse_json(text).map_err(|_| {
+                format!("{column} is not JSON that Rust can prove Python parses the same way")
+            })?;
+            slot.1 = parsed;
+            Ok(())
         })?;
-        slot.1 = parsed;
-    }
     let notes_json = match fields
         .iter()
         .find(|(name, _)| name == "notes")

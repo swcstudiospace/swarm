@@ -16,6 +16,8 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -25,13 +27,14 @@ from swarm.paths import latest_correlation, swarm_dir  # noqa: E402
 from swarm.runlog import read_events, redact_leases  # noqa: E402
 from swarm.script_base import AgentScript, sh  # noqa: E402
 from swarm.taskstore import TaskStore  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 # Same credential shapes as scripts/rev_gate.py SECRET_RES. tests/test_receipt_export.py pins the copy.
 CREDENTIAL_RES = [re.compile(p) for p in (
     r"AKIA[0-9A-Z]{16}", r"\bgh[pousr]_[A-Za-z0-9]{36,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
-# Quoted JSON keys never match SECRET_RES: a quote sits between the name and the colon.
+    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
+# The quoted-value pattern above stops at whitespace. A quoted JSON key may hold a passphrase with spaces.
 JSON_CREDENTIAL_RES = [re.compile(
     r'(?i)"(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)"'
     r'\s*:\s*"([^"\\]{16,})"')]
@@ -56,12 +59,9 @@ def _iso(ts: float | None) -> str | None:
 def _strings(value):
     if isinstance(value, str):
         yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
+    elif isinstance(value, (dict, list)):
+        children = value.values() if isinstance(value, dict) else value
+        yield from chain.from_iterable(map(_strings, children))
 
 
 def _credential(value) -> bool:
@@ -108,11 +108,9 @@ def _state_label(state) -> str:
 def _sha_field(obj) -> str | None:
     if not isinstance(obj, dict):
         return None
-    for key in ("commit", "sha", "git_sha", "head"):
-        val = obj.get(key)
-        if isinstance(val, str) and _SHA.fullmatch(val):
-            return val
-    return None
+
+    return next((val for key in ("commit", "sha", "git_sha", "head")
+                 if isinstance(val := obj.get(key), str) and _SHA.fullmatch(val)), None)
 
 
 def _observed_commit(root: Path) -> str:
@@ -159,23 +157,24 @@ def _gate_task_of(row: dict) -> str | None:
     return gate_task if isinstance(gate_task, str) else None
 
 
+def _decoded_row(record) -> dict:
+    row = dict(record)
+    raw = row.get("findings")
+    if isinstance(raw, str):
+        try:
+            row["findings"] = json.loads(raw)
+        except json.JSONDecodeError:
+            row["findings"] = []
+    return row
+
+
 def _rows(store: TaskStore, task_id: str, gate: str) -> list[dict]:
     try:
         store.get(task_id)
     except SwarmError:
         return []
-    out = []
-    for record in store.conn.execute(
-            "SELECT * FROM verdicts WHERE task_id=? AND gate=? ORDER BY id", (task_id, gate)):
-        row = dict(record)
-        raw = row.get("findings")
-        if isinstance(raw, str):
-            try:
-                row["findings"] = json.loads(raw)
-            except json.JSONDecodeError:
-                row["findings"] = []
-        out.append(row)
-    return out
+    return [_decoded_row(record) for record in store.conn.execute(
+        "SELECT * FROM verdicts WHERE task_id=? AND gate=? ORDER BY id", (task_id, gate))]
 
 
 def _pick_row(store: TaskStore, target: str, gate: str, gate_task_id: str, siblings: list[str]) -> dict | None:
@@ -212,14 +211,11 @@ def _classify_row(store: TaskStore, task_id: str, gate: str, row: dict) -> tuple
 
 def _advisory_file(sdir: Path, gate_task_id: str, target: str, gate: str) -> dict | None:
     """Keyless gate scripts write verdicts/<gate task>.<gate>.json and record no row."""
-    for name in (f"{gate_task_id}.{gate}.json", f"{target}.{gate}.json"):
-        if "/" in name or ".." in name:
-            continue
-        path = sdir / "verdicts" / name
-        env = _load_env(path.read_text(encoding="utf-8")) if path.is_file() else None
-        if env is not None:
-            return env
-    return None
+
+    names = (f"{gate_task_id}.{gate}.json", f"{target}.{gate}.json")
+    paths = (sdir / "verdicts" / name for name in names if "/" not in name and ".." not in name)
+    envs = (_load_env(path.read_text(encoding="utf-8")) for path in paths if path.is_file())
+    return next((env for env in envs if env is not None), None)
 
 
 def _saved_target_verdicts(payload: dict) -> dict[str, str]:
@@ -227,14 +223,9 @@ def _saved_target_verdicts(payload: dict) -> dict[str, str]:
     recorded = payload.get("recorded")
     if not isinstance(recorded, dict):
         return {}
-    out = {}
-    for target, env in recorded.items():
-        if not isinstance(target, str) or not isinstance(env, dict):
-            continue
-        verdict = _payload(env).get("verdict")
-        if isinstance(verdict, str):
-            out[target] = verdict
-    return out
+    return {target: verdict for target, env in recorded.items()
+            if isinstance(target, str) and isinstance(env, dict)
+            and isinstance(verdict := _payload(env).get("verdict"), str)}
 
 
 def _describe(store: TaskStore, target: str, gate: str, row: dict | None, advisory: dict | None, *,
@@ -255,13 +246,9 @@ def _describe(store: TaskStore, target: str, gate: str, row: dict | None, adviso
 
 
 def _siblings(tasks: list[dict], target: str, gate: str) -> list[str]:
-    found = []
-    for task in tasks:
-        notes = task.get("notes_json") or {}
-        targets = notes.get("gate_for") or []
-        if notes.get("gate") == gate and target in targets:
-            found.append(task["task_id"])
-    return found
+    return [task["task_id"] for task in tasks
+            if (notes := task.get("notes_json") or {}).get("gate") == gate
+            and target in (notes.get("gate_for") or [])]
 
 
 def _artifact_commit(store: TaskStore, task_id: str) -> str | None:
@@ -269,14 +256,11 @@ def _artifact_commit(store: TaskStore, task_id: str) -> str | None:
         task = store.get(task_id)
     except SwarmError:
         return None
-    for output in task.get("outputs") or []:
-        if not isinstance(output, dict) or output.get("kind") not in ("commit", "git"):
-            continue
-        for key in ("uri", "digest", "version"):
-            val = output.get(key)
-            if isinstance(val, str) and _SHA.fullmatch(val):
-                return val
-    return None
+
+    candidates = (output.get(key) for output in task.get("outputs") or []
+                  if isinstance(output, dict) and output.get("kind") in ("commit", "git")
+                  for key in ("uri", "digest", "version"))
+    return next((val for val in candidates if isinstance(val, str) and _SHA.fullmatch(val)), None)
 
 
 def _evidence(store: TaskStore, task_id: str) -> tuple[str, int]:
@@ -284,16 +268,10 @@ def _evidence(store: TaskStore, task_id: str) -> tuple[str, int]:
         task = store.get(task_id)
     except SwarmError:
         return "", 0
-    kept, omitted = [], 0
-    for output in task.get("outputs") or []:
-        uri = output.get("uri") if isinstance(output, dict) else None
-        if not isinstance(uri, str):
-            continue
-        if "APPROVED" in uri:
-            omitted += 1
-            continue
-        kept.append(uri)
-    return ", ".join(kept), omitted
+    uris = [uri for output in task.get("outputs") or []
+            if isinstance(output, dict) and isinstance(uri := output.get("uri"), str)]
+    kept = [uri for uri in uris if "APPROVED" not in uri]
+    return ", ".join(kept), len(uris) - len(kept)
 
 
 def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | None], int], list[str], list[dict],
@@ -305,10 +283,11 @@ def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | Non
     """
     commands, index, skipped, meta = [], {}, [], []
     bare: dict[tuple[str, str | None], dict] = {}
-    for event in events:
+
+    def record_event(event: dict) -> None:
         kind = event.get("type") or ""
         if not isinstance(kind, str) or not kind.startswith("script.") or kind.endswith(".error"):
-            continue
+            return
         name = kind.removeprefix("script.")
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         dry = payload.get("dry_run") is True
@@ -326,7 +305,7 @@ def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | Non
                 "verdict": payload.get("verdict") if isinstance(payload.get("verdict"), str) else None,
                 "per_target": _saved_target_verdicts(payload),
             }
-            continue
+            return
         cmd = recorded
         if "APPROVED" in cmd:
             skipped.append(f"{kind} command line contained the approval token and was omitted")
@@ -339,7 +318,7 @@ def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | Non
                     skipped.append(
                         f"{kind} output tail omitted; it contained the approval token "
                         "and could not be preserved")
-            continue
+            return
         if dry and "--dry-run" not in cmd.split():
             cmd = f"{cmd} --dry-run"
         code = payload.get("exit_code")
@@ -348,7 +327,7 @@ def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | Non
             code = {"ok": 0, "fail": 1, "error": 2}.get(status)
         if not isinstance(code, int):
             skipped.append(f"{kind} has no recorded exit_code; it was not turned into a command")
-            continue
+            return
         entry = {"cmd": cmd, "exit_code": code}
         duration = payload.get("duration_s")
         if _number(duration):
@@ -364,6 +343,8 @@ def _commands(events: list[dict]) -> tuple[list[dict], dict[tuple[str, str | Non
         commands.append(entry)
         index[(name, owner)] = slot
         meta.append({"dry": dry, "commit": _sha_field(payload)})
+
+    kernel.each(record_event, events)
     return commands, index, skipped, meta, bare
 
 
@@ -373,23 +354,23 @@ _OCI_REF = re.compile(
 _OCI_DIGEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}")
 
 
+def _recorded_image(path: Path) -> str | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    image = record.get("image")
+    return image if isinstance(image, str) and image.strip() else None
+
+
 def _recorded_images(sdir: Path) -> set[str]:
     """image fields from devops_build_record JSON. Those URIs are not files."""
-    found: set[str] = set()
     directory = sdir / "artifacts"
     if not directory.is_dir():
-        return found
-    for path in directory.glob("*.json"):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        image = record.get("image")
-        if isinstance(image, str) and image.strip():
-            found.add(image)
-    return found
+        return set()
+    return {image for image in map(_recorded_image, directory.glob("*.json")) if image is not None}
 
 
 def _filesystem_path(uri: str) -> bool:
@@ -407,26 +388,21 @@ def _is_image(uri: str, recorded: set[str]) -> bool:
 
 def _files(tasks: list[dict], recorded_images: set[str]) -> tuple[list[str], list[str], int]:
     """File paths, non-file image lines, and a count of paths omitted for the approval token."""
-    found, other = [], []
-    omitted = 0
-    for task in tasks:
-        for output in task.get("outputs") or []:
-            if not isinstance(output, dict):
-                continue
-            uri = output.get("uri")
-            if not isinstance(uri, str) or not uri:
-                continue
-            if "APPROVED" in uri:
-                omitted += 1
-                continue
-            if output.get("kind") == "build.artifact" and _is_image(uri, recorded_images):
-                line = f"non-file artifact {task['task_id']} build.artifact: {uri}"
-                if line not in other:
-                    other.append(line)
-                continue
-            if uri not in found:
-                found.append(uri)
-    return sorted(found), other, omitted
+    outputs = [(task, output) for task in tasks for output in task.get("outputs") or []
+               if isinstance(output, dict) and isinstance(output.get("uri"), str) and output["uri"]]
+    clean = [(task, output) for task, output in outputs if "APPROVED" not in output["uri"]]
+    found: set[str] = set()
+    other: dict[str, None] = {}
+
+    def sort_output(task: dict, output: dict) -> None:
+        uri = output["uri"]
+        if output.get("kind") == "build.artifact" and _is_image(uri, recorded_images):
+            other[f"non-file artifact {task['task_id']} build.artifact: {uri}"] = None
+        else:
+            found.add(uri)
+
+    kernel.each_star(sort_output, clean)
+    return sorted(found), list(other), len(outputs) - len(clean)
 
 
 def _canned() -> dict:
@@ -462,6 +438,39 @@ def _checked_commit(info: dict, row: dict | None, advisory: dict | None, store: 
     return found or "not recorded"
 
 
+def _ungated_line(store: TaskStore, task_id: str, gate: str) -> str:
+    """The unverified line for a required gate that has no gate task."""
+    try:
+        row = store.latest_verdicts(task_id).get(gate)
+    except SwarmError:
+        row = None
+    if row is None:
+        return f"{gate} gate on {task_id} was not run; no verdict row"
+    signature, recorded = _classify_row(store, task_id, gate, row)
+    return (f"{gate} gate on {task_id} recorded signature {signature}; recorded {recorded}; "
+            "execution evidence is missing (no gate task)")
+
+
+def _task_lines(store: TaskStore, task: dict) -> Iterator[str]:
+    """State, title and finding lines for one task."""
+    yield f"task {task['task_id']} state: {_state_label(task.get('state'))}"
+    title = _display(task.get("title") or "")
+    if title is None:
+        yield f"task {task['task_id']} title omitted; it contained the approval token and could not be preserved"
+    else:
+        yield f"task {task['task_id']} title: {title}"
+    try:
+        verdicts = store.latest_verdicts(task["task_id"])
+    except SwarmError:
+        verdicts = {}
+    summaries = ((gate, finding.get("summary")) for gate, row in verdicts.items()
+                 for finding in row.get("findings") or [] if isinstance(finding, dict))
+    yield from (
+        f"finding {task['task_id']} {gate}: {shown}" if (shown := _display(summary))
+        else f"finding {task['task_id']} {gate} omitted; it contained the approval token and could not be preserved"
+        for gate, summary in summaries if isinstance(summary, str) and summary)
+
+
 def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id: str, root: Path) -> dict:
     sdir = swarm_dir(root, create=False)
     commands, index, skipped, meta, bare = _commands(events)
@@ -474,11 +483,12 @@ def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id
     if not tasks:
         unverified.append("no tasks in the task store; no gates were run and none were invented")
     covered: set[tuple[str, str]] = set()
-    for task in tasks:
+
+    def report_gate_task(task: dict) -> None:
         notes = task.get("notes_json") or {}
         gate = notes.get("gate")
         if not isinstance(gate, str):
-            continue
+            return
         targets = [t for t in (notes.get("gate_for") or []) if isinstance(t, str)]
         script = GATE_EVENT.get(gate)
         key = (script, task["task_id"]) if script else None
@@ -490,7 +500,8 @@ def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id
         else:
             info = {"dry": False, "commit": None}
         ran = slot is not None or (key is not None and key in bare)
-        for target in targets:
+
+        def report_target(target: str) -> None:
             covered.add((target, gate))
             siblings = _siblings(tasks, target, gate)
             row = _pick_row(store, target, gate, task["task_id"], siblings)
@@ -509,15 +520,17 @@ def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id
             if signature == "not run":
                 unverified.append(
                     f"{gate} gate task {task['task_id']} for {target} was not run; commit {commit}")
-                continue
+                return
             sim = " simulation;" if info["dry"] else ""
             sentence = (f"{gate} gate task {task['task_id']} for {target} is advisory;{sim} "
                         f"signature {signature}; recorded {recorded}; commit {commit}{tail}")
             if slot is None:
                 missing = "command line was not recorded" if ran else "no script run recorded"
                 unverified.append(sentence + f"; {missing}")
-                continue
+                return
             claims.append({"claim": sentence, "evidence_command_index": slot})
+
+        kernel.each(report_target, targets)
         if key is not None and key in bare:
             summary = info.get("summary") if isinstance(info.get("summary"), str) else None
             if summary:
@@ -530,47 +543,15 @@ def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id
             combined = info.get("verdict") if isinstance(info.get("verdict"), str) else None
             if combined:
                 unverified.append(f"script {script} combined verdict: {_recorded_word(combined)}")
-    for task in tasks:
-        if (task.get("notes_json") or {}).get("gate"):
-            continue
-        for gate in store.required_gates(task["task_id"]):
-            if (task["task_id"], gate) in covered:
-                continue
-            row = None
-            try:
-                row = store.latest_verdicts(task["task_id"]).get(gate)
-            except SwarmError:
-                row = None
-            if row is None:
-                unverified.append(f"{gate} gate on {task['task_id']} was not run; no verdict row")
-                continue
-            signature, recorded = _classify_row(store, task["task_id"], gate, row)
-            unverified.append(
-                f"{gate} gate on {task['task_id']} recorded signature {signature}; recorded {recorded}; "
-                "execution evidence is missing (no gate task)")
-    for task in tasks:
-        unverified.append(f"task {task['task_id']} state: {_state_label(task.get('state'))}")
-        title = _display(task.get("title") or "")
-        if title is None:
-            unverified.append(
-                f"task {task['task_id']} title omitted; it contained the approval token and could not be preserved")
-        else:
-            unverified.append(f"task {task['task_id']} title: {title}")
-        try:
-            verdicts = store.latest_verdicts(task["task_id"])
-        except SwarmError:
-            verdicts = {}
-        for gate, row in verdicts.items():
-            for finding in row.get("findings") or []:
-                summary = finding.get("summary") if isinstance(finding, dict) else None
-                if isinstance(summary, str) and summary:
-                    shown = _display(summary)
-                    if shown:
-                        unverified.append(f"finding {task['task_id']} {gate}: {shown}")
-                    else:
-                        unverified.append(
-                            f"finding {task['task_id']} {gate} omitted; "
-                            "it contained the approval token and could not be preserved")
+
+    kernel.each(report_gate_task, tasks)
+    unverified.extend(
+        _ungated_line(store, task["task_id"], gate)
+        for task in tasks if not (task.get("notes_json") or {}).get("gate")
+        for gate in store.required_gates(task["task_id"])
+        if (task["task_id"], gate) not in covered
+    )
+    unverified.extend(chain.from_iterable(_task_lines(store, task) for task in tasks))
     files_changed, non_files, omitted_files = _files(tasks, _recorded_images(sdir))
     unverified.extend(non_files)
     if omitted_files:
@@ -578,9 +559,11 @@ def _receipt(store: TaskStore, tasks: list[dict], events: list[dict], *, task_id
             f"omitted {omitted_files} files_changed entry that contained the approval token "
             "and could not be preserved")
     unverified.extend(unverified_extra)
-    for i, command in enumerate(commands):
-        if "duration_s" not in command:
-            unverified.append(f"command {i} ({command['cmd']}) has no recorded duration_s")
+    unverified.extend(
+        f"command {i} ({command['cmd']}) has no recorded duration_s"
+        for i, command in enumerate(commands)
+        if "duration_s" not in command
+    )
     observed = _observed_commit(root)
     if observed != "not recorded":
         unverified.append(
@@ -629,10 +612,13 @@ def _guard(receipt: dict) -> dict:
 
 def _clip_tails(receipt: dict, limit: int = 500) -> dict:
     """Shorten output after the credential scan, so a secret past the cap still refuses the write."""
-    for command in receipt["commands"]:
+
+    def clip_tail(command: dict) -> None:
         tail = command.get("output_tail")
         if isinstance(tail, str) and len(tail) > limit:
             command["output_tail"] = tail[:limit]
+
+    kernel.each(clip_tail, receipt["commands"])
     return receipt
 
 

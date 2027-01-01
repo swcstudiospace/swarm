@@ -68,16 +68,15 @@ try {
   // The browser artifact may import only its own relative files, never an npm package or a Node
   // built-in. Matches `from "x"`, `import "x"` at the start of a line, and `import("x")`.
   const specifier = /(?:\bfrom\s+|\bimport\s*\(\s*|^\s*import\s*)["']([^"']+)["']/gm;
-  for (const name of readdirSync(staging)) {
-    if (!name.endsWith(".js")) continue;
-    const source = readFileSync(join(staging, name), "utf8");
-    for (const match of source.matchAll(specifier)) {
-      const target = match[1];
-      if (!target.startsWith("./") && !target.startsWith("../")) {
-        throw new Error(`${name} imports a non-relative module: ${target}`);
-      }
-    }
-  }
+  readdirSync(staging)
+    .filter((name) => name.endsWith(".js"))
+    .forEach((name) => {
+      const source = readFileSync(join(staging, name), "utf8");
+      const external = Array.from(source.matchAll(specifier), (match) => match[1]).find(
+        (target) => !target.startsWith("./") && !target.startsWith("../"),
+      );
+      if (external !== undefined) throw new Error(`${name} imports a non-relative module: ${external}`);
+    });
 
   rmSync(out, { recursive: true, force: true });
   renameSync(staging, out);
@@ -89,8 +88,10 @@ try {
 }
 if (failure !== null) fail(failure);
 
-for (const name of readdirSync(out).sort()) {
-  const bytes = readFileSync(join(out, name));
-  const hash = createHash("sha256").update(bytes).digest("hex");
-  console.log(`${hash}  generated/${name}`);
-}
+readdirSync(out)
+  .sort()
+  .forEach((name) => {
+    const bytes = readFileSync(join(out, name));
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    console.log(`${hash}  generated/${name}`);
+  });

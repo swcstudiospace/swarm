@@ -378,6 +378,8 @@ impl TaskStoreWriter {
             .begin()
             .await
             .map_err(|error| IngestError::store(&error))?;
+        // The decision's clock is read under the write lock, not before the wait for it.
+        let now = source.decision_clock(now);
         match run(&mut tx, request, now, source, &keys, check).await {
             Ok(applied) => {
                 tx.commit()
@@ -503,35 +505,42 @@ async fn snapshot(
     // runs. That is every IN_REVIEW task of the correlation now, and this one when its result reports IN_REVIEW.
     let mut rows: Vec<VerdictRow> = Vec::new();
     let mut verify: Vec<i64> = Vec::new();
-    for row in &tasks {
-        let Some(id) = text_of(row, "task_id")? else {
-            return Err(IngestError::unproven("a task without an id"));
-        };
-        let in_review = text_of(row, "state")? == Some("IN_REVIEW");
-        if !(in_review || (id == task_id && reports_review)) {
-            continue;
-        }
-        let target = TaskFacts::from_row(
-            id,
-            &correlation,
-            text_of(row, "risk_class")?,
-            text_of(row, "notes")?,
-        )
-        .map_err(|unsupported| IngestError::unproven(unsupported.to_string()))?;
-        let found = tx
-            .verdict_rows(id, target.verdicts_since)
-            .await
-            .map_err(store)?;
-        let mut newest: Vec<(&str, i64)> = Vec::new();
-        for row in &found {
-            match newest.iter_mut().find(|(gate, _)| *gate == row.gate) {
-                Some(slot) => slot.1 = slot.1.max(row.id),
-                None => newest.push((&row.gate, row.id)),
+    let owner = &correlation;
+    let _ = gsd_continuum::try_fold_async(
+        &tasks,
+        (&mut rows, &mut verify, &mut *tx),
+        move |(rows, verify, tx), row| async move {
+            let Some(id) = text_of(row, "task_id")? else {
+                return Err(IngestError::unproven("a task without an id"));
+            };
+            let in_review = text_of(row, "state")? == Some("IN_REVIEW");
+            if !(in_review || (id == task_id && reports_review)) {
+                return Ok(std::ops::ControlFlow::Continue((rows, verify, tx)));
             }
-        }
-        verify.extend(newest.iter().map(|(_, id)| *id));
-        rows.extend(found);
-    }
+            let target = TaskFacts::from_row(
+                id,
+                owner,
+                text_of(row, "risk_class")?,
+                text_of(row, "notes")?,
+            )
+            .map_err(|unsupported| IngestError::unproven(unsupported.to_string()))?;
+            let found = tx
+                .verdict_rows(id, target.verdicts_since)
+                .await
+                .map_err(store)?;
+            let mut newest: Vec<(&str, i64)> = Vec::new();
+            found.iter().for_each(|row| {
+                match newest.iter_mut().find(|(gate, _)| *gate == row.gate) {
+                    Some(slot) => slot.1 = slot.1.max(row.id),
+                    None => newest.push((&row.gate, row.id)),
+                }
+            });
+            verify.extend(newest.iter().map(|(_, id)| *id));
+            rows.extend(found);
+            Ok::<_, IngestError>(std::ops::ControlFlow::<(), _>::Continue((rows, verify, tx)))
+        },
+    )
+    .await?;
 
     // The rows the gate check of a gate task's IN_REVIEW result reads: every row of `(target, gate)`, whatever its `ts`.
     if reports_review {
@@ -539,29 +548,40 @@ async fn snapshot(
         if let (Some(Json::Str(gate)), Some(Json::Arr(targets))) =
             (obj_get(&notes, "gate"), obj_get(&notes, "gate_for"))
         {
-            for target in targets {
-                let Json::Str(target) = target else {
-                    continue;
-                };
-                for row in tx.gate_verdict_rows(target, gate).await.map_err(store)? {
-                    verify.push(row.id);
-                    if !rows.iter().any(|known| known.id == row.id) {
-                        rows.push(row);
-                    }
-                }
-            }
+            let _ = gsd_continuum::try_fold_async(
+                targets,
+                (&mut verify, &mut rows, &mut *tx),
+                move |(verify, rows, tx), target| async move {
+                    let Json::Str(target) = target else {
+                        return Ok(std::ops::ControlFlow::<(), _>::Continue((verify, rows, tx)));
+                    };
+                    let found = tx.gate_verdict_rows(target, gate).await.map_err(store)?;
+                    found.into_iter().for_each(|row| {
+                        verify.push(row.id);
+                        if !rows.iter().any(|known| known.id == row.id) {
+                            rows.push(row);
+                        }
+                    });
+                    Ok::<_, IngestError>(std::ops::ControlFlow::<(), _>::Continue((
+                        verify, rows, tx,
+                    )))
+                },
+            )
+            .await?;
         }
     }
 
-    let mut verdicts = Vec::with_capacity(rows.len());
-    for row in rows {
-        let checked = verify.contains(&row.id);
-        let mut entry = VerdictFacts::new(row, false);
-        if checked {
-            entry.sig_ok = keys.row_sig_ok(&entry).map_err(store)?;
-        }
-        verdicts.push(entry);
-    }
+    let verdicts = rows
+        .into_iter()
+        .map(|row| {
+            let checked = verify.contains(&row.id);
+            let mut entry = VerdictFacts::new(row, false);
+            if checked {
+                entry.sig_ok = keys.row_sig_ok(&entry).map_err(store)?;
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>, IngestError>>()?;
 
     let digest = match &request.result {
         Ok(result) => Some(sha256_hex(&compact_json(result))),
@@ -597,47 +617,49 @@ async fn snapshot(
 fn writer_ops(ops: Vec<IngestOp>) -> Result<(Vec<WriterOp>, Vec<EmitEvent>), IngestError> {
     let mut writes = Vec::with_capacity(ops.len());
     let mut events = Vec::new();
-    for op in ops {
-        writes.push(match op {
-            IngestOp::Transition { task_id, plan } => WriterOp::Transition {
-                task_id,
-                // Every audit row of a plan is by one actor (`PlanValidator` checks it); an empty plan fails the validator.
-                actor: plan
-                    .audit
-                    .first()
-                    .map(|row| row.actor.clone())
-                    .unwrap_or_default(),
-                plan,
-            },
-            IngestOp::SetNotes { task_id, entries } => WriterOp::SetNotes {
-                task_id,
-                set: entries,
-            },
-            IngestOp::AddArtifact(artifact) => WriterOp::AddArtifact {
-                task_id: artifact.task_id,
-                kind: artifact.kind,
-                uri: artifact.uri,
-                version: artifact.version,
-                digest: artifact.digest,
-                producer: artifact.producer,
-            },
-            IngestOp::AppendFeedback { task_id, entry } => {
-                WriterOp::AppendFeedback { task_id, entry }
-            }
-            IngestOp::CreateTask(task) => WriterOp::CreateTask(new_task(&task)?),
-            IngestOp::SetDependsOn {
-                task_id,
-                depends_on,
-            } => WriterOp::SetDependsOn {
-                task_id,
-                depends_on,
-            },
-            IngestOp::Emit(event) => {
-                events.push(event);
-                continue;
-            }
-        });
-    }
+    ops.into_iter()
+        .try_for_each(|op| -> Result<(), IngestError> {
+            writes.push(match op {
+                IngestOp::Transition { task_id, plan } => WriterOp::Transition {
+                    task_id,
+                    // Every audit row of a plan is by one actor (`PlanValidator` checks it); an empty plan fails the validator.
+                    actor: plan
+                        .audit
+                        .first()
+                        .map(|row| row.actor.clone())
+                        .unwrap_or_default(),
+                    plan,
+                },
+                IngestOp::SetNotes { task_id, entries } => WriterOp::SetNotes {
+                    task_id,
+                    set: entries,
+                },
+                IngestOp::AddArtifact(artifact) => WriterOp::AddArtifact {
+                    task_id: artifact.task_id,
+                    kind: artifact.kind,
+                    uri: artifact.uri,
+                    version: artifact.version,
+                    digest: artifact.digest,
+                    producer: artifact.producer,
+                },
+                IngestOp::AppendFeedback { task_id, entry } => {
+                    WriterOp::AppendFeedback { task_id, entry }
+                }
+                IngestOp::CreateTask(task) => WriterOp::CreateTask(new_task(&task)?),
+                IngestOp::SetDependsOn {
+                    task_id,
+                    depends_on,
+                } => WriterOp::SetDependsOn {
+                    task_id,
+                    depends_on,
+                },
+                IngestOp::Emit(event) => {
+                    events.push(event);
+                    return Ok(());
+                }
+            });
+            Ok(())
+        })?;
     Ok((writes, events))
 }
 

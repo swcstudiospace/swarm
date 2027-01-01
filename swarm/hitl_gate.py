@@ -23,6 +23,7 @@ from .hitl_ledger import (
     open_blocking_ids,
     render_markdown,
 )
+from .continuum import kernel
 
 __all__ = ["DispatchBlocked", "HitlGate", "check_dispatch", "queue_presentation"]
 
@@ -96,20 +97,18 @@ def check_dispatch(ledger: HitlLedger, phase: str, step_id: str) -> None:
 
 def queue_presentation(ledger: HitlLedger) -> list[dict[str, Any]]:
     """Deterministic queue view of OPEN blocking items."""
-    out: list[dict[str, Any]] = []
-    for item in sorted(ledger.items, key=lambda entry: entry.id):
-        if item.blocking and item.status == "OPEN":
-            out.append(
-                {
-                    "id": item.id,
-                    "phase": item.phase,
-                    "header": item.header,
-                    "question": item.question,
-                    "default": item.default,
-                    "blocking_ids": [item.id],
-                }
-            )
-    return out
+    return [
+        {
+            "id": item.id,
+            "phase": item.phase,
+            "header": item.header,
+            "question": item.question,
+            "default": item.default,
+            "blocking_ids": [item.id],
+        }
+        for item in sorted(ledger.items, key=lambda entry: entry.id)
+        if item.blocking and item.status == "OPEN"
+    ]
 
 
 class HitlGate:
@@ -146,17 +145,20 @@ class HitlGate:
         self._persist(ledger)
         targets = list(self._artifacts if artifacts is None else artifacts)
         cleaned = answer.strip()
-        for path in targets:
+
+        def write_answer(path: Path) -> None:
             self._write_artifact(path, item_id, cleaned)
+
+        kernel.each(write_answer, targets)
         return next(item for item in ledger.items if item.id == item_id)
 
     def on_timeout(self, item_id: str) -> HitlItem:
         """A timeout never resolves an item: the status/answer stay untouched and the item is returned."""
         ledger = self._load()
-        for item in ledger.items:
-            if item.id == item_id:
-                return item
-        raise ValueError(f"unknown HITL item {item_id!r}")
+        found = next((item for item in ledger.items if item.id == item_id), None)
+        if found is None:
+            raise ValueError(f"unknown HITL item {item_id!r}")
+        return found
 
     def blocking(self, phase: str | None = None) -> list[HitlItem]:
         """OPEN blocking items (optionally narrowed to one phase)."""
@@ -188,28 +190,20 @@ class HitlGate:
             end = len(lines)
         else:
             start = heading_index + 1
-            end = len(lines)
-            for index in range(start, len(lines)):
-                if _HEADING_LINE.match(lines[index].strip()):
-                    end = index
-                    break
+            end = next(
+                (index for index in range(start, len(lines)) if _HEADING_LINE.match(lines[index].strip())),
+                len(lines),
+            )
 
-        entries: dict[str, str] = {}
-        kept: list[str] = []
-        insert_at: int | None = None
-        for line in lines[start:end]:
-            parsed = _parse_answer_line(line)
-            if parsed is None:
-                kept.append(line)
-                continue
-            if insert_at is None:
-                insert_at = len(kept)
-            entries[parsed[0]] = parsed[1]
+        section = lines[start:end]
+        parsed = [_parse_answer_line(line) for line in section]
+        kept = [line for line, answer in zip(section, parsed) if answer is None]
+        entries = dict(answer for answer in parsed if answer is not None)
         entries[item_id] = answer_text
+        # Every line before the first answer is kept, so its section index is also its index in `kept`.
+        insert_at = next((index for index, answer in enumerate(parsed) if answer is not None), None)
         if insert_at is None:
-            insert_at = len(kept)
-            while insert_at > 0 and kept[insert_at - 1].strip() == "":
-                insert_at -= 1
+            insert_at = next((i for i in range(len(kept), 0, -1) if kept[i - 1].strip()), 0)
         answer_lines = [f"- {key}: {entries[key]}" for key in sorted(entries)]
         new_section = kept[:insert_at] + answer_lines + kept[insert_at:]
         new_lines = lines[:start] + new_section + lines[end:]

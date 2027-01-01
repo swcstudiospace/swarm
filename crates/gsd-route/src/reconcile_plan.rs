@@ -386,15 +386,12 @@ impl SimTask {
 
 /// `RERUN_SUFFIX.sub("", task_id)`: the id without its trailing `.r<digits>` groups.
 fn lineage_base(task_id: &str) -> &str {
-    let mut base = task_id;
-    while let Some(at) = base.rfind(RERUN_MARK) {
-        let digits = &base[at + RERUN_MARK.len()..];
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            break;
-        }
-        base = &base[..at];
-    }
-    base
+    std::iter::successors(Some(task_id), |base| {
+        let (head, digits) = base.rsplit_once(RERUN_MARK)?;
+        (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(head)
+    })
+    .last()
+    .unwrap_or(task_id)
 }
 
 /// `_rerun_index`: `N` for `<base>.rN`, 0 for the original gate task.
@@ -512,64 +509,47 @@ impl<'a> Sim<'a> {
             return self.verdicts.to_vec();
         };
         // Latest owned-other row per target, using that target's current facts.
-        let mut keep_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut candidates: std::collections::HashMap<String, Vec<&VerdictFacts>> =
-            std::collections::HashMap::new();
-        for facts in self.verdicts.iter() {
-            if facts.row.task_id != task.task_id
+        let owned_other = |facts: &VerdictFacts| {
+            facts.row.task_id != task.task_id
                 && facts.row.gate == gate
                 && targets.contains(&facts.row.task_id)
-            {
-                candidates
-                    .entry(facts.row.task_id.clone())
-                    .or_default()
-                    .push(facts);
-            }
-        }
-        for (target_id, rows) in candidates {
-            let Ok(target) = self.task_facts(&target_id) else {
-                continue;
-            };
-            let mut mine: Vec<&VerdictFacts> = rows
-                .into_iter()
-                .filter(|facts| facts.row.ts >= target.verdicts_since)
-                .collect();
-            mine.sort_by_key(|facts| facts.row.id);
-            let Some(latest) = mine.last() else {
-                continue;
-            };
-            let issued_here = match &latest.envelope {
-                EnvelopeState::Valid(envelope) => matches!(
-                    &envelope.gate_task,
-                    GateTask::Task(issuer) if issuer == &task.task_id
-                ),
-                _ => false,
-            };
-            if !issued_here {
-                continue;
-            }
-            match check_row(&target, &gate, Some(latest), self.now) {
-                Ok(CheckOutcome::Fail) => {
-                    keep_ids.insert(latest.row.id);
-                }
-                Ok(_) => {}
-                Err(Unsupported(_)) => {
-                    keep_ids.insert(latest.row.id);
-                }
-            }
-        }
+        };
+        let mut candidates: std::collections::HashMap<&str, Vec<&VerdictFacts>> =
+            std::collections::HashMap::new();
         self.verdicts
             .iter()
-            .filter(|facts| {
-                if facts.row.task_id != task.task_id
-                    && facts.row.gate == gate
-                    && targets.contains(&facts.row.task_id)
-                {
-                    keep_ids.contains(&facts.row.id)
-                } else {
-                    true
+            .filter(|facts| owned_other(facts))
+            .for_each(|facts| {
+                candidates
+                    .entry(facts.row.task_id.as_str())
+                    .or_default()
+                    .push(facts);
+            });
+        let keep_ids: std::collections::HashSet<i64> = candidates
+            .into_iter()
+            .filter_map(|(target_id, rows)| {
+                let target = self.task_facts(target_id).ok()?;
+                let latest = rows
+                    .into_iter()
+                    .filter(|facts| facts.row.ts >= target.verdicts_since)
+                    .max_by_key(|facts| facts.row.id)?;
+                let issued_here = matches!(
+                    &latest.envelope,
+                    EnvelopeState::Valid(envelope)
+                        if matches!(&envelope.gate_task, GateTask::Task(issuer) if issuer == &task.task_id)
+                );
+                if !issued_here {
+                    return None;
+                }
+                match check_row(&target, &gate, Some(latest), self.now) {
+                    Ok(CheckOutcome::Fail) | Err(Unsupported(_)) => Some(latest.row.id),
+                    Ok(_) => None,
                 }
             })
+            .collect();
+        self.verdicts
+            .iter()
+            .filter(|facts| !owned_other(facts) || keep_ids.contains(&facts.row.id))
             .cloned()
             .collect()
     }
@@ -611,14 +591,14 @@ impl<'a> Sim<'a> {
             .map_err(|refusal| NotStarted(refusal.message))?;
         let task = self.find_mut(task_id)?;
         task.state = plan.to.clone();
-        for (name, value) in &plan.columns {
-            match (name.as_str(), value) {
+        plan.columns
+            .iter()
+            .for_each(|(name, value)| match (name.as_str(), value) {
                 ("attempt", _) => task.attempt = value.clone(),
                 ("rework_loops", _) => task.rework_loops = value.clone(),
                 ("notes", Json::Obj(notes)) => task.notes = notes.clone(),
                 _ => {}
-            }
-        }
+            });
         self.ops.push(ReconcileOp::Transition {
             task_id: task_id.to_string(),
             plan: plan.clone(),
@@ -712,6 +692,14 @@ impl<'a> Sim<'a> {
                 .push(format!("{task_id}: ESCALATED after {before} rework loops"));
             return Ok(());
         }
+        let notes = &self.find(task_id)?.notes;
+        if obj_get(notes, "workbook_steps").is_some_and(|steps| *steps != Json::Null)
+            || obj_get(notes, "workbook_ref").is_some_and(truthy)
+        {
+            return Err(NotStarted(
+                "the rework of a workbook task's steps is Python's".to_string(),
+            ));
+        }
         self.transition(task_id, "IN_PROGRESS", "rework loop")?;
         let Json::Int(loops) = self.find(task_id)?.rework_loops else {
             return Err(NotStarted("rework_loops is not an integer".to_string()));
@@ -726,54 +714,60 @@ impl<'a> Sim<'a> {
     /// Reopens the gate tasks that target `task_id`: one rerun per lineage, cloned from its latest member.
     fn rerun_lineages(&mut self, task_id: &str) -> Result<Vec<Created>, NotStarted> {
         let mut lineages: Vec<(String, Vec<String>)> = Vec::new();
-        for index in 0..self.tasks.len() {
-            let member = &self.tasks[index];
-            let targeted = member.gate_for.iter().any(|target| target == task_id)
-                || (member.gate.as_deref().is_none_or(str::is_empty)
-                    && member.depends_on.iter().any(|dep| dep == task_id)
-                    && self.task_facts(&member.task_id)?.required_gates.is_empty());
-            if !targeted {
-                continue;
-            }
-            let base = lineage_base(&member.task_id).to_string();
-            let id = member.task_id.clone();
-            match lineages.iter_mut().find(|(known, _)| *known == base) {
-                Some((_, ids)) => ids.push(id),
-                None => lineages.push((base, vec![id])),
-            }
-        }
-        let mut created: Vec<Created> = Vec::new();
-        for (base, member_ids) in lineages {
-            let mut latest: Option<(&str, u64)> = None;
-            for id in &member_ids {
-                let index = rerun_index(id)?;
-                if latest.is_none_or(|(_, best)| index > best) {
-                    latest = Some((id.as_str(), index));
+        self.tasks
+            .iter()
+            .try_for_each(|member| -> Result<(), NotStarted> {
+                let targeted = member.gate_for.iter().any(|target| target == task_id)
+                    || (member.gate.as_deref().is_none_or(str::is_empty)
+                        && member.depends_on.iter().any(|dep| dep == task_id)
+                        && self.task_facts(&member.task_id)?.required_gates.is_empty());
+                if !targeted {
+                    return Ok(());
                 }
-            }
-            let Some((latest_id, index)) = latest else {
-                continue;
-            };
-            let source = self.find(latest_id)?.clone();
-            if !RERUN_STATES.contains(&source.state.as_str()) {
-                continue;
-            }
-            let next = index
-                .checked_add(1)
-                .ok_or_else(|| NotStarted("a rerun index beyond u64".to_string()))?;
-            let new_id = format!("{base}{RERUN_MARK}{next}");
-            if self.tasks.iter().any(|task| task.task_id == new_id)
-                || self.other_tasks.iter().any(|task| task.task_id == new_id)
-            {
-                return Err(NotStarted(format!("the rerun id {new_id} exists")));
-            }
-            self.create_rerun(&new_id, &source)?;
-            created.push(Created {
-                task_id: new_id,
-                gate: source.gate.clone(),
-                members: member_ids,
-            });
-        }
+                let base = lineage_base(&member.task_id);
+                let id = member.task_id.clone();
+                match lineages.iter_mut().find(|(known, _)| known == base) {
+                    Some((_, ids)) => ids.push(id),
+                    None => lineages.push((base.to_string(), vec![id])),
+                }
+                Ok(())
+            })?;
+        let mut created: Vec<Created> = Vec::new();
+        lineages
+            .into_iter()
+            .try_for_each(|(base, member_ids)| -> Result<(), NotStarted> {
+                // The first member with the highest rerun index.
+                let latest = member_ids.iter().try_fold(None, |latest, id| {
+                    let index = rerun_index(id)?;
+                    Ok::<_, NotStarted>(match latest {
+                        Some((_, best)) if index <= best => latest,
+                        _ => Some((id.as_str(), index)),
+                    })
+                })?;
+                let Some((latest_id, index)) = latest else {
+                    return Ok(());
+                };
+                let source = self.find(latest_id)?.clone();
+                if !RERUN_STATES.contains(&source.state.as_str()) {
+                    return Ok(());
+                }
+                let next = index
+                    .checked_add(1)
+                    .ok_or_else(|| NotStarted("a rerun index beyond u64".to_string()))?;
+                let new_id = format!("{base}{RERUN_MARK}{next}");
+                if self.tasks.iter().any(|task| task.task_id == new_id)
+                    || self.other_tasks.iter().any(|task| task.task_id == new_id)
+                {
+                    return Err(NotStarted(format!("the rerun id {new_id} exists")));
+                }
+                self.create_rerun(&new_id, &source)?;
+                created.push(Created {
+                    task_id: new_id,
+                    gate: source.gate.clone(),
+                    members: member_ids,
+                });
+                Ok(())
+            })?;
         Ok(created)
     }
 
@@ -861,50 +855,49 @@ impl<'a> Sim<'a> {
                 )
             })
             .collect();
-        for (task_id, state, depends_on) in &rows {
-            if state == "DONE" {
-                continue;
-            }
-            let release_rerun = created
-                .iter()
-                .any(|rerun| rerun.task_id == *task_id && rerun.gate.as_deref() == Some("release"));
-            let upstream = if release_rerun {
-                ancestors(depends_on, &rows)
-            } else {
-                Vec::new()
-            };
-            let waits_for = |rerun: &Created| {
-                let after_member = rerun
-                    .members
+        rows.iter()
+            .filter(|(_, state, _)| state != "DONE")
+            .try_for_each(|(task_id, _, depends_on)| -> Result<(), NotStarted> {
+                let release_rerun = created.iter().any(|rerun| {
+                    rerun.task_id == *task_id && rerun.gate.as_deref() == Some("release")
+                });
+                let upstream = if release_rerun {
+                    ancestors(depends_on, &rows)
+                } else {
+                    Vec::new()
+                };
+                let waits_for = |rerun: &Created| {
+                    let after_member = rerun
+                        .members
+                        .iter()
+                        .any(|member| depends_on.contains(member));
+                    let release_waits = release_rerun
+                        && (rerun
+                            .gate
+                            .as_deref()
+                            .is_some_and(|gate| !gate.is_empty() && gate != "release")
+                            || upstream.iter().any(|id| id == lineage_base(&rerun.task_id)));
+                    rerun.task_id != *task_id
+                        && !depends_on.contains(&rerun.task_id)
+                        && (after_member || release_waits)
+                };
+                let extra: Vec<String> = created
                     .iter()
-                    .any(|member| depends_on.contains(member));
-                let release_waits = release_rerun
-                    && (rerun
-                        .gate
-                        .as_deref()
-                        .is_some_and(|gate| !gate.is_empty() && gate != "release")
-                        || upstream.iter().any(|id| id == lineage_base(&rerun.task_id)));
-                rerun.task_id != *task_id
-                    && !depends_on.contains(&rerun.task_id)
-                    && (after_member || release_waits)
-            };
-            let extra: Vec<String> = created
-                .iter()
-                .filter(|rerun| waits_for(rerun))
-                .map(|rerun| rerun.task_id.clone())
-                .collect();
-            if extra.is_empty() {
-                continue;
-            }
-            let mut merged = depends_on.clone();
-            merged.extend(extra);
-            self.find_mut(task_id)?.depends_on = merged.clone();
-            self.ops.push(ReconcileOp::SetDependsOn {
-                task_id: task_id.clone(),
-                depends_on: merged,
-            });
-        }
-        Ok(())
+                    .filter(|rerun| waits_for(rerun))
+                    .map(|rerun| rerun.task_id.clone())
+                    .collect();
+                if extra.is_empty() {
+                    return Ok(());
+                }
+                let mut merged = depends_on.clone();
+                merged.extend(extra);
+                self.find_mut(task_id)?.depends_on = merged.clone();
+                self.ops.push(ReconcileOp::SetDependsOn {
+                    task_id: task_id.clone(),
+                    depends_on: merged,
+                });
+                Ok(())
+            })
     }
 
     /// No required gate is missing: approve, or skip under `--advisory`.
@@ -1006,16 +999,18 @@ impl<'a> Sim<'a> {
 fn ancestors(depends_on: &[String], rows: &[(String, String, Vec<String>)]) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut frontier: Vec<String> = depends_on.to_vec();
-    while let Some(dep) = frontier.pop() {
-        if seen.contains(&dep) {
-            continue;
-        }
-        let Some((_, _, next)) = rows.iter().find(|(id, _, _)| *id == dep) else {
-            continue;
+    gsd_continuum::unfold(|| {
+        let Some(dep) = frontier.pop() else {
+            return Some(());
         };
-        seen.push(dep);
-        frontier.extend(next.iter().cloned());
-    }
+        if !seen.contains(&dep) {
+            if let Some((_, _, next)) = rows.iter().find(|(id, _, _)| *id == dep) {
+                seen.push(dep);
+                frontier.extend(next.iter().cloned());
+            }
+        }
+        None
+    });
     seen
 }
 
@@ -1042,9 +1037,9 @@ pub fn plan_reconcile(
         .filter(|task| task.state == "IN_REVIEW")
         .map(|task| task.task_id.clone())
         .collect();
-    for task_id in &queue {
-        sim.reconcile_one(task_id, approve)?;
-    }
+    queue
+        .iter()
+        .try_for_each(|task_id| sim.reconcile_one(task_id, approve))?;
     Ok(ReconcilePlan {
         ops: sim.ops,
         notes_log: sim.notes_log,
@@ -1692,6 +1687,55 @@ mod tests {
                 plan_reconcile(&shuffled, true, case.now),
                 Ok(want),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rework_of_a_workbook_task_is_left_to_python() {
+        let reworks = |plan: &ReconcilePlan| {
+            plan.ops.iter().find_map(|op| match op {
+                ReconcileOp::Transition { task_id, plan } if plan.to == "CHANGES_REQUESTED" => {
+                    Some(task_id.clone())
+                }
+                _ => None,
+            })
+        };
+        let (case, task_id) = cases()
+            .into_iter()
+            .filter(|case| !case.refused)
+            .find_map(|case| {
+                let plan = plan_reconcile(&case.facts(), case.approve, case.now).ok()?;
+                let task_id = reworks(&plan)?;
+                Some((case, task_id))
+            })
+            .expect("a recorded rework");
+        for (key, value) in [
+            (
+                "workbook_ref",
+                Json::Obj(vec![("digest".to_string(), jstr("d"))]),
+            ),
+            ("workbook_steps", Json::Obj(Vec::new())),
+        ] {
+            let mut facts = case.facts();
+            for row in &mut facts.tasks {
+                if text(member_of(row, "task_id")) != task_id {
+                    continue;
+                }
+                let mut notes = match text_column(row, "notes") {
+                    Ok(stored) => fields(&parse_json(&stored).expect("notes")),
+                    Err(_) => Vec::new(),
+                };
+                set(&mut notes, key, value.clone());
+                set(row, "notes", Json::Str(to_python_dumps(&Json::Obj(notes))));
+            }
+            assert_eq!(
+                plan_reconcile(&facts, case.approve, case.now).err(),
+                Some(NotStarted(
+                    "the rework of a workbook task's steps is Python's".to_string()
+                )),
+                "{}: {key}",
+                case.name
             );
         }
     }

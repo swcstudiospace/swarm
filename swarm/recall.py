@@ -15,9 +15,11 @@ SUMMARY uses :func:`compare` over task outcomes grouped by
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from itertools import chain, islice
+from typing import Any, Iterator, Mapping
 
 from . import embedding_reach, substrate_client
+from .continuum import kernel
 
 PACK_KINDS = ("outcome", "lesson", "rework-cause")
 MAX_PACK_ITEMS = 10
@@ -63,6 +65,21 @@ def _is_down(value: Any) -> bool:
     return state.strip().lower() in _DOWN_STATES
 
 
+def _states_from(reader: Any) -> dict[str, str] | None:
+    """Per-function states per one capability-map reader; None when that reader gives no mapping."""
+    if not callable(reader):
+        return None
+    try:
+        got = reader()
+    except Exception:  # noqa: BLE001 - a map read never disturbs recall
+        return None
+    if not isinstance(got, Mapping):
+        return None
+    nested = got.get("functions")
+    states = nested if isinstance(nested, Mapping) else got
+    return {key: value for key, value in states.items() if isinstance(key, str) and isinstance(value, str)}
+
+
 def _map_states() -> dict[str, str]:
     """Per-function states from the sibling map; {} when absent. Read-only, never raises."""
     try:
@@ -70,19 +87,9 @@ def _map_states() -> dict[str, str]:
             from swarm import store_capabilities as caps
         except Exception:  # noqa: BLE001 - sibling unit not landed yet
             return {}
-        for attr in ("unavailable", "for_planning", "labels"):
-            fn = getattr(caps, attr, None)
-            if not callable(fn):
-                continue
-            try:
-                got = fn()
-            except Exception:  # noqa: BLE001 - a map read never disturbs recall
-                continue
-            if isinstance(got, Mapping):
-                nested = got.get("functions")
-                states = nested if isinstance(nested, Mapping) else got
-                return {key: value for key, value in states.items() if isinstance(key, str) and isinstance(value, str)}
-        return {}
+
+        readers = (getattr(caps, attr, None) for attr in ("unavailable", "for_planning", "labels"))
+        return kernel.first(_states_from, readers) or {}
     except Exception:  # noqa: BLE001 - fail-open
         return {}
 
@@ -112,11 +119,7 @@ def _report_outcome(function: str, ok: bool, kind: str) -> None:
 def _report_plane(pack: list[dict[str, Any]]) -> None:
     """Fold the serving plane's success into the map (SW-7); silent no-op when unnamed."""
     try:
-        plane = None
-        for item in pack:
-            if isinstance(item, Mapping) and isinstance(item.get("plane"), str):
-                plane = item["plane"]
-                break
+        plane = next((item["plane"] for item in pack if isinstance(item, Mapping) and isinstance(item.get("plane"), str)), None)
         if plane is None:
             return
         from swarm import store_capabilities as caps
@@ -225,11 +228,8 @@ def _deferred(node_id: str, node: str, states: Mapping[str, Any], plan: Mapping[
 
 
 def _entry_text(entry: Mapping[str, Any]) -> str:
-    for key in ("text", "content", "summary", "body", "note"):
-        value = entry.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+    keys = ("text", "content", "summary", "body", "note")
+    return next((value.strip() for key in keys if isinstance(value := entry.get(key), str) and value.strip()), "")
 
 
 def _classify(entry: Mapping[str, Any], text: str) -> str:
@@ -278,6 +278,25 @@ def _entry_origin(entry: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _pack_item(entry: Any) -> dict[str, Any] | None:
+    """One pack item out of a memory_search entry; None for an entry with no usable text."""
+    if not isinstance(entry, dict):
+        return None
+    text = _entry_text(entry)
+    if not text:
+        return None
+    item: dict[str, Any] = {"kind": _classify(entry, text), "text": text[:_TEXT_MAX]}
+    if _entry_origin(entry) is not None:
+        item["origin"] = LANE_WRITEBACK_ORIGIN
+        entry_id = entry.get("id")
+        if isinstance(entry_id, str) and entry_id.strip():
+            item["id"] = entry_id.strip()
+    plane = embedding_reach.plane_of(entry)
+    if plane is not None:
+        item["plane"] = plane
+    return item
+
+
 def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None = None, *, limit: int = PACK_LIMIT) -> dict[str, Any]:
     """Fetch the advisory recall pack for a node.
 
@@ -305,25 +324,7 @@ def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None 
         got = substrate_client.mcp_call_json("memory_search", {"query": query, "limit": max(1, min(100, int(limit)))}, env)
         if not isinstance(got, list):
             return _unavailable(node_id, node, states, "unusable-reply")
-        pack: list[dict[str, Any]] = []
-        for entry in got:
-            if not isinstance(entry, dict):
-                continue
-            text = _entry_text(entry)
-            if not text:
-                continue
-            item: dict[str, Any] = {"kind": _classify(entry, text), "text": text[:_TEXT_MAX]}
-            if _entry_origin(entry) is not None:
-                item["origin"] = LANE_WRITEBACK_ORIGIN
-                entry_id = entry.get("id")
-                if isinstance(entry_id, str) and entry_id.strip():
-                    item["id"] = entry_id.strip()
-            plane = embedding_reach.plane_of(entry)
-            if plane is not None:
-                item["plane"] = plane
-            pack.append(item)
-            if len(pack) >= MAX_PACK_ITEMS:
-                break
+        pack = list(islice(filter(None, map(_pack_item, got)), MAX_PACK_ITEMS))
         _remember(node, pack)
         _report_outcome("memory", True, "ok")
         _report_plane(pack)
@@ -378,29 +379,24 @@ def render_section(pack_dict: Mapping[str, Any] | None) -> str:
     return "\n" + "\n".join(lines) + "\n"
 
 
+def _noted_recalls(run: Mapping[str, Any]) -> Iterator[Any]:
+    """The ``recall`` value of each notes mapping on a run, ``notes_json`` first."""
+    return (container.get("recall") for key in ("notes_json", "notes") if isinstance(container := run.get(key), Mapping))
+
+
 def _present_of(run: Mapping[str, Any]) -> bool:
-    for container_key in ("notes_json", "notes"):
-        container = run.get(container_key)
-        if isinstance(container, Mapping):
-            recall = container.get("recall")
-            if isinstance(recall, Mapping) and "present" in recall:
-                return bool(recall["present"])
-    recall = run.get("recall")
-    if isinstance(recall, Mapping) and "present" in recall:
-        return bool(recall["present"])
+    recalls = chain(_noted_recalls(run), (run.get("recall"),))
+    present = next((bool(r["present"]) for r in recalls if isinstance(r, Mapping) and "present" in r), None)
+    if present is not None:
+        return present
     if "recall_present" in run:
         return bool(run["recall_present"])
     return False
 
 
 def _rework_loops_of(run: Mapping[str, Any]) -> int:
-    for key in ("rework_loops", "rework_count", "rework"):
-        value = run.get(key)
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, (int, float)):
-            return int(value)
-    return 0
+    keys = ("rework_loops", "rework_count", "rework")
+    return next((int(value) for key in keys if isinstance(value := run.get(key), (int, float))), 0)
 
 
 def _stats(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -421,20 +417,16 @@ def _origin_reconsumed_of(run: Mapping[str, Any]) -> int:
     ``"origin_items"`` (a count) or ``"origins"`` (the re-consumed item ids).
     Anything else means none re-consumed — never inferred, never raised.
     """
-    for container_key in ("notes_json", "notes"):
-        container = run.get(container_key)
-        if isinstance(container, Mapping):
-            recall = container.get("recall")
-            if isinstance(recall, Mapping):
-                direct = recall.get("origin_items")
-                if isinstance(direct, bool):
-                    pass  # malformed: fall through, never inferred
-                elif isinstance(direct, (int, float)):
-                    return max(0, int(direct))
-                listed = recall.get("origins")
-                if isinstance(listed, list):
-                    return len(listed)
-    return 0
+    counts = (_origin_count(recall) for recall in _noted_recalls(run) if isinstance(recall, Mapping))
+    return next((count for count in counts if count is not None), 0)
+
+
+def _origin_count(recall: Mapping[str, Any]) -> int | None:
+    direct = recall.get("origin_items")
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool):  # a bool is malformed, never inferred
+        return max(0, int(direct))
+    listed = recall.get("origins")
+    return len(listed) if isinstance(listed, list) else None
 
 
 def compare(runs: list[Mapping[str, Any]]) -> dict[str, Any]:

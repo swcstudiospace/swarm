@@ -57,10 +57,12 @@ import gzip
 import hashlib
 import json
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from .scorecard import closeout_hash, read_workspace
+from .continuum import kernel
 
 __all__ = [
     "METRICS_V2",
@@ -150,13 +152,14 @@ def _read_plans_full(root: Path) -> list[dict[str, Any]]:
     plans_dir = root / ".swarm" / "plans"
     if not plans_dir.is_dir():
         return plans
-    for path in sorted(plans_dir.glob("*.json")):
+
+    def read_plan(path: Path) -> None:
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
+            return
         if not isinstance(doc, Mapping):
-            continue
+            return
         tasks = doc.get("tasks")
         plans.append(
             {
@@ -164,6 +167,8 @@ def _read_plans_full(root: Path) -> list[dict[str, Any]]:
                 "tasks": [t for t in tasks if isinstance(t, Mapping)] if isinstance(tasks, list) else [],
             }
         )
+
+    kernel.each(read_plan, sorted(plans_dir.glob("*.json")))
     return plans
 
 
@@ -180,29 +185,30 @@ def _wave_widths(tasks: list[Mapping[str, Any]]) -> list[int]:
         return []
     depths = [_num(t.get("dag_depth")) for t in tasks]
     if all(d is not None for d in depths):
-        by_depth: dict[float, int] = {}
-        for d in depths:
-            assert d is not None
-            by_depth[d] = by_depth.get(d, 0) + 1
-        return [by_depth[d] for d in sorted(by_depth)]
+        by_depth = Counter(depths)
+        return [by_depth[d] for d in sorted(d for d in by_depth if d is not None)]
     ids = [str(t.get("id") or t.get("task_id") or i) for i, t in enumerate(tasks)]
     known = set(ids)
-    deps: dict[str, set[str]] = {}
-    for tid, task in zip(ids, tasks):
+
+    def known_deps(tid: str, task: Mapping[str, Any]) -> set[str]:
         raw = task.get("depends_on") or []
-        deps[tid] = {str(d) for d in raw if str(d) in known and str(d) != tid} if isinstance(raw, list) else set()
-    widths: list[int] = []
+        return {str(d) for d in raw if str(d) in known and str(d) != tid} if isinstance(raw, list) else set()
+
+    deps = {tid: known_deps(tid, task) for tid, task in zip(ids, tasks)}
     placed: set[str] = set()
     remaining = set(ids)
-    while remaining:
+
+    def next_wave() -> tuple[int]:
         ready = {tid for tid in remaining if deps[tid] <= placed}
-        if not ready:
-            widths.append(len(remaining))
-            break
-        widths.append(len(ready))
-        placed |= ready
-        remaining -= ready
-    return widths
+        if not ready:  # a dependency cycle: the rest forms one final wave
+            stuck = len(remaining)
+            remaining.clear()
+            return (stuck,)
+        placed.update(ready)
+        remaining.difference_update(ready)
+        return (len(ready),)
+
+    return list(kernel.emit_while(lambda: remaining, next_wave))
 
 
 def _read_preflight_events(root: Path) -> dict[str, int]:
@@ -212,20 +218,22 @@ def _read_preflight_events(root: Path) -> dict[str, int]:
     if not swarm_dir.is_dir():
         return counts
     candidates = [swarm_dir / "events.jsonl"] + sorted(swarm_dir.glob("events-*.jsonl.gz"))
-    for path in candidates:
+
+    hits: Counter[str] = Counter()
+
+    def count_file(path: Path) -> None:
         try:
             if path.suffix == ".gz":
                 stream = gzip.open(path, "rt", encoding="utf-8", errors="replace")
             else:
                 stream = path.open(encoding="utf-8", errors="replace")
         except OSError:
-            continue
+            return
         with stream:
-            for line in stream:
-                for event_type in _PREFLIGHT_TYPES:
-                    if event_type in line:
-                        counts[event_type] += 1
-    return counts
+            hits.update(event_type for line in stream for event_type in _PREFLIGHT_TYPES if event_type in line)
+
+    kernel.each(count_file, candidates)
+    return {event_type: hits[event_type] for event_type in counts}
 
 
 def _read_task_spans(root: Path) -> dict[str, dict[str, Any]]:
@@ -250,29 +258,41 @@ def _read_task_spans(root: Path) -> dict[str, dict[str, Any]]:
             for r in conn.execute("SELECT task_id, correlation_id FROM tasks")
         }
         per_task: dict[str, list[float]] = {}
-        for r in conn.execute("SELECT task_id, ts FROM transitions"):
+
+        def collect_task_ts(r: Any) -> None:
             ts = _num(r["ts"])
             if ts is not None:
                 per_task.setdefault(str(r["task_id"]), []).append(ts)
-        for tid, ts_list in per_task.items():
+
+        kernel.each(collect_task_ts, conn.execute("SELECT task_id, ts FROM transitions"))
+
+        def add_task_span(tid: str, ts_list: list[float]) -> None:
             if len(ts_list) < 2:
-                continue
+                return
             corr = task_corr.get(tid)
             if not corr:
-                continue
+                return
             bucket = out.setdefault(corr, {"task_spans": [], "span": 0.0})
             bucket["task_spans"].append(max(ts_list) - min(ts_list))
+
+        kernel.each_star(add_task_span, per_task.items())
         # The correlation span is the envelope of all its tasks'
         # transition timestamps.
         per_corr: dict[str, list[float]] = {}
-        for r in conn.execute("SELECT task_id, ts FROM transitions"):
+
+        def collect_corr_ts(r: Any) -> None:
             ts = _num(r["ts"])
             corr = task_corr.get(str(r["task_id"]))
             if ts is not None and corr:
                 per_corr.setdefault(corr, []).append(ts)
-        for corr, ts_list in per_corr.items():
+
+        kernel.each(collect_corr_ts, conn.execute("SELECT task_id, ts FROM transitions"))
+
+        def set_envelope(corr: str, ts_list: list[float]) -> None:
             if corr in out and len(ts_list) >= 2:
                 out[corr]["span"] = max(ts_list) - min(ts_list)
+
+        kernel.each_star(set_envelope, per_corr.items())
     except sqlite3.Error:
         return {}
     finally:
@@ -299,16 +319,14 @@ def read_workspace_v2(project: str, root: str | Path) -> dict[str, Any]:
 
 
 def _metric_decomposition(ev: Mapping[str, Any]) -> dict[str, Any]:
-    widths: list[int] = []
-    nodes = 0
-    plans = 0
-    for plan in ev["plans_full"]:
-        plan_widths = _wave_widths(plan["tasks"])
-        if not plan_widths:
-            continue
-        plans += 1
-        nodes += len(plan["tasks"])
-        widths.extend(plan_widths)
+    measured = [
+        (len(plan["tasks"]), plan_widths)
+        for plan in ev["plans_full"]
+        if (plan_widths := _wave_widths(plan["tasks"]))
+    ]
+    plans = len(measured)
+    nodes = sum(count for count, _ in measured)
+    widths = [width for _, plan_widths in measured for width in plan_widths]
     if not widths:
         return {
             "value": None,
@@ -329,13 +347,13 @@ def _metric_decomposition(ev: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _metric_parallelism(ev: Mapping[str, Any]) -> dict[str, Any]:
-    ratios: list[float] = []
-    for bucket in ev["task_spans"].values():
-        spans = [s for s in bucket["task_spans"] if s > 0]
-        span = bucket["span"]
-        if len(spans) < 2 or not span or span <= 0:
-            continue
-        ratios.append(sum(spans) / (span * len(spans)))
+    ratios: list[float] = [
+        sum(spans) / (span * len(spans))
+        for bucket in ev["task_spans"].values()
+        for spans in ([s for s in bucket["task_spans"] if s > 0],)
+        for span in (bucket["span"],)
+        if len(spans) >= 2 and span and span > 0
+    ]
     if not ratios:
         return {
             "value": None,
@@ -404,32 +422,32 @@ def compute_scorecard_v2(
 ) -> dict[str, Any]:
     """Compute the v2 scorecard document for one milestone from the
     given (project, workspace root) evidence sources."""
-    projects: list[dict[str, Any]] = []
-    for project, root in workspaces:
+
+    def project_entry(project: str, root: str | Path) -> dict[str, Any]:
         ev = read_workspace_v2(project, root)
         correlations = {str(t.get("correlation_id")) for t in ev["tasks"]}
-        projects.append(
-            {
-                "project": project,
-                "evidence": {
-                    "tasks": len(ev["tasks"]),
-                    "correlations": len(correlations),
-                    "verdicts": len(ev["verdicts"]),
-                    "plan_cost_records": len(ev["predictions"]),
-                    "plans_with_tasks": sum(1 for p in ev["plans_full"] if p["tasks"]),
-                    "preflight_events": ev["preflight_events"],
-                    "tickets_in_store": len(ev["tickets"]),
-                    "sources": ev["sources"],
-                },
-                "metrics": {
-                    "decomposition": _metric_decomposition(ev),
-                    "parallelism_efficiency": _metric_parallelism(ev),
-                    "preflight_catch_rate": _metric_preflight(ev),
-                    "routing_accuracy": _metric_routing(),
-                    "pack_usefulness": _metric_pack_usefulness(),
-                },
-            }
-        )
+        return {
+            "project": project,
+            "evidence": {
+                "tasks": len(ev["tasks"]),
+                "correlations": len(correlations),
+                "verdicts": len(ev["verdicts"]),
+                "plan_cost_records": len(ev["predictions"]),
+                "plans_with_tasks": sum(1 for p in ev["plans_full"] if p["tasks"]),
+                "preflight_events": ev["preflight_events"],
+                "tickets_in_store": len(ev["tickets"]),
+                "sources": ev["sources"],
+            },
+            "metrics": {
+                "decomposition": _metric_decomposition(ev),
+                "parallelism_efficiency": _metric_parallelism(ev),
+                "preflight_catch_rate": _metric_preflight(ev),
+                "routing_accuracy": _metric_routing(),
+                "pack_usefulness": _metric_pack_usefulness(),
+            },
+        }
+
+    projects = [project_entry(project, root) for project, root in workspaces]
     return {
         "version": 2,
         "milestone": milestone,
@@ -453,6 +471,16 @@ def _metric_line(name: str, metric: Mapping[str, Any]) -> str:
     return f"| {name} | {metric['value']} | {status} | {metric.get('n', 0)} | {metric.get('kind', '')} |"
 
 
+def _metric_table(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """One project's metric table, closed by a blank line."""
+    return (
+        "| metric | value | status | n | detail |",
+        "|---|---|---|---|---|",
+        *(_metric_line(name, row["metrics"][name]) for name in METRICS_V2),
+        "",
+    )
+
+
 def render_scorecard_markdown(document: Mapping[str, Any]) -> str:
     """Render the published v2 scorecard as a Markdown programme record."""
     lines = [
@@ -461,13 +489,11 @@ def render_scorecard_markdown(document: Mapping[str, Any]) -> str:
         f"Generated: {document.get('generated_at', '')}",
         "",
     ]
-    for row in document.get("projects", []):
-        lines += [f"## {row['project']}", ""]
-        lines.append("| metric | value | status | n | detail |")
-        lines.append("|---|---|---|---|---|")
-        for name in METRICS_V2:
-            lines.append(_metric_line(name, row["metrics"][name]))
-        lines.append("")
+    lines.extend(
+        line
+        for row in document.get("projects", [])
+        for line in (f"## {row['project']}", "", *_metric_table(row))
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -506,28 +532,27 @@ def generate_closeout(
     comes from one of those two inputs; every non-measured metric is
     carried into the honesty section with its status and reason."""
     waves = graph.get("waves") or []
-    projects: list[dict[str, Any]] = []
     honesty: list[dict[str, Any]] = []
-    for row in scorecard.get("projects", []):
+
+    def review(row: Any) -> dict[str, Any]:
         metrics = row.get("metrics", {})
-        for name in METRICS_V2:
-            metric = metrics.get(name, {})
-            if metric.get("status") != STATUS_MEASURED:
-                honesty.append(
-                    {
-                        "project": row["project"],
-                        "metric": name,
-                        "status": metric.get("status", STATUS_NO_EVIDENCE),
-                        "reason": metric.get("reason", ""),
-                    }
-                )
-        projects.append(
+        honesty.extend(
             {
                 "project": row["project"],
-                "closeout_hash": closeout_hash(row["project"], milestone, tree_hash, ci_verdict_hash),
-                "metrics": metrics,
+                "metric": name,
+                "status": metric.get("status", STATUS_NO_EVIDENCE),
+                "reason": metric.get("reason", ""),
             }
+            for name in METRICS_V2
+            if (metric := metrics.get(name, {})).get("status") != STATUS_MEASURED
         )
+        return {
+            "project": row["project"],
+            "closeout_hash": closeout_hash(row["project"], milestone, tree_hash, ci_verdict_hash),
+            "metrics": metrics,
+        }
+
+    projects = [review(row) for row in scorecard.get("projects", [])]
     return {
         "programme": programme,
         "milestone": milestone,
@@ -568,17 +593,17 @@ def render_closeout_markdown(closeout: Mapping[str, Any]) -> str:
         f"CI verdict hash: {closeout['ci_verdict_hash']}",
         "",
     ]
-    for row in closeout["projects"]:
-        lines += [f"## {row['project']}", "", f"Closeout hash: {row['closeout_hash']}", ""]
-        lines.append("| metric | value | status | n | detail |")
-        lines.append("|---|---|---|---|---|")
-        for name in METRICS_V2:
-            lines.append(_metric_line(name, row["metrics"][name]))
-        lines.append("")
+    lines.extend(
+        line
+        for row in closeout["projects"]
+        for line in (f"## {row['project']}", "", f"Closeout hash: {row['closeout_hash']}", "", *_metric_table(row))
+    )
     lines += ["## Honesty — metrics not measured", ""]
     if closeout["honesty"]:
-        for entry in closeout["honesty"]:
-            lines.append(f"- {entry['project']} / {entry['metric']}: {entry['status']} — {entry['reason']}")
+        lines.extend(
+            f"- {entry['project']} / {entry['metric']}: {entry['status']} — {entry['reason']}"
+            for entry in closeout["honesty"]
+        )
     else:
         lines.append("- (none — every metric measured)")
     lines.append("")

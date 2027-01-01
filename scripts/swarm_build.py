@@ -33,6 +33,7 @@ from swarm.build_policy import (  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.runlog import emit as runlog_emit  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 _DEFAULT_CEILING_GIB = 20.0
 
@@ -103,9 +104,8 @@ def _worktree_paths(root: Path, explicit: list[str]) -> list[str]:
         proc = None
     paths: list[str] = []
     if proc is not None and proc.returncode == 0:
-        for line in proc.stdout.splitlines():
-            if line.startswith("worktree "):
-                paths.append(line[len("worktree "):].strip())
+        paths = [line[len("worktree "):].strip() for line in proc.stdout.splitlines()
+                 if line.startswith("worktree ")]
     return paths or [str(root)]
 
 
@@ -124,24 +124,24 @@ def _last_activity(wt: Path) -> float:
         return 0.0
 
 
+def _process_cwd(process: Path) -> Path | None:
+    try:
+        return Path(os.readlink(process / "cwd"))
+    except OSError:
+        return None
+
+
 def _live_worktrees(paths: list[str]) -> set[str]:
-    live: set[str] = set()
     proc_dir = Path("/proc")
     if not proc_dir.is_dir():
-        return live
-    cwds: list[Path] = []
-    for child in proc_dir.iterdir():
-        if not child.name.isdigit():
-            continue
-        try:
-            cwds.append(Path(os.readlink(child / "cwd")))
-        except OSError:
-            continue
-    for raw in paths:
-        wt = Path(raw)
-        if any(cwd == wt or wt in cwd.parents for cwd in cwds):
-            live.add(raw)
-    return live
+        return set()
+    occupied = {
+        directory
+        for process in proc_dir.iterdir()
+        if process.name.isdigit() and (cwd := _process_cwd(process)) is not None
+        for directory in (cwd, *cwd.parents)
+    }
+    return {raw for raw in paths if Path(raw) in occupied}
 
 
 def _table(report: dict) -> str:
@@ -151,19 +151,35 @@ def _table(report: dict) -> str:
         "build-output report (per-worktree target/, shared cache counted once)",
         f"{'target_bytes':>12}  path",
     ]
-    for row in measured["worktrees"]:
-        lines.append(f"{int(row['target_bytes']):>12}  {row['path']}")
+    lines.extend(f"{int(row['target_bytes']):>12}  {row['path']}" for row in measured["worktrees"])
     lines.append(f"shared_cache_bytes={measured['shared_cache_bytes']} "
                  f"total_accounted={measured['total_accounted']} "
                  f"ceiling_bytes={report['ceiling_bytes']}")
     lines.append(f"band={decision['level']} free_bytes={decision['free_bytes']} "
                  f"would_refuse={decision['would_refuse']} refused={decision['refused']} "
                  f"throttle_divisor={decision['throttle_divisor']}")
-    for item in report["eviction_plan"]:
-        lines.append(f"evict-candidate {item['target_bytes']:>12}  {item['path']} [{item['why']}]")
-    for result in report.get("evictions") or []:
-        lines.append(f"evict {result['status']} freed={result['freed_bytes']}  {result['path']}")
+    lines.extend(
+        f"evict-candidate {item['target_bytes']:>12}  {item['path']} [{item['why']}]"
+        for item in report["eviction_plan"]
+    )
+    lines.extend(
+        f"evict {result['status']} freed={result['freed_bytes']}  {result['path']}"
+        for result in report.get("evictions") or []
+    )
     return "\n".join(lines)
+
+
+def _eviction_entry(raw: str, by_path: dict, live: set[str]) -> dict:
+    resolved = str(Path(raw).resolve())
+    row = by_path.get(resolved) or by_path.get(raw) or {}
+    running = raw in live or resolved in live
+    return {
+        "path": raw,
+        "target_bytes": int(row.get("target_bytes") or 0),
+        "last_activity": _last_activity(Path(raw)),
+        "running_build": running,
+        "state": "running" if running else "idle",
+    }
 
 
 def add_args(p):
@@ -214,17 +230,7 @@ def run(args, ctx) -> dict:
     decision = ceiling_decision(usage.free, usage.total, enforce=_enforce_from_env())
     live = _live_worktrees(paths)
     by_path = {row["path"]: row for row in measured["worktrees"]}
-    entries = []
-    for raw in paths:
-        row = by_path.get(str(Path(raw).resolve())) or by_path.get(raw) or {}
-        running = raw in live or str(Path(raw).resolve()) in live
-        entries.append({
-            "path": raw,
-            "target_bytes": int(row.get("target_bytes") or 0),
-            "last_activity": _last_activity(Path(raw)),
-            "running_build": running,
-            "state": "running" if running else "idle",
-        })
+    entries = [_eviction_entry(raw, by_path, live) for raw in paths]
     plan = eviction_plan(entries, ceiling_bytes)
     report: dict = {
         "measured": measured,
@@ -243,14 +249,16 @@ def run(args, ctx) -> dict:
     if evict:
         evictions = execute_eviction(plan)
         report["evictions"] = evictions
-        for result in evictions:
-            if result.get("status") == "removed":
-                runlog_emit("build.eviction",
-                            {"path": result["path"], "freed_bytes": result["freed_bytes"],
-                             "status": result["status"]},
-                            source=f"{ctx.agent_id}@swarm_build",
-                            correlation_id=ctx.correlation_id, task_id=ctx.task_id,
-                            root=root, tee=False)
+
+        def record_removal(removal: dict) -> None:
+            runlog_emit("build.eviction",
+                        {"path": removal["path"], "freed_bytes": removal["freed_bytes"],
+                         "status": removal["status"]},
+                        source=f"{ctx.agent_id}@swarm_build",
+                        correlation_id=ctx.correlation_id, task_id=ctx.task_id,
+                        root=root, tee=False)
+
+        kernel.each(record_removal, (item for item in evictions if item.get("status") == "removed"))
     runlog_emit("build.report", report,
                 source=f"{ctx.agent_id}@swarm_build",
                 correlation_id=ctx.correlation_id, task_id=ctx.task_id,

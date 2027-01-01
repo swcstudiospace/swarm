@@ -592,6 +592,10 @@ def _inject_async_exc(ident: int, exc: BaseException) -> None:
         pass
 
 
+#: How long past the deadline the watchdog of `_time_limit` waits for the itimer before it delivers the breach itself.
+_REDELIVER_GRACE_S = 0.1
+
+
 @contextmanager
 def _time_limit(suite: str, seconds: float) -> Iterator[None]:
     """Interrupt the wrapped block at `seconds`, in any thread (F-27).
@@ -619,8 +623,11 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
     timed_out: list[bool] = []
     done = threading.Event()
     target_ident = threading.get_ident()
+    closing = False
 
     def _handler(signum, frame):
+        if closing:
+            return  # a late alarm must not abort the restore below
         fired.append(True)
         raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
 
@@ -640,6 +647,10 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
     def _watchdog() -> None:
         # F-45: wait until the deadline (not a busy-spin on wait(0)).
         remaining = deadline - time.monotonic()
+        if can_signal:
+            # The itimer is armed after `start`, so it fires after `deadline`: re-delivering at the deadline raises
+            # twice, and the second raise lands in the unwind and skips the handler restore.
+            remaining += _REDELIVER_GRACE_S
         if remaining > 0 and done.wait(remaining):
             return
         if done.is_set():
@@ -679,6 +690,7 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
     try:
         yield
     finally:
+        closing = True
         done.set()
         watchdog.join(timeout=1.0)
         if can_signal:
@@ -881,35 +893,33 @@ def run_seeded(
     def _work() -> list[T]:
         # Bound generation itself (not just the predicate loop): _run_bounded
         # interrupts/abandons a generate() past the limit in any thread (F-36).
-        with _fold_window_on_failure(key, ceiling, label):
-            cases = _replay_pure(derived, generate)
-            if len(cases) != count:
-                raise BudgetExceeded(
-                    f"{suite}: generate() returned {len(cases)} cases, expected the declared "
-                    f"count={count} (the actual generated list is checked against the case budget)"
-                )
-            if budget is not None:
-                _check_cases(suite, len(cases), budget)
+        cases = _replay_pure(derived, generate)
+        if len(cases) != count:
+            raise BudgetExceeded(
+                f"{suite}: generate() returned {len(cases)} cases, expected the declared "
+                f"count={count} (the actual generated list is checked against the case budget)"
+            )
+        if budget is not None:
+            _check_cases(suite, len(cases), budget)
+        if time.monotonic() - start > limit:
+            raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
+        for case in cases:
             if time.monotonic() - start > limit:
                 raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-            for case in cases:
-                if time.monotonic() - start > limit:
+            if predicate(case):
+                remaining = limit - (time.monotonic() - start)
+                if remaining <= 0:
                     raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-                if predicate(case):
-                    remaining = limit - (time.monotonic() - start)
-                    if remaining <= 0:
-                        raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-                    minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
-                    resolved = resolved_base_seed()
-                    failure_base = resolved if _derive_seed(suite, resolved) == derived else None
-                    raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
+                minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
+                resolved = resolved_base_seed()
+                failure_base = resolved if _derive_seed(suite, resolved) == derived else None
+                raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
         return cases
 
-    try:
+    # Window state is touched on this thread only: a thread abandoned at the deadline unwinds during a later call and
+    # must not close that call's window.
+    with _fold_window_on_failure(key, ceiling, label):
         cases = _run_bounded(suite, limit, _work)
-    except BaseException:
-        _fold_window(key)
-        raise
     # Success path: fold this call into the cumulative total and enforce it,
     # so many under-limit calls cannot accumulate past the pinned budget.
     # Failure paths fold via _fold_window_on_failure above (F-29).

@@ -15,6 +15,8 @@
 //! `--ingest`, `--history`, `--advisory`, an abbreviation, an unknown flag, an extra positional, a missing value, a `--` separator
 //! and `-h` are all outside the grammar. The selector's `parse_write_argv` (`scripts/orch_status.py`) serves the same set.
 
+use std::ops::ControlFlow;
+
 /// The values of one served `orch_status --transition` call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransitionArgs {
@@ -39,12 +41,14 @@ pub fn parse_transition_args(argv: &[String]) -> Option<TransitionArgs> {
     let mut out = TransitionArgs::default();
     let (mut json, mut transition_seen) = (false, false);
     let mut reason = None;
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
+    let mut args = argv.iter();
+    gsd_continuum::try_unfold(|| -> Option<ControlFlow<()>> {
+        let Some(token) = args.next() else {
+            return Some(ControlFlow::Break(()));
+        };
         let (name, inline) = match token.split_once('=') {
             Some((head, value)) if head.starts_with("--") => (head, Some(value)),
-            _ => (token, None),
+            _ => (token.as_str(), None),
         };
         match name {
             "--json" | "--dry-run" => {
@@ -61,17 +65,16 @@ pub fn parse_transition_args(argv: &[String]) -> Option<TransitionArgs> {
                 if inline.is_some() || transition_seen {
                     return None;
                 }
-                let pair = argv.get(index + 1..index + 3)?;
+                let pair = [args.next()?, args.next()?];
                 if pair
                     .iter()
                     .any(|part| part.is_empty() || part.starts_with('-'))
                 {
                     return None;
                 }
-                let (task_id, state) = (&pair[0], &pair[1]);
+                let [task_id, state] = pair;
                 (out.task_id, out.state) = (task_id.clone(), state.clone());
                 transition_seen = true;
-                index += 2;
             }
             "--reason" | "--root" | "--repo" | "--task-id" | "--correlation-id" => {
                 let slot = match name {
@@ -85,19 +88,14 @@ pub fn parse_transition_args(argv: &[String]) -> Option<TransitionArgs> {
                 }
                 let value = match inline {
                     Some(value) => value.to_string(),
-                    None => {
-                        index += 1;
-                        argv.get(index)
-                            .filter(|value| !value.starts_with('-'))?
-                            .clone()
-                    }
+                    None => args.next().filter(|value| !value.starts_with('-'))?.clone(),
                 };
                 *slot = Some(value);
             }
             _ => return None,
         }
-        index += 1;
-    }
+        Some(ControlFlow::Continue(()))
+    })?;
     out.reason = reason.unwrap_or_default();
     (json && transition_seen).then_some(out)
 }

@@ -18,6 +18,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from itertools import starmap
 from typing import Any, Mapping, TypeGuard
 
 from . import substrate_client, workspace
@@ -86,6 +87,38 @@ def session_id(agent: str, graph_id: str, env: Mapping[str, str] | None = None) 
 # An unmapped type is never tee'd and never silently downgraded to `note`. The swarm type always rides in
 # payload.swarm_type, so the mapping loses no information.
 TYPE_KINDS: dict[str, str] = {
+    # continuum data plane (swarm.dataplane): refused, drifted or quarantined work -> warning, the rest -> note
+    "swarm.actor.restore_refused": "warning",
+    "swarm.budget.exhausted": "warning",
+    "swarm.budget.warning": "warning",
+    "swarm.contract.drift": "warning",
+    "swarm.merge.ejected": "warning",
+    "swarm.merge.refused": "warning",
+    "swarm.plan.amend_rejected": "warning",
+    "swarm.pool.escalated": "warning",
+    "swarm.subagent.orphaned": "warning",
+    "swarm.task.diverged": "warning",
+    "swarm.task.quarantined": "warning",
+    "swarm.transition.overflow": "warning",
+    "swarm.actor.restored": "note",
+    "swarm.bid.awarded": "note",
+    "swarm.bid.requested": "note",
+    "swarm.hedge.settled": "note",
+    "swarm.hedge.started": "note",
+    "swarm.lane.offered": "note",
+    "swarm.lane.stolen": "note",
+    "swarm.merge.batched": "note",
+    "swarm.phase.held": "note",
+    "swarm.phase.resumed": "note",
+    "swarm.plan.amended": "note",
+    "swarm.pool.child_restarted": "note",
+    "swarm.realm.offered": "note",
+    "swarm.realm.returned": "note",
+    "swarm.run.forked": "note",
+    "swarm.run.replayed": "note",
+    "swarm.subagent.adopted": "note",
+    "swarm.task.released": "note",
+    "swarm.task.transitioned": "note",
     # plan / lifecycle bookkeeping -> note
     "plan.updated": "note",  # A01 wrote a plan snapshot (orch_plan)
     "wave.predicted": "note",  # W1 per-wave prediction record (orch_plan)
@@ -207,10 +240,9 @@ def kind_for(swarm_type: str) -> str | None:
     """EVENT_KINDS value for a swarm event type, or None when the type is unmapped."""
     if swarm_type in TYPE_KINDS:
         return TYPE_KINDS[swarm_type]
-    for prefix, kind in PREFIX_KINDS:
-        if swarm_type.startswith(prefix) and len(swarm_type) > len(prefix):
-            return kind
-    return None
+    return next(
+        (kind for prefix, kind in PREFIX_KINDS if swarm_type.startswith(prefix) and len(swarm_type) > len(prefix)), None
+    )
 
 
 _AGENT_RE = re.compile(r"^(A\d{2})(?:@|$)")
@@ -240,16 +272,15 @@ def is_graph_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and GRAPH_ID_RE.fullmatch(value) is not None
 
 
+def _base36(n: int) -> str:
+    head, digit = divmod(n, 36)
+    return (_base36(head) if head else "") + _B36[digit]
+
+
 def mint_graph_id(now_ms: int | None = None) -> str:
     """`ut-<base36 epoch ms>-<8 random hex>`: the same format the ultrathink hook mints."""
     n = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    digits = ""
-    while True:
-        n, r = divmod(n, 36)
-        digits = _B36[r] + digits
-        if n == 0:
-            break
-    return f"ut-{digits}-{secrets.token_hex(4)}"
+    return f"ut-{_base36(n)}-{secrets.token_hex(4)}"
 
 
 def graph_id_in_text(text: str | None) -> str | None:
@@ -498,12 +529,14 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
         with closing(_connect(ctx_root)) as con:
             rows = con.execute("SELECT surface, msg_id, body FROM tee_spool ORDER BY first_seen").fetchall()
         by_surface = {surface: agent for agent, surface in AGENT_SURFACES.items()}
-        for surface, msg_id, text in rows:
+
+        def post_row(surface: str, msg_id: str, text: str) -> bool:
+            """Post one spooled row; True only when substrate accepted it."""
             try:
                 agent = by_surface.get(surface)
                 token = workspace.credential(agent, ctx_root, e)[0] if agent is not None else None
                 if token is None:
-                    continue  # no token of its own (yet): stay spooled
+                    return False  # no token of its own (yet): stay spooled
                 with closing(_connect(ctx_root)) as con, con:
                     claimed = (
                         con.execute(
@@ -518,7 +551,7 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
                     if seen is not None and seen[0] == "sent":
                         with closing(_connect(ctx_root)) as con, con:  # posted before the crash: drop, never repost
                             con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
-                    continue
+                    return False
                 try:
                     body = json.loads(text)
                 except ValueError:
@@ -527,7 +560,7 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
                     with closing(_connect(ctx_root)) as con, con:  # unpostable poison: drop it, free the outbox row
                         con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
                         con.execute("DELETE FROM seen WHERE surface = ? AND msg_id = ?", (surface, msg_id))
-                    continue
+                    return False
                 payload = body.get("payload")
                 if isinstance(payload, dict):
                     body["payload"] = {**payload, "reconciled": True}
@@ -537,8 +570,8 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
                     with closing(_connect(ctx_root)) as con, con:
                         con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
                     _mark_sent(ctx_root, surface, msg_id)
-                    drained += 1
-                elif got is None:
+                    return True
+                if got is None:
                     with closing(_connect(ctx_root)) as con, con:  # still down: park again, count the attempt
                         con.execute(
                             "UPDATE seen SET state = ? WHERE surface = ? AND msg_id = ? AND state = 'draining'",
@@ -549,6 +582,7 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
                     with closing(_connect(ctx_root)) as con, con:
                         con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
                         con.execute("DELETE FROM seen WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                return False
             except Exception:  # noqa: BLE001 - one bad row never stops the drain
                 try:
                     with closing(_connect(ctx_root)) as con, con:
@@ -558,7 +592,9 @@ def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | 
                         )
                 except Exception:  # noqa: BLE001 - fail open
                     pass
-                continue
+                return False
+
+        drained = sum(starmap(post_row, rows))
         return {"drained": drained, "remaining": _spool_count(ctx_root)}
     except Exception:  # noqa: BLE001 - the drain must never disturb the host program
         return {"drained": drained, "remaining": _spool_count(ctx_root)}
@@ -602,9 +638,7 @@ def build_event(
         return None
     task_id = record.get("task_id")
     payload = {"correlation_id": corr, "msg_id": msg_id, "swarm_type": swarm_type}
-    for key in ("trace_id", "causation_id"):
-        if record.get(key):
-            payload[key] = record[key]
+    payload.update({key: record[key] for key in ("trace_id", "causation_id") if record.get(key)})
     status = (record.get("payload") or {}).get("status")
     if isinstance(status, str):
         payload["status"] = status

@@ -21,6 +21,7 @@ import importlib
 import re
 from types import ModuleType
 from typing import Any, Callable
+from ..continuum import kernel
 
 __all__ = [
     "ProfileError",
@@ -91,13 +92,14 @@ def validate_registry(registry: dict[str, Any]) -> list[str]:
     if not isinstance(registry, dict) or not registry:
         return ["registry is empty or not a mapping"]
     seen_modules: dict[str, str] = {}
-    for name, entry in registry.items():
+
+    def check_entry(name: str, entry: Any) -> None:
         if not isinstance(name, str) or not name.strip():
             problems.append(f"profile name is empty: {name!r}")
-            continue
+            return
         if not isinstance(entry, dict):
             problems.append(f"{name}: entry is not a mapping")
-            continue
+            return
         module = entry.get("module")
         if not isinstance(module, str) or not _MODULE_RE.match(module):
             problems.append(f"{name}: module is not a dotted path: {module!r}")
@@ -111,6 +113,8 @@ def validate_registry(registry: dict[str, Any]) -> list[str]:
         entrypoint = entry.get("entrypoint")
         if not isinstance(entrypoint, str) or not _ATTR_RE.match(entrypoint):
             problems.append(f"{name}: entrypoint is not an attribute name: {entrypoint!r}")
+
+    kernel.each_star(check_entry, registry.items())
     return problems
 
 

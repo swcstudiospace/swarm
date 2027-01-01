@@ -13,6 +13,7 @@ AgentScript resolves `--root` and a relative `SWARM_DIR` from the cwd. A missing
 becomes the caller cwd, so events land in the caller's workspace.
 */
 import { passthrough } from "./passthrough.ts";
+import { walkIndex } from "../../omp/src/continuum.ts";
 
 const FILE_FLAGS = new Set(["--summary", "--out"]);
 
@@ -33,33 +34,32 @@ function absolutize(argv: string[], cwd: string): string[] {
 
   const out: string[] = [];
   let sawRoot = false;
-  for (let i = 0; i < argv.length; i++) {
+  walkIndex(0, argv.length, (i) => {
     const arg = argv[i];
     const eq = arg.indexOf("=");
     const flag = eq === -1 ? arg : arg.slice(0, eq);
     if (FILE_FLAGS.has(flag) && eq !== -1) {
       out.push(`${flag}=${joinCaller(cwd, arg.slice(eq + 1))}`);
-      continue;
+      return i + 1;
     }
     if (flag === "--root" && eq !== -1) {
       sawRoot = true;
       out.push(`--root=${pinRoot(arg.slice(eq + 1), cwd)}`);
-      continue;
+      return i + 1;
     }
     const next = argv[i + 1];
     if (FILE_FLAGS.has(arg) && next !== undefined && !next.startsWith("-")) {
       out.push(arg, joinCaller(cwd, next));
-      i++;
-      continue;
+      return i + 2;
     }
     if (arg === "--root" && next !== undefined && !next.startsWith("-")) {
       sawRoot = true;
       out.push(arg, pinRoot(next, cwd));
-      i++;
-      continue;
+      return i + 2;
     }
     out.push(arg);
-  }
+    return i + 1;
+  });
   if (!sawRoot) out.push("--root", cwd);
   return out;
 }

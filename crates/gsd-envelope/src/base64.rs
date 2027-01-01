@@ -12,7 +12,7 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 /// Encodes with the standard alphabet and `=` padding (Python `base64.b64encode`).
 pub(crate) fn encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
+    data.chunks(3).for_each(|chunk| {
         let b0 = chunk.first().copied().unwrap_or(0);
         let b1 = chunk.get(1).copied().unwrap_or(0);
         let b2 = chunk.get(2).copied().unwrap_or(0);
@@ -23,14 +23,14 @@ pub(crate) fn encode(data: &[u8]) -> String {
             (group >> 6) & 63,
             group & 63,
         ];
-        for (index, sextet) in sextets.iter().enumerate() {
+        sextets.iter().enumerate().for_each(|(index, &sextet)| {
             if index <= chunk.len() {
-                out.push(char::from(ALPHABET[*sextet as usize]));
+                out.push(char::from(ALPHABET[sextet as usize]));
             } else {
                 out.push('=');
             }
-        }
-    }
+        });
+    });
     out
 }
 
@@ -46,36 +46,41 @@ pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let mut quad = 0usize;
     let mut pads = 0usize;
     let mut padding_started = false;
-    // Set when the padding completed a group: Python then skips the final whole-group check.
-    let mut padded = false;
-    for (at, &byte) in bytes.iter().enumerate() {
+    let mut at = 0usize;
+    // `Some(true)` when padding completes a group on the last byte, `Some(false)` where Python raises.
+    let scan = bytes.iter().find_map(|&byte| {
+        at += 1;
         if byte == b'=' {
             padding_started = true;
             if quad >= 2 {
                 pads += 1;
                 if quad + pads >= 4 {
-                    if at + 1 < bytes.len() {
-                        return None;
-                    }
-                    padded = true;
-                    break;
+                    return Some(at == bytes.len());
                 }
             }
-            continue;
-        }
-        if padding_started {
             return None;
         }
-        let value = ALPHABET.iter().position(|&a| a == byte)? as u32;
-        acc = ((acc << 6) | value) & 0x1fff;
+        if padding_started {
+            return Some(false);
+        }
+        let Some(value) = ALPHABET.iter().position(|&a| a == byte) else {
+            return Some(false);
+        };
+        acc = ((acc << 6) | value as u32) & 0x1fff;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((acc >> bits) & 0xff) as u8);
         }
         quad = (quad + 1) % 4;
+        None
+    });
+    match scan {
+        // A group completed by padding skips Python's final whole-group check.
+        Some(true) => Some(out),
+        Some(false) => None,
+        None => (quad == 0).then_some(out),
     }
-    (padded || quad == 0).then_some(out)
 }
 
 #[cfg(test)]

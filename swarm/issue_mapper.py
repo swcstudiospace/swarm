@@ -61,10 +61,11 @@ def derive_idempotency_key(*, correlation_id: str, phase_id: str, op: str,
                            body: dict[str, Any]) -> str:
     """§7.2: sha256(compact_json([correlation_id, phase_id, op, tracker,
     subject, body_hash])). Stable across retries; no attempt/timestamp."""
-    for name, val in (("correlation_id", correlation_id), ("phase_id", phase_id),
-                      ("op", op), ("tracker", tracker), ("subject", subject)):
-        if not isinstance(val, str) or not val:
-            raise SwarmError(ErrorCode.E_INPUT, f"{name} required", field=name)
+    required = (("correlation_id", correlation_id), ("phase_id", phase_id),
+                ("op", op), ("tracker", tracker), ("subject", subject))
+    missing = next((name for name, val in required if not isinstance(val, str) or not val), None)
+    if missing is not None:
+        raise SwarmError(ErrorCode.E_INPUT, f"{missing} required", field=missing)
     if not _PHASE_RE.match(phase_id):
         raise SwarmError(ErrorCode.E_INPUT, f"invalid phase_id {phase_id!r}", field="phase_id")
     fields = [correlation_id, phase_id, op, tracker, subject, _canonical_body_hash(body)]
@@ -86,13 +87,16 @@ def classify_mapping(state_verdict: str, tracker_status: str | None) -> str:
 def find_orphans(*, mapped_fake_ids: set[str], tracker_fake_ids: set[str],
                  phases: set[str], mapped_phases: set[str]) -> list[dict[str, Any]]:
     """§8.1 orphan: records with no counterpart. Report only; never delete."""
-    out: list[dict[str, Any]] = []
-    for fid in sorted(tracker_fake_ids - mapped_fake_ids):
-        out.append({"class": "orphan", "field": "fake_id", "a_value": fid, "b_value": "",
-                    "disposition": "reported", "candidate_parent": None})
-    for ph in sorted(phases - mapped_phases):
-        out.append({"class": "orphan", "field": "phase_id", "a_value": ph, "b_value": "",
-                    "disposition": "reported", "phase_id": ph})
+    out: list[dict[str, Any]] = [
+        {"class": "orphan", "field": "fake_id", "a_value": fid, "b_value": "",
+         "disposition": "reported", "candidate_parent": None}
+        for fid in sorted(tracker_fake_ids - mapped_fake_ids)
+    ]
+    out.extend(
+        {"class": "orphan", "field": "phase_id", "a_value": ph, "b_value": "",
+         "disposition": "reported", "phase_id": ph}
+        for ph in sorted(phases - mapped_phases)
+    )
     return out
 
 

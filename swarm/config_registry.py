@@ -48,6 +48,7 @@ SPECS: tuple[ConfigSpec, ...] = (
     ConfigSpec("SWARM_FAIL_STREAK", "int", 3, "scripts/swarm_run.py", min_value=0, max_value=100),
     ConfigSpec("SWARM_CANCEL_GRACE_S", "float", 10.0, "scripts/swarm_run.py", min_value=0.0, max_value=600.0),
     ConfigSpec("SWARM_SHUTDOWN_BUDGET_S", "float", 15.0, "scripts/swarm_run.py", min_value=0.0, max_value=600.0),
+    ConfigSpec("SWARM_STATECHART", "enum", "off", "swarm/dataplane/config.py", choices=("off", "shadow")),
     ConfigSpec("SWARM_TOOL_USAGE_GATE", "enum", "off", "swarm/tool_usage.py", choices=("off", "warn", "on")),
     ConfigSpec("SWARM_TOOL_OUTPUT_FORMAT", "enum", "xml", "swarm/tool_envelope.py", choices=("json", "xml")),
     ConfigSpec("SWARM_TOOL_OUTPUT_MAX_BYTES", "int", 262_144, "swarm/tool_registry.py", min_value=1024, max_value=1_048_576),
@@ -119,21 +120,19 @@ def _parse(spec: ConfigSpec, raw: str) -> tuple[bool, Any, str]:
 def validate_env(env: Mapping[str, str] | None = None) -> ConfigValidation:
     """Validates every declared spec; never raises and lists all offending keys."""
     source: Mapping[str, str] = os.environ if env is None else env
-    values: dict[str, Any] = {}
-    problems: list[str] = []
-    offending: list[str] = []
-    for spec in SPECS:
+
+    def resolve(spec: ConfigSpec) -> tuple[str, Any, str | None]:
+        """(name, effective value, why the set value was rejected, or None)."""
         raw = source.get(spec.name)
         if raw is None or (isinstance(raw, str) and raw.strip() == ""):
-            values[spec.name] = spec.default
-            continue
+            return spec.name, spec.default, None
         ok, value, reason = _parse(spec, str(raw))
-        if ok:
-            values[spec.name] = value
-        else:
-            offending.append(spec.name)
-            problems.append(f"{spec.name}: {reason}")
-            values[spec.name] = spec.default
+        return (spec.name, value, None) if ok else (spec.name, spec.default, reason)
+
+    resolved = [resolve(spec) for spec in SPECS]
+    values = {name: value for name, value, _ in resolved}
+    problems = [f"{name}: {reason}" for name, _, reason in resolved if reason is not None]
+    offending = [name for name, _, reason in resolved if reason is not None]
     return ConfigValidation(values=values, problems=problems, offending_keys=offending)
 
 

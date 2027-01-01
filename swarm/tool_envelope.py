@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from xml.sax.saxutils import escape, quoteattr
 
+from .continuum import kernel
+
 __all__ = [
     "MAX_DEPTH",
     "MAX_ENVELOPE_BYTES",
@@ -60,9 +62,9 @@ def _attrs(pairs: list[tuple[str, str]]) -> str:
 
 
 def _ordered(values: dict[str, str], order: tuple[str, ...]) -> list[tuple[str, str]]:
-    for key in values:
-        if key not in order:
-            raise ValueError("unknown attribute name: " + repr(key))
+    unknown = [key for key in values if key not in order]
+    if unknown:
+        raise ValueError("unknown attribute name: " + repr(unknown[0]))
     return [(k, values[k]) for k in order if values.get(k)]
 
 
@@ -111,8 +113,7 @@ def render_envelope(
         )
     if evidence:
         lines.append("  <EVIDENCE>")
-        for kind, ref in evidence:
-            lines.append("    <ITEM" + _attrs([("kind", kind), ("ref", ref)]) + "/>")
+        lines.extend("    <ITEM" + _attrs([("kind", kind), ("ref", ref)]) + "/>" for kind, ref in evidence)
         lines.append("  </EVIDENCE>")
     lines.append("</TOOL_ENVELOPE>")
     rendered = "\n".join(lines)
@@ -122,16 +123,10 @@ def render_envelope(
 
 
 def _max_depth(root: ET.Element) -> int:
-    deepest = 0
-    stack: list[tuple[ET.Element, int]] = [(root, 1)]
-    while stack:
-        elem, depth = stack.pop()
-        deepest = max(deepest, depth)
-        if deepest > MAX_DEPTH:
-            return deepest
-        for child in elem:
-            stack.append((child, depth + 1))
-    return deepest
+    """Levels in the tree under ``root``, counted no further than ``MAX_DEPTH + 1``."""
+    level = [root]
+    # The first depth whose next level is empty; `level` moves one level down per step.
+    return next((depth for depth in range(1, MAX_DEPTH + 1) if not (level := [c for e in level for c in e])), MAX_DEPTH + 1)
 
 
 def _require_leaf(elem: ET.Element) -> None:
@@ -146,6 +141,33 @@ def _require_blank_container_text(elem: ET.Element) -> None:
         raise EnvelopeMalformed("unexpected text after " + elem.tag)
 
 
+def _envelope_children(root: ET.Element) -> dict[str, ET.Element]:
+    """The root's children by tag: known, unique, in ``_CHILD_ORDER`` and without trailing text."""
+    seen: dict[str, ET.Element] = {}
+
+    def admit(child: ET.Element) -> None:
+        if child.tag not in _CHILD_TAGS:
+            raise EnvelopeMalformed("unknown child element: " + child.tag)
+        if child.tag in seen:
+            raise EnvelopeMalformed("duplicate child element: " + child.tag)
+        if seen and _CHILD_ORDER.index(child.tag) <= _CHILD_ORDER.index(next(reversed(seen))):
+            raise EnvelopeMalformed("child element out of order: " + child.tag)
+        if child.tail and child.tail.strip():
+            raise EnvelopeMalformed("unexpected text after " + child.tag)
+        seen[child.tag] = child
+
+    kernel.each(admit, root)
+    return seen
+
+
+def _evidence_item(item: ET.Element) -> dict[str, str]:
+    if item.tag != "ITEM":
+        raise EnvelopeMalformed("unknown EVIDENCE child: " + item.tag)
+    _require_leaf(item)
+    _require_blank_container_text(item)
+    return {"kind": item.get("kind", ""), "ref": item.get("ref", "")}
+
+
 def parse_envelope(xml_text: str) -> dict[str, object]:
     if not isinstance(xml_text, str) or not xml_text.strip():
         raise EnvelopeMalformed("envelope must be a non-empty string")
@@ -156,9 +178,8 @@ def parse_envelope(xml_text: str) -> dict[str, object]:
     if len(raw) > MAX_ENVELOPE_BYTES:
         raise EnvelopeTooLarge("envelope exceeds MAX_ENVELOPE_BYTES")
     lowered = xml_text.lower()
-    for marker in _FORBIDDEN_MARKERS:
-        if marker in lowered:
-            raise EnvelopeMalformed("forbidden markup in envelope")
+    if any(marker in lowered for marker in _FORBIDDEN_MARKERS):
+        raise EnvelopeMalformed("forbidden markup in envelope")
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:
@@ -171,30 +192,11 @@ def parse_envelope(xml_text: str) -> dict[str, object]:
         raise EnvelopeMalformed("envelope exceeds MAX_DEPTH")
     if root.text and root.text.strip():
         raise EnvelopeMalformed("unexpected text in TOOL_ENVELOPE")
-    seen: dict[str, ET.Element] = {}
-    last_index = -1
-    for child in root:
-        if child.tag not in _CHILD_TAGS:
-            raise EnvelopeMalformed("unknown child element: " + child.tag)
-        if child.tag in seen:
-            raise EnvelopeMalformed("duplicate child element: " + child.tag)
-        index = _CHILD_ORDER.index(child.tag)
-        if index <= last_index:
-            raise EnvelopeMalformed("child element out of order: " + child.tag)
-        last_index = index
-        if child.tail and child.tail.strip():
-            raise EnvelopeMalformed("unexpected text after " + child.tag)
-        seen[child.tag] = child
+    seen = _envelope_children(root)
     if "STATUS" not in seen or "TOOL" not in seen:
         raise EnvelopeMalformed("envelope requires STATUS and TOOL")
-    for tag in _LEAF_TAGS:
-        leaf = seen.get(tag)
-        if leaf is not None:
-            _require_leaf(leaf)
-    for tag in ("TOOL", "CORRELATION"):
-        container = seen.get(tag)
-        if container is not None:
-            _require_blank_container_text(container)
+    kernel.each(_require_leaf, (seen[tag] for tag in _LEAF_TAGS if tag in seen))
+    kernel.each(_require_blank_container_text, (seen[tag] for tag in ("TOOL", "CORRELATION") if tag in seen))
     status = (seen["STATUS"].text or "").strip()
     if status not in _STATUSES:
         raise EnvelopeMalformed("invalid status: " + repr(status))
@@ -207,12 +209,7 @@ def parse_envelope(xml_text: str) -> dict[str, object]:
     evidence: list[dict[str, str]] = []
     if evidence_elem is not None:
         _require_blank_container_text(evidence_elem)
-        for item in evidence_elem:
-            if item.tag != "ITEM":
-                raise EnvelopeMalformed("unknown EVIDENCE child: " + item.tag)
-            _require_leaf(item)
-            _require_blank_container_text(item)
-            evidence.append({"kind": item.get("kind", ""), "ref": item.get("ref", "")})
+        evidence = [_evidence_item(item) for item in evidence_elem]
     result_elem = seen.get("RESULT")
     result_text: str | None = (result_elem.text or "") if result_elem is not None else None
     error_dict: dict[str, str] | None = None

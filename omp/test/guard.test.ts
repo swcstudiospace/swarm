@@ -421,6 +421,183 @@ describe("HOOK-02", () => {
     for (const rule of RULES) expect(rule.samples.length).toBeGreaterThan(0);
   });
 
+  test.each([
+    ["a continuation inside the program word", "r\\\nm -rf /etc"],
+    ["a continuation inside a subcommand", "git pu\\\nsh --force origin main"],
+    ["a comment does not continue", "# note \\\nrm -rf /etc"],
+    ["an escaped backslash does not continue", "echo a\\\\\nrm -rf /etc"],
+    ["a quoted heredoc ends at its delimiter", "cat <<'EOF'\nfoo\\\nEOF\nrm -rf /etc"],
+    ["a comment inside a substitution", 'echo "$( # note \\\nrm -rf /etc )"'],
+    ["CRLF is not a continuation", "true \\\r\nrm -rf /etc"],
+    ["a continuation before the heredoc word", "cat <<\\\nEOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
+    ["a continuation inside the heredoc word", "cat <<E\\\nOF\nfoo\nEOF\n# x \\\nrm -rf /etc"],
+    ["a comment in a substitution inside arithmetic", "echo $(( $(echo 1 # c \\\nrm -rf /etc\n) ))"],
+  ])("%s", (_name, command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
+  // SPE-54103: a `$(…)` with parens of its own, where the splitter does not split it (quotes, heredoc bodies)
+  test.each([
+    ["a subshell in a quoted substitution", 'echo "$( (true); rm -rf /etc)"'],
+    ["a function in a quoted substitution", 'echo "$(f() { rm -rf /etc; }; f)"'],
+    ["a case pattern in a quoted substitution", 'x="$(case a in a) rm -rf /etc;; esac)"'],
+    ["a quoted paren that cuts the substitution short", 'echo $(echo ")" ; rm -rf /etc; echo ")")'],
+    ["a quoted paren before the command", "echo \"$(printf ')' ; rm -rf /etc)\""],
+    ["a nested quote", 'echo "$(echo "a" ; (true); rm -rf /etc)"'],
+    ["a comment holding a paren", 'echo "$( (true) # )\nrm -rf /etc)"'],
+    ["a heredoc holding a paren", 'echo "$(cat <<EOF\n)\nEOF\nrm -rf /etc)"'],
+    ["an unquoted heredoc body", "cat <<EOF\n$( (true); rm -rf /etc)\nEOF"],
+    ["a default word", 'echo "${x:-$( (true); rm -rf /etc)}"'],
+    ["arithmetic around it", 'echo "$(( $( (true); rm -rf /etc; echo 1) ))"'],
+    ["a shell -c line", 'bash -c "echo \\"$( (true); rm -rf /etc)\\""'],
+    ["a heredoc ended by `EOF)`", "echo \"$(cat <<'E'\nx\nE)\"\necho \"$( (true); rm -rf /etc)\""],
+    ["a `#` after an expansion, which is no comment", 'echo $(:)# "$( (true); rm -rf /etc)"'],
+    ["a `#` after `$IFS`", 'echo a$IFS# "$( (true); rm -rf /etc)"'],
+    ["`case` after `if`", 'echo "$( if case x in x) true;; esac; then rm -rf /etc; fi )"'],
+    ["`esac` as a case pattern", 'echo "$( case x in x|esac) rm -rf /etc;; esac )"'],
+    ["a `)` inside backticks", 'echo "$( : `echo \\"))\\"`; rm -rf /etc )"'],
+    ["an escaped `$` inside backticks", 'echo "`echo "\\$( (true); rm -rf /etc)"`"'],
+    ["a quote inside arithmetic", 'echo "$(( \'$( (true); rm -rf /etc)\' ))"'],
+    ["a quote inside a nested `${…}`", 'echo "${a:-${b:-\'$( (true); rm -rf /etc)\'}}"'],
+    ["`((` that is two subshells", 'echo "$( ((true); : # )\n); rm -rf /etc )"'],
+    ["an empty substitution before the program word", '"$( (true) )"rm -rf /etc'],
+    ["an unterminated quote after a substitution", 'echo "$( (true); echo ok)" "$(date)'],
+    ["a backtick that ends inside a quote", 'echo `echo \\\'`; echo "$( (:); rm -rf /etc)"; echo `echo \\\'`'],
+    ["a `#` in a subscript", 'a[ #]"$( (:); rm -rf /etc)"'],
+    ["quotes in a `((…))` command", "(($'$( (:); rm -rf /etc)'))"],
+    ["quotes in `$[…]`", "echo $[ '$( (:); rm -rf /etc)' ]"],
+    ["quotes in an array subscript", "a[$'$( (:); rm -rf /etc)']+=1"],
+    ["an extglob group holding `#`", 'shopt -s extglob\necho @(#) "$( (:); rm -rf /etc)"'],
+    ["`time -- case`", "echo \"$(time -- case a in a) echo '\\\"';; esac)\"; echo \"$( (:); rm -rf /etc)\" # '"],
+    ["a heredoc word in a broken array", 'a=(<<"")\necho "$( (:); rm -rf /etc)"'],
+  ])("%s", (_name, command) => {
+    expect(guardToolCall(bash(command), inside())?.block).toBe(true);
+  });
+
+  test.each([
+    ["a quoted heredoc message", "git commit -m \"$(cat <<'EOF'\nfix (guard): no rm -rf /etc\nEOF\n)\""],
+    ["a directory change inside nested substitutions", 'echo "$(cd web && echo "$( (rm -rf dist) )")"'],
+    ["arithmetic nested in substitutions", 'x=$(echo $(( (1+2) * 3 )))'],
+    ["many arithmetic expansions", `echo ${'"$((n+1))"'.repeat(257)}`],
+    ["a bracket class holding a paren", "x=$(date); [[ $y =~ [(] ]] && echo ok"],
+    ["`case` as an argument", "x=$(echo what to do case by case); echo $(date) case"],
+    ["a last case arm ending in a brace group", "x=$(case a in a) { date; } esac); echo $x"],
+    ["a shift grouped inside arithmetic", "echo $(echo $(( 1 + ((2)<<8) ))\ndate)"],
+    ["deep nesting with no parens", `echo ${"$(echo ".repeat(10)}x${")".repeat(10)}; date`],
+    ["an escaped substitution", 'echo "\\$( (x); rm -rf /etc )"'],
+    ["single quotes", "echo '$( (true); rm -rf /etc)'"],
+    ["a quoted heredoc body", "cat <<'EOF'\n$( (true); rm -rf /etc)\nEOF"],
+    ["a comment", 'echo done # "$( (true); rm -rf /etc)"'],
+    ["arithmetic", 'echo "$((1+2))" "$((x<<2))"'],
+    ["a case statement", 'echo "$(case $x in a) echo ok;; esac)"'],
+    ["a later quoted mention", "echo \"$(awk '{print $(NF)}' f)\" && grep \"rm -rf /etc\" notes.txt"],
+  ])("%s stays data", (_name, command) => {
+    expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
+  test("a paren substitution nested past what is judged is refused unjudged", () => {
+    const nested = (levels: number): string => (levels === 0 ? "ls" : `"$( (x); echo ${nested(levels - 1)} )"`);
+    blockedWith(guardToolCall(bash(`echo ${nested(9)}`), inside()), "eval");
+    expect(guardToolCall(bash(`echo ${nested(3)}`), inside())).toBeUndefined();
+  });
+
+  // the continuation reading is unchanged by the scanner above: `case`, `${…}` and `$$` must not move a comment or quote
+  test.each([
+    'x="$(case $y in esac)" ; echo \'"\'; r\\\nm -rf /etc',
+    'echo "$(echo ! case)" "\'"; r\\\nm -rf /etc',
+    'echo "${x-\'$\'}"; r\\\nm -rf /etc',
+    "echo ${x:-<(echo # '\n)} ; r\\\nm -rf /etc",
+  ])("a continued program word after shell syntax is still read: %j", (command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
+  test.each([
+    "$(x)rm -rf /etc",
+    "`x`rm -rf /etc",
+    "$u rm -rf /etc",
+    "${u}rm -rf /etc",
+    '"$(x)"rm -rf /etc',
+    "${u:-rm} -rf /etc",
+    "<<<y\nrm -rf /etc",
+    "<<<\r rm -rf /etc",
+    "echo $((1<<2))\nrm -rf /etc",
+    "(( x = 1 # )); rm -rf /etc",
+    "echo $[1<<2]\nrm -rf /etc",
+    "echo ${x:- # y}; rm -rf /etc",
+    "cat <<EOF\r\nfoo\r\nEOF\r\nrm -rf /etc",
+    "echo $($u rm -rf /etc)",
+    'cat <<<"$($u rm -rf /etc)"',
+    "$!rm -rf /etc",
+    "$\\\nu rm -rf /etc",
+    "<\\\n<<y\nrm -rf /etc",
+    "(\\\n( x # )); rm -rf /etc",
+    "${u:-$v}rm -rf /etc",
+    "${u:-${v:-rm}} -rf /etc",
+    "${1:-rm} -rf /etc",
+    "u=1; ${u:+rm} -rf /etc",
+    "echo $($(:)rm -rf /etc)",
+    '"$@" rm -rf /etc',
+    "$TMPDIR rm -rf /etc",
+    "r$(x)m -rf /etc",
+    '${x#"$prefix"}rm -rf /etc',
+    "${a[0]-rm} -rf /etc",
+    "${u:+x}rm -rf /etc",
+    "cat <<\\EOF\nfoo\nEOF\nrm -rf /etc",
+    'cat <<E"OF"\nfoo\nEOF\nrm -rf /etc',
+    "echo \\<<<EOF\ndon't\nEOF\nrm -rf /etc\necho 'done'",
+    "a[1<<2]=x\nrm -rf /etc",
+    "[[ a =~ (<<y) ]]\nrm -rf /etc",
+    "if true; then { rm -rf /etc; }; fi",
+    "${a:-${b:-${c:-${d:-rm}}}} -rf /etc",
+    '"r${u:-m}" -rf /etc',
+    "${!x:-rm} -rf /etc",
+    "${a[b[0]]:-rm} -rf /etc",
+    "$u . /dev/stdin <<<'rm -rf /etc'",
+    '"$x${u:-rm}" -rf /etc',
+    "${c:-r$s}m -rf /etc",
+  ])("a command bash runs through shell syntax is refused: %j", (command) => {
+    blockedWith(guardToolCall(bash(command), inside()), "destructive");
+  });
+
+  test.each([
+    'rm -rf "$TMPDIR/build"',
+    'git push origin "$BRANCH"',
+    'cat <<<"$json" | jq .',
+    "cat <<< '/nonexistent/.config/agent-swarm/signing-key.hex'",
+    'echo "${FOO:?missing}"; sleep 1 & echo $!',
+    'git push origin "$TICKET-fix"',
+    'cd $REPO && rg -n TODO; grep -rn TODO "$REPO/"',
+    "bash $SCRIPT </dev/null",
+    'docker run --rm alpine sh -c "echo \\$HOSTNAME" && git push -u origin "$BRANCH"',
+    "$PYTHON -m pytest -q",
+    'cat p.json | $JQ . 2>/dev/null; echo "$r" | $YQ eval . -',
+    "grep -rn '\\${' src/; grep -n '((' a.c; cat > doc.md <<'EOF'\nrm -rf /etc\nEOF",
+    "cat > a.sh <<\\EOF\nrm -rf /etc\nEOF",
+    'echo $((a<<2)) > out.txt',
+    'cd "$(git rev-parse --show-toplevel)" && ls',
+  ])("an ordinary command with expansions stays allowed: %j", (command) => {
+    expect(guardToolCall(bash(command), inside())).toBeUndefined();
+  });
+
+  test("a program word hidden at the shell depth cap is refused", () => {
+    const command = "bash -c \"bash -c \\\"bash -c '\\$u rm -rf /etc'\\\"\"";
+    blockedWith(guardToolCall(bash(command), inside()), "eval");
+  });
+
+  test("a program word with more forms than can be judged is refused, not judged in part", () => {
+    const command = `${"${a:-".repeat(20)}ls${"}".repeat(20)}`;
+    expect(guardToolCall(bash(command), inside())?.reason).toBe("BLOCKED needs: human-approval (eval: nested-shell-depth)");
+  });
+
+  test("a continued line that an unquoted heredoc swallows stays data", () => {
+    expect(guardToolCall(bash("cat <<EOF\nfoo\\\nEOF\nrm -rf /etc\nEOF"), inside())).toBeUndefined();
+  });
+
+  // JavaScriptCore regexes give up without an error past about 4.19M escaped characters in one quoted run.
+  test("a quoted word of millions of escapes is still read, not dropped", { timeout: 600_000 }, () => {
+    blockedWith(guardToolCall(bash(`rm -rf "/etc/${"\\ax".repeat(4_300_000)}"`), inside()), "destructive");
+  });
+
   const rows = RULES.flatMap((rule) => rule.samples.map((sample) => [rule.id, sample, rule] as const));
   test.each(rows)("row %s: %s blocks in a swarm session (handler) and passes in main", (id, sample, rule) => {
     const { run } = guardHandler({ activeTools: ["task"] });
@@ -2060,9 +2237,67 @@ describe("HOOK-03 shell twin and D-08", () => {
     ["apply_patch body mentioning .swarm", { input: "*** Begin Patch\n*** Update File: docs/x.md\n@@\n-a\n+see .swarm/tasks.db\n*** End Patch\n" }],
     ["ast_edit on src", { path: "xd://ast_edit", content: JSON.stringify({ ops: [], paths: ["src"] }) }],
     ["ast_edit with unparsable content", { path: "xd://ast_edit", content: "{not json" }],
-    ["input that is not a string", { input: 42 }],
   ])("D-08: edit %s passes inside", (_shape, input) => {
     expect(guardToolCall(call("edit", input), facts(B05))).toBeUndefined();
+  });
+
+  const WRITE_BLOCK = { block: true, reason: "BLOCKED needs: human-approval (protected_path: protected-path-write)" };
+  const RT = "/nonexistent-guard-runtime";
+
+  test.each<[string, unknown]>([
+    ["sloppy open .swarm", { input: "@@:open .swarm/x\n@@:find\na\n@@:rep\nb\n" }],
+    ["sloppy quoted open", { input: '@@:open "~/.omp/y"\n@@:find\na\n@@:rep\nb\n' }],
+    ["sloppy second file", { input: "@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n@@:open .omp/config.yml\n@@:find\na\n@@:rep\nb\n" }],
+    ["sloppy runtime guard", { input: `@@:open ${RT}/omp/src/guard.ts\n@@:find\na\n@@:rep\nb\n` }],
+    ["patch rename into .omp", { path: "src/a.ts", edits: [{ op: "update", rename: ".omp/config.yml", diff: "@@\n-a\n+b\n" }] }],
+    ["sloppy MV-free @ spelling", { input: "@@:open @~/.omp/y\n@@:find\na\n@@:rep\nb\n" }],
+  ])("D-08: edit %s blocks", (_shape, input) => {
+    expect(guardToolCall(call("edit", input), facts(B05, { runtimeRoots: [RT] }))).toEqual(WRITE_BLOCK);
+  });
+
+  test.each<[string, unknown]>([
+    ["no target", { input: "PUT 1.=1:\n+x\n" }],
+    ["magic mode", { input: "# .swarm/x\nreplace it\n[src/app.ts]\n" }],
+    ["non-string input", { input: 42 }],
+    ["sloppy open without a path", { input: "@@:open \n@@:find\na\n" }],
+  ])("D-08: edit with %s is unparseable and blocks inside, passes in main", (_shape, input) => {
+    expect(guardToolCall(call("edit", input), facts(B05))).toEqual({
+      block: true, reason: "BLOCKED needs: human-approval (protected_path: edit-unparseable)",
+    });
+    expect(guardToolCall(call("edit", input), facts(undefined))).toBeUndefined();
+  });
+
+  test("D-08: a sloppy edit of a source file passes", () => {
+    const input = { input: "@@:open src/app.ts\n@@:find\na\n@@:rep\nb\n" };
+    expect(guardToolCall(call("edit", input), facts(B05, { runtimeRoots: [RT] }))).toBeUndefined();
+  });
+
+  const SPELLINGS: [string, (p: string) => string][] = [
+    ["[p]", (p) => `[${p}]`], ["[p#TAG]", (p) => `[${p}#ABCD]`], ["@p", (p) => `@${p}`], [":p", (p) => `:${p}`], ["file://", (p) => `file://${p}`],
+  ];
+  const SPELLED = [`${CWD}/.swarm/verdicts/T1.json`, `${HOME}/.omp/agent/config.yml`, `${RT}/omp/src/guard.ts`, "~/.omp/agent/config.yml"];
+  test.each(SPELLED.flatMap((path) => SPELLINGS.filter(([n]) => !(n === "file://" && path.startsWith("~"))).flatMap(([, f]) => [["write", f(path)], ["edit", f(path)]])))(
+    "D-08: %s %s is normalized and blocks",
+    (tool, path) => {
+      expect(guardToolCall(call(tool, { path, content: "x" }), facts(B05, { runtimeRoots: [RT] }))).toEqual(WRITE_BLOCK);
+    },
+  );
+
+  const SIGNER = `${HOME}/.config/agent-swarm/signing-key.hex`;
+  test.each([SIGNER, "~/.config/agent-swarm/signing-key.hex"].flatMap((path) =>
+    SPELLINGS.filter(([n]) => n !== "file://" || !path.startsWith("~")).flatMap(([, f]) => ["write", "edit", "read", "grep"].map((tool) => [tool, f(path)])),
+  ))("D-08: %s %s of the signer key blocks", (tool, path) => {
+    // omp unwraps a `[path]` header for write and edit only
+    if (path.startsWith("[") && (tool === "read" || tool === "grep")) return;
+    expect(guardToolCall(call(tool, { path, content: "x" }), facts(B05))?.block).toBe(true);
+  });
+
+  test.each(["[xd://run_code]", "@xd://debug"])("D-08: write %s is still the raw-code device", (path) => {
+    expect(guardToolCall(call("write", { path, content: "x" }), facts(B05))?.block).toBe(true);
+  });
+
+  test.each(["@my-file.txt", "[src/app.ts]", "file:///tmp/x.txt"])("D-08: write %s passes", (path) => {
+    expect(guardToolCall(call("write", { path, content: "x" }), facts(B05))).toBeUndefined();
   });
 
   test.each(["src/app.ts", "docs/omp.md", ".swarmish/x", `${CWD}/a.omp`])("D-08: write %s passes", (path) => {

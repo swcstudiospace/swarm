@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import os
 import re
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 _SEVERITIES = ("info", "minor", "major", "critical", "blocker")
@@ -29,7 +32,7 @@ _BLOCKING_FROM = _SEVERITIES.index("major")  # same threshold as swarm.gates.BLO
 # Restricted-path categories, matched on whole word tokens of the path.
 _CATEGORY_WORDS = {
     "contracts": {"openapi", "asyncapi", "swagger", "proto", "graphql", "contract", "contracts"},
-    "auth": {"auth", "authn", "authz", "oauth", "oidc", "login", "logout", "session", "sessions", "jwt",
+    "auth": {"auth", "authn", "authz", "authentication", "authorization", "oauth", "oidc", "login", "logout", "session", "sessions", "jwt",
              "rbac", "acl", "permission", "permissions", "password", "passwords", "credential",
              "credentials", "sso", "saml", "mfa"},
     "payments": {"payment", "payments", "billing", "invoice", "invoices", "checkout", "stripe", "ledger",
@@ -41,6 +44,7 @@ _CATEGORY_WORDS = {
 }
 _CO_SIGN_CATEGORIES = frozenset({"auth", "payments", "pii", "iac"})  # high-risk: A10 co-sign required
 _TOKEN = re.compile(r"[a-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 _CODE_EXTENSIONS = frozenset({".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt",
                               ".rb", ".rs", ".cs", ".php", ".swift", ".scala", ".c", ".h", ".cc", ".cpp",
@@ -62,19 +66,19 @@ def _bad(field: str, message: str) -> dict[str, Any]:
 
 
 def _categories(path: str) -> set[str]:
-    tokens = set(_TOKEN.findall(path.replace("\\", "/").lower()))
+    # Union of the path's own word tokens and its CamelCase parts, so AuthController and app.oauth2 both count.
+    tokens = set(_TOKEN.findall(path.lower()))
+    tokens.update(_TOKEN.findall(_CAMEL_BOUNDARY.sub(" ", path).lower()))
+    if "oauth" in path.lower():  # any casing, also glued as in oauth2client or oAuth2Client
+        tokens.add("oauth")
     return {name for name, words in _CATEGORY_WORDS.items() if tokens & words}
 
 
 def sensitive_paths(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        flagged: list[str] = []
-        categories: set[str] = set()
-        for path in dict.fromkeys(payload["paths"]):
-            hits = _categories(path)
-            if hits:
-                flagged.append(path)
-                categories |= hits
+        hits_by_path = {path: _categories(path) for path in dict.fromkeys(payload["paths"])}
+        flagged = [path for path, hits in hits_by_path.items() if hits]
+        categories = set[str]().union(*hits_by_path.values())
         return {
             "state": "SUCCESS",
             "sensitive_count": len(flagged),
@@ -131,8 +135,11 @@ def review_latency_p95(payload: dict[str, Any]) -> dict[str, Any]:
 def severity_histogram(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         counts = {name: 0 for name in _SEVERITIES}
-        for severity in payload["severities"]:
+
+        def count_severity(severity: str) -> None:
             counts[severity] += 1
+
+        kernel.each(count_severity, payload["severities"])
         present = [name for name in _SEVERITIES if counts[name]]
         return {
             "state": "SUCCESS",
@@ -169,15 +176,9 @@ def _is_comment(line: str) -> bool:
 
 def comment_density(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        nonblank = 0
-        comments = 0
-        for raw in payload["added_lines"]:
-            line = raw.strip()
-            if not line:
-                continue
-            nonblank += 1
-            if _is_comment(line):
-                comments += 1
+        lines = [line for raw in payload["added_lines"] if (line := raw.strip())]
+        nonblank = len(lines)
+        comments = sum(1 for line in lines if _is_comment(line))
         density = comments / nonblank if nonblank else 0.0
         return {
             "state": "SUCCESS",
@@ -201,15 +202,17 @@ def _test_base(dirs: list[str], stem: str) -> str | None:
     `stem` keeps its original case so CamelCase test names can be recognised.
     """
     lowered = stem.lower()
-    for suffix in _TEST_SUFFIXES:
-        if lowered.endswith(suffix):
-            return lowered[: -len(suffix)]
+
+    suffix = next((suffix for suffix in _TEST_SUFFIXES if lowered.endswith(suffix)), None)
+    if suffix is not None:
+        return lowered[: -len(suffix)]
     if lowered.startswith("test_"):
         return lowered[len("test_"):]
-    for pattern in (_CAMEL_TEST_SUFFIX, _CAMEL_TEST_PREFIX):
-        match = pattern.match(stem)
-        if match:
-            return match["base"].lower()
+    match = next(
+        (found for pattern in (_CAMEL_TEST_SUFFIX, _CAMEL_TEST_PREFIX) if (found := pattern.match(stem))), None
+    )
+    if match:
+        return match["base"].lower()
     if any(part in _TEST_DIRS for part in dirs):
         return lowered
     return None
@@ -217,19 +220,15 @@ def _test_base(dirs: list[str], stem: str) -> str | None:
 
 def test_pairing(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        sources: list[tuple[str, str]] = []
-        covered: set[str] = set()
-        test_count = 0
-        for path in dict.fromkeys(payload["changed_paths"]):
-            dirs, stem, ext = _split(path)
-            if ext not in _CODE_EXTENSIONS:
-                continue
-            base = _test_base(dirs, stem)
-            if base is None:
-                sources.append((path, stem.lower()))
-            else:
-                test_count += 1
-                covered.add(base)
+        classified = [
+            (path, stem, _test_base(dirs, stem))
+            for path in dict.fromkeys(payload["changed_paths"])
+            for dirs, stem, ext in (_split(path),)
+            if ext in _CODE_EXTENSIONS
+        ]
+        sources = [(path, stem.lower()) for path, stem, base in classified if base is None]
+        covered = {base for _, _, base in classified if base is not None}
+        test_count = len(classified) - len(sources)
         untested = [path for path, stem in sources if stem not in covered]
         ratio = test_count / len(sources) if sources else 0.0
         return {
@@ -351,34 +350,37 @@ def _verdict_block_errors(block: dict[str, Any]) -> tuple[list[dict[str, Any]], 
 
     blocking = block.get("blocking")
     need("blocking", isinstance(blocking, list), "a list")
+    def need_strings(where: str, item: dict[str, Any], keys: tuple[str, ...]) -> None:
+        errors.extend(
+            {"field": f"{where}.{key}", "reason": "missing" if key not in item else "expected a non-empty string"}
+            for key in keys
+            if key not in item or not _nonblank(item[key])
+        )
+
+    def check_blocking(index: int, item: Any) -> None:
+        where = f"blocking[{index}]"
+        if not isinstance(item, dict):
+            err(where, "expected an object")
+            return
+        need_strings(where, item, ("file", "rule", "md"))
+        if "line" not in item:
+            err(f"{where}.line", "missing")
+        elif not _line_ok(item["line"]):
+            err(f"{where}.line", "expected an integer of at least 1")
+
+    def check_non_blocking(index: int, item: Any) -> None:
+        where = f"non_blocking[{index}]"
+        if not isinstance(item, dict):
+            err(where, "expected an object")
+            return
+        need_strings(where, item, ("rule", "suggestion_md"))
+
     if isinstance(blocking, list):
-        for index, item in enumerate(blocking):
-            where = f"blocking[{index}]"
-            if not isinstance(item, dict):
-                err(where, "expected an object")
-                continue
-            for key in ("file", "rule", "md"):
-                if key not in item:
-                    err(f"{where}.{key}", "missing")
-                elif not _nonblank(item[key]):
-                    err(f"{where}.{key}", "expected a non-empty string")
-            if "line" not in item:
-                err(f"{where}.line", "missing")
-            elif not _line_ok(item["line"]):
-                err(f"{where}.line", "expected an integer of at least 1")
+        kernel.each_star(check_blocking, enumerate(blocking))
     non_blocking = block.get("non_blocking")
     need("non_blocking", isinstance(non_blocking, list), "a list")
     if isinstance(non_blocking, list):
-        for index, item in enumerate(non_blocking):
-            where = f"non_blocking[{index}]"
-            if not isinstance(item, dict):
-                err(where, "expected an object")
-                continue
-            for key in ("rule", "suggestion_md"):
-                if key not in item:
-                    err(f"{where}.{key}", "missing")
-                elif not _nonblank(item[key]):
-                    err(f"{where}.{key}", "expected a non-empty string")
+        kernel.each_star(check_non_blocking, enumerate(non_blocking))
 
     need("risk_tier", block.get("risk_tier") in _RISK_TIERS, f"one of {', '.join(_RISK_TIERS)}")
     need("mode", block.get("mode") in _MODES, f"one of {', '.join(_MODES)}")
@@ -398,9 +400,17 @@ def _verdict_block_errors(block: dict[str, Any]) -> tuple[list[dict[str, Any]], 
 def verdict_shape(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         block = payload["block"]
-        for key in ("blocking", "non_blocking"):
-            if isinstance(block.get(key), list) and len(block[key]) > _MAX_BLOCK_ITEMS:
-                return _bad(f"block.{key}", f"more than {_MAX_BLOCK_ITEMS} items")
+
+        oversized = next(
+            (
+                key
+                for key in ("blocking", "non_blocking")
+                if isinstance(block.get(key), list) and len(block[key]) > _MAX_BLOCK_ITEMS
+            ),
+            None,
+        )
+        if oversized is not None:
+            return _bad(f"block.{oversized}", f"more than {_MAX_BLOCK_ITEMS} items")
         errors, normalized = _verdict_block_errors(block)
         return {"state": "SUCCESS", "valid": not errors, "errors": errors, "normalized_verdict": normalized}
 
@@ -416,18 +426,25 @@ def rule_dispute_flag(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         threshold = payload.get("threshold", _DEFAULT_DISPUTE_THRESHOLD)
-        seen: set[tuple[str, str, str]] = set()
-        for index, item in enumerate(payload["disputes"]):
-            for key in ("rule", "pr", "producer"):
-                if not item[key].strip():
-                    return _bad("disputes", f"disputes[{index}].{key} must not be blank")
-            seen.add((item["rule"], item["pr"], item["producer"]))
-        per_pair: dict[tuple[str, str], list[str]] = {}
-        for rule, pr, producer in sorted(seen):
-            per_pair.setdefault((rule, producer), []).append(pr)
+        disputes = payload["disputes"]
+        blank = next(
+            (
+                f"disputes[{index}].{key}"
+                for index, item in enumerate(disputes)
+                for key in ("rule", "pr", "producer")
+                if not item[key].strip()
+            ),
+            None,
+        )
+        if blank is not None:
+            return _bad("disputes", f"{blank} must not be blank")
+        distinct = sorted({(item["rule"], item["producer"], item["pr"]) for item in disputes})
+        per_pair = {
+            pair: [pr for _, _, pr in group] for pair, group in groupby(distinct, key=itemgetter(0, 1))
+        }
         flagged = [
             {"rule": rule, "producer": producer, "dispute_count": len(prs), "prs": prs}
-            for (rule, producer), prs in sorted(per_pair.items())
+            for (rule, producer), prs in per_pair.items()
             if len(prs) >= threshold
         ]
         return {

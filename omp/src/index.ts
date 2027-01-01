@@ -56,7 +56,7 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         // fail-open: outcome eventing never blocks the session
       }
     };
-    for (const tool of buildTools(scoped)) pi.registerTool(tool);
+    buildTools(scoped).forEach((tool) => pi.registerTool(tool));
     // ORCH-03 (D-11): the same scoped bridge, so session_shutdown also sweeps the command's python child
     pi.registerCommand("swarm", swarmCommand(pi, scoped, {}));
     // swarm-status, swarm-health and swarm-results: read-only orch_status views (no writes, no model turn)
@@ -82,7 +82,7 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     });
     // DESIGN 6: mount at the first eligible event and keep the bar for the session; re-mount one deferral after the events that
     // move the other bars (the restack protocol keeps the order: swarm above Ultrathink)
-    for (const name of ["session_start", "session_switch", "agent_start", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end", "agent_end"] as const) {
+    (["session_start", "session_switch", "agent_start", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end", "agent_end"] as const).forEach((name) => {
       pi.on(name, (event, ctx) => {
         // Startup drift check (TOOL-01: the factory stays I/O-free): on session_start the published
         // omp/capability-manifest.json must be byte-identical to docs/capability-manifest.json;
@@ -99,7 +99,7 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         }
         barEvent(ctx, name);
       });
-    }
+    });
     // HOOK-01 (D-09): SDLC prompts in a top-level session get the AgentSwarm context; fail-open on any error.
     // OPEN-3 R1: swarm-slug sessions get the runtime part instead (the two never apply to the same session).
     pi.on("before_agent_start", (event, ctx) => {

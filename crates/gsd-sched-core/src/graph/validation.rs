@@ -165,53 +165,58 @@ pub fn validate_with_limits(
 
     // Index nodes by id, in sorted-id order for deterministic iteration.
     let mut by_id: BTreeMap<&NodeId, &super::model::Node> = BTreeMap::new();
-    for node in &graph.nodes {
-        if by_id.contains_key(&node.id) {
-            return Err(ValidationError::DuplicateId(node.id.clone()));
-        }
-        by_id.insert(&node.id, node);
-    }
+    graph
+        .nodes
+        .iter()
+        .try_for_each(|node| match by_id.insert(&node.id, node) {
+            Some(_) => Err(ValidationError::DuplicateId(node.id.clone())),
+            None => Ok(()),
+        })?;
 
     // Dangling deps, then missing contracts, then fan-out.
-    let mut dependents: BTreeMap<&NodeId, BTreeSet<&NodeId>> = BTreeMap::new();
-    for &id in by_id.keys() {
-        dependents.insert(id, BTreeSet::new());
-    }
-    for (&id, &node) in &by_id {
-        for dep in &node.deps {
-            if !by_id.contains_key(dep) {
-                return Err(ValidationError::DanglingDep {
+    let mut dependents: BTreeMap<&NodeId, BTreeSet<&NodeId>> =
+        by_id.keys().map(|&id| (id, BTreeSet::new())).collect();
+    by_id
+        .iter()
+        .flat_map(|(&id, &node)| node.deps.iter().map(move |dep| (id, dep)))
+        .try_for_each(|(id, dep)| {
+            // `dependents` has exactly the ids of `by_id` as keys.
+            dependents
+                .get_mut(dep)
+                .ok_or_else(|| ValidationError::DanglingDep {
                     node: id.clone(),
                     dep: dep.clone(),
-                });
-            }
-            dependents.get_mut(dep).expect("dep is indexed").insert(id);
-        }
+                })?
+                .insert(id);
+            Ok(())
+        })?;
+    if let Some((&id, &node)) = by_id
+        .iter()
+        .find(|(_, node)| !graph.has_contract(&node.capability))
+    {
+        return Err(ValidationError::MissingContract {
+            node: id.clone(),
+            capability: node.capability.clone(),
+        });
     }
-    for (&id, &node) in &by_id {
-        if !graph.has_contract(&node.capability) {
-            return Err(ValidationError::MissingContract {
-                node: id.clone(),
-                capability: node.capability.clone(),
-            });
-        }
+    if let Some((&id, _)) = by_id
+        .iter()
+        .find(|(id, node)| node.inputs.iter().any(|input| input == id.as_str()))
+    {
+        return Err(ValidationError::UnproducibleInput {
+            node: id.clone(),
+            input: id.to_string(),
+        });
     }
-    for (&id, &node) in &by_id {
-        if node.inputs.iter().any(|input| input == id.as_str()) {
-            return Err(ValidationError::UnproducibleInput {
-                node: id.clone(),
-                input: id.to_string(),
-            });
-        }
-    }
-    for (&id, fans) in &dependents {
-        if fans.len() > limits.max_fan_out {
-            return Err(ValidationError::FanOutExceeded {
-                node: id.clone(),
-                fan_out: fans.len(),
-                limit: limits.max_fan_out,
-            });
-        }
+    if let Some((&id, fans)) = dependents
+        .iter()
+        .find(|(_, fans)| fans.len() > limits.max_fan_out)
+    {
+        return Err(ValidationError::FanOutExceeded {
+            node: id.clone(),
+            fan_out: fans.len(),
+            limit: limits.max_fan_out,
+        });
     }
 
     // Cycles (before depth, which assumes an acyclic graph).
@@ -221,18 +226,16 @@ pub fn validate_with_limits(
 
     // Depth: longest path from any node with no deps, in edges.
     let mut depths: HashMap<&NodeId, usize> = HashMap::new();
-    for &id in by_id.keys() {
-        depth_of(id, &by_id, &mut depths);
-    }
-    for &id in by_id.keys() {
-        let depth = depths[id];
-        if depth > limits.max_depth {
-            return Err(ValidationError::DepthExceeded {
-                node: id.clone(),
-                depth,
-                limit: limits.max_depth,
-            });
-        }
+    if let Some((id, depth)) = by_id
+        .keys()
+        .map(|&id| (id, depth_of(id, &by_id, &mut depths)))
+        .find(|&(_, depth)| depth > limits.max_depth)
+    {
+        return Err(ValidationError::DepthExceeded {
+            node: id.clone(),
+            depth,
+            limit: limits.max_depth,
+        });
     }
 
     // Reachability of required nodes from the entry set: the explicit roots,
@@ -252,17 +255,22 @@ pub fn validate_with_limits(
     };
     let mut reachable: HashSet<&NodeId> = HashSet::new();
     let mut stack: Vec<&NodeId> = entries;
-    while let Some(id) = stack.pop() {
+    gsd_continuum::unfold(|| {
+        let Some(id) = stack.pop() else {
+            return Some(());
+        };
         if reachable.insert(id) {
             if let Some(fans) = dependents.get(id) {
                 stack.extend(fans.iter().copied());
             }
         }
-    }
-    for (&id, &node) in &by_id {
-        if node.required && !reachable.contains(id) {
-            return Err(ValidationError::UnreachableRequired(id.clone()));
-        }
+        None
+    });
+    if let Some((&id, _)) = by_id
+        .iter()
+        .find(|&(&id, node)| node.required && !reachable.contains(id))
+    {
+        return Err(ValidationError::UnreachableRequired(id.clone()));
     }
 
     Ok(())
@@ -279,47 +287,47 @@ fn find_cycle<'a>(by_id: &BTreeMap<&'a NodeId, &'a super::model::Node>) -> Optio
     }
 
     let mut marks: HashMap<&NodeId, Mark> = by_id.keys().map(|&id| (id, Mark::White)).collect();
-    for &start in by_id.keys() {
+    by_id.keys().find_map(|&start| {
         if marks[start] != Mark::White {
-            continue;
+            return None;
         }
         // Each frame is (node, next unvisited dep index).
-        let mut path: Vec<&NodeId> = Vec::new();
-        let mut stack: Vec<(&NodeId, usize)> = Vec::new();
+        let mut path: Vec<&NodeId> = vec![start];
+        let mut stack: Vec<(&NodeId, usize)> = vec![(start, 0)];
         marks.insert(start, Mark::Grey);
-        path.push(start);
-        stack.push((start, 0));
-        while let Some(&(id, index)) = stack.last() {
-            let deps = &by_id[id].deps;
-            if index < deps.len() {
-                stack.last_mut().expect("stack is non-empty").1 += 1;
-                let dep = &deps[index];
-                match marks[dep] {
-                    Mark::Grey => {
-                        let at = path
-                            .iter()
-                            .position(|seen| **seen == *dep)
-                            .expect("grey node is on the path");
-                        let mut cycle: Vec<NodeId> =
-                            path[at..].iter().map(|seen| (*seen).clone()).collect();
-                        cycle.push(dep.clone());
-                        return Some(cycle);
-                    }
-                    Mark::White => {
-                        marks.insert(dep, Mark::Grey);
-                        path.push(dep);
-                        stack.push((dep, 0));
-                    }
-                    Mark::Black => {}
-                }
-            } else {
+        gsd_continuum::unfold(|| {
+            let Some(frame) = stack.last_mut() else {
+                return Some(None);
+            };
+            let id = frame.0;
+            let Some(dep) = by_id[id].deps.get(frame.1) else {
                 marks.insert(id, Mark::Black);
                 path.pop();
                 stack.pop();
+                return None;
+            };
+            frame.1 += 1;
+            match marks[dep] {
+                Mark::Grey => {
+                    let at = path
+                        .iter()
+                        .position(|seen| **seen == *dep)
+                        .expect("grey node is on the path");
+                    let mut cycle: Vec<NodeId> =
+                        path[at..].iter().map(|seen| (*seen).clone()).collect();
+                    cycle.push(dep.clone());
+                    return Some(Some(cycle));
+                }
+                Mark::White => {
+                    marks.insert(dep, Mark::Grey);
+                    path.push(dep);
+                    stack.push((dep, 0));
+                }
+                Mark::Black => {}
             }
-        }
-    }
-    None
+            None
+        })
+    })
 }
 
 /// Depth of `id` (longest deps chain, in edges); the graph is acyclic here.

@@ -41,12 +41,15 @@ import bisect
 import json
 import re
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime
 from decimal import Decimal
+from functools import reduce
+from itertools import accumulate, chain, islice, takewhile
 from typing import Any, TypeAlias, TypedDict, TypeVar, cast
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 FINDINGS_CAP = 200
 _RANK = {"blocker": 0, "major": 1, "minor": 2, "info": 3}
@@ -64,6 +67,7 @@ _NPM_SCOPE = re.compile(r"@[A-Za-z0-9._-]+/")  # npm:@scope/name@1.0.0: for the 
 _USER_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
 _WORD = re.compile(r"\S+")  # a credential never spans whitespace: each whitespace-free token is scanned on its own
 _SHA_FOLLOW = re.compile(r"(?i:sha(?:256|384|512)):")  # an @ followed by a digest is not userinfo
+_LAST_USERINFO_AT = re.compile(f".*@(?!{_SHA_FOLLOW.pattern})", re.DOTALL)  # greedy: matching backs off from the end to the last such @
 _SCHEME_DELIMITER = re.compile(r"[/?#@:]")  # ends the user of a scheme-form credential, which may not hold a colon
 _SCHEME_DELIMITER_NO_COLON = re.compile(r"[/?#@]")  # ends the user of the colon-less scheme form
 
@@ -92,10 +96,8 @@ def _bare_reference(user: str, token: str, colon: int, first: int) -> bool:
 
 def _last_userinfo_at(token: str) -> int:
     """Index of the last @ of a whitespace-free token that does not introduce a digest (sha256: and kin), or -1. A password runs to it."""
-    at = token.rfind("@")
-    while at >= 0 and _SHA_FOLLOW.match(token, at + 1):
-        at = token.rfind("@", 0, at)
-    return at
+    found = _LAST_USERINFO_AT.match(token)
+    return found.end() - 1 if found else -1
 
 
 def _bare_spans(text: str) -> list[tuple[int, int, bool]]:
@@ -106,24 +108,29 @@ def _bare_spans(text: str) -> list[tuple[int, int, bool]]:
     of the token up to its last @ and ends the scan. Linear: each colon costs a back-scan that stops at the previous colon (a colon is
     not a user character), and each reference's forward search stops at its own first @, so no two scans overlap."""
     spans: list[tuple[int, int, bool]] = []
-    for word in _WORD.finditer(text):
+
+    def scan_word(word: re.Match[str]) -> None:
         token, base = word.group(), word.start()
         last = _last_userinfo_at(token)
-        colon = token.find(":")
-        while colon != -1 and colon + 2 <= last:  # the password needs at least one character before that @
+        if last < 0:  # no userinfo @, so no span
+            return
+
+        def scan_colon(colon: int) -> int | kernel.Land[None]:
+            if colon == -1 or colon + 2 > last:  # the password needs at least one character before that @
+                return kernel.Land(None)
             if token[colon + 1:colon + 3] == "//":  # a scheme, handled by _url_spans
-                colon = token.find(":", colon + 1)
-                continue
-            start = colon
-            while start > 0 and token[start - 1] in _USER_CHARS:
-                start -= 1
+                return token.find(":", colon + 1)
+            start = next((i + 1 for i in range(colon - 1, -1, -1) if token[i] not in _USER_CHARS), 0)
             first = token.find("@", colon + 1)  # the first @ after the colon: at most `last`, since `last` is an @
             if _bare_reference(token[start:colon], token, colon, first):
                 spans.append((base + start, base + first + 1, True))
-                colon = token.find(":", first + 1)
-            else:
-                spans.append((base + start, base + last + 1, False))
-                break
+                return token.find(":", first + 1)
+            spans.append((base + start, base + last + 1, False))
+            return kernel.Land(None)
+
+        kernel.drive(scan_colon, token.find(":"))
+
+    kernel.each(scan_word, _WORD.finditer(text))
     return spans
 
 
@@ -132,11 +139,16 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
     its whitespace-free token; the user of the colon form holds no colon, and that of the colon-less form is any run before the @.
     Linear: each `://` costs a search to the next delimiter, and the next `://` always holds a delimiter, so the searches do not overlap."""
     spans: list[tuple[int, int]] = []
-    for word in _WORD.finditer(text):
+
+    def scan_word(word: re.Match[str]) -> None:
         token, base = word.group(), word.start()
         last = _last_userinfo_at(token)
-        scheme = token.find("://")
-        while scheme != -1:
+        if last < 0:  # no userinfo @, so no span
+            return
+
+        def scan_scheme(scheme: int) -> int | kernel.Land[None]:
+            if scheme == -1:
+                return kernel.Land(None)
             after = scheme + 3
             end = None
             delimiter = _SCHEME_DELIMITER.search(token, after)
@@ -146,32 +158,29 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
                 at = _SCHEME_DELIMITER_NO_COLON.search(token, after)
                 if at and token[at.start()] == "@" and at.start() - after >= 1 and not _SHA_FOLLOW.match(token, at.start() + 1):
                     end = at.start() + 1
-            if end is not None:
-                spans.append((base + scheme, base + end))
-                scheme = token.find("://", end)
-            else:
-                scheme = token.find("://", scheme + 1)
+            if end is None:
+                return token.find("://", scheme + 1)
+            spans.append((base + scheme, base + end))
+            return token.find("://", end)
+
+        kernel.drive(scan_scheme, token.find("://"))
+
+    kernel.each(scan_word, _WORD.finditer(text))
     return spans
 
 
 def _replace_url_spans(value: str) -> str:
-    out, previous = [], 0
-    for start, end in _url_spans(value):
-        out.append(value[previous:start])
-        out.append("://***@")
-        previous = end
-    out.append(value[previous:])
-    return "".join(out)
+    spans = _url_spans(value)
+    cuts = [0, *(end for _, end in spans)]  # where the text kept before each span begins
+    return "".join([*(f"{value[previous:start]}://***@" for previous, (start, _) in zip(cuts, spans)), value[cuts[-1]:]])
 
 
 def _replace_bare_spans(value: str) -> str:
-    out, previous = [], 0
-    for start, end, reference in _bare_spans(value):
-        out.append(value[previous:start])
-        out.append(value[start:end] if reference else "***@")  # a reference is kept; a credential keeps its @ and host
-        previous = end
-    out.append(value[previous:])
-    return "".join(out)
+    spans = _bare_spans(value)
+    cuts = [0, *(end for _, end, _ in spans)]
+    # a reference is kept; a credential keeps its @ and host
+    pieces = (f"{value[previous:start]}{value[start:end] if reference else '***@'}" for previous, (start, end, reference) in zip(cuts, spans))
+    return "".join([*pieces, value[cuts[-1]:]])
 
 
 def _bare_credential(text: str) -> bool:
@@ -228,14 +237,10 @@ def _f(fid: str, severity: str, summary: str, location: str = "") -> Finding:
 def _fit(items: Sequence[_T], limit: int) -> list[_T]:
     """The leading items (at most FINDINGS_CAP) whose JSON stays within `limit` bytes, so a result with maximal strings stays far below
     the 256 KiB result limit. Counts next to a list are always totals; only the listing is cut, never reordered."""
-    out: list[_T] = []
-    used = 2
-    for item in items[:FINDINGS_CAP]:
-        used += len(json.dumps(item)) + 2
-        if used > limit:
-            break
-        out.append(item)
-    return out
+    listed = items[:FINDINGS_CAP]
+    # The size of the JSON array after each item: two brackets, then each item and its separator.
+    sizes = islice(accumulate((len(json.dumps(item)) + 2 for item in listed), initial=2), 1, None)
+    return [item for item, _ in takewhile(lambda pair: pair[1] <= limit, zip(listed, sizes))]
 
 
 def _result(findings: list[Finding]) -> JsonObject:
@@ -406,10 +411,15 @@ def _split_word(text: str) -> tuple[str, str]:
 
 def _split_flags(rest: str) -> tuple[list[str], str]:
     flags: list[str] = []
-    while rest.startswith("--") and len(flags) < 50:
-        token, rest = _split_word(rest)
+
+    def take_flag(rest: str) -> str | kernel.Land[str]:
+        if not rest.startswith("--") or len(flags) >= 50:
+            return kernel.Land(rest)
+        token, after = _split_word(rest)
         flags.append(token)
-        rest = rest.lstrip()
+        return after.lstrip()
+
+    rest = kernel.drive(take_flag, rest)
     return flags, rest
 
 
@@ -439,54 +449,55 @@ class _Stage(TypedDict):
 def _parse_dockerfile(content: str) -> list[_Instruction]:
     """Logical instructions {line, kw, flags, args, text}: continuations joined, comments dropped, heredoc bodies kept."""
     lines = content.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")  # Docker ignores a UTF-8 byte order mark
-    escape = "\\"
-    index = 0
-    while index < len(lines):  # parser directives are only recognised before the first instruction or comment
-        match = re.fullmatch(r"#\s*([A-Za-z]+)\s*=\s*(\S+)\s*", lines[index])
-        if not match:
-            break
-        if match.group(1).lower() == "escape" and match.group(2) in ("\\", "`"):
-            escape = match.group(2)
-        index += 1
+    # parser directives are only recognised before the first instruction or comment
+    directives = [*takewhile(bool, (re.fullmatch(r"#\s*([A-Za-z]+)\s*=\s*(\S+)\s*", line) for line in lines))]
+    escape = next((m.group(2) for m in reversed(directives) if m and m.group(1).lower() == "escape" and m.group(2) in ("\\", "`")), "\\")
     out: list[_Instruction] = []
     terminators: dict[str, list[int]] = {}  # stripped line -> ascending line numbers, so each heredoc terminator is a bisect, never a rescan
-    for number, line in enumerate(lines):
+
+    def record_line(number: int, line: str) -> None:
         terminators.setdefault(line.strip(), []).append(number)
-    while index < len(lines):
+
+    kernel.each_star(record_line, enumerate(lines))
+
+    def read_instruction(index: int) -> int | kernel.Land[None]:
+        """Parse what starts at line `index`; answer the index of the line after it."""
+        if index >= len(lines):
+            return kernel.Land(None)
         stripped = lines[index].strip()
         if not stripped or stripped.startswith("#"):
-            index += 1
-            continue
-        start = index + 1
-        parts: list[str] = []
-        while index < len(lines):
-            current = lines[index].rstrip()
-            index += 1
-            stripped = current.strip()
-            if not stripped or stripped.startswith("#"):
-                if parts:
-                    continue  # blank and comment lines inside a continued instruction are removed
-                break
-            if current.endswith(escape):
-                parts.append(stripped[:-1].strip())
-                continue
-            parts.append(stripped)
-            break
+            return index + 1
+        # The first line that is neither blank, a comment nor continued ends the instruction.
+        last = next(
+            (at for at in range(index, len(lines)) if (text := lines[at].strip()) and not text.startswith("#") and not lines[at].rstrip().endswith(escape)),
+            len(lines) - 1,
+        )
+        # blank and comment lines inside a continued instruction are removed
+        physical = (current for line in lines[index:last + 1] if (current := line.rstrip()) and not current.lstrip().startswith("#"))
+        parts = [current.strip()[:-1].strip() if current.endswith(escape) else current.strip() for current in physical]
         logical = " ".join(p for p in parts if p)
         head, rest = _split_word(logical)
         keyword = head.upper()
         body: list[str] = []
+
+        def take_heredoc(at: int, heredoc: tuple[str, str]) -> int:
+            _quote, delimiter = heredoc
+            candidates = terminators.get(delimiter, [])
+            position = bisect.bisect_left(candidates, at)
+            if position == len(candidates):
+                return at  # no terminator line after this instruction: `<<` is shell arithmetic (`$((1<<N))`) or a stray token, not a heredoc
+            end = candidates[position]
+            body.extend(lines[at:end])
+            return end + 1
+
+        resume = last + 1
         if keyword in ("RUN", "COPY", "ADD"):
-            for _quote, delimiter in _HEREDOC.findall(logical):
-                candidates = terminators.get(delimiter, [])
-                position = bisect.bisect_left(candidates, index)
-                if position == len(candidates):
-                    continue  # no terminator line after this instruction: `<<` is shell arithmetic (`$((1<<N))`) or a stray token, not a heredoc
-                end = candidates[position]
-                body.extend(lines[index:end])
-                index = end + 1
+            resume = reduce(take_heredoc, _HEREDOC.findall(logical), resume)
         flags, args = _split_flags(rest.strip())
-        out.append({"line": start, "kw": keyword, "flags": flags, "args": args, "text": logical + ("\n" + "\n".join(body) if body else "")})
+        out.append({"line": index + 1, "kw": keyword, "flags": flags, "args": args, "text": logical + ("\n" + "\n".join(body) if body else "")})
+        return resume
+
+    kernel.drive(read_instruction, len(directives))
     return out
 
 
@@ -528,7 +539,8 @@ def _stages(instructions: list[_Instruction]) -> tuple[list[_Stage], dict[str, s
     stages: list[_Stage] = []
     global_args: dict[str, str] = {}
     names: dict[str, int] = {}
-    for ins in instructions:
+
+    def place_instruction(ins: _Instruction) -> None:
         if ins["kw"] == "FROM":
             tokens = ins["args"].split()
             base = tokens[0] if tokens else ""
@@ -539,28 +551,36 @@ def _stages(instructions: list[_Instruction]) -> tuple[list[_Stage], dict[str, s
                 names[name] = len(stages) - 1
         elif not stages:
             if ins["kw"] == "ARG":
-                for token in _tokens(ins["args"]):
+                def declare_global(token: str) -> None:
                     key, eq, value = token.partition("=")
                     if eq:
                         _bind(global_args, key, value)
                     else:
                         global_args.setdefault(key, "")
+
+                kernel.each(declare_global, _tokens(ins["args"]))
         else:
             stages[-1]["instructions"].append(ins)
+
+    kernel.each(place_instruction, instructions)
     return stages, global_args
+
+
+def _lineage(stages: list[_Stage], index: int) -> Iterator[int]:
+    """`index`, then the stages it inherits through `FROM <earlier stage>`, nearest first. A parent precedes its child, so
+    len(stages) steps cover any chain."""
+    def parent_of(current: int, _: int) -> int:
+        """The next stage up, or -1 past the root."""
+        parent = stages[current]["parent"] if current >= 0 else None
+        return -1 if parent is None else parent
+
+    walk = accumulate(range(len(stages) - 1), parent_of, initial=index)
+    return takewhile(lambda current: current >= 0, walk)
 
 
 def _last_in_chain(stages: list[_Stage], index: int, keyword: str) -> _Instruction | None:
     """Last `keyword` instruction effective in stage `index`, following `FROM <earlier stage>` inheritance."""
-    seen: set[int] = set()
-    current: int | None = index
-    while current is not None and current not in seen:
-        seen.add(current)
-        for ins in reversed(stages[current]["instructions"]):
-            if ins["kw"] == keyword:
-                return ins
-        current = stages[current]["parent"]
-    return None
+    return next((ins for current in _lineage(stages, index) for ins in reversed(stages[current]["instructions"]) if ins["kw"] == keyword), None)
 
 
 def _env_pairs(args: str) -> list[tuple[str, str]]:
@@ -583,22 +603,26 @@ def _run_stage(stage: _Stage, global_args: dict[str, str], inherited: tuple[dict
     inherited_variables, inherited_env = inherited
     variables = dict(inherited_variables)
     env = dict(inherited_env)
-    for ins in stage["instructions"][:before]:
+
+    def apply_instruction(ins: _Instruction) -> None:
         if ins["kw"] == "ARG":
-            for token in _tokens(ins["args"]):
+            def declare_arg(token: str) -> None:
                 key, eq, value = token.partition("=")
                 if key in env:
-                    continue
+                    return
                 if eq:
                     _bind(variables, key, value)
                 else:
                     variables.setdefault(key, global_args.get(key, ""))
+
+            kernel.each(declare_arg, _tokens(ins["args"]))
         elif ins["kw"] == "ENV":
             # Docker expands every pair of one ENV instruction against the variables from before it, then binds the values
             pairs = [(name, _resolved(value, variables)) for name, value in _env_pairs(ins["args"])]
-            for name, value in pairs:
-                variables[name] = value
-                env[name] = value
+            variables.update(pairs)
+            env.update(pairs)
+
+    kernel.each(apply_instruction, stage["instructions"][:before])
     return variables, env
 
 
@@ -607,28 +631,34 @@ def _stage_scopes(stages: list[_Stage], global_args: dict[str, str]) -> list[tup
     precedes its child, so one pass in stage order computes every entry from finished entries: no recursion, and each stage runs once,
     so the cost is linear in the instructions."""
     table: list[tuple[dict[str, str], dict[str, str]]] = []
-    for stage in stages:
+
+    def scope_stage(stage: _Stage) -> None:
         parent = stage["parent"]
         inherited = table[parent] if parent is not None else ({}, {})
         table.append(_run_stage(stage, global_args, inherited, len(stage["instructions"])))
+
+    kernel.each(scope_stage, stages)
     return table
 
 
 def _effective_user(stages: list[_Stage], table: list[tuple[dict[str, str], dict[str, str]]], global_args: dict[str, str], index: int) -> tuple[_Instruction | None, dict[str, str]]:
     """The USER instruction effective in stage `index` (inherited through FROM) and the build variables visible to it."""
-    seen: set[int] = set()
-    current: int | None = index
-    while current is not None and current not in seen:
-        seen.add(current)
-        instructions = stages[current]["instructions"]
-        for position in range(len(instructions) - 1, -1, -1):
-            if instructions[position]["kw"] == "USER":
-                parent = stages[current]["parent"]
-                inherited = table[parent] if parent is not None else ({}, {})
-                return instructions[position], _run_stage(stages[current], global_args, inherited, position)[0]
-        current = stages[current]["parent"]
+    found = next(
+        (
+            (current, position)
+            for current in _lineage(stages, index)
+            for position in range(len(stages[current]["instructions"]) - 1, -1, -1)
+            if stages[current]["instructions"][position]["kw"] == "USER"
+        ),
+        None,
+    )
+    if found is not None:
+        current, position = found
+        stage = stages[current]
+        parent = stage["parent"]
+        inherited = table[parent] if parent is not None else ({}, {})
+        return stage["instructions"][position], _run_stage(stage, global_args, inherited, position)[0]
     return None, dict(global_args)
-
 
 
 def _lint_dockerfile(content: str, require_healthcheck: bool, require_digest_pin: bool) -> tuple[JsonObject | None, list[Finding]]:
@@ -639,28 +669,30 @@ def _lint_dockerfile(content: str, require_healthcheck: bool, require_digest_pin
     findings: list[Finding] = []
     final = len(stages) - 1
 
-    for stage in stages:
+    def check_base(stage: _Stage) -> None:
         base = stage["base"]
         at = f"line {stage['line']}"
         if not base:
             findings.append(_f("docker.base-invalid-reference", "major", "FROM has no image", at))
         elif base.lower() == "scratch" or stage["parent"] is not None:
-            continue
+            return
         else:
             text, resolved = _expand(base, global_args)
             if not resolved:
                 findings.append(_f("docker.base-unresolved-arg", "major", f"base image {_echo_value(base)!r} depends on a build argument without default; the image cannot be checked", at))
-                continue
+                return
             parsed, reason = _parse_ref(text)
             if parsed is None:
                 findings.append(_f("docker.base-invalid-reference", "major", f"base image {_echo_ref(text)!r} is not a valid reference: {reason}", at))
-                continue
+                return
             pinning = _ref_pinning(parsed)
             if pinning == "latest":
                 findings.append(_f("docker.latest-tag", "major", f"base image {text!r} resolves to the mutable :latest tag; pin a version and digest", at))
             elif pinning == "tag":
                 severity = "major" if require_digest_pin else "minor"
                 findings.append(_f("docker.base-not-digest-pinned", severity, f"base image {text!r} is pinned by tag only; add @sha256:<digest>", at))
+
+    kernel.each(check_base, stages)
 
     table = _stage_scopes(stages, global_args)
     user, user_variables = _effective_user(stages, table, global_args, final)
@@ -679,25 +711,28 @@ def _lint_dockerfile(content: str, require_healthcheck: bool, require_digest_pin
         reason = "disables the health check with HEALTHCHECK NONE" if health is not None else "has no HEALTHCHECK instruction"
         findings.append(_f("docker.no-healthcheck", "minor", f"final stage {reason} (a base image may still define one)", f"line {stages[final]['line']}"))
 
-    toolchain_line = 0
-    for stage_index, stage in enumerate(stages):
+    def lint_stage(stage: _Stage) -> None:
         env: dict[str, str] = dict(table[stage["parent"]][1]) if stage["parent"] is not None else {}
-        for ins in stage["instructions"]:
+
+        def lint_instruction(ins: _Instruction) -> None:
             at = f"line {ins['line']}"
             kw, text = ins["kw"], ins["text"]
             if kw == "ENV":
                 pairs = _env_pairs(ins["args"])
-                for name, value in pairs:
-                    env[name] = value
-                    if _secret_name(name) and value and value.lower() not in _BOOLEAN_VALUES:
-                        findings.append(_f("docker.secret-in-env", "blocker", f"ENV {name} stores a secret in the image configuration; use RUN --mount=type=secret", at))
+                env.update(pairs)
+                findings.extend(
+                    _f("docker.secret-in-env", "blocker", f"ENV {name} stores a secret in the image configuration; use RUN --mount=type=secret", at)
+                    for name, value in pairs
+                    if _secret_name(name) and value and value.lower() not in _BOOLEAN_VALUES
+                )
                 if _URL_CREDENTIALS.search(ins["args"]):
                     findings.append(_f("docker.credential-in-url", "blocker", "ENV holds a URL with embedded credentials", at))
             elif kw == "ARG":
-                for token in _tokens(ins["args"]):
-                    name, _, default = token.partition("=")
-                    if _secret_name(name) and default.lower() not in _BOOLEAN_VALUES:
-                        findings.append(_f("docker.secret-in-arg", "major", f"ARG {name} is visible in image history and provenance; use RUN --mount=type=secret", at))
+                findings.extend(
+                    _f("docker.secret-in-arg", "major", f"ARG {name} is visible in image history and provenance; use RUN --mount=type=secret", at)
+                    for name, _, default in (token.partition("=") for token in _tokens(ins["args"]))
+                    if _secret_name(name) and default.lower() not in _BOOLEAN_VALUES
+                )
                 if _URL_CREDENTIALS.search(ins["args"]):
                     findings.append(_f("docker.credential-in-url", "blocker", "ARG holds a URL with embedded credentials", at))
             elif kw == "RUN":
@@ -716,8 +751,6 @@ def _lint_dockerfile(content: str, require_healthcheck: bool, require_digest_pin
                         findings.append(_f("docker.pkg-cache-rpm", "minor", "yum/dnf install without `clean all` in the same RUN", at))
                     if _PIP.search(text) and "--no-cache-dir" not in text and env.get("PIP_NO_CACHE_DIR", "").lower() not in _TRUE_WORDS:
                         findings.append(_f("docker.pip-cache", "minor", "pip install without --no-cache-dir (or PIP_NO_CACHE_DIR)", at))
-                if stage_index == final and not toolchain_line and _BUILD_TOOLS.search(text.lower()):
-                    toolchain_line = ins["line"]
             elif kw in ("ADD", "COPY") and "<<" not in ins["args"]:
                 raw = ins["args"]
                 try:
@@ -725,17 +758,25 @@ def _lint_dockerfile(content: str, require_healthcheck: bool, require_digest_pin
                 except ValueError:
                     items = raw.split()
                 sources = [s for s in items[:-1] if isinstance(s, str)]
-                for source in sources:
+
+                def check_source(source: str) -> None:
                     base_name = source.rsplit("/", 1)[-1].lower()
                     if base_name in _SECRET_FILES:
                         findings.append(_f("docker.copy-secret-file", "major", f"{kw} copies {source}, a file that usually holds credentials", at))
                     if kw != "ADD":
-                        continue
+                        return
                     if source.lower().startswith(("http://", "https://")):
                         if not any(flag.startswith("--checksum=") for flag in ins["flags"]):
                             findings.append(_f("docker.add-remote-unverified", "major", f"ADD {source} downloads content without --checksum", at))
                     elif not source.lower().startswith(("git@", "git://")) and not source.lower().endswith(_ARCHIVE_SUFFIXES):
                         findings.append(_f("docker.add-instead-of-copy", "minor", f"ADD {source} has no archive to extract; use COPY", at))
+
+                kernel.each(check_source, sources)
+
+        kernel.each(lint_instruction, stage["instructions"])
+
+    kernel.each(lint_stage, stages)
+    toolchain_line = next((ins["line"] for ins in stages[final]["instructions"] if ins["kw"] == "RUN" and _BUILD_TOOLS.search(ins["text"].lower())), 0)
     if len(stages) == 1 and toolchain_line:
         findings.append(_f("docker.single-stage-build-tools", "minor", "single-stage image runs build tooling; use a multi-stage build and copy only the artifact", f"line {toolchain_line}"))
 
@@ -782,12 +823,10 @@ def _registry_rule(entry: str) -> tuple[str, str] | None:
 
 
 def _registry_allowed(parsed: dict[str, str], rules: list[tuple[str, str]]) -> bool:
-    for host, path in rules:
-        if parsed["registry"] != host:
-            continue
-        if not path or parsed["repository"] == path or parsed["repository"].startswith(path + "/"):
-            return True
-    return False
+    return any(
+        parsed["registry"] == host and (not path or parsed["repository"] == path or parsed["repository"].startswith(path + "/"))
+        for host, path in rules
+    )
 
 
 def base_image_policy(payload: JsonObject) -> JsonObject:
@@ -800,17 +839,23 @@ def base_image_policy(payload: JsonObject) -> JsonObject:
         if as_of is None:
             return _invalid("as_of", "as_of must be an ISO-8601 timestamp with an explicit offset")
         rules: list[tuple[str, str]] = []
-        for entry in payload["allowed_registries"]:
+
+        def add_rule(entry: Any) -> JsonObject | None:
             rule = _registry_rule(entry)
             if rule is None:
                 return _invalid("allowed_registries", f"{entry!r} is not a registry host or host/path prefix")
             rules.append(rule)
+            return None
+
+        if (rejected := kernel.first(add_rule, payload["allowed_registries"])) is not None:
+            return rejected
         max_age = payload.get("max_age_days")
         warn_days = payload.get("eol_warning_days", EOL_WARNING_DAYS_DEFAULT)
         require_digest = payload["require_digest"]
         findings: list[Finding] = []
         violating: set[int] = set()
-        for position, entry in enumerate(payload["images"]):
+
+        def judge_image(position: int, entry: Any) -> JsonObject | None:
             ref = entry["ref"]
             parsed, reason = _parse_ref(ref)
             if parsed is None:
@@ -851,6 +896,10 @@ def base_image_policy(payload: JsonObject) -> JsonObject:
                     findings.append(_f("image.eol-soon", "minor", f"support ends on {eol_day.isoformat()} ({days_left} day{'' if days_left == 1 else 's'})", ref))
             if any(_RANK[f["severity"]] <= _RANK["major"] for f in findings[before:]):
                 violating.add(position)
+            return None
+
+        if (rejected := kernel.first_star(judge_image, enumerate(payload["images"]))) is not None:
+            return rejected
         return {
             "state": "SUCCESS",
             "images_checked": len(payload["images"]),
@@ -939,18 +988,14 @@ def _load_json(text: str, field: str, what: str) -> tuple[JsonObject | None, Jso
 
 
 def _cdx_license(component: JsonObject) -> str:
-    names: list[str] = []
-    for item in _list(component.get("licenses")):
+    def license_names(item: Any) -> list[str]:
         if not isinstance(item, dict):
-            continue
-        if _text(item.get("expression")):
-            names.append(_text(item["expression"]))
+            return []
         lic = item.get("license")
-        if isinstance(lic, dict):
-            name = _text(lic.get("id")) or _text(lic.get("name"))
-            if name:
-                names.append(name)
-    return ", ".join(sorted(set(names)))
+        name = (_text(lic.get("id")) or _text(lic.get("name"))) if isinstance(lic, dict) else ""
+        return [value for value in (_text(item.get("expression")), name) if value]
+
+    return ", ".join(sorted(set(chain.from_iterable(map(license_names, _list(component.get("licenses")))))))
 
 
 def _cdx_components(doc: JsonObject) -> tuple[list[_Component], _CdxFacts]:
@@ -960,18 +1005,19 @@ def _cdx_components(doc: JsonObject) -> tuple[list[_Component], _CdxFacts]:
     found: list[_Component] = []
     top = _list(doc.get("components"))
     stack = [(item, 0) for item in reversed(top)] + [(root, 0) for root in reversed(roots)]
-    ordered: list[JsonObject] = []
-    while stack:
+
+    def walk_next() -> tuple[JsonObject, ...]:
         item, depth = stack.pop()
         if not isinstance(item, dict):
-            continue
-        ordered.append(item)
+            return ()
         children = item.get("components")
         if isinstance(children, list) and depth < _MAX_NESTING:
             stack.extend((child, depth + 1) for child in reversed(children))
-    for item in ordered:
+        return (item,)
+
+    def component(item: dict[str, Any]) -> _Component:
         swid = item.get("swid")
-        found.append({
+        return {
             "name": _text(item.get("name")),
             "group": _text(item.get("group")),
             "version": _text(item.get("version")),
@@ -980,7 +1026,9 @@ def _cdx_components(doc: JsonObject) -> tuple[list[_Component], _CdxFacts]:
             "identified": bool(_text(item.get("purl")) or _text(item.get("cpe")) or (isinstance(swid, dict) and swid)),
             "ref": _text(item.get("bom-ref")),
             "license": _cdx_license(item),
-        })
+        }
+
+    found.extend(map(component, kernel.emit_while(lambda: stack, walk_next)))
     authors = metadata.get("authors")
     tools = metadata.get("tools")
     if isinstance(tools, dict):
@@ -992,22 +1040,16 @@ def _cdx_components(doc: JsonObject) -> tuple[list[_Component], _CdxFacts]:
 
 
 def _spdx_license(package: JsonObject) -> str:
-    for key in ("licenseConcluded", "licenseDeclared"):
-        value = _text(package.get(key))
-        if value and value not in ("NOASSERTION", "NONE"):
-            return value
-    return ""
+    declared = (_text(package.get(key)) for key in ("licenseConcluded", "licenseDeclared"))
+    return next((value for value in declared if value and value not in ("NOASSERTION", "NONE")), "")
 
 
 def _spdx_components(doc: JsonObject) -> list[_Component]:
-    found: list[_Component] = []
-    for package in _list(doc.get("packages")):
-        if not isinstance(package, dict):
-            continue
+    def component(package: dict[Any, Any]) -> _Component:
         refs = [r for r in _list(package.get("externalRefs")) if isinstance(r, dict)]
         purl = next((_text(r.get("referenceLocator")) for r in refs if r.get("referenceType") == "purl" and _text(r.get("referenceLocator"))), "")
         supplier = _text(package.get("supplier"))
-        found.append({
+        return {
             "name": _text(package.get("name")),
             "group": "",
             "version": "" if _text(package.get("versionInfo")).upper() == "NOASSERTION" else _text(package.get("versionInfo")),
@@ -1016,8 +1058,9 @@ def _spdx_components(doc: JsonObject) -> list[_Component]:
             "identified": any(isinstance(r.get("referenceType"), str) and r["referenceType"] in _SPDX_ID_REFS and _text(r.get("referenceLocator")) for r in refs),
             "ref": _text(package.get("SPDXID")),
             "license": _spdx_license(package),
-        })
-    return found
+        }
+
+    return [component(package) for package in _list(doc.get("packages")) if isinstance(package, dict)]
 
 
 def _sbom_kind(doc: JsonObject) -> str:
@@ -1058,19 +1101,18 @@ def sbom_validate(payload: JsonObject) -> JsonObject:
             components, facts = _cdx_components(doc)
             known = {c["ref"] for c in components if c["ref"]}
             seen: set[str] = set()
-            for c in components:
+
+            def check_bom_ref(c: _Component) -> None:
                 if c["ref"] and c["ref"] in seen:
                     findings.append(_f("sbom.duplicate-bom-ref", "major", f"bom-ref {c['ref']!r} is used by more than one component", c["ref"]))
                 seen.add(c["ref"])
+
+            kernel.each(check_bom_ref, components)
             deps = [d for d in _list(doc.get("dependencies")) if isinstance(d, dict)]
-            dangling: set[str] = set()
-            linked = False
-            for d in deps:
-                for ref in [d.get("ref"), *_list(d.get("dependsOn"))]:
-                    if isinstance(ref, str) and ref not in known:
-                        dangling.add(ref)
-                if _text(d.get("ref")) and (isinstance(d.get("dependsOn"), list) and d["dependsOn"]):
-                    linked = True
+            dangling: set[str] = {
+                ref for d in deps for ref in [d.get("ref"), *_list(d.get("dependsOn"))] if isinstance(ref, str) and ref not in known
+            }
+            linked = any(_text(d.get("ref")) and isinstance(d.get("dependsOn"), list) and d["dependsOn"] for d in deps)
             subjects = components
             body_count = len(components) - facts["root"]
             relationship_ok = bool(deps) and (linked or body_count <= 1) and not dangling
@@ -1083,44 +1125,48 @@ def sbom_validate(payload: JsonObject) -> JsonObject:
                 findings.append(_f("sbom.spdx-data-license", "major", "dataLicense must be CC0-1.0", "dataLicense"))
             if doc.get("SPDXID") != "SPDXRef-DOCUMENT":
                 findings.append(_f("sbom.spdx-document-id", "major", "SPDXID of the document must be SPDXRef-DOCUMENT", "SPDXID"))
-            for key in ("name", "documentNamespace"):
-                if not _text(doc.get(key)):
-                    findings.append(_f("sbom.spdx-missing-field", "major", f"mandatory document field {key} is missing", key))
+            findings.extend(
+                _f("sbom.spdx-missing-field", "major", f"mandatory document field {key} is missing", key)
+                for key in ("name", "documentNamespace")
+                if not _text(doc.get(key))
+            )
             components = _spdx_components(doc)
             ids = [c["ref"] for c in components]
             known = {"SPDXRef-DOCUMENT", *ids}
             seen = set()
-            for ref in ids:
+
+            def check_spdxid(ref: str) -> None:
                 if ref in seen:
                     findings.append(_f("sbom.duplicate-spdxid", "major", f"SPDXID {ref!r} is used by more than one package", ref))
                 seen.add(ref)
+
+            kernel.each(check_spdxid, ids)
             relationships = [r for r in _list(doc.get("relationships")) if isinstance(r, dict)]
-            dangling = set()
-            linked = False
-            describes = bool(doc.get("documentDescribes"))
-            for r in relationships:
-                ends = [_text(r.get("spdxElementId")), _text(r.get("relatedSpdxElement"))]
-                for end in ends:
-                    if end and end not in known and end not in ("NOASSERTION", "NONE"):
-                        dangling.add(end)
-                if r.get("relationshipType") == "DESCRIBES":
-                    describes = True
-                if isinstance(r.get("relationshipType"), str) and r["relationshipType"] in _SPDX_DEP_RELATIONSHIPS and all(e in known for e in ends):
-                    linked = True
+            ends_of = [(r, [_text(r.get("spdxElementId")), _text(r.get("relatedSpdxElement"))]) for r in relationships]
+            dangling = {end for _, ends in ends_of for end in ends if end and end not in known and end not in ("NOASSERTION", "NONE")}
+            describes = bool(doc.get("documentDescribes")) or any(r.get("relationshipType") == "DESCRIBES" for r in relationships)
+            linked = any(
+                isinstance(r.get("relationshipType"), str) and r["relationshipType"] in _SPDX_DEP_RELATIONSHIPS and all(e in known for e in ends)
+                for r, ends in ends_of
+            )
             if not describes:
                 findings.append(_f("sbom.no-root", "major", "no DESCRIBES relationship or documentDescribes names the described package", "relationships"))
             info = _dict(doc.get("creationInfo"))
             creators = [c for c in _list(info.get("creators")) if isinstance(c, str)]
             good = [c for c in creators if c.startswith(("Person: ", "Organization: ", "Tool: ")) and len(c.split(": ", 1)[1].strip()) > 0]
-            for creator in creators:
-                if creator not in good:
-                    findings.append(_f("sbom.spdx-bad-creator", "minor", f"creator {_show(creator, 60)!r} is not 'Person:', 'Organization:' or 'Tool:' followed by a name", "creationInfo.creators"))
+            findings.extend(
+                _f("sbom.spdx-bad-creator", "minor", f"creator {_show(creator, 60)!r} is not 'Person:', 'Organization:' or 'Tool:' followed by a name", "creationInfo.creators")
+                for creator in creators
+                if creator not in good
+            )
             body_count = len(components)
             relationship_ok = (linked or body_count <= 1) and not dangling
             author_ok, time_ok = bool(good), _timestamp(info.get("created")) is not None
             subjects = components
-        for ref in sorted(dangling):
-            findings.append(_f("sbom.dangling-reference", "major", f"relationship or dependency refers to unknown identifier {_show(ref, 80)!r}", ref))
+        findings.extend(
+            _f("sbom.dangling-reference", "major", f"relationship or dependency refers to unknown identifier {_show(ref, 80)!r}", ref)
+            for ref in sorted(dangling)
+        )
         if body_count == 0:
             findings.append(_f("sbom.no-components", "major", "the SBOM lists no components", "components"))
 
@@ -1130,15 +1176,14 @@ def sbom_validate(payload: JsonObject) -> JsonObject:
             "component_version": sum(1 for c in subjects if c["version"]),
             "unique_identifier": sum(1 for c in subjects if c["identified"]),
         }
-        elements = []
-        for key in _NTIA_ELEMENTS:
+
+        def judge_element(key: str) -> dict[str, Any]:
             if key in coverage:
                 covered, total = coverage[key], len(subjects)
                 satisfied = total > 0 and covered == total
             else:
                 covered, total = (1 if {"dependency_relationship": relationship_ok, "sbom_author": author_ok, "timestamp": time_ok}[key] else 0), 1
                 satisfied = covered == 1
-            elements.append({"element": key, "satisfied": satisfied, "covered": covered, "total": total})
             if not satisfied and (subjects or key not in coverage):
                 if key in coverage:
                     missing = [c["name"] or c["ref"] or "(unnamed)" for c in subjects if not {
@@ -1148,6 +1193,9 @@ def sbom_validate(payload: JsonObject) -> JsonObject:
                     findings.append(_f(f"ntia.{key}", "major", f"{_NTIA_LABEL[key]} missing on {total - covered} of {total} components (e.g. {sample})", key))
                 else:
                     findings.append(_f(f"ntia.{key}", "major", f"{_NTIA_LABEL[key]} is missing or malformed", key))
+            return {"element": key, "satisfied": satisfied, "covered": covered, "total": total}
+
+        elements = [judge_element(key) for key in _NTIA_ELEMENTS]
         return {
             "state": "SUCCESS",
             "format": kind,
@@ -1190,11 +1238,11 @@ def _version_key(version: str) -> tuple[tuple[int, ...], tuple[object, ...]] | N
     if not match:
         return None
     numbers = [int(part) for part in match.group(1).split(".")]
-    while len(numbers) > 1 and numbers[-1] == 0:
-        numbers.pop()
+    # Trailing zero segments do not distinguish versions; the first segment always stays.
+    significant = next((i + 1 for i in range(len(numbers) - 1, 0, -1) if numbers[i]), 1)
     pre = match.group(2)
     pre_key = (1,) if pre is None else (0, tuple((0, int(i), "") if i.isdigit() else (1, 0, i) for i in pre.split(".")))
-    return tuple(numbers), pre_key
+    return tuple(numbers[:significant]), pre_key
 
 
 def sbom_diff(payload: JsonObject) -> JsonObject:
@@ -1202,34 +1250,43 @@ def sbom_diff(payload: JsonObject) -> JsonObject:
 
     def work() -> JsonObject:
         sides: list[dict[str, _Group]] = []
-        for field in ("before", "after"):
+
+        def load_side(field: str) -> JsonObject | None:
             loaded, error = _load_sbom(payload[field], field)
             if error:
                 return error
             loaded = cast(_SbomLoad, loaded)  # _load_sbom returns a document whenever it returns no error
             comps = _cdx_components(loaded["doc"])[0] if loaded["kind"] == "cyclonedx" else _spdx_components(loaded["doc"])
             grouped: dict[str, _Group] = {}
-            for c in comps:
+
+            def add_component(c: _Component) -> None:
                 if not (c["name"] or c["purl"]):
-                    continue
+                    return
                 entry = grouped.setdefault(_component_key(c), {"name": _clip(c["name"] or c["purl"], 300), "versions": set(), "licenses": {}})
                 entry["versions"].add(_clip(c["version"], 200))
                 entry["licenses"][_clip(c["version"], 200)] = _clip(c["license"], 300)
+
+            kernel.each(add_component, comps)
             sides.append(grouped)
+            return None
+
+        if (failed := kernel.first(load_side, ("before", "after"))) is not None:
+            return failed
         before, after = sides
         added: list[Finding] = []
         removed: list[Finding] = []
         changed: list[Finding] = []
         relicensed: list[Finding] = []
         findings: list[Finding] = []
-        for key in sorted(set(before) | set(after)):
+
+        def diff_package(key: str) -> None:
             if key not in before:
                 added.extend({"name": after[key]["name"], "version": v} for v in sorted(after[key]["versions"]))
-                continue
+                return
             old = before[key]
             if key not in after:
                 removed.extend({"name": old["name"], "version": v} for v in sorted(old["versions"]))
-                continue
+                return
             new = after[key]
             gone, fresh = sorted(old["versions"] - new["versions"]), sorted(new["versions"] - old["versions"])
             if len(gone) == 1 and len(fresh) == 1:
@@ -1247,6 +1304,8 @@ def sbom_diff(payload: JsonObject) -> JsonObject:
             if old_license != new_license:
                 relicensed.append({"name": new["name"], "before": old_license, "after": new_license})
                 findings.append(_f("sbom.license-changed", "minor", f"{new['name']} license changed from {old_license or '(none)'} to {new_license or '(none)'}", key))
+
+        kernel.each(diff_package, sorted(set(before) | set(after)))
         downgrades = sum(1 for c in changed if c["direction"] == "downgrade")
         attention = bool(downgrades or relicensed)
         differs = bool(added or removed or changed or relicensed)
@@ -1284,13 +1343,15 @@ def _load_statement(text: str, field: str) -> tuple[JsonObject | None, JsonObjec
     envelope = inner if isinstance(inner, dict) else doc
     if isinstance(envelope.get("payload"), str) and isinstance(envelope.get("payloadType"), str):
         raw = envelope["payload"]
-        decoded = None
-        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+
+        def decode(decoder: Callable[[str], bytes]) -> str | None:
             try:
-                decoded = decoder(raw + "=" * (-len(raw) % 4)).decode("utf-8")
-                break
+                return decoder(raw + "=" * (-len(raw) % 4)).decode("utf-8")
             except (binascii.Error, ValueError):
-                continue
+                return None
+
+        decoders: tuple[Callable[[str], bytes], ...] = (base64.b64decode, base64.urlsafe_b64decode)
+        decoded = kernel.first(decode, decoders)
         if decoded is None:
             return None, _invalid(field, "the DSSE payload is not base64-encoded UTF-8")
         doc, error = _load_json(decoded, field, "the DSSE payload")
@@ -1303,13 +1364,11 @@ def _load_statement(text: str, field: str) -> tuple[JsonObject | None, JsonObjec
 
 def _subjects(statement: JsonObject) -> list[_Subject]:
     """[{name, digests: {alg: hex}}] with digest values lowercased; malformed subjects are kept with empty digests."""
-    out: list[_Subject] = []
-    for item in _list(statement.get("subject")):
-        if not isinstance(item, dict):
-            continue
-        digests = _dict(item.get("digest"))
-        out.append({"name": _text(item.get("name")), "digests": {str(k).lower(): v.lower() for k, v in digests.items() if isinstance(v, str)}})
-    return out
+    return [
+        {"name": _text(item.get("name")), "digests": {str(k).lower(): v.lower() for k, v in _dict(item.get("digest")).items() if isinstance(v, str)}}
+        for item in _list(statement.get("subject"))
+        if isinstance(item, dict)
+    ]
 
 
 def _usable_digest(algorithm: str, hex_part: str) -> bool:
@@ -1369,11 +1428,7 @@ def slsa_level(payload: JsonObject) -> JsonObject:
             gaps[3].append(("build-not-isolated", "the platform does not attest isolated builds"))
         if not payload["signing_key_isolated"]:
             gaps[3].append(("signing-key-exposed", "the signing key is not attested unreachable from user-defined build steps"))
-        level = 0
-        for n in (1, 2, 3):
-            if gaps[n]:
-                break
-            level = n
+        level = next((n - 1 for n in (1, 2, 3) if gaps[n]), 3)
         findings = [_f(f"slsa.l{n}-{name}", "major", f"SLSA L{n}: {text}", name) for n in (1, 2, 3) if n <= required for name, text in gaps[n]]
         if version == "v0.2":
             findings.append(_f("slsa.predicate-v0.2", "info", "provenance v0.2 predates the SLSA v1.0 Build track; mapped by builder.id and buildType", "predicateType"))
@@ -1422,9 +1477,11 @@ def provenance_match(payload: JsonObject) -> JsonObject:
         elif subjects:
             findings.append(_f("provenance.digest-not-in-subjects", "blocker", f"{algorithm}:{hex_part[:12]}... is not a subject of the provenance", "subject"))
             if artifact_name:
-                for s in subjects:
-                    if s["name"] == artifact_name and algorithm in s["digests"]:
-                        findings.append(_f("provenance.digest-mismatch", "blocker", f"subject {artifact_name!r} has digest {algorithm}:{s['digests'][algorithm][:12]}... instead", s["name"]))
+                findings.extend(
+                    _f("provenance.digest-mismatch", "blocker", f"subject {artifact_name!r} has digest {algorithm}:{s['digests'][algorithm][:12]}... instead", s["name"])
+                    for s in subjects
+                    if s["name"] == artifact_name and algorithm in s["digests"]
+                )
         matched = bool(matching) and not any(f["id"] == "provenance.name-mismatch" for f in findings)
         return {
             "state": "SUCCESS",
@@ -1449,14 +1506,14 @@ def _glob_match(pattern: str, text: str) -> bool:
         return pattern == text
     if not text.startswith(parts[0]) or not text[len(parts[0]):].endswith(parts[-1]):
         return False
-    position = len(parts[0])
     limit = len(text) - len(parts[-1])
-    for middle in parts[1:-1]:
-        found = text.find(middle, position, limit)
-        if found < 0:
-            return False
-        position = found + len(middle)
-    return position <= limit
+
+    def place(position: int, middle: str) -> int:
+        """Where the next middle part may start once `middle` is placed at or after `position`; -1 once one does not fit."""
+        found = -1 if position < 0 else text.find(middle, position, limit)
+        return -1 if found < 0 else found + len(middle)
+
+    return 0 <= reduce(place, parts[1:-1], len(parts[0])) <= limit
 
 
 def signature_policy(payload: JsonObject) -> JsonObject:
@@ -1475,30 +1532,37 @@ def signature_policy(payload: JsonObject) -> JsonObject:
         require_log = payload["require_transparency_log"]
         findings: list[Finding] = []
         counted: list[JsonObject] = []
-        unverified = 0
-        for s in payload["signatures"]:
+
+        def screen(s: Any) -> bool:
+            """Count the signature or record why not; answer whether it failed verification."""
             who = _echo_value(f"{s['signer']} ({s['issuer']})")
             if not s["verified"]:
-                unverified += 1
                 findings.append(_f("signature.verification-failed", "blocker", f"signature by {who} did not verify", _echo_value(s["signer"])))
             elif require_log and not s["in_transparency_log"]:
                 findings.append(_f("signature.not-in-transparency-log", "major", f"signature by {who} has no transparency-log entry", _echo_value(s["signer"])))
             else:
                 counted.append(s)
+            return not s["verified"]
+
+        unverified = sum(map(screen, payload["signatures"]))
         missing: list[str] = []
-        satisfied = 0
         used: set[int] = set()
-        for r in rules:
+
+        def apply_rule(r: Any) -> bool:
+            """Record the signatures matching the rule; answer whether there is one."""
             hits = [i for i, s in enumerate(counted) if s["issuer"] == r["issuer"] and _glob_match(r["identity"], s["signer"])]
             used.update(hits)
-            if hits:
-                satisfied += 1
-            elif r["required"]:
+            if not hits and r["required"]:
                 missing.append(_echo_value(r["name"]))
                 findings.append(_f("signature.required-signer-missing", "blocker", f"no verified signature matches rule {_echo_value(r['name'])!r} (issuer {_echo_value(r['issuer'])}, identity {_echo_value(r['identity'])})", _echo_value(r["name"])))
+            return bool(hits)
+
+        satisfied = sum(map(apply_rule, rules))
         unexpected = sorted({_echo_value(counted[i]["signer"]) for i in range(len(counted)) if i not in used})
-        for signer in unexpected:
-            findings.append(_f("signature.unexpected-signer", "minor", f"verified signer {_show(signer, 120)!r} matches no rule", signer))
+        findings.extend(
+            _f("signature.unexpected-signer", "minor", f"verified signer {_show(signer, 120)!r} matches no rule", signer)
+            for signer in unexpected
+        )
         distinct = len({(s["issuer"], s["signer"]) for s in counted})
         if distinct < payload["min_valid_signatures"]:
             findings.append(_f("signature.too-few", "major", f"{distinct} distinct valid signer(s), policy needs {payload['min_valid_signatures']}", "signatures"))
@@ -1559,8 +1623,8 @@ def vex_apply(payload: JsonObject) -> JsonObject:
     def work() -> JsonObject:
         findings: list[Finding] = []
         statements: list[JsonObject] = []
-        ignored = 0
-        for index, s in enumerate(payload["statements"]):
+
+        def add_statement(index: int, s: Any) -> JsonObject | None:
             moment = _timestamp(s["timestamp"])
             if moment is None:
                 return _invalid("statements", f"statements[{index}].timestamp must be ISO-8601 with an explicit offset")
@@ -1568,19 +1632,27 @@ def vex_apply(payload: JsonObject) -> JsonObject:
             if justification and justification not in _VEX_JUSTIFICATIONS:
                 return _invalid("statements", f"statements[{index}].justification {_echo_value(justification)!r} is not an OpenVEX justification")
             if s["status"] == "not_affected" and not justification and not _text(s.get("impact_statement")):
-                ignored += 1
                 findings.append(_f("vex.not-affected-unjustified", "major", f"{_echo_value(s['vulnerability'])}: not_affected needs a justification or impact statement; statement ignored", _echo_value(s["vulnerability"])))
-                continue
+                return None
             parts = [_purl_parts(p.strip()) for p in s["products"]]
             statements.append({**s, "moment": moment, "vulnerability": s["vulnerability"].strip().upper(), "parts": parts})
+            return None
+
+        if (rejected := kernel.first_star(add_statement, enumerate(payload["statements"]))) is not None:
+            return rejected
+        ignored = len(findings)  # so far the only findings are the statements ignored above
         by_vulnerability: dict[str, list[tuple[int, JsonObject]]] = {}
-        for index, s in enumerate(statements):
+
+        def index_statement(index: int, s: dict[str, Any]) -> None:
             by_vulnerability.setdefault(s["vulnerability"], []).append((index, s))
+
+        kernel.each_star(index_statement, enumerate(statements))
         seen: set[tuple[str, str]] = set()
         exposed: list[JsonObject] = []
         suppressed: list[JsonObject] = []
         used: set[int] = set()
-        for v in payload["vulnerabilities"]:
+
+        def assess(v: Any) -> JsonObject | None:
             shown, product = v["id"].strip(), v["product"].strip()
             vid = shown.upper()
             if not vid or not product:
@@ -1592,17 +1664,23 @@ def vex_apply(payload: JsonObject) -> JsonObject:
             candidates = [(i, s) for i, s in by_vulnerability.get(vid, []) if any(_product_matches(p, wanted) for p in s["parts"])]
             if not candidates:
                 exposed.append({"id": _scrub(shown), "product": _scrub(product), "severity": v["severity"], "status": "unassessed"})
-                continue
+                return None
             index, best = min(candidates, key=lambda c: (-c[1]["moment"].timestamp(), _VEX_PRECEDENCE[c[1]["status"]], c[0]))
             used.update(i for i, _ in candidates)
             if best["status"] in ("not_affected", "fixed"):
                 suppressed.append({"id": _scrub(shown), "product": _scrub(product), "status": best["status"], "justification": best.get("justification", "")})
             else:
                 exposed.append({"id": _scrub(shown), "product": _scrub(product), "severity": v["severity"], "status": best["status"]})
+            return None
+
+        if (rejected := kernel.first(assess, payload["vulnerabilities"])) is not None:
+            return rejected
         exposed.sort(key=lambda e: (_RANK[_SEVERITY_TO_FINDING[e["severity"]]], e["id"], e["product"]))
         suppressed.sort(key=lambda e: (e["id"], e["product"]))
-        for e in exposed:
-            findings.append(_f(e["id"], _SEVERITY_TO_FINDING[e["severity"]], f"{e['severity']} vulnerability in {e['product']} is exposed ({e['status']})", e["product"]))
+        findings.extend(
+            _f(e["id"], _SEVERITY_TO_FINDING[e["severity"]], f"{e['severity']} vulnerability in {e['product']} is exposed ({e['status']})", e["product"])
+            for e in exposed
+        )
         unmatched = len(statements) - len(used)
         return {
             "state": "SUCCESS",
@@ -1633,25 +1711,24 @@ _LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwra
 _NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies")
 
 
+_COMMENT_START = re.compile(r"(?<![^ \t])#")
+
+
 def _cut_comment(text: str) -> str:
     """Drop a trailing `# comment` (a # that starts the text or follows whitespace); linear, no backtracking."""
-    cut = len(text)
-    for index, char in enumerate(text):
-        if char == "#" and (index == 0 or text[index - 1] in " \t"):
-            cut = index
-            break
-    return text[:cut]
+    comment = _COMMENT_START.search(text)
+    return text[:comment.start()] if comment else text
 
 
 def _uncomment(value: str) -> str:
     return _cut_comment(value).strip().strip("'\"")
 
 
+_DOT_SLASH_PREFIX = re.compile(r"\A(?:\./)+")
+
+
 def _norm_path(path: str) -> str:
-    path = path.replace("\\", "/")
-    while path.startswith("./"):
-        path = path[2:]
-    return path
+    return _DOT_SLASH_PREFIX.sub("", path.replace("\\", "/"))
 
 
 def _pin_kind(path: str) -> str:
@@ -1689,122 +1766,129 @@ def _docker_action_pin(value: str, at: str) -> list[Finding]:
     return [_f("pin.action-image-unpinned", "major" if pinning == "latest" or parsed is None else "minor", f"docker://{_echo_ref(ref)} is not pinned by digest", at)]
 
 
+def _totals(checked: list[tuple[int, list[Finding]]]) -> tuple[int, list[Finding]]:
+    """The reference count and findings of one file, from those of its parts in order."""
+    return sum(refs for refs, _ in checked), [finding for _, found in checked for finding in found]
+
 
 def _audit_workflow(path: str, content: str) -> tuple[int, list[Finding]]:
     action_metadata = _is_action_metadata(path)
-    refs, findings = 0, []
-    for number, line in enumerate(content.split("\n"), 1):
+
+    def check_line(number: int, line: str) -> tuple[int, list[Finding]]:
         at = f"{path}:{number}"
         if line.lstrip().startswith("#"):
-            continue
+            return 0, []
         match = _USES_LINE.fullmatch(line.strip())
         if match:
             value = _uncomment(match.group(1))
             if value.startswith(("./", "../")) or "${{" in value:
-                continue
-            refs += 1
+                return 0, []
             if value.startswith("docker://"):
-                findings += _docker_action_pin(value, at)
-                continue
+                return 1, _docker_action_pin(value, at)
             name, at_sign, ref = value.rpartition("@")
             if not at_sign:
-                findings.append(_f("pin.action-no-ref", "major", f"{value} has no @ref", at))
-            elif not _SHA_REF.fullmatch(ref):
-                owner = name.split("/", 1)[0].lower()
-                mutable = ref.lower() in _MUTABLE_BRANCHES
-                severity = "major" if mutable or owner not in _FIRST_PARTY_OWNERS else "minor"
-                findings.append(_f("pin.action-not-sha", severity, f"{name}@{ref} is not pinned to a full commit SHA" + (" (mutable branch)" if mutable else ""), at))
-            continue
+                return 1, [_f("pin.action-no-ref", "major", f"{value} has no @ref", at)]
+            if _SHA_REF.fullmatch(ref):
+                return 1, []
+            owner = name.split("/", 1)[0].lower()
+            mutable = ref.lower() in _MUTABLE_BRANCHES
+            severity = "major" if mutable or owner not in _FIRST_PARTY_OWNERS else "minor"
+            return 1, [_f("pin.action-not-sha", severity, f"{name}@{ref} is not pinned to a full commit SHA" + (" (mutable branch)" if mutable else ""), at)]
         match = _IMAGE_LINE.fullmatch(line.strip())
-        if match:
-            value = _uncomment(match.group(1))
-            if "${{" in value or "${" in value or value in ("{", "|", ">"):
-                continue
-            if action_metadata:  # action.yml: `image: docker://ref` is a registry image; any other value names a Dockerfile of the action
-                if value.startswith("docker://"):
-                    refs += 1
-                    findings += _docker_action_pin(value, at)
-                continue
-            parsed, reason = _parse_ref(value)
-            refs += 1
-            if parsed is None:
-                findings.append(_f("pin.image-invalid-reference", "major", f"image {_echo_ref(value)} is not a valid reference: {reason}", at))
-                continue
-            pinning = _ref_pinning(parsed)
-            if pinning != "digest":
-                findings.append(_f("pin.image-latest" if pinning == "latest" else "pin.image-tag-only", "major" if pinning == "latest" else "minor", f"image {value} is not pinned by digest", at))
-    return refs, findings
+        if not match:
+            return 0, []
+        value = _uncomment(match.group(1))
+        if "${{" in value or "${" in value or value in ("{", "|", ">"):
+            return 0, []
+        if action_metadata:  # action.yml: `image: docker://ref` is a registry image; any other value names a Dockerfile of the action
+            return (1, _docker_action_pin(value, at)) if value.startswith("docker://") else (0, [])
+        parsed, reason = _parse_ref(value)
+        if parsed is None:
+            return 1, [_f("pin.image-invalid-reference", "major", f"image {_echo_ref(value)} is not a valid reference: {reason}", at)]
+        pinning = _ref_pinning(parsed)
+        if pinning == "digest":
+            return 1, []
+        return 1, [_f("pin.image-latest" if pinning == "latest" else "pin.image-tag-only", "major" if pinning == "latest" else "minor", f"image {value} is not pinned by digest", at)]
+
+    return _totals([check_line(number, line) for number, line in enumerate(content.split("\n"), 1)])
 
 
 def _audit_dockerfile(path: str, content: str) -> tuple[int, list[Finding]]:
     stages, global_args = _stages(_parse_dockerfile(content))
-    refs, findings = 0, []
-    for stage in stages:
+
+    def check_stage(stage: _Stage) -> tuple[int, list[Finding]]:
         base, location = stage["base"], f"{path}:{stage['line']}"
         if base and (base.lower() == "scratch" or stage["parent"] is not None):
-            continue  # scratch and earlier-stage bases are not registry references
-        refs += 1
+            return 0, []  # scratch and earlier-stage bases are not registry references
         if not base:
-            findings.append(_f("pin.base-invalid-reference", "major", "FROM has no image", location))
-            continue
+            return 1, [_f("pin.base-invalid-reference", "major", "FROM has no image", location)]
         text, resolved = _expand(base, global_args)
         if not resolved:
-            findings.append(_f("pin.base-unresolved-arg", "major", f"FROM {_echo_value(base)} depends on a build argument without default; the image cannot be checked", location))
-            continue
+            return 1, [_f("pin.base-unresolved-arg", "major", f"FROM {_echo_value(base)} depends on a build argument without default; the image cannot be checked", location)]
         parsed, reason = _parse_ref(text)
         if parsed is None:
-            findings.append(_f("pin.base-invalid-reference", "major", f"FROM {_echo_ref(text)} is not a valid reference: {reason}", location))
-            continue
+            return 1, [_f("pin.base-invalid-reference", "major", f"FROM {_echo_ref(text)} is not a valid reference: {reason}", location)]
         pinning = _ref_pinning(parsed)
-        if pinning != "digest":
-            findings.append(_f("pin.image-latest" if pinning == "latest" else "pin.image-tag-only", "major" if pinning == "latest" else "minor",
-                               f"FROM {text} is not pinned by digest", location))
-    return refs, findings
+        if pinning == "digest":
+            return 1, []
+        return 1, [_f("pin.image-latest" if pinning == "latest" else "pin.image-tag-only", "major" if pinning == "latest" else "minor",
+                      f"FROM {text} is not pinned by digest", location)]
+
+    return _totals([check_stage(stage) for stage in stages])
 
 
 def _audit_requirements(path: str, content: str) -> tuple[int, list[Finding]]:
-    refs, findings, hashed = 0, [], False
-    pending, start = "", 0
     logical: list[tuple[int, str]] = []
-    for number, line in enumerate(content.split("\n"), 1):
+    pending: list[str] = []  # the pieces of the unfinished logical line, joined once: a long continuation run stays linear
+    start = 0
+
+    def join_line(number: int, line: str) -> None:
+        """Fold backslash continuations into `logical` as (first line number, text)."""
+        nonlocal start
         if not pending:
             start = number
         text = line.rstrip()
         if text.endswith("\\"):
-            pending += text[:-1] + " "
-            continue
-        logical.append((start, pending + text))
-        pending = ""
+            pending.append(text[:-1] + " ")
+            return
+        logical.append((start, "".join(pending) + text))
+        pending.clear()
+
+    kernel.each_star(join_line, enumerate(content.split("\n"), 1))
     if pending:
-        logical.append((start, pending))
-    for number, line in logical:
+        logical.append((start, "".join(pending)))
+
+    def check_requirement(number: int, line: str) -> tuple[int, list[Finding], bool]:
+        """(references, findings, carries a --hash) of one logical line."""
         line = _cut_comment(line).strip()
         if not line:
-            continue
+            return 0, [], False
         editable = line.startswith(("-e ", "--editable"))
         if line.startswith("-") and not editable:
-            continue
+            return 0, [], False
         tokens = line.split()
         if editable:
             tokens = tokens[1:]
-        hashed = hashed or any(t.startswith("--hash") for t in tokens)
+        hashed = any(t.startswith("--hash") for t in tokens)
         req = " ".join(t for t in tokens if not t.startswith("--")).split(";", 1)[0].strip()
         at = f"{path}:{number}"
         if not req:
-            continue
-        refs += 1
+            return 0, [], hashed
         if "://" in req:
-            if not (re.search(r"@[0-9a-f]{40}\b", req) or "sha256=" in req):
-                findings.append(_f("pin.requirement-url-unpinned", "major", f"{_show(req, 100)} is a URL/VCS dependency without a commit SHA or hash", at))
-            continue
+            if re.search(r"@[0-9a-f]{40}\b", req) or "sha256=" in req:
+                return 1, [], hashed
+            return 1, [_f("pin.requirement-url-unpinned", "major", f"{_show(req, 100)} is a URL/VCS dependency without a commit SHA or hash", at)], hashed
         match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)", req)
         if not match:
-            refs -= 1
-            continue
+            return 0, [], hashed
         spec = match.group(2).replace(" ", "")
-        if not re.fullmatch(r"===?[A-Za-z0-9.!+_-]+", spec) or "*" in spec:
-            findings.append(_f("pin.requirement-not-exact", "minor", f"{match.group(1)} is not pinned with == ({spec or 'no version'})", at))
-    if refs and not hashed:
+        if re.fullmatch(r"===?[A-Za-z0-9.!+_-]+", spec) and "*" not in spec:
+            return 1, [], hashed
+        return 1, [_f("pin.requirement-not-exact", "minor", f"{match.group(1)} is not pinned with == ({spec or 'no version'})", at)], hashed
+
+    checked = [check_requirement(number, line) for number, line in logical]
+    refs, findings = _totals([(count, found) for count, found, _ in checked])
+    if refs and not any(hashed for *_, hashed in checked):
         findings.append(_f("pin.requirements-no-hashes", "info", "no --hash entries; pip --require-hashes cannot verify downloads", path))
     return refs, findings
 
@@ -1830,19 +1914,21 @@ def _audit_package_json(path: str, content: str, has_lockfile: bool) -> tuple[in
         return 0, [_f("pin.unparseable", "major", "package.json is not valid JSON", path)]
     if not isinstance(doc, dict):
         return 0, [_f("pin.unparseable", "major", "package.json must be a JSON object", path)]
-    refs, findings = 0, []
-    for section in _NPM_SECTIONS:
-        entries = _dict(doc.get(section))
-        for name in sorted(entries):
-            value = entries[name]
-            if not isinstance(value, str):
-                continue
-            verdict = _npm_pin(value)
-            if verdict is None:
-                continue
-            refs += 1
-            if not verdict[0]:
-                findings.append(_f("pin.npm-not-exact", verdict[1], f"{section}.{name} is {value!r}, not an exact version or commit", path))
+
+    def check_dependency(section: str, name: str, value: object) -> tuple[int, list[Finding]]:
+        verdict = _npm_pin(value) if isinstance(value, str) else None
+        if verdict is None:
+            return 0, []
+        if verdict[0]:
+            return 1, []
+        return 1, [_f("pin.npm-not-exact", verdict[1], f"{section}.{name} is {value!r}, not an exact version or commit", path)]
+
+    refs, findings = _totals([
+        check_dependency(section, name, entries[name])
+        for section in _NPM_SECTIONS
+        for entries in (_dict(doc.get(section)),)
+        for name in sorted(entries)
+    ])
     if refs and not has_lockfile:
         findings.append(_f("pin.no-lockfile", "minor", "no lockfile for this package.json was supplied", path))
     return refs, findings
@@ -1863,14 +1949,13 @@ def pin_audit(payload: JsonObject) -> JsonObject:
         lock_dirs = {p.rsplit("/", 1)[0] if "/" in p else "" for p in paths if p.rsplit("/", 1)[-1].lower() in _LOCKFILES}
         findings: list[Finding] = []
         by_kind: dict[str, list[int]] = {}
-        skipped = 0
-        for path, entry in zip(paths, files):
-            kind = _pin_kind(path)
+        kinds = [_pin_kind(path) for path in paths]
+        skipped = kinds.count("")
+
+        def audit_file(kind: str, path: str, entry: Any) -> None:
             content = entry["content"]
-            if kind == "":
-                skipped += 1
             if kind in ("", "lockfile"):
-                continue
+                return
             if kind == "github-actions":
                 refs, found = _audit_workflow(path, content)
             elif kind == "dockerfile":
@@ -1884,6 +1969,8 @@ def pin_audit(payload: JsonObject) -> JsonObject:
             tally[0] += refs
             tally[1] += unpinned
             findings.extend(found)
+
+        kernel.each_star(audit_file, zip(kinds, paths, files))
         references = sum(t[0] for t in by_kind.values())
         unpinned_total = sum(t[1] for t in by_kind.values())
         pinned_pct = 100.0 if references == 0 else round(100 * (references - unpinned_total) / references, 2)
@@ -1954,22 +2041,24 @@ def _parse_expression(expression: str) -> _LicenseTree:
     def operator(word: str) -> bool:
         return peek().upper() == word
 
+    def operands(word: str, parse: Callable[[int], _LicenseTree], depth: int) -> list[_LicenseTree]:
+        """One operand of `parse`, then one more after each `word` operator."""
+
+        def following() -> tuple[_LicenseTree]:
+            nonlocal position
+            position += 1
+            return (parse(depth),)
+
+        return [parse(depth), *kernel.emit_while(lambda: operator(word), following)]
+
     def parse_or(depth: int) -> _LicenseTree:
-        nonlocal position
         if depth > _MAX_EXPRESSION_DEPTH:
             raise _ExpressionError("expression nests too deeply")
-        items = [parse_and(depth)]
-        while operator("OR"):
-            position += 1
-            items.append(parse_and(depth))
+        items = operands("OR", parse_and, depth)
         return items[0] if len(items) == 1 else ("or", items)
 
     def parse_and(depth: int) -> _LicenseTree:
-        nonlocal position
-        items = [parse_atom(depth)]
-        while operator("AND"):
-            position += 1
-            items.append(parse_atom(depth))
+        items = operands("AND", parse_atom, depth)
         return items[0] if len(items) == 1 else ("and", items)
 
     def parse_atom(depth: int) -> _LicenseTree:
@@ -2029,14 +2118,19 @@ def _evaluate(tree: _LicenseTree, allow: set[str], deny: set[str], deny_categori
 
 def _policy_set(entries: list[str], field: str) -> tuple[set[str] | None, JsonObject | None]:
     out: set[str] = set()
-    for entry in entries:
+
+    def add_entry(entry: str) -> JsonObject | None:
         words = entry.split()
         if len(words) == 1:
             out.add(_license_id(words[0]))
         elif len(words) == 3 and words[1].upper() == "WITH":
             out.add(f"{_license_id(words[0])} with {words[2].lower()}")
         else:
-            return None, _invalid(field, f"{entry!r} is not an SPDX license id or `<id> WITH <exception>`")
+            return _invalid(field, f"{entry!r} is not an SPDX license id or `<id> WITH <exception>`")
+        return None
+
+    if (rejected := kernel.first(add_entry, entries)) is not None:
+        return None, rejected
     return out, None
 
 
@@ -2061,24 +2155,27 @@ def license_policy(payload: JsonObject) -> JsonObject:
         deny_categories = set(payload["deny_categories"])
         counts = {"allowed": 0, "denied": 0, "review": 0}
         findings: list[Finding] = []
-        for c in payload["components"]:
+
+        def classify(c: Any) -> None:
             expression = c["license"].strip()
             name = c["name"]
             if not expression or expression.upper() in ("NOASSERTION", "NONE"):
                 counts["review"] += 1
                 findings.append(_f("license.missing", "minor", f"{name}: no license asserted", name))
-                continue
+                return
             try:
                 status, reasons = _evaluate(_parse_expression(expression), allow, deny, deny_categories)
             except _ExpressionError as exc:
                 counts["review"] += 1
                 findings.append(_f("license.unparseable", "minor", f"{name}: {_show(expression, 80)!r} is not a valid SPDX expression ({exc})", name))
-                continue
+                return
             counts[status] += 1
             if status == "denied":
                 findings.append(_f("license.denied", "major", f"{name}: {_show(expression, 80)} is denied by {_show(', '.join(sorted(set(reasons))), 120)}", name))
             elif status == "review":
                 findings.append(_f("license.review", "minor", f"{name}: {_show(expression, 80)} is not covered by the policy ({_show(', '.join(sorted(set(reasons))), 120)})", name))
+
+        kernel.each(classify, payload["components"])
         return {
             "state": "SUCCESS",
             "total": len(payload["components"]),
@@ -2108,14 +2205,20 @@ def retention_plan(payload: JsonObject) -> JsonObject:
         if as_of is None:
             return _invalid("as_of", "as_of must be an ISO-8601 timestamp with an explicit offset")
         protected_digests = set()
-        for index, digest in enumerate(payload["protected_digests"]):
+
+        def protect(index: int, digest: Any) -> JsonObject | None:
             parsed = _valid_digest(digest)
             if parsed is None:
                 return _invalid("protected_digests", f"protected_digests[{index}] is not a valid OCI digest (algorithm:hex)")
             protected_digests.add(f"{parsed[0]}:{parsed[1]}")
+            return None
+
+        if (rejected := kernel.first_star(protect, enumerate(payload["protected_digests"]))) is not None:
+            return rejected
         tags = []
         seen: set[str] = set()
-        for index, entry in enumerate(payload["tags"]):
+
+        def read_tag(index: int, entry: Any) -> JsonObject | None:
             name = entry["tag"]
             parsed = _valid_digest(entry["digest"])
             moment = _timestamp(entry["pushed_at"])
@@ -2129,26 +2232,35 @@ def retention_plan(payload: JsonObject) -> JsonObject:
             if moment is None or moment > as_of:
                 return _invalid("tags", f"tag {name}: pushed_at must be ISO-8601 with an offset and not after as_of")
             tags.append({"tag": name, "digest": f"{parsed[0]}:{parsed[1]}", "moment": moment})
+            return None
+
+        if (rejected := kernel.first_star(read_tag, enumerate(payload["tags"]))) is not None:
+            return rejected
         newest = sorted(tags, key=lambda t: (-t["moment"].timestamp(), t["tag"]))
         recent = {t["tag"] for t in newest[:payload["keep_latest"]]}
         min_age_seconds = payload["min_age_days"] * 86400
-        kept: dict[str, str] = {}
-        for t in tags:
+
+        def keep_reason(t: dict[str, Any]) -> str | None:
             if t["digest"] in protected_digests:
-                kept[t["tag"]] = "in-use-digest"
-            elif any(t["tag"].startswith(p) for p in payload["protected_prefixes"]):
-                kept[t["tag"]] = "protected-prefix"
-            elif t["tag"] in recent:
-                kept[t["tag"]] = "recent-count"
-            elif (as_of - t["moment"]).total_seconds() < min_age_seconds:
-                kept[t["tag"]] = "min-age"
+                return "in-use-digest"
+            if any(t["tag"].startswith(p) for p in payload["protected_prefixes"]):
+                return "protected-prefix"
+            if t["tag"] in recent:
+                return "recent-count"
+            if (as_of - t["moment"]).total_seconds() < min_age_seconds:
+                return "min-age"
+            return None
+
+        kept = {t["tag"]: reason for t in tags if (reason := keep_reason(t)) is not None}
         delete = sorted(t["tag"] for t in tags if t["tag"] not in kept)
         surviving = {t["digest"] for t in tags if t["tag"] in kept}
         orphaned = len({t["digest"] for t in tags if t["tag"] not in kept} - surviving)
         findings: list[Finding] = []
         listed = {t["digest"] for t in tags}
-        for digest in sorted(protected_digests - listed):
-            findings.append(_f("retention.protected-digest-unlisted", "minor", f"in-use digest {digest[:19]}... has no tag in the listing; the listing may be incomplete", digest))
+        findings.extend(
+            _f("retention.protected-digest-unlisted", "minor", f"in-use digest {digest[:19]}... has no tag in the listing; the listing may be incomplete", digest)
+            for digest in sorted(protected_digests - listed)
+        )
         total = len(tags)
         limit = _dec(payload["max_delete_pct"])
         if total and Decimal(len(delete)) * 100 > limit * total:
@@ -2188,13 +2300,13 @@ _PREDICATE_KINDS = (
 
 
 def _predicate_kind(predicate_type: str) -> str:
-    for prefix, kind in _PREDICATE_KINDS:
+    def matches(prefix: str) -> bool:
         if prefix.endswith("/"):
-            if predicate_type.startswith(prefix) and len(predicate_type) > len(prefix):
-                return kind
-        elif predicate_type == prefix or (predicate_type.startswith(prefix + "/") and len(predicate_type) > len(prefix) + 1):
-            return kind  # an unversioned predicate type, or one followed by a path segment: never a longer name such as .../bomX
-    return ""
+            return predicate_type.startswith(prefix) and len(predicate_type) > len(prefix)
+        # an unversioned predicate type, or one followed by a path segment: never a longer name such as .../bomX
+        return predicate_type == prefix or (predicate_type.startswith(prefix + "/") and len(predicate_type) > len(prefix) + 1)
+
+    return next((kind for prefix, kind in _PREDICATE_KINDS if matches(prefix)), "")
 
 
 def attestation_bundle(payload: JsonObject) -> JsonObject:
@@ -2208,7 +2320,8 @@ def attestation_bundle(payload: JsonObject) -> JsonObject:
         target = f"{wanted[0]}:{wanted[1]}"
         required = sorted(set(payload["required_kinds"]))
         records = []
-        for index, a in enumerate(payload["attestations"]):
+
+        def read_attestation(index: int, a: Any) -> JsonObject | None:
             digest = _valid_digest(a["subject_digest"])
             if digest is None:
                 return _invalid("attestations", f"attestations[{index}].subject_digest is not a valid OCI digest")
@@ -2216,25 +2329,32 @@ def attestation_bundle(payload: JsonObject) -> JsonObject:
                 return _invalid("attestations", f"attestations[{index}]: signature_verified needs signed")
             records.append({"kind": _predicate_kind(a["predicate_type"]), "digest": f"{digest[0]}:{digest[1]}",
                             "signed": a["signed"], "verified": a["signature_verified"], "type": a["predicate_type"]})
-        findings: list[Finding] = []
-        missing: list[str] = []
-        for kind in required:
+            return None
+
+        if (rejected := kernel.first_star(read_attestation, enumerate(payload["attestations"]))) is not None:
+            return rejected
+
+        def shortfall(kind: str) -> Finding | None:
             of_kind = [r for r in records if r["kind"] == kind]
             bound = [r for r in of_kind if r["digest"] == target]
             if not of_kind:
-                findings.append(_f("attestation.missing", "blocker", f"no {kind} attestation was supplied", kind))
-            elif not bound:
-                findings.append(_f("attestation.digest-mismatch", "blocker", f"{kind} attestations exist but none is bound to the artifact digest", kind))
-            elif not any(r["signed"] for r in bound):
-                findings.append(_f("attestation.unsigned", "major", f"the {kind} attestation for the artifact is not signed", kind))
-            elif not any(r["verified"] for r in bound):
-                findings.append(_f("attestation.signature-unverified", "major", f"the signature of the {kind} attestation was not verified", kind))
-            else:
-                continue
-            missing.append(kind)
+                return _f("attestation.missing", "blocker", f"no {kind} attestation was supplied", kind)
+            if not bound:
+                return _f("attestation.digest-mismatch", "blocker", f"{kind} attestations exist but none is bound to the artifact digest", kind)
+            if not any(r["signed"] for r in bound):
+                return _f("attestation.unsigned", "major", f"the {kind} attestation for the artifact is not signed", kind)
+            if not any(r["verified"] for r in bound):
+                return _f("attestation.signature-unverified", "major", f"the signature of the {kind} attestation was not verified", kind)
+            return None
+
+        shortfalls = [(kind, finding) for kind in required if (finding := shortfall(kind)) is not None]
+        missing = [kind for kind, _ in shortfalls]
+        findings: list[Finding] = [finding for _, finding in shortfalls]
         unrecognized = [r for r in records if not r["kind"]]
-        for r in sorted(unrecognized, key=lambda r: r["type"]):
-            findings.append(_f("attestation.unrecognized-type", "info", f"predicateType {_show(r['type'], 100)!r} maps to no known kind", r["type"]))
+        findings.extend(
+            _f("attestation.unrecognized-type", "info", f"predicateType {_show(r['type'], 100)!r} maps to no known kind", r["type"])
+            for r in sorted(unrecognized, key=lambda r: r["type"])
+        )
         return {
             "state": "SUCCESS",
             "required_count": len(required),

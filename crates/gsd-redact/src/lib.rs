@@ -75,14 +75,13 @@ pub fn redact_text(text: &str) -> Result<String, TextTooLong> {
         return Ok(text.to_owned());
     }
     let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (start, end) in spans {
-        // The spans are ascending, disjoint and inside the text (`merge_spans` and the detectors' bounds guarantee it); `get` keeps a
-        // violated invariant from panicking, and the worst it can do is drop text, never expose a secret.
+    // The spans are ascending, disjoint and inside the text (`merge_spans` and the detectors' bounds guarantee it); `get` keeps a
+    // violated invariant from panicking, and the worst it can do is drop text, never expose a secret.
+    let at = spans.into_iter().fold(0, |at, (start, end)| {
         out.extend(chars.get(at..start).unwrap_or_default());
         out.push_str(REDACTED);
-        at = end;
-    }
+        end
+    });
     out.extend(chars.get(at..).unwrap_or_default());
     Ok(out)
 }
@@ -138,6 +137,7 @@ fn spans_of(s: &[char]) -> Result<Vec<(usize, usize)>, TextTooLong> {
     tokens::jwt_spans(s, &mut spans);
     tokens::vendor_token_spans(s, &mut spans);
     pairs::pair_spans(s, &mut spans, &rd);
+    pairs::subscript_spans(s, &mut spans, &rd);
     Ok(merge_spans(spans))
 }
 
@@ -145,15 +145,15 @@ fn spans_of(s: &[char]) -> Result<Vec<(usize, usize)>, TextTooLong> {
 fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     spans.retain(|&(start, end)| start < end);
     spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        match merged.last_mut() {
-            // `start > cur_end` starts a new range in Python, so a range that merely touches the previous one is absorbed.
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+    // `start > last.1` starts a new range in Python, so a range that merely touches the previous one is absorbed.
+    spans.dedup_by(|&mut (start, end), last| {
+        let absorbed = start <= last.1;
+        if absorbed {
+            last.1 = last.1.max(end);
         }
-    }
-    merged
+        absorbed
+    });
+    spans
 }
 
 #[cfg(test)]
@@ -307,7 +307,7 @@ mod tests {
                 "abcdefghijklmnop1234567890",
                 " token=abcdef123456",
             ],
-            &[(22, 48), (55, 67)],
+            &[(22, 67)],
         ),
         (
             "astral before secret",
@@ -383,7 +383,7 @@ mod tests {
                 "abcdefghijklmnop1234567890",
                 " token=abcdef123456",
             ],
-            "Authorization: Bearer [REDACTED] token=[REDACTED]",
+            "Authorization: Bearer [REDACTED]",
         ),
         (
             "astral before secret",

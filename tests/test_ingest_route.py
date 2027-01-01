@@ -34,6 +34,16 @@ def test_the_ingest_grammar_matches_the_cases_the_binary_serves() -> None:
     assert mod.DEFAULT_ENGINE_INGEST == "python"
 
 
+def test_the_tool_usage_gate_keeps_an_ingest_on_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _script()
+    argv = ["--ingest", "result.json", "--json"]
+    for value in ("on", "warn", "bogus"):
+        monkeypatch.setenv("SWARM_TOOL_USAGE_GATE", value)
+        assert mod.parse_ingest_argv(argv) is None, value
+    monkeypatch.setenv("SWARM_TOOL_USAGE_GATE", "off")
+    assert mod.parse_ingest_argv(argv) is not None
+
+
 def test_an_unset_engine_does_not_start_the_binary_for_an_ingest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _script()
     monkeypatch.delenv("GSD_ENGINE", raising=False)

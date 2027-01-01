@@ -9,6 +9,7 @@ Schemas are read-only at runtime; nothing in the swarm writes them.
 """
 from __future__ import annotations
 from collections.abc import Callable
+from itertools import chain, starmap
 from typing import Any
 import json
 from pathlib import Path
@@ -69,24 +70,26 @@ def validate(obj: object, schema: dict[str, Any], path: str = "") -> list[str]:
         errors.append(f"{where}: string shorter than minLength {schema['minLength']}")
     if isinstance(obj, list) and "minItems" in schema and len(obj) < schema["minItems"]:
         errors.append(f"{where}: {len(obj)} items is below minItems {schema['minItems']}")
-    for sub in schema.get("allOf", []):
-        errors += validate(obj, sub, path)
+    errors.extend(error for sub in schema.get("allOf", []) for error in validate(obj, sub, path))
     if "if" in schema and "then" in schema and not validate(obj, schema["if"], path):
         errors += validate(obj, schema["then"], path)
     if isinstance(obj, dict):
-        for key in schema.get("required", []):
-            if key not in obj:
-                errors.append(f"{path}/{key}: required")
+        errors.extend(f"{path}/{key}: required" for key in schema.get("required", []) if key not in obj)
         props = schema.get("properties", {})
         extra = schema.get("additionalProperties", True)
-        for key, val in obj.items():
+
+        def property_errors(key: Any, val: Any) -> list[str]:
             if key in props:
-                errors += validate(val, props[key], f"{path}/{key}")
-            elif extra is False:
-                errors.append(f"{path}/{key}: additional property not allowed")
-            elif isinstance(extra, dict):
-                errors += validate(val, extra, f"{path}/{key}")
+                return validate(val, props[key], f"{path}/{key}")
+            if extra is False:
+                return [f"{path}/{key}: additional property not allowed"]
+            if isinstance(extra, dict):
+                return validate(val, extra, f"{path}/{key}")
+            return []
+
+        errors.extend(chain.from_iterable(starmap(property_errors, obj.items())))
     if isinstance(obj, list) and isinstance(schema.get("items"), dict):
-        for i, val in enumerate(obj):
-            errors += validate(val, schema["items"], f"{path}/{i}")
+        errors.extend(
+            error for i, val in enumerate(obj) for error in validate(val, schema["items"], f"{path}/{i}")
+        )
     return errors

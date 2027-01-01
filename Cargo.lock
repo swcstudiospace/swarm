@@ -1325,6 +1325,7 @@ dependencies = [
 name = "gsd-adapter"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "gsd-envelope",
  "gsd-failure",
  "gsd-governor",
@@ -1354,11 +1355,19 @@ name = "gsd-codes"
 version = "0.1.0"
 
 [[package]]
+name = "gsd-continuum"
+version = "0.1.0"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
 name = "gsd-envelope"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "gsd-codes",
+ "gsd-continuum",
  "gsd-route",
  "hex",
  "hmac 0.12.1",
@@ -1378,6 +1387,7 @@ dependencies = [
  "dashmap",
  "futures",
  "gsd-codes",
+ "gsd-continuum",
  "parking_lot",
  "proptest",
  "serde",
@@ -1438,6 +1448,7 @@ version = "0.1.0"
 name = "gsd-nif-core"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "serde_json",
 ]
 
@@ -1446,6 +1457,7 @@ name = "gsd-observability"
 version = "0.1.0"
 dependencies = [
  "dashmap",
+ "gsd-continuum",
  "gsd-proto",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -1485,6 +1497,7 @@ name = "gsd-python"
 version = "0.1.0"
 dependencies = [
  "gsd-codes",
+ "gsd-continuum",
  "gsd-failure",
  "gsd-governor",
  "gsd-pool",
@@ -1499,6 +1512,7 @@ dependencies = [
 name = "gsd-redact"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "serde_json",
 ]
 
@@ -1507,6 +1521,7 @@ name = "gsd-route"
 version = "0.1.0"
 dependencies = [
  "gsd-codes",
+ "gsd-continuum",
 ]
 
 [[package]]
@@ -1526,6 +1541,7 @@ dependencies = [
  "event-listener",
  "flate2",
  "futures",
+ "gsd-continuum",
  "lock_api",
  "memmap2",
  "mio",
@@ -1572,6 +1588,7 @@ dependencies = [
 name = "gsd-sched-core"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "loom",
 ]
 
@@ -1581,6 +1598,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dashmap",
+ "gsd-continuum",
  "gsd-failure",
  "gsd-governor",
  "gsd-nexus",
@@ -1606,6 +1624,7 @@ name = "gsd-sdk"
 version = "0.1.0"
 dependencies = [
  "gsd-codes",
+ "gsd-continuum",
  "gsd-failure",
  "nix",
  "serde",
@@ -1619,6 +1638,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dashmap",
+ "gsd-continuum",
  "gsd-failure",
  "jsonwebtoken",
  "parking_lot",
@@ -1647,9 +1667,11 @@ name = "gsd-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "gsd-continuum",
  "gsd-failure",
  "gsd-pool",
  "gsd-proto",
+ "gsd-route",
  "serde",
  "serde_json",
  "sqlx",
@@ -1668,6 +1690,7 @@ dependencies = [
  "crossbeam",
  "dashmap",
  "futures",
+ "gsd-continuum",
  "gsd-governor",
  "gsd-observability",
  "gsd-pool",
@@ -1697,6 +1720,7 @@ name = "gsd-taskwriter"
 version = "0.1.0"
 dependencies = [
  "gsd-codes",
+ "gsd-continuum",
  "gsd-envelope",
  "gsd-route",
  "sqlx",
@@ -1708,6 +1732,7 @@ dependencies = [
 name = "gsd_nif"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "gsd-failure",
  "gsd-nif-core",
  "gsd-pool",

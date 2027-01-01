@@ -34,6 +34,7 @@ dispatch.
 from __future__ import annotations
 
 import json
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -51,59 +52,57 @@ _TOOL_BY_SOURCE = {"hindsight": "memory_search", "nexus": "nexus_search", "docs"
 
 
 def _text_of(entry: Mapping[str, Any]) -> str:
-    for key in ("text", "content", "summary", "body", "note", "snippet"):
-        value = entry.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
+    values = (entry.get(key) for key in ("text", "content", "summary", "body", "note", "snippet"))
+    return next((value.strip() for value in values if isinstance(value, str) and value.strip()), "")
 
 
 def _score_of(entry: Mapping[str, Any], rank: int) -> float:
-    for key in ("score", "relevance"):
-        value = entry.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return min(max(float(value), 0.0), 1.0)
-    return 1.0 / (rank + 1)
+    values = (entry.get(key) for key in ("score", "relevance"))
+    return next(
+        (min(max(float(value), 0.0), 1.0) for value in values
+         if isinstance(value, (int, float)) and not isinstance(value, bool)),
+        1.0 / (rank + 1),
+    )
 
 
 def _entries(reply: Any) -> list[Any]:
     if isinstance(reply, list):
         return reply
     if isinstance(reply, Mapping):
-        for key in ("results", "items", "entries", "chunks", "hits"):
-            value = reply.get(key)
-            if isinstance(value, list):
-                return value
+        values = (reply.get(key) for key in ("results", "items", "entries", "chunks", "hits"))
+        return next((value for value in values if isinstance(value, list)), [])
     return []
 
 
+def _item(source: str, rank: int, entry: Any) -> dict[str, Any] | None:
+    """One pack item from a surface entry; None when the entry carries no text."""
+    if not isinstance(entry, Mapping):
+        return None
+    text = _text_of(entry)
+    if not text:
+        return None
+    provenance: dict[str, Any] = {"source": source, "score": _score_of(entry, rank)}
+    provenance.update(
+        ("plane" if key == "embedding_plane" else key, value.strip())
+        for key in ("id", "plane", "embedding_plane")
+        if isinstance(value := entry.get(key), str) and value.strip()
+    )
+    kind = entry.get("kind")
+    item: dict[str, Any] = {
+        "kind": str(kind) if isinstance(kind, str) and kind.strip() else "outcome",
+        "text": text[:_TEXT_MAX],
+        "source": source,
+        "provenance": provenance,
+    }
+    if "id" in provenance:
+        item["id"] = provenance["id"]
+    return item
+
+
 def _normalise(source: str, reply: Any, limit: int) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    for rank, entry in enumerate(_entries(reply)):
-        if not isinstance(entry, Mapping):
-            continue
-        text = _text_of(entry)
-        if not text:
-            continue
-        score = _score_of(entry, rank)
-        provenance: dict[str, Any] = {"source": source, "score": score}
-        for key in ("id", "plane", "embedding_plane"):
-            value = entry.get(key)
-            if isinstance(value, str) and value.strip():
-                provenance["plane" if key == "embedding_plane" else key] = value.strip()
-        kind = entry.get("kind")
-        item: dict[str, Any] = {
-            "kind": str(kind) if isinstance(kind, str) and kind.strip() else "outcome",
-            "text": text[:_TEXT_MAX],
-            "source": source,
-            "provenance": provenance,
-        }
-        if "id" in provenance:
-            item["id"] = provenance["id"]
-        items.append(item)
-        if len(items) >= limit:
-            break
-    return items
+    candidates = (_item(source, rank, entry) for rank, entry in enumerate(_entries(reply)))
+    # max(): a limit below one still admits the first usable item, as in docs_recall._items.
+    return list(islice((item for item in candidates if item is not None), max(limit, 1)))
 
 
 def blend_responses(responses: Mapping[str, Any], *, limit: int = MAX_PACK_ITEMS) -> dict[str, Any]:
@@ -116,17 +115,9 @@ def blend_responses(responses: Mapping[str, Any], *, limit: int = MAX_PACK_ITEMS
     fallback (empty pack, ``source == "local_fallback"``).
     """
     limit = max(1, min(MAX_PACK_ITEMS, int(limit)))
-    items: list[dict[str, Any]] = []
-    served: list[str] = []
-    for source in SOURCES:
-        if source not in responses:
-            continue
-        got = _normalise(source, responses.get(source), limit)
-        if got:
-            served.append(source)
-        items.extend(got)
-    items.sort(key=lambda item: -float(item["provenance"]["score"]))
-    items = items[:limit]
+    batches = {source: _normalise(source, responses.get(source), limit) for source in SOURCES if source in responses}
+    served = [source for source, got in batches.items() if got]
+    items = sorted(chain.from_iterable(batches.values()), key=lambda item: -float(item["provenance"]["score"]))[:limit]
     counts = {source: sum(1 for item in items if item["source"] == source) for source in SOURCES}
     counts = {k: v for k, v in counts.items() if v}
     if not items:
@@ -150,12 +141,12 @@ def fetch_blended_pack(query: str, archetype: str = "", env: Mapping[str, str] |
             return {"pack": [], "source": LOCAL_FALLBACK, "sources": [], "provenance_counts": {},
                     "degradations": [{"function": "recall", "window": _WINDOW, "fallback": "substrate-off"}]}
         q = " ".join(part for part in (str(query or ""), str(archetype or "")) if part).strip()
-        responses: dict[str, Any] = {}
         args: dict[str, dict[str, Any]] = {"hindsight": {"query": q, "limit": limit}, "nexus": {"query": q, "limit": limit}, "docs": {"question": q}}
-        for source in SOURCES:
-            reply = substrate_client.mcp_call_json(_TOOL_BY_SOURCE[source], args[source], env)
-            if reply is not None:
-                responses[source] = reply
+        responses: dict[str, Any] = {
+            source: reply
+            for source in SOURCES
+            if (reply := substrate_client.mcp_call_json(_TOOL_BY_SOURCE[source], args[source], env)) is not None
+        }
         blended = blend_responses(responses, limit=limit)
         if blended["source"] == LOCAL_FALLBACK:
             blended["degradations"] = [{"function": "recall", "window": _WINDOW, "fallback": LOCAL_FALLBACK}]
@@ -175,8 +166,10 @@ def render_blended_section(pack_dict: Mapping[str, Any] | None) -> str:
     if not pack:
         return ""
     lines = ["## Recall — blended pack (advisory only; the gate decides)"]
-    for item in pack:
-        lines.append(f"- [{item.get('kind', 'outcome')}] {item.get('text', '')} (source: {item.get('source', LOCAL_FALLBACK)})")
+    lines.extend(
+        f"- [{item.get('kind', 'outcome')}] {item.get('text', '')} (source: {item.get('source', LOCAL_FALLBACK)})"
+        for item in pack
+    )
     if (pack_dict or {}).get("source") == LOCAL_FALLBACK:
         lines.append("(local fallback: no live recall surface answered; advisory only)")
     return "\n" + "\n".join(lines) + "\n"

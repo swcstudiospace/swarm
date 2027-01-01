@@ -29,6 +29,9 @@ import importlib.util
 import json
 import re
 import sys
+from collections import deque
+from collections.abc import Iterator
+from itertools import accumulate, starmap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,44 +49,58 @@ _PANIC_TOKENS = (
 )
 
 
+def _blank_span(out: list[str], start: int, end: int) -> None:
+    """Replace out[start:end] with spaces, keeping newlines so offsets and line numbers hold."""
+    out[start:end] = ["\n" if c == "\n" else " " for c in out[start:end]]
+
+
+# every position where a comment or a string may open; only one character is consumed, so no opener hides another
+_OPENERS = re.compile(r'/(?=[/*])|["rbc]')
+_COMMENT_MARKS = re.compile(r"/\*|\*/")
+
+
+def _balanced_end(marks: re.Pattern[str], opener: str, text: str, start: int) -> int:
+    """End of the mark closing the `opener` found at `start`, or the end of `text` when unterminated."""
+    depths = accumulate(
+        marks.finditer(text, start),
+        lambda state, mark: (state[0] + (1 if mark.group() == opener else -1), mark.end()),
+        initial=(0, start),
+    )
+    next(depths)  # the initial state precedes the opener
+    return next((end for depth, end in depths if depth == 0), len(text))
+
+
 def _blank(text: str, keep_strings: bool) -> str:
     """Blank comments (and, unless keep_strings, strings/raw strings), preserving newlines/offsets."""
     out = list(text)
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        two = text[i : i + 2]
-        if two == "//":
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-            for k in range(i, j):
-                out[k] = " "
-            i = j
-        elif two == "/*":
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if text[j : j + 2] == "/*":
-                    depth += 1
-                    j += 2
-                elif text[j : j + 2] == "*/":
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            for k in range(i, min(j, n)):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
-        elif ch == '"' or (ch in "rbc" and _raw_string_start(text, i)):
-            end = _string_end(text, i)
-            if not keep_strings:
-                for k in range(i, min(end, n)):
-                    if out[k] != "\n":
-                        out[k] = " "
-            i = end
+    resume = 0  # openers before this offset are inside the previous comment or string
+
+    def blank_token(opener: re.Match[str]) -> None:
+        nonlocal resume
+        i = opener.start()
+        mark = text[i : i + 2] if opener.group() == "/" else opener.group()
+        if i < resume:
+            return
+        if mark == "//":
+            newline = text.find("\n", i)
+            resume = len(text) if newline < 0 else newline
+        elif mark == "/*":
+            resume = _balanced_end(_COMMENT_MARKS, "/*", text, i)
+        elif mark == '"' or _raw_string_start(text, i):
+            resume = _string_end(text, i)
+            if keep_strings:
+                return
         else:
-            i += 1
+            return
+        _blank_span(out, i, min(resume, len(text)))
+
+    deque(map(blank_token, _OPENERS.finditer(text)), maxlen=0)
     return "".join(out)
+
+
+_HASHES = re.compile(r"#*")
+# the body of a quoted string after its opening quote, escapes included, up to and with the closing quote
+_STRING_BODY = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
 
 
 def _raw_string_start(text: str, i: int) -> bool:
@@ -92,64 +109,53 @@ def _raw_string_start(text: str, i: int) -> bool:
     j = i + 1
     if text[j : j + 1] == "b":
         j += 1
-    hashes = 0
-    while text[j : j + 1] == "#":
-        hashes += 1
-        j += 1
-    return hashes > 0 and text[j : j + 1] == '"' or (text[i + 1 : i + 2] == '"' and text[i] in "bc")
+    end = _HASHES.match(text, j).end()  # type: ignore[union-attr]  # `#*` always matches
+    return end > j and text[end : end + 1] == '"' or (text[i + 1 : i + 2] == '"' and text[i] in "bc")
 
 
 def _string_end(text: str, i: int) -> int:
-    n = len(text)
     j = i
     if text[j] in "rbc":
         j += 1
         if text[j : j + 1] == "b":
             j += 1
-    hashes = 0
-    while text[j : j + 1] == "#":
-        hashes += 1
-        j += 1
+    end = _HASHES.match(text, j).end()  # type: ignore[union-attr]  # `#*` always matches
+    hashes = end - j
+    j = end
     if text[j : j + 1] != '"':
         return i + 1
     j += 1
     if hashes:
         closer = '"' + "#" * hashes
         k = text.find(closer, j)
-        return n if k < 0 else k + len(closer)
-    while j < n:
-        if text[j] == "\\":
-            j += 2
-        elif text[j] == '"':
-            return j + 1
-        else:
-            j += 1
-    return n
+        return len(text) if k < 0 else k + len(closer)
+    body = _STRING_BODY.match(text, j)
+    return body.end() if body else len(text)
+
+
+_ITEM_OPEN = re.compile(r"[;{]")
+_BRACES = re.compile(r"[{}]")
+_TEST_MARKERS = (
+    re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]"),
+    re.compile(r"#\[\s*test\s*\]"),
+)
+
+
+def _item_end(text: str, start: int) -> int | None:
+    """End of the item starting at `start`: after its `;` or the brace closing its body; None when neither follows."""
+    opener = _ITEM_OPEN.search(text, start)
+    if opener is None:
+        return None
+    if opener.group() == ";":
+        return opener.end()
+    return _balanced_end(_BRACES, "{", text, opener.start())
 
 
 def _blank_test_items(text: str) -> str:
     """Blank ``#[cfg(test)]`` items and ``#[test]`` fns (brace/semicolon terminated)."""
     out = list(text)
-    for marker in (r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", r"#\[\s*test\s*\]"):
-        for m in re.finditer(marker, text):
-            j = m.end()
-            end = None
-            while j < len(text):
-                if text[j] == ";":
-                    end = j + 1
-                    break
-                if text[j] == "{":
-                    depth, k = 1, j + 1
-                    while k < len(text) and depth:
-                        depth += (text[k] == "{") - (text[k] == "}")
-                        k += 1
-                    end = k
-                    break
-                j += 1
-            if end is not None:
-                for k in range(m.start(), min(end, len(text))):
-                    if out[k] != "\n":
-                        out[k] = " "
+    spans = ((m.start(), _item_end(text, m.end())) for marker in _TEST_MARKERS for m in marker.finditer(text))
+    deque((_blank_span(out, start, end) for start, end in spans if end is not None), maxlen=0)
     return "".join(out)
 
 
@@ -159,15 +165,13 @@ def _line_of(text: str, offset: int) -> int:
 
 def scan_panic_surface(rel: Path, text: str) -> list[str]:
     stripped = _blank_test_items(_blank(text, keep_strings=False))
-    findings: list[str] = []
-    for token in _PANIC_TOKENS:
-        for m in token.finditer(stripped):
-            findings.append(
-                f"{rel}:{_line_of(stripped, m.start())}: panic-surface: "
-                f"'{m.group(0).strip()}' reachable in non-test Rust "
-                "(return a typed E-* error instead; a panic crosses the FFI as PanicException)"
-            )
-    return findings
+    return [
+        f"{rel}:{_line_of(stripped, m.start())}: panic-surface: "
+        f"'{m.group(0).strip()}' reachable in non-test Rust "
+        "(return a typed E-* error instead; a panic crosses the FFI as PanicException)"
+        for token in _PANIC_TOKENS
+        for m in token.finditer(stripped)
+    ]
 
 
 def _load_generator():
@@ -179,43 +183,57 @@ def _load_generator():
     return mod
 
 
+_RENAMED_FN = re.compile(r'#\[pyfunction\([^)]*name\s*=\s*"([^"]+)"[^]]*\)\][^#{}]*?\bfn\s+(\w+)', re.S)
+_RENAMED_CLASS = re.compile(r'#\[pyclass\([^)]*name\s*=\s*"([^"]+)"[^]]*\)\][^#{}]*?\bstruct\s+(\w+)', re.S)
+_WRAPPED_FN = re.compile(r"wrap_pyfunction!\(\s*(\w+)")
+_ADDED_CLASS = re.compile(r"add_class::<\s*(?:[\w:]+\s*::\s*)?(\w+)\s*>")
+
+
+def _renames(pattern: re.Pattern[str], texts: dict[Path, str]) -> dict[str, str]:
+    """Rust identifier -> exported name for every ``name = "…"`` attribute matched by `pattern`."""
+    return {m.group(2): m.group(1) for text in texts.values() for m in pattern.finditer(text)}
+
+
+def _registrations(text: str, rename_fn: dict[str, str], rename_class: dict[str, str]) -> Iterator[tuple[str, int]]:
+    """(export name, offset) for every registration in one source file."""
+    yield from ((rename_fn.get(m.group(1), m.group(1)), m.start()) for m in _WRAPPED_FN.finditer(text))
+    yield from ((rename_class.get(m.group(1), m.group(1)), m.start()) for m in _ADDED_CLASS.finditer(text))
+    if "run_scheduler_function" in text and re.search(r'c"run_scheduler"|name\s*=\s*"run_scheduler"', text):
+        call = re.search(r"run_scheduler_function\s*\(", text)
+        if call:
+            yield "run_scheduler", call.start()
+
+
 def rust_export_registrations(root: Path) -> dict[str, tuple[Path, int]]:
     """Export name -> (file, line) for every registration under crates/gsd-python/src."""
-    files = sorted((root / RUST_SRC).rglob("*.rs"))
-    rename_fn: dict[str, str] = {}
-    rename_class: dict[str, str] = {}
-    texts: dict[Path, str] = {}
-    for path in files:
-        # Test-only registrations (embedded test modules in sched_run.rs) are not exports.
-        text = _blank_test_items(_blank(path.read_text(encoding="utf-8"), keep_strings=True))
-        texts[path] = text
-        for m in re.finditer(r'#\[pyfunction\([^)]*name\s*=\s*"([^"]+)"[^]]*\)\][^#{}]*?\bfn\s+(\w+)', text, re.S):
-            rename_fn[m.group(2)] = m.group(1)
-        for m in re.finditer(r'#\[pyclass\([^)]*name\s*=\s*"([^"]+)"[^]]*\)\][^#{}]*?\bstruct\s+(\w+)', text, re.S):
-            rename_class[m.group(2)] = m.group(1)
+    # Test-only registrations (embedded test modules in sched_run.rs) are not exports.
+    texts = {
+        path: _blank_test_items(_blank(path.read_text(encoding="utf-8"), keep_strings=True))
+        for path in sorted((root / RUST_SRC).rglob("*.rs"))
+    }
+    rename_fn = _renames(_RENAMED_FN, texts)
+    rename_class = _renames(_RENAMED_CLASS, texts)
     exports: dict[str, tuple[Path, int]] = {}
-    for path, text in texts.items():
-        rel = path.relative_to(root)
-        for m in re.finditer(r"wrap_pyfunction!\(\s*(\w+)", text):
-            name = rename_fn.get(m.group(1), m.group(1))
-            exports.setdefault(name, (rel, _line_of(text, m.start())))
-        for m in re.finditer(r"add_class::<\s*(?:[\w:]+\s*::\s*)?(\w+)\s*>", text):
-            name = rename_class.get(m.group(1), m.group(1))
-            exports.setdefault(name, (rel, _line_of(text, m.start())))
-        if "run_scheduler_function" in text and re.search(r'c"run_scheduler"|name\s*=\s*"run_scheduler"', text):
-            m = re.search(r"run_scheduler_function\s*\(", text)
-            if m:
-                exports.setdefault("run_scheduler", (rel, _line_of(text, m.start())))
+    found = (
+        (name, (rel, _line_of(text, offset)))
+        for path, text in texts.items()
+        for rel in (path.relative_to(root),)
+        for name, offset in _registrations(text, rename_fn, rename_class)
+    )
+    deque(starmap(exports.setdefault, found), maxlen=0)  # first registration wins
     return exports
 
 
 def stub_all_names(stub_path: Path) -> tuple[list[str], int]:
     tree = ast.parse(stub_path.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
-            names = [str(e.value) for e in node.value.elts if isinstance(e, ast.Constant)]
-            return names, node.lineno
-    return [], 1
+    return next(
+        (
+            ([str(e.value) for e in node.value.elts if isinstance(e, ast.Constant)], node.lineno)
+            for node in tree.body
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+        ),
+        ([], 1),
+    )
 
 
 def lint_tree(root: Path, *, runtime: bool = True) -> list[str]:
@@ -224,13 +242,14 @@ def lint_tree(root: Path, *, runtime: bool = True) -> list[str]:
     stub_path = root / STUB_REL
     if not src_dir.is_dir() or not stub_path.is_file():
         raise FileNotFoundError(f"expected {src_dir} and {stub_path} under {root}")
-    findings: list[str] = []
-    for path in sorted(src_dir.rglob("*.rs")):
-        findings.extend(scan_panic_surface(path.relative_to(root), path.read_text(encoding="utf-8")))
+    findings = [
+        finding
+        for path in sorted(src_dir.rglob("*.rs"))
+        for finding in scan_panic_surface(path.relative_to(root), path.read_text(encoding="utf-8"))
+    ]
 
     gen = _load_generator()
-    for drift in gen.check_stub(stub_path):
-        findings.append(f"{STUB_REL}:1: export-drift: {drift}")
+    findings.extend(f"{STUB_REL}:1: export-drift: {drift}" for drift in gen.check_stub(stub_path))
     all_names, all_line = stub_all_names(stub_path)
     if frozenset(all_names) != frozenset(gen.EXPORTED_NAMES):
         findings.append(
@@ -240,17 +259,24 @@ def lint_tree(root: Path, *, runtime: bool = True) -> list[str]:
         )
 
     registered = rust_export_registrations(root)
-    for name in sorted(set(registered) - set(all_names)):
-        rel, line = registered[name]
-        findings.append(f"{rel}:{line}: export-drift: '{name}' is registered in Rust but absent from {STUB_REL} __all__")
-    for name in sorted(set(all_names) - set(registered)):
-        findings.append(f"{STUB_REL}:{all_line}: export-drift: '{name}' is in __all__ but never registered in Rust")
+
+    findings.extend(
+        f"{rel}:{line}: export-drift: '{name}' is registered in Rust but absent from {STUB_REL} __all__"
+        for name in sorted(set(registered) - set(all_names))
+        for rel, line in (registered[name],)
+    )
+    findings.extend(
+        f"{STUB_REL}:{all_line}: export-drift: '{name}' is in __all__ but never registered in Rust"
+        for name in sorted(set(all_names) - set(registered))
+    )
 
     if runtime and root == ROOT:
         runtime_names = gen.probe_runtime_names()
         if runtime_names is not None:
-            for name in gen.reconcile_runtime(runtime_names):
-                findings.append(f"{STUB_REL}:{all_line}: runtime-drift: '{name}' differs between stub template and built extension dir()")
+            findings.extend(
+                f"{STUB_REL}:{all_line}: runtime-drift: '{name}' differs between stub template and built extension dir()"
+                for name in gen.reconcile_runtime(runtime_names)
+            )
     return sorted(set(findings))
 
 
@@ -268,8 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({"status": "fail" if findings else "ok", "findings": findings}, sort_keys=True))
     elif findings:
-        for finding in findings:
-            print(finding)
+        print("\n".join(findings))
         print(f"pyo3-purity-lint: {len(findings)} finding(s)", file=sys.stderr)
     else:
         print("pyo3-purity-lint: clean (panic-surface, export-drift, runtime-drift)")

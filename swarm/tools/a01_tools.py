@@ -11,9 +11,11 @@ Tools:
 from __future__ import annotations
 
 import math
+from itertools import chain
 from typing import Any
 
 from swarm.tools.support import respond
+from swarm.continuum import kernel
 
 DISPATCHABLE = frozenset({"PLANNED", "RETRY"})
 SATISFIED = frozenset({"IN_REVIEW", "APPROVED", "DONE"})  # dependency states that count as met
@@ -26,16 +28,20 @@ def _unresolved(deps: dict[str, set[str]]) -> set[str]:
     known = set(deps)
     pending = {tid: len(needs & known) for tid, needs in deps.items()}
     dependents: dict[str, list[str]] = {tid: [] for tid in deps}
-    for tid, needs in deps.items():
-        for need in needs & known:
-            dependents[need].append(tid)
+
+    def link(need: str, tid: str) -> None:
+        dependents[need].append(tid)
+
+    kernel.each_star(link, ((need, tid) for tid, needs in deps.items() for need in needs & known))
     ready = [tid for tid, count in pending.items() if count == 0]
-    while ready:
-        done = ready.pop()
-        for tid in dependents[done]:
-            pending[tid] -= 1
-            if pending[tid] == 0:
-                ready.append(tid)
+
+    def settle(tid: str) -> None:
+        pending[tid] -= 1
+        if pending[tid] == 0:
+            ready.append(tid)
+
+    # ``ready`` is walked while ``settle`` appends to it, so every newly freed task is visited too.
+    kernel.each(settle, chain.from_iterable(dependents[done] for done in ready))
     return {tid for tid, count in pending.items() if count > 0}
 
 
@@ -52,9 +58,8 @@ def dag_blocked(payload: dict[str, Any]) -> dict[str, Any]:
         ready: list[str] = []
         waiting: list[str] = []
         blocked: list[dict[str, Any]] = []
-        for tid in sorted(state):
-            if state[tid] not in DISPATCHABLE:
-                continue
+
+        def classify(tid: str) -> None:
             missing = sorted(dep for dep in deps[tid] if dep not in state)
             dead = sorted(dep for dep in deps[tid] if state.get(dep) in DEAD)
             if tid in unresolved:
@@ -68,6 +73,8 @@ def dag_blocked(payload: dict[str, Any]) -> dict[str, Any]:
                 ready.append(tid)
             else:
                 waiting.append(tid)
+
+        kernel.each(classify, (tid for tid in sorted(state) if state[tid] in DISPATCHABLE))
         return {
             "state": "SUCCESS",
             "ready": ready,
@@ -89,9 +96,8 @@ def gate_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         if not matched:
             return {"state": "INVALID_INPUT", "field": "risk", "message": f"no rule for risk {payload['risk']!r}"}
         required = list(dict.fromkeys(matched[0]["gates"]))
-        last: dict[str, str] = {}
-        for row in payload["results"]:
-            last[row["gate"]] = row["verdict"]  # results are chronological; the latest verdict per gate counts
+        # results are chronological; the latest verdict per gate counts
+        last: dict[str, str] = {row["gate"]: row["verdict"] for row in payload["results"]}
         return {
             "state": "SUCCESS",
             "covered": all(last.get(gate) in ("pass", "waive") for gate in required),
@@ -156,17 +162,19 @@ def dispatch_batch(payload: dict[str, Any]) -> dict[str, Any]:
         from swarm.blast_radius import take_agent_slot
 
         ready, running, ceilings = payload["ready"], payload["running"], payload["ceilings"]
-        for field, mapping in (("running", running), ("ceilings", ceilings)):
-            if not isinstance(mapping, dict):
-                return {"state": "INVALID_INPUT", "field": field, "message": f"{field} must be an object of agent id to integer"}
-        for agent, count in running.items():
-            if not _is_int(count) or count < 0:
-                return {"state": "INVALID_INPUT", "field": "running", "message": f"running[{agent!r}] must be an integer >= 0"}
-        for agent, ceiling in ceilings.items():
-            if not _is_int(ceiling) or ceiling < 1:
-                return {"state": "INVALID_INPUT", "field": "ceilings", "message": f"ceilings[{agent!r}] must be an integer >= 1"}
+
+        unmapped = next((field for field, mapping in (("running", running), ("ceilings", ceilings)) if not isinstance(mapping, dict)), None)
+        if unmapped is not None:
+            return {"state": "INVALID_INPUT", "field": unmapped, "message": f"{unmapped} must be an object of agent id to integer"}
+        busy = next((f"running[{agent!r}] must be an integer >= 0" for agent, count in running.items() if not _is_int(count) or count < 0), None)
+        if busy is not None:
+            return {"state": "INVALID_INPUT", "field": "running", "message": busy}
+        uncapped = next((f"ceilings[{agent!r}] must be an integer >= 1" for agent, ceiling in ceilings.items() if not _is_int(ceiling) or ceiling < 1), None)
+        if uncapped is not None:
+            return {"state": "INVALID_INPUT", "field": "ceilings", "message": uncapped}
         seen: set[str] = set()
-        for index, task in enumerate(ready):
+
+        def task_problem(task: dict[str, Any]) -> dict[str, Any] | None:
             if task["id"] in seen:
                 return {"state": "INVALID_INPUT", "field": "ready", "message": f"duplicate task id {task['id']!r}"}
             seen.add(task["id"])
@@ -176,12 +184,17 @@ def dispatch_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     "field": "ceilings",
                     "message": f"no ceiling for agent {task['agent_id']!r} (task {task['id']!r}); pass its max_parallel",
                 }
+            return None
+
+        if (problem := kernel.first(task_problem, ready)) is not None:
+            return problem
         free = max(0, payload["global_cap"] - sum(running.values()))
         counts = dict(running)
-        ordered = sorted(enumerate(ready), key=lambda row: (-row[1].get("priority", 0), row[0]))
+        ordered = sorted(ready, key=lambda task: -task.get("priority", 0))  # stable: ties keep their position in ready
         start: list[str] = []
         deferred: list[dict[str, Any]] = []
-        for _index, task in ordered:
+
+        def place(task: dict[str, Any]) -> None:
             agent, ceiling = task["agent_id"], ceilings[task["agent_id"]]
             if not take_agent_slot(dict(counts), agent, ceiling):
                 deferred.append({"id": task["id"], "reason": "agent_ceiling"})
@@ -190,6 +203,8 @@ def dispatch_batch(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 take_agent_slot(counts, agent, ceiling)
                 start.append(task["id"])
+
+        kernel.each(place, ordered)
         return {
             "state": "SUCCESS",
             "start": start,
@@ -214,7 +229,8 @@ def budget_guard(payload: dict[str, Any]) -> dict[str, Any]:
         if not _is_num(warn_at) or not 0 < warn_at < 1:
             return {"state": "INVALID_INPUT", "field": "warn_at", "message": "warn_at must be a number above 0 and below 1"}
         raw: dict[str, float] = {}
-        for dim in ("tokens", "wall_s", "cost_usd"):
+
+        def measure(dim: str) -> dict[str, Any] | None:
             limit = budget["max_" + dim]
             used = usage[dim]
             if not _is_num(limit) or limit <= 0:
@@ -228,6 +244,10 @@ def budget_guard(payload: dict[str, Any]) -> dict[str, Any]:
             if not math.isfinite(ratio):
                 return {"state": "INVALID_INPUT", "field": "usage", "message": f"{dim} is too large relative to max_{dim} to compare"}
             raw[dim] = ratio
+            return None
+
+        if (problem := kernel.first(measure, ("tokens", "wall_s", "cost_usd"))) is not None:
+            return problem
         breached = [dim for dim, ratio in raw.items() if ratio >= 1 - EPSILON]
         prior = payload["prior_breaches"]
         if breached and prior >= 1:

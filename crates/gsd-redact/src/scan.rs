@@ -11,7 +11,7 @@
 
 use crate::cls::{is_alnum, is_alpha, is_blank, is_space, is_word};
 use crate::keys::{key_name, long_secret, name_hit};
-use crate::patterns::{flag_bare, flag_sep, name_bare, name_sep};
+use crate::patterns::{flag_bare, flag_sep, name_bare, name_sep, run_len};
 use crate::reader::{Bare, Reader};
 use crate::REDACTED;
 
@@ -65,10 +65,7 @@ pub fn tail_name_full(s: &[char], lo: usize, end: usize) -> Option<TailName> {
     {
         return None;
     }
-    let mut i = lo + 1;
-    while i < end && at(s, i).is_some_and(is_name_char) {
-        i += 1;
-    }
+    let i = lo + 1 + run_len(&s[..end], lo + 1, usize::MAX, is_name_char);
     let (name_end, sep) = if i == end {
         (end, None)
     } else if i + 1 == end && at(s, i).is_some_and(is_sep) {
@@ -105,23 +102,13 @@ pub fn tail_flag_full(s: &[char], lo: usize, end: usize) -> bool {
 /// End of the blank run at `pos`, but only if the run is at most `max` long (a longer run is followed by a blank, which no
 /// pattern here accepts, whatever the backtracking). `None` when it is longer.
 fn blanks_upto(s: &[char], pos: usize, max: usize) -> Option<usize> {
-    let mut i = pos;
-    while at(s, i).is_some_and(is_blank) {
-        i += 1;
-        if i - pos > max {
-            return None;
-        }
-    }
-    Some(i)
+    let n = run_len(s, pos, max + 1, is_blank);
+    (n <= max).then_some(pos + n)
 }
 
 /// End of up to `max` blanks at `pos` (greedy, no failure).
 fn blanks_take(s: &[char], pos: usize, max: usize) -> usize {
-    let mut i = pos;
-    while i - pos < max && at(s, i).is_some_and(is_blank) {
-        i += 1;
-    }
-    i
+    pos + run_len(s, pos, max, is_blank)
 }
 
 /// A match of [`after_name`]: the separator and the end of the match.
@@ -171,10 +158,7 @@ fn key_value_match(s: &[char], pos: usize) -> Option<(usize, usize)> {
     if at(s, g1).is_some_and(|c| c == '"' || c == '\'') {
         g1 += 1;
     }
-    let mut end = g1;
-    while at(s, end).is_some_and(is_secret_char) {
-        end += 1;
-    }
+    let end = g1 + run_len(s, g1, usize::MAX, is_secret_char);
     (end - g1 >= 20).then_some((g1, end))
 }
 
@@ -211,10 +195,10 @@ pub fn tail_name_start(s: &[char], floor: usize, end: usize) -> usize {
         i -= 1;
     }
     let low = floor.max(i.saturating_sub(130));
-    while i > low && at(s, i - 1).is_some_and(is_name_char) {
-        i -= 1;
-    }
-    i
+    // `low > i` (a `floor` past the end) leaves nothing to walk back over
+    i - s.get(low..i).map_or(0, |w| {
+        w.iter().rev().take_while(|&&c| is_name_char(c)).count()
+    })
 }
 
 /// Which of the two uses of Python `_scan` to run (its `sep_re`, `bare_re` and `eq_sep` arguments travel together).
@@ -308,50 +292,53 @@ pub fn scan(kind: ScanKind, add: &mut Vec<(usize, usize)>, rd: &Reader) {
     let eq_sep = kind == ScanKind::Name;
     let mask: Vec<char> = REDACTED.chars().collect();
     let (mut pos, mut key_fail) = (0, 0);
-    while let Some((nstart, nend, sep_end, eq)) = kind.search(s, pos) {
-        pos = sep_end;
-        if eq_sep && !eq && at(s, pos) == Some('/') && at(s, pos + 1) == Some('/') {
-            continue; // `auth://host`, `token://x`: a URL scheme, not `NAME: value` (`PASSWORD=//x` is still a secret)
-        }
-        let Some(name) = s.get(nstart..nend) else {
-            break;
-        };
-        let hit = name_hit(name, eq_sep && eq);
-        if !hit && !key_name(name) {
-            continue;
-        }
-        let start = pos;
-        let mut end;
-        if hit {
-            end = rd.read(pos, bare).0;
-            if end == pos {
-                continue;
+    add.extend(
+        std::iter::from_fn(|| {
+            let (nstart, nend, sep_end, eq) = kind.search(s, pos)?;
+            pos = sep_end;
+            if eq_sep && !eq && at(s, pos) == Some('/') && at(s, pos + 1) == Some('/') {
+                return Some(None); // `auth://host`, `token://x`: a URL scheme, not `NAME: value` (`PASSWORD=//x` is still a secret)
             }
-            // an already-masked value (`[REDACTED],x`) ends where the mask does, like a closing quote
-            if s.get(start..start + mask.len()) == Some(&mask[..])
-                && end > start + mask.len()
-                && !at(s, start + mask.len()).is_some_and(is_alnum)
-            {
-                end = start + mask.len();
+            let name = s.get(nstart..nend)?;
+            let hit = name_hit(name, eq_sep && eq);
+            if !hit && !key_name(name) {
+                return Some(None);
             }
-        } else {
-            if pos < key_fail {
-                continue; // inside a token run whose tail was already found not to look like a credential
-            }
-            let (found, run_end) = key_value_end(s, pos);
-            let Some(e) = found else {
-                key_fail = key_fail.max(run_end);
-                continue;
+            let start = pos;
+            let end = if hit {
+                let end = rd.read(pos, bare).0;
+                if end == pos {
+                    return Some(None);
+                }
+                // an already-masked value (`[REDACTED],x`) ends where the mask does, like a closing quote
+                if s.get(start..start + mask.len()) == Some(&mask[..])
+                    && end > start + mask.len()
+                    && !at(s, start + mask.len()).is_some_and(is_alnum)
+                {
+                    start + mask.len()
+                } else {
+                    end
+                }
+            } else {
+                if pos < key_fail {
+                    return Some(None); // inside a token run whose tail was already found not to look like a credential
+                }
+                let (found, run_end) = key_value_end(s, pos);
+                let Some(e) = found else {
+                    key_fail = key_fail.max(run_end);
+                    return Some(None);
+                };
+                e
             };
-            end = e;
-        }
-        while let Some(more) = continuation(pos, end, bare, rd) {
-            end = more;
-        }
-        add.push((start, end));
-        // a value can end with the NAME of the next assignment (`--api-key = {--password=\"x\"`): scanning resumes where that name starts
-        pos = tail_name_start(s, pos, end);
-    }
+            let end = std::iter::successors(Some(end), |&end| continuation(pos, end, bare, rd))
+                .last()
+                .unwrap_or(end);
+            // a value can end with the NAME of the next assignment (`--api-key = {--password=\"x\"`): scanning resumes where that name starts
+            pos = tail_name_start(s, pos, end);
+            Some(Some((start, end)))
+        })
+        .flatten(),
+    );
 }
 
 #[cfg(test)]

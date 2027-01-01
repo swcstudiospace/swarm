@@ -2,11 +2,14 @@
 cannot starve another. Deterministic, lock-protected, no sleeps."""
 from __future__ import annotations
 
+import sys
 import threading
 from collections import deque
+from itertools import islice
 from typing import Any
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 __all__ = ["DEFAULT_MAX_PROJECTS", "FairProjectQueue"]
 
@@ -54,31 +57,28 @@ class FairProjectQueue:
     def next(self) -> tuple[str, str] | None:
         """Returns the next `(project, task_id)` in round-robin order, or None when empty."""
         with self._lock:
-            while self._order:
-                project = self._order.popleft()
-                queue = self._queues.get(project)
-                if not queue:
-                    self._queues.pop(project, None)
-                    continue
-                task_id = queue.popleft()
-                if queue:
-                    self._order.append(project)
-                else:
-                    del self._queues[project]
-                self._turns[project] = self._turns.get(project, 0) + 1
-                return project, task_id
-        return None
+            popped = kernel.emit_while(lambda: self._order, lambda: (self._order.popleft(),))
+            return kernel.first(self._take_turn, popped)
+
+    def _take_turn(self, project: str) -> tuple[str, str] | None:
+        """Dequeue one task of `project` (lock held); None drops a project with nothing queued."""
+        queue = self._queues.get(project)
+        if not queue:
+            self._queues.pop(project, None)
+            return None
+        task_id = queue.popleft()
+        if queue:
+            self._order.append(project)
+        else:
+            del self._queues[project]
+        self._turns[project] = self._turns.get(project, 0) + 1
+        return project, task_id
 
     def drain(self, limit: int | None = None) -> list[tuple[str, str]]:
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
             raise SwarmError(ErrorCode.E_INPUT, "limit must be a non-negative integer", field="limit")
-        out: list[tuple[str, str]] = []
-        while limit is None or len(out) < limit:
-            item = self.next()
-            if item is None:
-                break
-            out.append(item)
-        return out
+        # islice rejects stops above sys.maxsize, and no queue can hold that many.
+        return list(islice(iter(self.next, None), None if limit is None else min(limit, sys.maxsize)))
 
     def depth(self) -> dict[str, int]:
         with self._lock:

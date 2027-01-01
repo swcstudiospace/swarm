@@ -127,17 +127,24 @@ impl<'a> Planner<'a> {
     /// [`validate`]. `max_parallel` of 0 is clamped to 1.
     pub fn new(graph: &'a Graph, max_parallel: usize) -> Result<Self, ValidationError> {
         validate(graph)?;
-        let mut by_id: BTreeMap<NodeId, &'a super::model::Node> = BTreeMap::new();
-        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let by_id: BTreeMap<NodeId, &'a super::model::Node> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), node))
+            .collect();
+        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), Vec::new()))
+            .collect();
+        let outcomes: BTreeMap<NodeId, NodeOutcome> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), NodeOutcome::Pending))
+            .collect();
         let mut remaining_deps: BTreeMap<NodeId, usize> = BTreeMap::new();
         let mut ready: BTreeSet<NodeId> = BTreeSet::new();
-        let mut outcomes: BTreeMap<NodeId, NodeOutcome> = BTreeMap::new();
-        for node in &graph.nodes {
-            by_id.insert(node.id.clone(), node);
-            dependents.insert(node.id.clone(), Vec::new());
-            outcomes.insert(node.id.clone(), NodeOutcome::Pending);
-        }
-        for node in &graph.nodes {
+        graph.nodes.iter().for_each(|node| {
             // Unique deps: a duplicated dep would otherwise be counted
             // twice and could never be satisfied.
             let unique_deps: BTreeSet<&NodeId> = node.deps.iter().collect();
@@ -145,16 +152,14 @@ impl<'a> Planner<'a> {
             if unique_deps.is_empty() {
                 ready.insert(node.id.clone());
             }
-            for dep in unique_deps {
+            unique_deps.into_iter().for_each(|dep| {
                 dependents
                     .get_mut(dep)
                     .expect("validated graph: dep exists")
                     .push(node.id.clone());
-            }
-        }
-        for fans in dependents.values_mut() {
-            fans.sort();
-        }
+            });
+        });
+        dependents.values_mut().for_each(|fans| fans.sort());
         Ok(Self {
             by_id,
             dependents,
@@ -187,11 +192,10 @@ impl<'a> Planner<'a> {
             return finished.clone();
         }
         if token.is_cancelled() {
-            for outcome in self.outcomes.values_mut() {
-                if *outcome == NodeOutcome::Pending {
-                    *outcome = NodeOutcome::Cancelled;
-                }
-            }
+            self.outcomes
+                .values_mut()
+                .filter(|outcome| **outcome == NodeOutcome::Pending)
+                .for_each(|outcome| *outcome = NodeOutcome::Cancelled);
             self.finished = Some(Wave::Cancelled);
             return Wave::Cancelled;
         }
@@ -201,19 +205,20 @@ impl<'a> Planner<'a> {
         }
         let ordered = order_ready(self.ready.iter().map(|id| self.by_id[id]));
         let batch: Vec<NodeId> = ordered.into_iter().take(self.max_parallel).collect();
-        for id in &batch {
+        batch.iter().for_each(|id| {
             self.ready.remove(id);
             self.outcomes.insert(id.clone(), NodeOutcome::Emitted);
-        }
-        for id in &batch {
-            for fan in &self.dependents[id] {
+        });
+        batch
+            .iter()
+            .flat_map(|id| &self.dependents[id])
+            .for_each(|fan| {
                 let left = self.remaining_deps.get_mut(fan).expect("indexed node");
                 *left -= 1;
                 if *left == 0 {
                     self.ready.insert(fan.clone());
                 }
-            }
-        }
+            });
         self.waves.push(batch.clone());
         Wave::Batch(batch)
     }
@@ -238,13 +243,11 @@ impl<'a> Planner<'a> {
             waves: self.waves.len(),
             max_wave_width: self.waves.iter().map(Vec::len).max().unwrap_or(0),
         };
-        for outcome in self.outcomes.values() {
-            match outcome {
-                NodeOutcome::Emitted => aggregate.emitted += 1,
-                NodeOutcome::Cancelled => aggregate.cancelled += 1,
-                NodeOutcome::Pending => aggregate.pending += 1,
-            }
-        }
+        self.outcomes.values().for_each(|outcome| match outcome {
+            NodeOutcome::Emitted => aggregate.emitted += 1,
+            NodeOutcome::Cancelled => aggregate.cancelled += 1,
+            NodeOutcome::Pending => aggregate.pending += 1,
+        });
         aggregate
     }
 
@@ -261,13 +264,15 @@ pub fn topological_order(graph: &Graph) -> Result<Vec<NodeId>, ValidationError> 
     let token = CancellationToken::new();
     let mut planner = Planner::new(graph, usize::MAX)?;
     let mut order = Vec::with_capacity(graph.len());
-    loop {
-        match planner.next_wave(&token) {
-            Wave::Batch(batch) => order.extend(batch),
-            Wave::Done => return Ok(order),
+    order.extend(
+        std::iter::from_fn(|| match planner.next_wave(&token) {
+            Wave::Batch(batch) => Some(batch),
+            Wave::Done => None,
             Wave::Cancelled => unreachable!("fresh token is never cancelled"),
-        }
-    }
+        })
+        .flatten(),
+    );
+    Ok(order)
 }
 
 /// All waves for `graph` under `max_parallel`, or the [`ValidationError`]
@@ -282,12 +287,11 @@ pub fn schedule_waves(
 ) -> Result<Vec<Vec<NodeId>>, ValidationError> {
     let token = CancellationToken::new();
     let mut planner = Planner::new(graph, max_parallel)?;
-    loop {
-        match planner.next_wave(&token) {
-            Wave::Batch(_) => {}
-            Wave::Done | Wave::Cancelled => return Ok(planner.waves().to_vec()),
-        }
-    }
+    Ok(std::iter::from_fn(|| match planner.next_wave(&token) {
+        Wave::Batch(batch) => Some(batch),
+        Wave::Done | Wave::Cancelled => None,
+    })
+    .collect())
 }
 
 /// One node of a [`GraphDump`]: its scheduling facts, deps sorted.
@@ -335,7 +339,7 @@ impl fmt::Display for GraphDump {
             self.contracts.len(),
             self.roots.len()
         )?;
-        for node in &self.nodes {
+        self.nodes.iter().try_for_each(|node| {
             let deps: Vec<String> = node.deps.iter().map(ToString::to_string).collect();
             writeln!(
                 f,
@@ -347,15 +351,14 @@ impl fmt::Display for GraphDump {
                 node.required,
                 deps.join(","),
                 node.inputs.join(",")
-            )?;
-        }
-        for (dep, node) in &self.edges {
-            writeln!(f, "edge {dep} -> {node}")?;
-        }
-        for contract in &self.contracts {
-            writeln!(f, "contract {} v{}", contract.capability, contract.version)?;
-        }
-        Ok(())
+            )
+        })?;
+        self.edges
+            .iter()
+            .try_for_each(|(dep, node)| writeln!(f, "edge {dep} -> {node}"))?;
+        self.contracts.iter().try_for_each(|contract| {
+            writeln!(f, "contract {} v{}", contract.capability, contract.version)
+        })
     }
 }
 

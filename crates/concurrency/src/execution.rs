@@ -296,23 +296,22 @@ impl<T: Send + 'static> SubTicket<T> {
     /// Wait with overall deadline; returns Partial on timeout for graceful.
     pub fn wait(&self, timeout: Duration) -> SubResult<T> {
         let deadline = Instant::now() + timeout;
-        loop {
+        gsd_continuum::unfold(|| {
             let now = Instant::now();
             if now >= deadline {
-                return SubResult::Partial {
+                return Some(SubResult::Partial {
                     partial: None,
                     error: TaskError::Timeout(timeout),
-                };
+                });
             }
-            let remaining = deadline - now;
-            match self.rx.recv_timeout(remaining) {
-                Ok(res) => return res,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return SubResult::Failure(TaskError::Other("worker disconnected".into()))
-                }
+            match self.rx.recv_timeout(deadline - now) {
+                Ok(res) => Some(res),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(SubResult::Failure(TaskError::Other(
+                    "worker disconnected".into(),
+                ))),
             }
-        }
+        })
     }
 
     /// Non-blocking poll for the result; `None` if not yet ready.
@@ -447,7 +446,7 @@ impl ThreadPool {
 
         {
             let mut workers = pool.workers.lock();
-            for i in 0..config.workers {
+            (0..config.workers).try_for_each(|i| -> Result<(), TaskError> {
                 let rx = work_rx.clone();
                 let active = active.clone();
                 let state = state.clone();
@@ -473,7 +472,8 @@ impl ThreadPool {
                     .map_err(|e| TaskError::Other(format!("spawn failed: {e}")))?;
 
                 workers.push(handle);
-            }
+                Ok(())
+            })?;
         }
 
         // Initializing -> Active: pool ready for submit/dispatch to workers (30 subagents supported)
@@ -495,21 +495,12 @@ impl ThreadPool {
         backoff_base_ms: u64,
         backoff_cap_ms: u64,
     ) {
-        loop {
-            if shutdown.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let job = match rx.recv_timeout(WORKER_POLL_INTERVAL) {
-                Ok(j) => j,
-                Err(_) => {
-                    if shutdown.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    continue;
-                }
-            };
-
+        // Poll so that shutdown is re-checked between receives; receive errors just poll again.
+        std::iter::from_fn(|| {
+            (!shutdown.load(Ordering::SeqCst)).then(|| rx.recv_timeout(WORKER_POLL_INTERVAL))
+        })
+        .filter_map(Result::ok)
+        .for_each(|job| {
             active.fetch_add(1, Ordering::SeqCst);
 
             // Dispatch to subagent worker: Idle/Init -> Active transition (pool lifecycle mgmt)
@@ -528,102 +519,74 @@ impl ThreadPool {
 
             let mut attempt = 0u32;
             let max = job.task.max_retries;
-            let mut last_err: Option<TaskError> = None;
-            let mut result_to_send: SubResult<String> =
-                SubResult::Failure(TaskError::Other("uninit".into()));
 
             // Per-subtask timeout handling inside retry loop via deadline
             let task_deadline = job.task.timeout.map(|d| Instant::now() + d);
+            let expired = || task_deadline.is_some_and(|dl| Instant::now() > dl);
+            let timed_out = || TaskError::Timeout(job.task.timeout.unwrap_or_default());
 
-            loop {
+            let result = gsd_continuum::unfold(|| {
                 if job.cancel.is_cancelled() || shutdown.load(Ordering::SeqCst) {
-                    result_to_send = SubResult::Partial {
+                    return Some(SubResult::Partial {
                         partial: None,
                         error: TaskError::Cancelled,
-                    };
-                    break;
+                    });
                 }
-                if let Some(dl) = task_deadline {
-                    if Instant::now() > dl {
-                        result_to_send = SubResult::Partial {
-                            partial: None,
-                            error: TaskError::Timeout(job.task.timeout.unwrap_or_default()),
-                        };
-                        break;
-                    }
+                if expired() {
+                    return Some(SubResult::Partial {
+                        partial: None,
+                        error: timed_out(),
+                    });
                 }
 
-                let work_res = catch_unwind(AssertUnwindSafe(|| (job.work)()));
-                match work_res {
+                let error = match catch_unwind(AssertUnwindSafe(|| (job.work)())) {
+                    // Post-work deadline enforcement (SOTA fix for timeout gap):
+                    // work() may take longer than dl; classify late completion as timeout
+                    // with partial value. Pre-start check alone is insufficient.
                     Ok(Ok(val)) => {
-                        result_to_send = SubResult::Success(val);
-                        last_err = None;
-                        // fall to post-work dl check (no early break)
+                        return Some(if expired() {
+                            SubResult::Partial {
+                                partial: Some(val),
+                                error: timed_out(),
+                            }
+                        } else {
+                            SubResult::Success(val)
+                        });
                     }
                     Ok(Err(e)) => {
-                        last_err = Some(e.clone());
                         attempt += 1;
                         if attempt > max {
-                            result_to_send = SubResult::Failure(TaskError::RetryExhausted {
+                            return Some(SubResult::Failure(TaskError::RetryExhausted {
                                 attempts: attempt,
                                 last_cause: e.to_string(),
-                            });
-                            break;
+                            }));
                         }
-                        // exponential backoff capped
-                        let backoff = std::cmp::min(
-                            backoff_cap_ms,
-                            backoff_base_ms * (1u64 << attempt.min(8)),
-                        );
-                        thread::sleep(Duration::from_millis(backoff));
+                        e
                     }
                     Err(panic_payload) => {
                         let e: TaskError = panic_payload.into();
-                        last_err = Some(e.clone());
                         attempt += 1;
                         if attempt > max {
-                            result_to_send = SubResult::Failure(e);
-                            break;
+                            return Some(SubResult::Failure(e));
                         }
-                        let backoff = std::cmp::min(
-                            backoff_cap_ms,
-                            backoff_base_ms * (1u64 << attempt.min(8)),
-                        );
-                        thread::sleep(Duration::from_millis(backoff));
+                        e
                     }
-                }
-                // Post-work deadline enforcement (SOTA fix for timeout gap):
-                // work() may take longer than dl; classify late completion as timeout
-                // with partial value if it was a success. Pre-start check alone is insufficient.
-                if let Some(dl) = task_deadline {
-                    if Instant::now() > dl {
-                        if let SubResult::Success(v) = &result_to_send {
-                            result_to_send = SubResult::Partial {
-                                partial: Some(v.clone()),
-                                error: TaskError::Timeout(job.task.timeout.unwrap_or_default()),
-                            };
-                        }
-                        break;
-                    }
-                }
-                // for success we must not retry: break here if not already timed out above
-                if let SubResult::Success(_) = &result_to_send {
-                    break;
-                }
-            }
-
-            if matches!(&result_to_send, SubResult::Failure(TaskError::Other(msg)) if msg == "uninit")
-            {
-                result_to_send = SubResult::Failure(
-                    last_err.unwrap_or_else(|| TaskError::Other("unknown worker error".into())),
+                };
+                // exponential backoff capped
+                let backoff = std::cmp::min(
+                    backoff_cap_ms,
+                    backoff_base_ms * (1u64 << attempt.min(8)),
                 );
-            }
+                thread::sleep(Duration::from_millis(backoff));
+                // Deadline passed while retrying: report the last attempt's error.
+                expired().then(|| SubResult::Failure(error))
+            });
 
-            let _ = job.result_tx.send(result_to_send);
+            let _ = job.result_tx.send(result);
 
             active.fetch_sub(1, Ordering::SeqCst);
             progress.notify_all();
-        }
+        });
         progress.notify_all();
     }
 
@@ -724,14 +687,15 @@ impl ThreadPool {
 
         self.batch_inflight.fetch_add(items.len(), Ordering::SeqCst);
 
-        let mut tickets = Vec::with_capacity(items.len());
-        for (mut task, work) in items {
-            if task.timeout.is_none() {
-                task.timeout = Some(self.config.default_timeout);
-            }
-            let ticket = self.submit(task, work)?;
-            tickets.push(ticket);
-        }
+        let tickets = items
+            .into_iter()
+            .map(|(mut task, work)| {
+                if task.timeout.is_none() {
+                    task.timeout = Some(self.config.default_timeout);
+                }
+                self.submit(task, work)
+            })
+            .collect::<Result<Vec<_>, TaskError>>()?;
 
         {
             let mut s = self.state.lock();
@@ -745,17 +709,8 @@ impl ThreadPool {
 
     /// Result aggregation: join all tickets, count successes, collect all results (incl partials).
     pub fn join_batch(&self, tickets: Vec<SubTicket<String>>) -> (usize, Vec<SubResult<String>>) {
-        let mut results = Vec::with_capacity(tickets.len());
-        let mut successes = 0usize;
-
-        for t in tickets {
-            let to = JOIN_WAIT;
-            let r = t.wait(to);
-            if r.is_success() {
-                successes += 1;
-            }
-            results.push(r);
-        }
+        let results: Vec<_> = tickets.into_iter().map(|t| t.wait(JOIN_WAIT)).collect();
+        let successes = results.iter().filter(|r| r.is_success()).count();
 
         (successes, results)
     }
@@ -780,15 +735,17 @@ impl ThreadPool {
         self.shutdown.store(true, Ordering::SeqCst);
 
         let start = Instant::now();
-        while self.active.load(Ordering::SeqCst) > 0 && start.elapsed() < grace {
-            thread::sleep(Duration::from_millis(5));
-            self.progress.notify_all();
-        }
+        std::iter::repeat(())
+            .take_while(|()| self.active.load(Ordering::SeqCst) > 0 && start.elapsed() < grace)
+            .for_each(|()| {
+                thread::sleep(Duration::from_millis(5));
+                self.progress.notify_all();
+            });
 
         let mut w = self.workers.lock();
-        for h in w.drain(..) {
+        w.drain(..).for_each(|h| {
             let _ = h.join();
-        }
+        });
 
         {
             let mut st = self.state.lock();

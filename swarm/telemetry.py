@@ -33,6 +33,7 @@ import threading
 import time
 import weakref
 from collections import deque
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, TypeVar
 
@@ -50,6 +51,7 @@ from .paths import swarm_dir
 from .redact import redact_text
 from . import runlog
 from .schema import load_schema, validate
+from .continuum import kernel
 
 log = logging.getLogger("swarm.telemetry")
 
@@ -57,7 +59,7 @@ _WAIT_KIND_KEY: bytes | None = None
 
 
 # No importable wait-kind mint lives here: the run-state owner path
-# (_Run/_apply below) calls loop_contract._sign_wait_kind_proof with the
+# (_Run/_apply below) calls loop_contract._mint_wait_kind_proof with the
 # run's current waiting episode + attempt, so proofs are episode-bound
 # and fresh rather than deterministic bearer digests.
 
@@ -208,32 +210,41 @@ def _handovers_in(sdir: Path, corr: str | None, tasks: Iterable[tuple[str, Any]]
     except (OSError, ValueError, ImportError):
         return out
     by_task: dict[str, list[tuple[int, str]]] = {}
-    for name in names:
+
+    def index_file(name: str) -> None:
         m = _HANDOVER_FILE.match(name)
         if m:
             by_task.setdefault(m["task"], []).append((int(m["seq"]), name))
+
+    kernel.each(index_file, names)
+
+    def decides(task_id: str, agent: str, name: str) -> bool:
+        """Mark `task_id` if this file is the agent's handover; True ends the scan of older files."""
+        path = sdir / "handovers" / corr / name
+        try:
+            if not 0 < path.stat().st_size <= handover.MAX_FILE_BYTES:
+                return True
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            valid = (isinstance(doc, dict) and doc.get("task_id") == task_id
+                     and isinstance(doc.get("handover_id"), str) and isinstance(doc.get(side), str)
+                     and doc.get("digest") == handover.compute_digest(doc))
+        except (OSError, ValueError):
+            return True
+        if not valid:
+            return True
+        if handover.agent_id_of(doc[side]) != agent:
+            return False
+        out[task_id] = clip_id(doc["handover_id"], 64) or doc["handover_id"][:64]
+        return True
+
+    def mark(task_id: str, agent_id: Any) -> None:
+        agent = handover.agent_id_of(agent_id)
+        cands = by_task.get(task_id)
+        if agent and cands:
+            any(decides(task_id, agent, name) for _, name in sorted(cands, reverse=True))
+
     try:
-        for task_id, agent_id in tasks:
-            agent = handover.agent_id_of(agent_id)
-            cands = by_task.get(task_id)
-            if not agent or not cands:
-                continue
-            for _, name in sorted(cands, reverse=True):
-                path = sdir / "handovers" / corr / name
-                try:
-                    if not 0 < path.stat().st_size <= handover.MAX_FILE_BYTES:
-                        break
-                    doc = json.loads(path.read_text(encoding="utf-8"))
-                    valid = (isinstance(doc, dict) and doc.get("task_id") == task_id
-                             and isinstance(doc.get("handover_id"), str) and isinstance(doc.get(side), str)
-                             and doc.get("digest") == handover.compute_digest(doc))
-                except (OSError, ValueError):
-                    break
-                if not valid:
-                    break
-                if handover.agent_id_of(doc[side]) == agent:
-                    out[task_id] = clip_id(doc["handover_id"], 64) or doc["handover_id"][:64]
-                    break
+        kernel.each_star(mark, tasks)
     except Exception:  # noqa: BLE001 - a display projection: a handover module that misbehaves hides handover_in only
         log.debug("handover_in derivation failed", exc_info=True)
     return out
@@ -257,9 +268,10 @@ def _write_atomic(path: Path, doc: dict[str, Any]) -> tuple[int, int, int]:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(tmp, flags, 0o666)
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
+            def write_rest(view: memoryview) -> memoryview | kernel.Land[None]:
+                return view[os.write(fd, view):] if view else kernel.Land(None)
+
+            kernel.drive(write_rest, memoryview(data))
             st = os.fstat(fd)
         finally:
             os.close(fd)
@@ -323,16 +335,17 @@ def _live_lock(target: Path, timeout: float = 2.0, *, clock: Clock = SYSTEM_CLOC
         return
     held = False
     try:
-        deadline = clock.monotonic() + timeout
-        while True:
+        def attempt(deadline: float) -> float | kernel.Land[bool]:
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held = True
-                break
+                return kernel.Land(True)
             except OSError:
                 if clock.monotonic() >= deadline:
-                    break
+                    return kernel.Land(False)
                 sleep(0.005)
+                return deadline
+
+        held = kernel.drive(attempt, clock.monotonic() + timeout)
         yield held
     finally:
         if held:
@@ -386,21 +399,29 @@ _COUNTER_OF.update({state: "waiting" for state in WAIT_KIND_STATES.values()})
 #: every run state that is a wait (legacy `waiting` and the wait-kind states), as members and as values
 _WAITING_STATES = frozenset({RunState.WAITING, *WAIT_KIND_STATES.values()})
 _WAITING_VALUES = frozenset(state.value for state in _WAITING_STATES)
+
+
+def _is_waiting(state: object) -> bool:
+    """True when a run row's `state` is a wait. Rows can come from a parsed document, so any value is accepted, unhashable
+    ones included; only a state string (or a `RunState` member) can be a wait."""
+    value = state.value if isinstance(state, RunState) else state
+    return isinstance(value, str) and value in _WAITING_VALUES
+
+
 _COUNTER = {state.value: counter for state, counter in _COUNTER_OF.items()}
 _RANK.update({state: 6 for state in WAIT_KIND_STATES.values()})
 _RANK_OF = {state.value: rank for state, rank in _RANK.items()}
 
 
 def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
-    longest = 0.0
-    for r in runs:
-        run_state = r.get("state")
-        run_state = run_state.value if isinstance(run_state, RunState) else run_state
-        if run_state in _WAITING_VALUES:
+    def waited(r: dict[str, Any]) -> float:
+        if _is_waiting(r.get("state")):
             elapsed = r.get("state_elapsed_s")
             if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
-                longest = max(longest, float(elapsed))
-    return longest
+                return float(elapsed)
+        return 0.0
+
+    return max(chain((0.0,), map(waited, runs)))
 
 
 #: `waiting_reason` kinds for a run row in state `waiting` (schema swarm.live.v1; additive, consumers ignore unknown keys)
@@ -432,13 +453,13 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     `wait_kind` (`dependency` -> `deps` with the row's `deps` as blocking ids, `input` -> `input`).
     Fallback (documented): a waiting run with neither a reason nor a usable `wait_kind` is truly unknown;
     it is emitted as `kind="capacity"` with `detail={"reason": "unclassified"}` so the schema always holds,
-    never as a guessed `deps`/`input`. `waiting_reason` is present iff state is `waiting`.
+    never as a guessed `deps`/`input`. `waiting_reason` is present iff the state is a wait (`waiting` or a wait-kind state).
     """
     state = row.get("state")
     state = state.value if isinstance(state, RunState) else state
-    kind_of_state = _KIND_OF_STATE_VALUE.get(state) if isinstance(state, str) else None
-    if state not in _WAITING_VALUES:
+    if not _is_waiting(state):
         return None
+    kind_of_state = _KIND_OF_STATE_VALUE.get(state)  # type: ignore[arg-type]
     explicit = row.get("waiting_reason")
     if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
         detail = explicit.get("detail")
@@ -465,9 +486,7 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
             "foreign_state": attached.get("foreign_state") or attached.get("child_state")
             or attached.get("state") or attached.get("realm_state"),
         }
-        for key in _FOREIGN_REASON_EXTRA_KEYS[kind]:
-            if attached.get(key) is not None:
-                fdetail[key] = attached[key]
+        fdetail.update({key: attached[key] for key in _FOREIGN_REASON_EXTRA_KEYS[kind] if attached.get(key) is not None})
         return {"kind": kind, "detail": fdetail}
     return {"kind": "capacity", "detail": {"reason": "unclassified"}}
 
@@ -516,20 +535,22 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
         state = "cancelled"  # a cancelled swarm must not read as a clean finish (the bar would paint a green check)
     else:
         state = "completed"
-    lanes: list[dict[str, Any]] = []
-    for r in runs:
-        run_state = r.get("state")
-        run_state = run_state.value if isinstance(run_state, RunState) else run_state
-        lanes.append({"run_id": r.get("run_id"), "task_id": r.get("task_id"), "agent": r.get("agent"),
-                      "state": run_state, "stalled": bool(r.get("stalled"))})
-    waiting_reasons: list[dict[str, Any]] = []
-    for r in runs:
+    lanes = [
+        {"run_id": r.get("run_id"), "task_id": r.get("task_id"), "agent": r.get("agent"),
+         "state": value.value if isinstance(value := r.get("state"), RunState) else value,
+         "stalled": bool(r.get("stalled"))}
+        for r in runs
+    ]
+
+    def annotate(r: dict[str, Any]) -> dict[str, Any] | None:
         reason = _waiting_reason(r)
         if reason is None:
             r.pop("waiting_reason", None)
         else:
             r["waiting_reason"] = reason
-            waiting_reasons.append(reason)
+        return reason
+
+    waiting_reasons = [reason for r in runs if (reason := annotate(r)) is not None]
     if longest_waiting_s is None:
         longest_waiting_s = _longest_waiting_s(runs)
     pool_stalled = bool(counts["waiting"] > 0 and counts["running"] == 0 and counts["queued"] == 0
@@ -569,18 +590,16 @@ def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, se
                    max_parallel: int, effective_parallel: int, degraded: dict[str, Any] | None) -> dict[str, Any]:
     """Assemble a `swarm.live.v1` document from complete run rows (counts cover every row, the list is capped)."""
     counts = dict.fromkeys(_COUNTERS, 0)
-    stalled = 0
-    ranks: list[int] = []
-    for r in rows:
+
+    def tally(r: dict[str, Any]) -> int:
         value = r["state"]
         if value not in _COUNTER:
             value = RunState(value).value  # a RunState member, or an unknown state (its ValueError, as it always was)
         counts[_COUNTER[value]] += 1
-        rank = _RANK_OF[value]
-        if r["stalled"] and value == "running":
-            stalled += 1
-            rank = _STALLED_RANK
-        ranks.append(rank)
+        return _STALLED_RANK if r["stalled"] and value == "running" else _RANK_OF[value]
+
+    ranks = [tally(r) for r in rows]
+    stalled = ranks.count(_STALLED_RANK)  # no state ranks there on its own
     ordered = [rows[i] for i in sorted(range(len(rows)), key=ranks.__getitem__)]  # stable: ties keep their row order
     return _document(counts, stalled, ordered[:MAX_RUNS], empty=not rows, correlation_id=correlation_id, seq=seq, updated_wall=updated_wall,
                      elapsed_s=elapsed_s, max_parallel=max_parallel, effective_parallel=effective_parallel, degraded=degraded,
@@ -668,11 +687,14 @@ class Telemetry:
         record = runlog.emit(event_type, payload, source="telemetry", correlation_id=self.correlation_id,
                              task_id=task_id, root=self.root, tee=self.tee and not local_only)
         self._history.append(record)
-        for cb in list(self._subscribers):
+
+        def notify(cb: Callable[..., Any]) -> None:
             try:
                 cb(record)
             except Exception:  # noqa: BLE001 - a subscriber must never break telemetry
                 log.warning("telemetry subscriber %r raised; ignored", cb, exc_info=True)
+
+        kernel.each(notify, list(self._subscribers))
         return record
 
     def subscribe(self, cb: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
@@ -749,7 +771,7 @@ class Telemetry:
             correlation_id=self.correlation_id,
             guards=("lifecycle.wait-kind",) if current_kind else (),
             wait_kind=current_kind,
-            evidence=(loop_contract._sign_wait_kind_proof(
+            evidence=(loop_contract._mint_wait_kind_proof(
                           run.run_id, ev.value, current_kind,
                           episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
                       if current_kind else None),
@@ -856,7 +878,8 @@ class Telemetry:
             self._fold_external()
             now = self.clock.monotonic()
             out = []
-            for run in self._runs.values():
+
+            def check_stall(run: _Run) -> None:
                 since = now - run.activity_mono
                 if run.state is RunState.RUNNING and since > self.stall_after_s:
                     out.append(run.run_id)
@@ -865,6 +888,8 @@ class Telemetry:
                         self.emit("swarm.run.stalled", {"run_id": run.run_id, "agent": run.agent,
                                                 "since_activity_s": round(since, 3), "threshold_s": self.stall_after_s},
                                    task_id=run.task_id)
+
+            kernel.each(check_stall, self._runs.values())
             return out
 
     def _fold_external(self) -> None:
@@ -880,11 +905,14 @@ class Telemetry:
             return
         sdir = _state_dir(self.root, None)
         now_mono, now_wall = self.clock.monotonic(), self.clock.wall()
-        for run in live:
+
+        def fold(run: _Run) -> None:
             try:
                 self._fold_status(run, sdir / STATUS_DIR / f"{run.task_id}.json", now_mono, now_wall)
             except Exception:  # noqa: BLE001 - a display projection: a bad status file hides that report only
                 log.debug("status fold failed for %s", run.run_id, exc_info=True)
+
+        kernel.each(fold, live)
         self._fold_handovers(live, sdir)
 
     def _fold_status(self, run: _Run, path: Path, now_mono: float, now_wall: float) -> None:
@@ -931,9 +959,12 @@ class Telemetry:
             tasks = [(r.task_id, r.agent) for r in live]
             self._handover_marks = (_handovers_in(sdir, corr, tasks), _handovers_in(sdir, corr, tasks, "from_agent"))
         marks_in, marks_out = self._handover_marks
-        for run in live:
+
+        def mark(run: _Run) -> None:
             run.handover_in = marks_in.get(run.task_id, run.handover_in)
             run.handover_out = marks_out.get(run.task_id, run.handover_out)
+
+        kernel.each(mark, live)
 
     def _row(self, run: _Run, now: float) -> dict[str, Any]:
         end = run.end_mono if run.end_mono is not None else now
@@ -963,15 +994,17 @@ class Telemetry:
             self.stalled_runs()
             now = self.clock.monotonic()
             runs = [self._run(run_id)] if run_id is not None else [r for r in self._runs.values() if r.end_mono is None]
-            payloads = []
-            for run in runs:
+
+            def beat(run: _Run) -> dict[str, Any]:
                 row = self._row(run, now)
                 payload = {"run_id": run.run_id, "agent": run.agent, "state": run.state.value,
                            "elapsed_s": row["elapsed_s"], "state_elapsed_s": row["state_elapsed_s"],
                            "since_activity_s": row["since_activity_s"], "stalled": row["stalled"],
                            "tool_calls": run.tool_calls, "last_tool": run.last_tool, "activity": run.activity}
                 self.emit("swarm.run.heartbeat", payload, task_id=run.task_id, local_only=True)
-                payloads.append(payload)
+                return payload
+
+            payloads = [beat(run) for run in runs]
             self.flush_live(force=True)
             return payloads
 
@@ -1125,16 +1158,18 @@ _TAIL_CACHE: dict[str, _Tail] = {}
 
 
 def _parse_events(data: bytes, out: list[dict[str, Any]]) -> None:
-    for line in data.decode("utf-8", errors="replace").splitlines():
-        if '"swarm.' not in line:
-            continue
+    def record(line: str) -> dict[str, Any] | None:
         try:
             rec = json.loads(line)
         except ValueError:
-            continue
+            return None
         if isinstance(rec, dict) and isinstance(rec.get("type"), str) and rec["type"].startswith("swarm.") \
                 and isinstance(rec.get("payload"), dict):
-            out.append(rec)
+            return rec
+        return None
+
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    out.extend(filter(None, map(record, (line for line in lines if '"swarm.' in line))))
 
 
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> list[dict[str, Any]]:
@@ -1260,19 +1295,18 @@ def _pool_records(packed: str | None) -> list[dict[str, Any]]:
     over a pool-less store must stay decode-free."""
     if not packed or packed == "[]":
         return []
-    pools: list[dict[str, Any]] = []
-    records: list[Any] = _loads(packed, [])
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
+
+    def pool(rec: dict[str, Any]) -> dict[str, Any]:
         waves: list[Any] = _loads(rec.get("waves"), [])
         lanes = [t for wave in waves if isinstance(wave, list) for t in wave if isinstance(t, str)]
-        pools.append({"pool_id": rec.get("pool_id"), "correlation_id": rec.get("correlation_id"),
-                      "graph_id": rec.get("graph_id"), "capacity": int(rec.get("capacity") or 0),
-                      "state": rec.get("state"), "waves": waves, "lanes": lanes,
-                      "created_at": float(rec.get("created_at") or 0.0),
-                      "updated_at": float(rec.get("updated_at") or 0.0), "source": "workpool"})
-    return pools
+        return {"pool_id": rec.get("pool_id"), "correlation_id": rec.get("correlation_id"),
+                "graph_id": rec.get("graph_id"), "capacity": int(rec.get("capacity") or 0),
+                "state": rec.get("state"), "waves": waves, "lanes": lanes,
+                "created_at": float(rec.get("created_at") or 0.0),
+                "updated_at": float(rec.get("updated_at") or 0.0), "source": "workpool"}
+
+    records: list[Any] = _loads(packed, [])
+    return [pool(rec) for rec in records if isinstance(rec, dict)]
 
 
 _T = TypeVar("_T")
@@ -1315,9 +1349,11 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
     tick: dict[str, Any] | None = None
     degraded: dict[str, Any] | None = None
     finished: dict[str, str] = {}
-    for rec in events:
+
+    def fold_event(rec: dict[str, Any]) -> None:
+        nonlocal degraded, tick
         if corr is not None and rec.get("correlation_id") not in (None, corr):
-            continue
+            return
         kind, p = rec["type"], rec["payload"]
         if kind == EV_TICK:
             tick = p
@@ -1334,17 +1370,20 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         elif kind == EV_FINISHED and isinstance(p.get("run_id"), str):
             finished[p["run_id"]] = str(p.get("state"))
 
+    kernel.each(fold_event, events)
+
     state_of = {t[0]: t[1] for t in tasks}
     handover_in = _handovers_in(sdir, corr, ((t[0], t[6]) for t in tasks))
     met_states: dict[str, RunState] = {}  # task state -> run state (a handful of entries), for tasks whose dependencies are met
     unmet_states: dict[str, RunState] = {}  # ... and for those whose dependencies are not
     counts = dict.fromkeys(_COUNTERS, 0)
-    stalled_count = 0
     ranks: list[int] = []
     light: list[tuple[Any, ...]] = []  # per task what the listed runs need; only the first MAX_RUNS by rank become row dicts
     starts: list[float] = []
     ends: list[float] = []
-    for task_id, task_state, depends_on, attempt_raw, updated_at, created_at, agent_id, capability, parent_id in tasks:
+
+    def fold_task(entry: tuple[Any, ...]) -> None:
+        task_id, task_state, depends_on, attempt_raw, updated_at, created_at, agent_id, capability, parent_id = entry
         deps: list[str] = [] if not depends_on or depends_on == "[]" else _loads(depends_on, [])
         deps_met = not deps or all(state_of.get(d) in SATISFIED_STATES for d in deps)
         known = met_states if deps_met else unmet_states
@@ -1387,20 +1426,20 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         since = max(0.0, now_wall - last_act_wall) if (last_act_wall is not None and not settled) else None
         stalled = state is RunState.RUNNING and since is not None and since > stall_after
         counts[_COUNTER_OF[state]] += 1
-        if stalled:
-            stalled_count += 1
         ranks.append(_STALLED_RANK if stalled else _RANK[state])
         light.append((task_id, run_id, state, attempt, last_ts, start_ts, end_ts, since, stalled, lp, ho, history, parent_id, agent_id,
                       capability, deps))
 
-    runs: list[dict[str, Any]] = []
-    for i in sorted(range(len(light)), key=ranks.__getitem__)[:MAX_RUNS]:  # stable: ties keep the store's order
+    kernel.each(fold_task, tasks)
+    stalled_count = ranks.count(_STALLED_RANK)  # no state ranks there on its own
+
+    def run_row(i: int) -> dict[str, Any]:
         task_id, run_id, state, attempt, last_ts, start_ts, end_ts, since, stalled, lp, ho, history, parent_id, agent_id, capability, deps = light[i]
         settled = state in TERMINAL_STATES
         error = None
         if history and (state is RunState.FAILED or state is RunState.TIMED_OUT):
             error = clip(history[2])
-        row = {
+        row: dict[str, Any] = {
             "run_id": run_id, "task_id": task_id, "agent": clip(agent_id or capability, 64) or "?",
             "state": state.value, "attempt": attempt, "elapsed_s": round(max(0.0, end_ts - start_ts), 3),
             "state_elapsed_s": round(max(0.0, end_ts - last_ts), 3) if not settled else 0.0,
@@ -1410,18 +1449,27 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "last_tool": None if lp is None else clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": parent_id,
             "handover_in": handover_in.get(task_id), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
         }
-        if state in _WAITING_STATES:
-            kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY)
-            row["wait_kind"] = kind
-            if kind == WAIT_DEPENDENCY and deps:
+        kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY) if state in _WAITING_STATES else None
+        if kind == WAIT_DEPENDENCY:
+            if deps:  # a dependency `wait_kind` on a derived row always comes with the dependencies it waits for
+                row["wait_kind"] = kind
                 row["deps"] = list(deps)
-        runs.append(row)
+        elif kind is not None:
+            row["wait_kind"] = kind
+        return row
+
+    # stable: ties keep the store's order
+    runs = [run_row(i) for i in sorted(range(len(light)), key=ranks.__getitem__)[:MAX_RUNS]]
 
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))
     effective = int((tick or {}).get("effective_parallel") or max_parallel)
     elapsed = (max(ends) - min(starts)) if tasks else 0.0
-    for pool_rec in pools:  # each lane's current Task Store state, from the same rows the runs were derived from
+
+    # each lane's current Task Store state, from the same rows the runs were derived from
+    def attach_lane_states(pool_rec: dict[str, Any]) -> None:
         pool_rec["lane_states"] = {task_id: state_of.get(task_id) for task_id in pool_rec["lanes"]}
+
+    kernel.each(attach_lane_states, pools)
     return _document(counts, stalled_count, runs, empty=not tasks, correlation_id=corr, seq=0, updated_wall=now_wall, elapsed_s=elapsed,
                      max_parallel=max_parallel, effective_parallel=effective, degraded=degraded,
                      longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] in _WAITING_STATES),

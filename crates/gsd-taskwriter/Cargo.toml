@@ -13,6 +13,7 @@ keywords = ["sqlite", "task-store", "writer", "migration"]
 fault-injection = []
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-codes = { path = "../gsd-codes" }
 # The host side of signing: verifying a verdict row for APPROVED and signing a gate's verdict. Only gsd-taskwriter and gsd-adapter may
 # reach it; gsd-route, gsd-guest and gsd-sandbox must not (tests/keys_never_in_guest.rs and tests/test_keys_never_in_guest.py).

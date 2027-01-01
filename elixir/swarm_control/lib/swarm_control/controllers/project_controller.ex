@@ -11,6 +11,7 @@ defmodule SwarmControl.ProjectController do
 
   import Plug.Conn, only: [put_resp_header: 3, put_status: 2]
 
+  alias SwarmControl.ControlMutation
   alias SwarmControl.ProjectSupervisor
   alias SwarmControl.Projects
 
@@ -152,39 +153,81 @@ defmodule SwarmControl.ProjectController do
   @doc """
   Answers one HITL queue item through the append-only ledger client.
 
+  The caller authenticates as the approver with `approver_proof`: the HMAC,
+  under that approver's own key, of the canonical
+  `{"answer","approver","issued_at","item_id"}` JSON, with `issued_at` inside
+  the control-mutation freshness window. A missing, stale or wrong proof is
+  `E-POLICY` (403) and nothing is written: the helper signs the ledger record
+  with the server key, so it must never run for an unproven name. A proof is
+  single-use: it is consumed in the control-mutation replay store before the
+  write, so presenting it again is `E-POLICY` (a retry signs a fresh
+  `issued_at`); an unavailable replay store is `E-DEP` (503). A write that
+  fails after the proof was consumed still burns it: the error names the
+  consumed proof, and the retry signs a fresh `issued_at`.
+
   The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
   (run from the swarm root): the python store is the single writer and the
-  approver-authorization authority, so this action only forwards the item id,
-  answer and approver and maps the helper's typed reply. Unconfigured store
-  path or swarm root fails closed with `E-DEP` (503) before any append.
+  approver allowlist authority. Unconfigured store path or swarm root fails
+  closed with `E-DEP` (503) before any append.
   """
   @spec hitl_answer_queue_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def hitl_answer_queue_item(conn, %{"item_id" => item_id}) do
     with {:ok, body} <- body(conn),
          {:ok, answer} <- required_string(body, "answer"),
          {:ok, approver} <- required_string(body, "approver") do
-      case {hitl_store_path(), swarm_root()} do
-        {store, root} when is_binary(store) and is_binary(root) ->
-          args = [
-            "-m",
-            "swarm.hitl_queue_answer",
-            "--store",
-            store,
-            "--item-id",
-            item_id,
-            "--answer",
-            answer,
-            "--approver",
-            approver
-          ]
+      entry = %{
+        "answer" => answer,
+        "approver" => approver,
+        "issued_at" => body["issued_at"],
+        "item_id" => item_id
+      }
 
-          args =
-            case hitl_ledger_path() do
-              nil -> args
-              path -> args ++ ["--json", path]
-            end
+      proof =
+        with true <-
+               ControlMutation.approver_proof?(
+                 approver,
+                 body["approver_proof"],
+                 entry,
+                 ~w(answer approver issued_at item_id)
+               ),
+             {:ok, issued_at} <- ControlMutation.verify_freshness(entry) do
+          {:ok, String.trim(body["approver_proof"]), issued_at}
+        end
 
-          run_hitl_answer(conn, root, args)
+      case {hitl_store_path(), swarm_root(), proof} do
+        {store, root, {:ok, sig, issued_at}} when is_binary(store) and is_binary(root) ->
+          case ControlMutation.consume(sig, issued_at) do
+            :ok ->
+              args = [
+                "-m",
+                "swarm.hitl_queue_answer",
+                "--store",
+                store,
+                "--item-id",
+                item_id,
+                "--answer",
+                answer,
+                "--approver",
+                approver
+              ]
+
+              args =
+                case hitl_ledger_path() do
+                  nil -> args
+                  path -> args ++ ["--json", path]
+                end
+
+              run_hitl_answer(conn, root, args)
+
+            {:error, "replayed"} ->
+              error(conn, "E-POLICY: approver_proof already used; sign a fresh issued_at")
+
+            {:error, reason} ->
+              error(conn, "E-DEP: HITL answer replay store unavailable: #{reason}")
+          end
+
+        {store, root, _unproven} when is_binary(store) and is_binary(root) ->
+          error(conn, "E-POLICY: missing or wrong approver_proof for this item, answer and approver, or stale issued_at")
 
         _other ->
           error(
@@ -281,25 +324,28 @@ defmodule SwarmControl.ProjectController do
       error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
+  # the approver proof is consumed before the helper runs, so every failure here burns it
+  @proof_burned "; approver_proof consumed, sign a fresh issued_at to retry"
+
   defp run_hitl_answer(conn, root, args) do
     case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
       {output, _exit_status} ->
         case Jason.decode(String.trim(output)) do
           {:ok, %{"error" => message}} when is_binary(message) ->
-            error(conn, message)
+            error(conn, message <> @proof_burned)
 
           {:ok, %{"item_id" => _item_id, "seq" => seq} = decision} when is_integer(seq) ->
             json(conn, decision)
 
           _other ->
-            error(conn, "E-DEP: malformed HITL answer response")
+            error(conn, "E-DEP: malformed HITL answer response" <> @proof_burned)
         end
     end
   rescue
-    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
+    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}" <> @proof_burned)
   catch
     kind, reason ->
-      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}" <> @proof_burned)
   end
 
   defp task_store_path do
@@ -385,7 +431,8 @@ defmodule SwarmControl.ProjectController do
   def open_thread(conn, _params) do
     project = path_param(conn, "project")
 
-    with {:ok, body} <- body(conn),
+    with :ok <- accepting_work(project),
+         {:ok, body} <- body(conn),
          {:ok, id} <- required_string(body, "id"),
          {:ok, subagent_type} <- required_string(body, "subagent_type") do
       case Projects.open_thread(project, id, subagent_type) do
@@ -393,6 +440,7 @@ defmodule SwarmControl.ProjectController do
         {:error, message} -> error(conn, message)
       end
     else
+      {:halted, state} -> halted(conn, state)
       {:error, message} -> bad_request(conn, message)
     end
   end
@@ -413,7 +461,8 @@ defmodule SwarmControl.ProjectController do
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
 
-    with {:ok, body} <- body(conn),
+    with :ok <- accepting_work(project),
+         {:ok, body} <- body(conn),
          {:ok, msg_id} <- required_string(body, "msg_id"),
          {:ok, session_id} <- required_string(body, "session_id"),
          {:ok, payload} <- required_binary(body, "payload") do
@@ -434,8 +483,22 @@ defmodule SwarmControl.ProjectController do
           error(conn, message)
       end
     else
+      {:halted, state} -> halted(conn, state)
       {:error, message} -> bad_request(conn, message)
     end
+  end
+
+  # The native pool has no pause or stop, so work is refused here. A project
+  # without a runtime is not lifecycle-managed and is accepted.
+  defp accepting_work(project) do
+    case ProjectSupervisor.status(project) do
+      {:ok, %{state: state}} when state != "running" -> {:halted, state}
+      _other -> :ok
+    end
+  end
+
+  defp halted(conn, state) do
+    conn |> put_status(:conflict) |> json(%{"error" => "project is " <> state})
   end
 
   @doc """

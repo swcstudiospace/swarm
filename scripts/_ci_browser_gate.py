@@ -36,11 +36,7 @@ def find_chrome(env: dict[str, str]) -> str | None:
     explicit = env.get("CHROME_PATH", "")
     if explicit:
         return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
-    for name in CHROME_NAMES:
-        found = shutil.which(name, path=env.get("PATH"))
-        if found:
-            return found
-    return None
+    return next(filter(None, (shutil.which(name, path=env.get("PATH")) for name in CHROME_NAMES)), None)
 
 
 def report(message: str, summary: Path | None) -> None:
@@ -93,8 +89,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         version = "version unavailable"
     print(f"chrome: {chrome} ({version or 'version unavailable'})", flush=True)
 
-    failed = False
-    for name, minimum in MINIMUM_PASS.items():
+    def gate(name: str, minimum: int) -> bool:
         passes, fails, code, stdout = run_script(args.node, args.scripts_dir / name, env)
         sys.stdout.write(stdout)
         if code is None:
@@ -108,11 +103,14 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         else:
             problem = ""
         if problem:
-            failed = True
             print(f"::error::{name}: {problem}", flush=True)
         counts = f"PASS {passes}, FAIL {fails}, minimum PASS {minimum}"
         report(f"{name}: FAIL ({problem}; {counts})" if problem else f"{name}: ok ({counts})", summary)
-    return 1 if failed else 0
+        return not problem
+
+    # A list, not a generator: every script runs even after one fails.
+    passed = [gate(name, minimum) for name, minimum in MINIMUM_PASS.items()]
+    return 0 if all(passed) else 1
 
 
 if __name__ == "__main__":

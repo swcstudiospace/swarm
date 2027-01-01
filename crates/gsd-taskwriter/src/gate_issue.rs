@@ -72,8 +72,10 @@
 //! Anything a key could leak through is excluded by construction: a [`Decline`] holds a static string, a refusal text is built
 //! from the request and the store rows only, and [`KeyMaterial`] has no value-bearing `Debug`.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io::Read;
+use std::ops::ControlFlow;
 
 use gsd_codes::ErrorCode;
 use gsd_envelope::{parse_envelope, sign_envelope, verify_envelope, KeyMaterial, SignError};
@@ -444,22 +446,20 @@ fn repr_str(text: &str) -> Result<String, Decline> {
     };
     let mut out = String::with_capacity(text.len() + 2);
     out.push(quote);
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", u32::from(c)));
-            }
-            c => out.push(c),
+    text.chars().for_each(|ch| match ch {
+        '\\' => out.push_str("\\\\"),
+        '\t' => out.push_str("\\t"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        c if c == quote => {
+            out.push('\\');
+            out.push(c);
         }
-    }
+        c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
+            out.push_str(&format!("\\x{:02x}", u32::from(c)));
+        }
+        c => out.push(c),
+    });
     out.push(quote);
     Ok(out)
 }
@@ -534,7 +534,7 @@ pub fn validate_request(request: &GateIssueRequest) -> Result<(), Decline> {
     }
     let lists =
         std::iter::once(&request.findings).chain(request.per_target.iter().map(|(_, items)| items));
-    for items in lists {
+    lists.into_iter().try_for_each(|items| {
         if items.iter().any(|item| severity_rank(item).is_none()) {
             return Err(Decline(
                 "a finding has no severity Python's derive_verdict reads",
@@ -543,7 +543,8 @@ pub fn validate_request(request: &GateIssueRequest) -> Result<(), Decline> {
         if items.iter().any(has_non_finite) {
             return Err(Decline("a finding holds NaN or an infinite number"));
         }
-    }
+        Ok(())
+    })?;
     if has_non_finite(&Json::Obj(request.runs.clone()))
         || has_non_finite(&Json::Obj(request.extra.clone()))
     {
@@ -563,13 +564,17 @@ pub fn validate_request(request: &GateIssueRequest) -> Result<(), Decline> {
             return Err(Decline("the task id is not a safe id"));
         }
     }
-    for (index, (target, _)) in request.per_target.iter().enumerate() {
-        if request.per_target[..index]
-            .iter()
-            .any(|(earlier, _)| earlier == target)
-        {
-            return Err(Decline("per_target names a task twice"));
-        }
+    if request
+        .per_target
+        .iter()
+        .enumerate()
+        .any(|(index, (target, _))| {
+            request.per_target[..index]
+                .iter()
+                .any(|(earlier, _)| earlier == target)
+        })
+    {
+        return Err(Decline("per_target names a task twice"));
     }
     if request
         .dryrun_fail
@@ -709,16 +714,13 @@ impl Deriver<'_> {
         let targets = match obj_get(&task.notes, "gate_for") {
             None => Vec::new(),
             Some(value) if !truthy(value) => Vec::new(),
-            Some(Json::Arr(items)) => {
-                let mut targets = Vec::with_capacity(items.len());
-                for item in items {
-                    let Json::Str(target) = item else {
-                        return Err(Decline("notes.gate_for holds a value that is not text").into());
-                    };
-                    targets.push(target.clone());
-                }
-                targets
-            }
+            Some(Json::Arr(items)) => items
+                .iter()
+                .map(|item| match item {
+                    Json::Str(target) => Ok(target.clone()),
+                    _ => Err(Decline("notes.gate_for holds a value that is not text")),
+                })
+                .collect::<Result<_, _>>()?,
             Some(_) => return Err(Decline("notes.gate_for is truthy and not a list").into()),
         };
         if !targets.is_empty() && task.state != "IN_PROGRESS" {
@@ -795,11 +797,11 @@ impl Deriver<'_> {
         }
         // Python's `{signed fields, **extra}`: an `extra` entry naming a signed field is ignored; any other entry is set the
         // way a dict assignment would (in place when it exists, at the end otherwise).
-        for (key, value) in extra {
+        extra.iter().for_each(|(key, value)| {
             if !SIGNED_FIELDS.contains(&key.as_str()) {
                 upsert(&mut payload, key, value.clone());
             }
-        }
+        });
         payload
     }
 
@@ -985,16 +987,20 @@ impl Deriver<'_> {
             }
         }
         let mut recorded: Vec<(String, Json)> = Vec::new();
-        for (target, items) in &request.per_target {
-            let mut target_correlation = correlation.map(str::to_string);
-            if request.task_id.is_some() {
-                if let Some(row) = facts.get(target)? {
-                    target_correlation = row.correlation_id.clone();
+        request
+            .per_target
+            .iter()
+            .try_for_each(|(target, items)| -> Result<(), Stop> {
+                let mut target_correlation = correlation.map(str::to_string);
+                if request.task_id.is_some() {
+                    if let Some(row) = facts.get(target)? {
+                        target_correlation = row.correlation_id.clone();
+                    }
                 }
-            }
-            let fields = self.advisory(target, items, target_correlation.as_deref(), reason)?;
-            upsert(&mut recorded, target, Json::Obj(fields));
-        }
+                let fields = self.advisory(target, items, target_correlation.as_deref(), reason)?;
+                upsert(&mut recorded, target, Json::Obj(fields));
+                Ok(())
+            })?;
         let envelope = Json::Obj(fields);
         self.write_file(task, &envelope);
         self.script_event(request.task_id.as_deref(), reason);
@@ -1013,7 +1019,7 @@ impl Deriver<'_> {
             .filter(|entry| !entry.is_empty())
             .collect();
         let mut out: Vec<(String, Vec<Json>)> = Vec::new();
-        for target in targets {
+        targets.iter().for_each(|target| {
             let mut items = Vec::new();
             if failing.contains(&format!("{target}:{}", request.gate).as_str()) {
                 items.push(sim_finding());
@@ -1023,7 +1029,7 @@ impl Deriver<'_> {
                 Some(slot) => slot.1 = items,
                 None => out.push((target.clone(), items)),
             }
-        }
+        });
         out
     }
 
@@ -1109,7 +1115,7 @@ impl Deriver<'_> {
         upsert(&mut extra, "gate_task", jstr(gate_task_id));
         let mut notes_cache: Vec<(String, Fields)> = Vec::new();
         let mut recorded: Vec<(String, Json)> = Vec::new();
-        for target in &targets {
+        targets.iter().try_for_each(|target| -> Result<(), Stop> {
             let tf: &[Json] = per_target
                 .iter()
                 .find(|(name, _)| name == target)
@@ -1179,7 +1185,8 @@ impl Deriver<'_> {
                 Some(slot) => slot.1 = signed.json,
                 None => recorded.push((target.clone(), signed.json)),
             }
-        }
+            Ok(())
+        })?;
         self.plan.recorded = recorded;
         Ok(())
     }
@@ -1207,16 +1214,23 @@ async fn read_facts(tx: &mut Tx, request: &GateIssueRequest) -> Result<StoreFact
     }
     wanted.extend(request.per_target.iter().map(|(target, _)| target.clone()));
     facts.tasks.push((task_id.clone(), gate_task));
-    for id in wanted {
-        if facts.tasks.iter().any(|(known, _)| known == &id) {
-            continue;
-        }
-        let task = match tx.task(&id).await? {
-            Some(row) => Some(TaskFacts::from_row(&row)?),
-            None => None,
-        };
-        facts.tasks.push((id, task));
-    }
+    // No step breaks, so the result is only the final state.
+    let _ = gsd_continuum::try_fold_async(
+        wanted,
+        (&mut facts, &mut *tx),
+        move |(facts, tx), id| async move {
+            if facts.tasks.iter().any(|(known, _)| known == &id) {
+                return Ok(ControlFlow::<Infallible, _>::Continue((facts, tx)));
+            }
+            let task = match tx.task(&id).await? {
+                Some(row) => Some(TaskFacts::from_row(&row)?),
+                None => None,
+            };
+            facts.tasks.push((id, task));
+            Ok::<_, WriterError>(ControlFlow::Continue((facts, tx)))
+        },
+    )
+    .await?;
     Ok(facts)
 }
 
@@ -1288,10 +1302,10 @@ impl GateIssueRequest {
             None => Vec::new(),
             Some(items) => list(items)?,
         };
-        let mut per_target = Vec::new();
-        for (target, items) in object("per_target")? {
-            per_target.push((target, list(&items)?));
-        }
+        let per_target = object("per_target")?
+            .into_iter()
+            .map(|(target, items)| Ok((target, list(&items)?)))
+            .collect::<Result<_, Decline>>()?;
         let expires_s = match obj_get(fields, "expires_s") {
             None => 86_400,
             Some(Json::Int(number)) => *number,
@@ -1439,35 +1453,38 @@ impl TaskStoreWriter {
             tx.rollback().await.ok();
             return Ok(plan);
         }
-        for write in &plan.writes {
-            let written = match write {
-                GateWrite::Verdict(row) => {
-                    tx.insert_verdict(&NewVerdict {
-                        task_id: &row.task_id,
-                        gate: &row.gate,
-                        verdict: &row.verdict,
-                        agent_id: &row.agent_id,
-                        findings: &row.findings,
-                        expires_at: row.expires_at,
-                        ts: row.ts,
-                        envelope_json: &row.envelope_json,
-                        sig: &row.sig,
-                    })
-                    .await
-                }
-                GateWrite::Notes {
-                    task_id,
-                    text,
-                    updated_at,
-                } => {
-                    tx.update_text(task_id, TextColumn::Notes, text, *updated_at)
+        if let Err(error) =
+            gsd_continuum::try_fold_async(&plan.writes, &mut tx, |tx, write| async move {
+                let written = match write {
+                    GateWrite::Verdict(row) => {
+                        tx.insert_verdict(&NewVerdict {
+                            task_id: &row.task_id,
+                            gate: &row.gate,
+                            verdict: &row.verdict,
+                            agent_id: &row.agent_id,
+                            findings: &row.findings,
+                            expires_at: row.expires_at,
+                            ts: row.ts,
+                            envelope_json: &row.envelope_json,
+                            sig: &row.sig,
+                        })
                         .await
-                }
-            };
-            if let Err(error) = written {
-                tx.rollback().await.ok();
-                return Err(error);
-            }
+                    }
+                    GateWrite::Notes {
+                        task_id,
+                        text,
+                        updated_at,
+                    } => {
+                        tx.update_text(task_id, TextColumn::Notes, text, *updated_at)
+                            .await
+                    }
+                };
+                written.map(|_| ControlFlow::<Infallible, _>::Continue(tx))
+            })
+            .await
+        {
+            tx.rollback().await.ok();
+            return Err(error);
         }
         tx.commit().await?;
         Ok(plan)

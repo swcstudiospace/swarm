@@ -8,13 +8,13 @@ const AC = /\b(AC-\d[A-Za-z0-9_.]*)\b/g;
 const VAGUE = ["fast", "quick", "user-friendly", "intuitive", "easy", "simple", "robust", "scalable"];
 
 function walk(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if ([".git", "node_modules", ".venv", "dist", "build", "__pycache__", ".swarm"].includes(name)) continue;
+  readdirSync(dir).forEach((name) => {
+    if ([".git", "node_modules", ".venv", "dist", "build", "__pycache__", ".swarm"].includes(name)) return;
     const p = join(dir, name);
     const st = statSync(p);
     if (st.isDirectory()) walk(p, out);
     else if (p.endsWith(".md") || p.endsWith(".json")) out.push(p);
-  }
+  });
   return out;
 }
 
@@ -22,7 +22,7 @@ function lint(text: string, file: string): { findings: object[]; criteria: numbe
   const findings: object[] = [];
   const ids = [...text.matchAll(AC)];
   let n = 0;
-  for (const m of ids) {
+  ids.forEach((m) => {
     n++;
     const id = m[1];
     const start = m.index ?? 0;
@@ -32,7 +32,7 @@ function lint(text: string, file: string): { findings: object[]; criteria: numbe
     }
     const vague = VAGUE.filter((w) => body.includes(w));
     if (vague.length) findings.push({ id: `RF-${n}v`, severity: "minor", kind: "vague", summary: `${id} vague: ${vague.join(",")}`, location: file });
-  }
+  });
   return { findings, criteria: n };
 }
 
@@ -45,13 +45,13 @@ async function run(args: AgentArgs) {
   const files = fileFlag ? [resolve(root, fileFlag)] : walk(root).filter((p) => readFileSync(p, "utf8").includes("AC-"));
   const findings: object[] = [];
   const reports: object[] = [];
-  for (const f of files) {
+  files.forEach((f) => {
     try {
       const r = lint(readFileSync(f, "utf8"), f);
       findings.push(...r.findings);
       reports.push({ file: f, criteria: r.criteria });
     } catch { /* skip unreadable */ }
-  }
+  });
   const fail = findings.some((x) => (x as { severity?: string }).severity === "major");
   return { status: fail ? "fail" : "ok", verdict: fail ? "fail" : "pass", files: reports, findings, summary: `req lint ${fail ? "FAIL" : "PASS"}` };
 }

@@ -18,6 +18,7 @@ Refs: clarifications.md q1-q4, plan/execution-waves.md, python_tools/*, crates/c
 from typing import Dict, Any, Optional, Tuple, Callable
 import os
 import re
+from itertools import islice
 
 # Configurable defaults from clarifications (q1: max default 30)
 DEFAULT_POOL_SIZE: int = 30
@@ -95,9 +96,9 @@ def validate_subtask(subtask: Dict[str, Any], cfg: Optional[ValidationConfig] = 
 
     # Security: scan for poison
     if cfg.enable_security:
-        for pat in POISON_PATTERNS:
-            if re.search(pat, desc, re.IGNORECASE):
-                raise ValueError(f"Poison pattern detected in subtask {sid}: {pat} (E-POLICY)")
+        pat = next((p for p in POISON_PATTERNS if re.search(p, desc, re.IGNORECASE)), None)
+        if pat is not None:
+            raise ValueError(f"Poison pattern detected in subtask {sid}: {pat} (E-POLICY)")
 
     # Size sanity
     if len(validated) > 32:
@@ -127,9 +128,14 @@ def security_validate(payload: Any, cfg: Optional[ValidationConfig] = None) -> N
             if "phases" in payload and isinstance(payload["phases"], list):
                 if len(payload["phases"]) > MAX_SUBTASKS:
                     raise ValueError(f"Too many phases: {len(payload['phases'])} > {MAX_SUBTASKS} (E-CAPACITY)")
-            for k, v in list(payload.items())[:10]:
-                if isinstance(v, str) and len(v) > cfg.max_desc_len:
-                    raise ValueError(f"Field {k} exceeds security size limit (E-INPUT)")
+
+            oversized = next(
+                (item for item in islice(payload.items(), 10)
+                 if isinstance(item[1], str) and len(item[1]) > cfg.max_desc_len),
+                None,
+            )
+            if oversized is not None:
+                raise ValueError(f"Field {oversized[0]} exceeds security size limit (E-INPUT)")
 
 
 def isolate_failure(fn: Callable, *args, fallback: Optional[Callable] = None, **kwargs) -> Any:

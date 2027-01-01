@@ -4,6 +4,8 @@
  * rejections. Pure functions, no module state.
  */
 
+import { first } from "./continuum.ts";
+
 const SAVINGS_SOURCES = ["provider", "compress", "graph"] as const;
 
 export interface TokenSavingsPoint {
@@ -114,11 +116,13 @@ export function parseTokenSavings(data: unknown): TokenSavingsSnapshot | undefin
     if (providerInput === null || providerOutput === null || providerCacheRead === null || providerCacheWrite === null) return undefined;
     if (prefixChanged === null || toolsChanged === null || graphReady === null) return undefined;
     const parsed: TokenSavingsPoint[] = [];
-    for (const point of points) {
+    // `first` visits holes as `undefined`, so a sparse array is rejected; `every` would skip them.
+    const invalid = first(points, (point) => {
       const next = parsePoint(point);
-      if (!next) return undefined;
+      if (!next) return true;
       parsed.push(next);
-    }
+    });
+    if (invalid) return undefined;
     const snapshot: TokenSavingsSnapshot = { v: 1, sessionId, updatedAt, baselineTokens, currentTokens, savedTokens, points: parsed };
     if (lastTurnMs !== undefined) snapshot.lastTurnMs = lastTurnMs;
     if (cacheHitPct !== undefined) snapshot.cacheHitPct = cacheHitPct;

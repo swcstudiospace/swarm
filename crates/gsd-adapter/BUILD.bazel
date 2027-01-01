@@ -1,0 +1,4 @@
+# gsd-adapter: no Bazel targets at introduction.
+#
+# Excluded from Bazel at introduction: it depends on gsd-sandbox, whose build.rs runs a nested
+# cargo build of the wasm guest (see //crates/gsd-sandbox). It lands when gsd-sandbox does.

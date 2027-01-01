@@ -294,15 +294,11 @@ pub fn apply_throttle(
 /// ignored.
 pub fn queue_depth_by_reason(skipped: &[SkippedTask]) -> BTreeMap<String, usize> {
     let mut depths = BTreeMap::new();
-    for skip in skipped {
-        let mut parts = skip.reason.split(':');
-        if parts.next() != Some("host-health") {
-            continue;
-        }
-        if let Some(class) = parts.next() {
-            *depths.entry(class.to_owned()).or_insert(0) += 1;
-        }
-    }
+    skipped
+        .iter()
+        .filter_map(|skip| skip.reason.strip_prefix("host-health:"))
+        .filter_map(|rest| rest.split(':').next())
+        .for_each(|class| *depths.entry(class.to_owned()).or_insert(0) += 1);
     depths
 }
 

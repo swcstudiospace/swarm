@@ -34,11 +34,13 @@ import sqlite3
 import sys
 import tempfile
 import uuid
+from itertools import islice, takewhile
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, Ctx, check_task_id  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 from swarm.taskstore import TaskStore, GATES_BY_RISK  # noqa: E402
 from swarm.manifest import by_capability, get_agent, load_manifest  # noqa: E402
 from swarm.workbook import parse_workbook_ref, render_brief, verify_workbook  # noqa: E402
@@ -48,6 +50,7 @@ from swarm import atomic_file, substrate_client, substrate_tee  # noqa: E402
 from swarm.blast_radius import lane_notes, load_slices, parallel_rows  # noqa: E402
 from swarm.graph_compiler import compile_graph  # noqa: E402
 from swarm.graph_intake import validate_graph  # noqa: E402
+from swarm.dataplane.priorgraph import planning_priors  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope, verify_envelope, real_key_configured, signing_config_error  # noqa: E402
 
 _LOG = logging.getLogger("swarm.orch_plan")
@@ -78,17 +81,12 @@ _WORKBOOK_LINE = re.compile(r"^-\s+.+?:\s+(/\S.*)$")
 def required_workbooks(brief: str) -> list[str]:
     """Absolute paths listed after the exact workbook header, until the first blank line."""
     lines = brief.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip() == WORKBOOK_HEADER:
-            paths = []
-            for entry in lines[index + 1 :]:
-                if not entry.strip():
-                    break
-                match = _WORKBOOK_LINE.match(entry.strip())
-                if match:
-                    paths.append(match.group(1).strip())
-            return paths
-    return []
+    header = next((index for index, line in enumerate(lines) if line.strip() == WORKBOOK_HEADER), None)
+    if header is None:
+        return []
+    listed = takewhile(str.strip, islice(lines, header + 1, None))
+    matches = (_WORKBOOK_LINE.match(entry.strip()) for entry in listed)
+    return [match.group(1).strip() for match in matches if match]
 
 
 def custom_workbook_ref(plan_path: Path) -> Any:
@@ -310,8 +308,8 @@ def load_custom(path: Path) -> list[tuple]:
     # files is parity-pinned by tests/test_plan_vectors_fresh.py (the Rust plan_derive
     # mirrors the oracle exactly), so it must not pass through the compiler's
     # document normalisation. The compiler schedules the well-formed rows below.
-    rows = []
-    for t in data["tasks"]:
+
+    def build_row(t: dict) -> tuple:
         if re.search(r"\.r\d+$", str(t["id"])):  # rework reruns take <task>.rN; a planned task must not claim that name
             raise SwarmError(ErrorCode.E_INPUT, f"task id {t['id']!r} ends in .rN, which rework reruns use; rename the task")
         agent = t.get("agent")
@@ -329,18 +327,18 @@ def load_custom(path: Path) -> list[tuple]:
                 raise SwarmError(ErrorCode.E_INPUT, f"task {t['id']}: {owner['id']} does not offer {t['capability']}")
             agent = owner["id"]
         gates = t.get("gates")  # None → derived; [] → none; {"gate":..,"for":[..]} → gate task
-        rows.append(
-            (
-                t["id"],
-                t["capability"],
-                agent,
-                t.get("title", t["id"]),
-                t.get("depends_on", []),
-                gates,
-                t.get("risk_class"),
-                t.get("acceptance", []),
-            )
+        return (
+            t["id"],
+            t["capability"],
+            agent,
+            t.get("title", t["id"]),
+            t.get("depends_on", []),
+            gates,
+            t.get("risk_class"),
+            t.get("acceptance", []),
         )
+
+    rows = [build_row(t) for t in data["tasks"]]
     # Synthesize gate tasks for gate kinds plain rows require via their gates list (e.g. orch_from_graph
     # medium tasks carry ["review", "quality"]): without a gate row for a kind, the plan can never reach DONE.
     gate_map = {
@@ -350,12 +348,14 @@ def load_custom(path: Path) -> list[tuple]:
         "release": ("release.plan", "A12"),
     }
     synthesized: list[str] = []
-    for kind, (gate_capability, gate_agent) in gate_map.items():
+
+    def synthesize(kind: str, spec: tuple[str, str]) -> None:
+        gate_capability, gate_agent = spec
         requiring = [r[0] for r in rows if isinstance(r[5], list) and kind in r[5]]
         if not requiring:
-            continue
+            return
         if any(isinstance(r[5], dict) and r[5].get("gate") == kind for r in rows):
-            continue
+            return
         deps = list(requiring)
         if kind == "release":  # the release gate runs after every other synthesized gate present
             deps += [gate_id for gate_id in synthesized if gate_id not in deps]
@@ -373,6 +373,8 @@ def load_custom(path: Path) -> list[tuple]:
             )
         )
         synthesized.append(gate_id)
+
+    kernel.each_star(synthesize, gate_map.items())
     return rows
 
 
@@ -394,13 +396,7 @@ def _plan_sha_rows(rows: list[tuple]) -> list[list]:
     A feature/hotfix/dependency/custom row therefore keeps the sha it had before lanes existed,
     so re-planning that same brief still reuses.
     """
-    hashed = []
-    for row in rows:
-        base = list(row[:8])
-        if row[8]:
-            base.append(row[8])
-        hashed.append(base)
-    return hashed
+    return [[*row[:8], row[8]] if row[8] else list(row[:8]) for row in rows]
 
 
 def _derived_prefix(corr: str, n: int) -> str:
@@ -408,13 +404,14 @@ def _derived_prefix(corr: str, n: int) -> str:
 
 
 def _existing(store: TaskStore, prefix: str, rows: list[tuple]) -> list[dict]:
-    found = []
-    for r in rows:
+
+    def lookup(r: tuple) -> list[dict]:
         try:
-            found.append(store.get(f"{prefix}-{r[0]}"))
+            return [store.get(f"{prefix}-{r[0]}")]
         except SwarmError:
-            continue
-    return found
+            return []
+
+    return [task for r in rows for task in lookup(r)]
 
 
 def _reusable(existing, rows, pattern, brief, brief_sha, plan_sha, want_corr, args) -> str | None:
@@ -425,17 +422,19 @@ def _reusable(existing, rows, pattern, brief, brief_sha, plan_sha, want_corr, ar
     corr = owners.pop()
     if want_corr and want_corr != corr:
         return None
-    for t, r in zip(existing, rows):  # _existing keeps row order, and every row is present here
+
+    def same_task(t: dict, r: tuple) -> bool:
         n = t["notes_json"]
         same_brief = n.get("brief_sha256") == brief_sha if "brief_sha256" in n else n.get("brief_excerpt") == brief[:2000]
         # Legacy rows without plan_sha256: pattern rows are fixed by the pattern; custom rows fail closed.
         same_plan = n["plan_sha256"] == plan_sha if "plan_sha256" in n else pattern != "custom"
         if n.get("pattern") != pattern or not same_brief or not same_plan:
-            return None
+            return False
         # WR-13: the per-task inputs this run would create (risk class decides the required gates)
-        if (t["risk_class"], t["priority"], t["acceptance"]) != (r[6] or args.risk_class, args.priority, r[7] or args.acceptance):
-            return None
-    return corr
+        return (t["risk_class"], t["priority"], t["acceptance"]) == (r[6] or args.risk_class, args.priority, r[7] or args.acceptance)
+
+    # _existing keeps row order, and every row is present here
+    return corr if all(same_task(t, r) for t, r in zip(existing, rows)) else None
 
 
 def _tasks_from_store(store: TaskStore, corr: str) -> list:
@@ -651,16 +650,15 @@ def _fabric_plan_check(args, ctx, corr: str, tasks: list[dict]) -> tuple[dict, s
             record["functions"] = [f for f in functions if isinstance(f, str) and f]
         degradations = check.get("degradations")
         if isinstance(degradations, list) and degradations:
-            kept = []
-            for entry in degradations:
-                if isinstance(entry, dict) and isinstance(entry.get("function"), str) and entry["function"]:
-                    kept.append(
-                        {
-                            "function": entry["function"],
-                            "window": str(entry.get("window") or "unknown"),
-                            "fallback": str(entry.get("fallback") or "unknown"),
-                        }
-                    )
+            kept = [
+                {
+                    "function": entry["function"],
+                    "window": str(entry.get("window") or "unknown"),
+                    "fallback": str(entry.get("fallback") or "unknown"),
+                }
+                for entry in degradations
+                if isinstance(entry, dict) and isinstance(entry.get("function"), str) and entry["function"]
+            ]
             if kept:
                 record["degradations"] = kept
         return record, fabric.frontier_line_for(check)
@@ -704,28 +702,36 @@ def _docs_context(brief: str) -> dict:
                 _caps.report_outcome("docs", False, "off")  # no signal, map untouched
             return record
         from swarm import memory as _memory
+
         items: list[Any] = []
         errors = 0
-        for query in queries:
+
+        def gather(query: str) -> None:
+            nonlocal errors
             try:
                 got = _memory.memory_query(query, limit=5)
             except Exception:  # noqa: BLE001 - one bad query never stops the other
                 errors += 1
-                continue
+                return
             if isinstance(got, list):
                 items.extend(entry for entry in got if isinstance(entry, dict))
+
+        kernel.each(gather, queries)
         # PLAN store law (ids/states/counters discipline): Hindsight items are
         # id+text, capped. The same memory hit answers both queries, so dedupe
         # by id; project away backend extras (scores, scopes) rather than leak.
         deduped: list[dict] = []
         seen: set[str] = set()
-        for entry in items:
+
+        def keep(entry: dict) -> None:
             eid = entry.get("id")
             if isinstance(eid, str):
                 if eid in seen:
-                    continue
+                    return
                 seen.add(eid)
             deduped.append({"id": eid, "text": entry.get("text", "")})
+
+        kernel.each(keep, items)
         if errors and not deduped:
             # Substrate answered nothing usable: degraded, marked, plan unchanged.
             record["reason"] = "substrate-error"
@@ -773,12 +779,9 @@ def _template_citation(plans_dir: Path, corr: str, tasks: list[dict]) -> dict | 
         source = result.shape.source
         if not source or source == corr:
             return None
-        depths: dict[int, int] = {}
-        for task in tasks:
-            depth = task.get("dag_depth")
-            if isinstance(depth, bool) or not isinstance(depth, int):
-                continue
-            depths[depth] = depths.get(depth, 0) + 1
+        depths = _Counter(
+            depth for depth in (task.get("dag_depth") for task in tasks) if isinstance(depth, int) and not isinstance(depth, bool)
+        )
         adopted = {
             "size": len(tasks),
             "size_band": _library.band_of(len(tasks)),
@@ -839,7 +842,8 @@ def _cost_predicted_makespan(tasks: list[dict]) -> Any:
     except Exception:  # noqa: BLE001 - fabric absent: the W1 default still predicts
         default = 300
     by_depth: dict[Any, float] = {}
-    for task in tasks:
+
+    def estimate(task: dict) -> Any:
         try:
             entry = (task.get("notes") or {}).get("cost_estimate")
             if isinstance(entry, dict):
@@ -853,7 +857,13 @@ def _cost_predicted_makespan(tasks: list[dict]) -> Any:
                 seconds = default
         except Exception:  # noqa: BLE001 - one bad note never poisons the prediction
             seconds = default
+        return seconds
+
+    def tally(task: dict) -> None:
+        seconds = estimate(task)
         by_depth[task.get("dag_depth", 0)] = max(by_depth.get(task.get("dag_depth", 0), 0), seconds)
+
+    kernel.each(tally, tasks)
     return sum(by_depth.values())
 
 
@@ -891,21 +901,24 @@ def _cost_plan_record(store: TaskStore, corr: str, tasks: list[dict]) -> dict[st
             cutoff = 0
         history: dict[str, list[float]] = {}
         recent: dict[str, list[float]] = {}
-        for row in store.list():
+
+        def sample(row: dict) -> None:
             try:
                 if row.get("correlation_id") == corr:
-                    continue  # just planned: no actuals yet
+                    return  # just planned: no actuals yet
                 if row.get("state") not in ("DONE", "APPROVED"):
-                    continue
+                    return
                 duration = float(row.get("updated_at") or 0) - float(row.get("created_at") or 0)
                 if duration < 0:
-                    continue
+                    return
                 head = str(row.get("capability") or "").split(".")[0].strip() or "unknown"
                 history.setdefault(head, []).append(duration)
                 if (row.get("updated_at") or 0) >= cutoff:
                     recent.setdefault(head, []).append(duration)
             except Exception:  # noqa: BLE001 - one bad row never fails the record
-                continue
+                return
+
+        kernel.each(sample, store.list())
         # SW-3: widen history/recent with the cross-project corpus
         # (SB-7 adapter, fail-open). Corpus samples join history; ones
         # stamped at/after the cutoff also join recent, so drift reads
@@ -917,11 +930,13 @@ def _cost_plan_record(store: TaskStore, corr: str, tasks: list[dict]) -> dict[st
             _fetched = _corpus_mod.fetch_corpus()
             if _fetched.get("available"):
                 _prov = _corpus_mod.merge_samples(history, _fetched)[1]
-                for _arch, _items in _fetched["samples"].items():
-                    for _sample in _items:
-                        history.setdefault(_arch, []).append(_sample)
-                        if isinstance(_sample, dict) and isinstance(_sample.get("ts"), (int, float)) and _sample["ts"] >= cutoff:
-                            recent.setdefault(_arch, []).append(_sample)
+
+                def absorb(_arch: str, _sample: Any) -> None:
+                    history.setdefault(_arch, []).append(_sample)
+                    if isinstance(_sample, dict) and isinstance(_sample.get("ts"), (int, float)) and _sample["ts"] >= cutoff:
+                        recent.setdefault(_arch, []).append(_sample)
+
+                kernel.each_star(absorb, ((_arch, _sample) for _arch, _items in _fetched["samples"].items() for _sample in _items))
                 if _prov:
                     record["corpus"] = _prov
                     # The distributions the wave ordering derives from,
@@ -1053,7 +1068,8 @@ def run(args, ctx) -> dict:
                     )
             else:
                 reused = None
-                for suffix, cap, agent, title, deps, gates, risk_override, acceptance, lane in rows:
+
+                def create_task(suffix, cap, agent, title, deps, gates, risk_override, acceptance, lane) -> None:
                     tid = f"{prefix}-{suffix}"
                     risk = risk_override or args.risk_class
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
@@ -1097,6 +1113,8 @@ def run(args, ctx) -> dict:
                     store.transition(tid, "VALIDATED", reason="brief validated by A01")
                     store.transition(tid, "PLANNED", reason=f"pattern={args.pattern}")
                     created.append(store.get(tid))
+
+                kernel.each_star(create_task, rows)
     except sqlite3.IntegrityError as e:
         raise SwarmError(ErrorCode.E_CONTRACT, f"prefix {prefix} already in use; pass a new --prefix") from e
 
@@ -1127,6 +1145,8 @@ def run(args, ctx) -> dict:
     docs_record = _docs_context(brief)
     plan["docs_context"] = docs_record
     citation = _template_citation(plans, corr, plan["tasks"])
+    if (priors := planning_priors(brief, ctx.root)) is not None:
+        plan["prior_graphs"] = priors
     if citation is not None:
         plan["template"] = citation
     # X5: cost policy + drift flags + predicted makespan land in the same
@@ -1225,29 +1245,32 @@ def _plan_options(argv: list[str]) -> list[tuple[str, str | None]] | None:
     binary is not started for it. `--repo` is `--root` (both are the same destination)."""
     options: list[tuple[str, str | None]] = []
     seen: set[str] = set()
-    index = 0
-    while index < len(argv):
+
+    def advance(index: int) -> int | kernel.Land:
+        if index >= len(argv):
+            return kernel.Land(options)
         name, equals, value = argv[index].partition("=")
         if name in _PLAN_NO_VALUE and not equals:
             options.append((name, None))
-            index += 1
-            continue
+            return index + 1
         if name not in _PLAN_VALUE:
-            return None
+            return kernel.Land(None)
         if equals:
             index += 1
         elif index + 1 < len(argv):
             value = argv[index + 1]
             index += 2
         else:
-            return None
+            return kernel.Land(None)
         key = "--root" if name == "--repo" else name
         if key != "--acceptance":
             if key in seen:
-                return None
+                return kernel.Land(None)
             seen.add(key)
         options.append((name, value))
-    return options
+        return index
+
+    return kernel.drive(advance, 0)
 
 
 def _claims_plan(argv: list[str]) -> bool:
@@ -1256,10 +1279,8 @@ def _claims_plan(argv: list[str]) -> bool:
 
 def _plan_root(argv: list[str]) -> Path:
     """The repository root the call names: the last `--root` or `--repo`, else the working directory (`Path(args.root).resolve()`)."""
-    root = "."
-    for name, value in _plan_options(argv) or []:
-        if name in ("--root", "--repo") and value is not None:
-            root = value
+    given = reversed(_plan_options(argv) or [])
+    root = next((value for name, value in given if name in ("--root", "--repo") and value is not None), ".")
     return Path(root).resolve()
 
 
@@ -1289,16 +1310,16 @@ def _plan_events(body: object) -> list[tuple[str, dict[str, Any]]] | None:
     if not isinstance(body, dict) or not isinstance(body.get("effects"), list) or not isinstance(body.get("live_refresh"), bool):
         return None
     correlation = body.get("correlation_id")
-    events = []
-    for item in body["effects"]:
-        if not (
-            isinstance(item, dict)
-            and item.get("type") in _PLAN_EVENTS
-            and isinstance(item.get("payload"), dict)
-            and item.get("task_id") is None
-        ):
-            return None
-        events.append((item["type"], item["payload"]))
+    effects = body["effects"]
+    if not all(
+        isinstance(item, dict)
+        and item.get("type") in _PLAN_EVENTS
+        and isinstance(item.get("payload"), dict)
+        and item.get("task_id") is None
+        for item in effects
+    ):
+        return None
+    events = [(item["type"], item["payload"]) for item in effects]
     if events and not isinstance(correlation, str):
         return None
     return events
@@ -1325,8 +1346,7 @@ def _plan_commit(call: list[str], _before: None, effects_path: str, reply: dict[
         return reply, stdout
     try:
         ctx = Ctx("A01", "orch_plan", None, body["correlation_id"], False, _plan_root(call))  # type: ignore[index]
-        for event_type, payload in events:
-            ctx.emit(event_type, payload)
+        kernel.each_star(ctx.emit, events)
         if body["live_refresh"]:  # type: ignore[index]
             from swarm import telemetry  # lazy, as TaskStore._notify_committed does
 

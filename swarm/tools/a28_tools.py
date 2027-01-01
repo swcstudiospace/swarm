@@ -16,12 +16,18 @@ from __future__ import annotations
 
 import hashlib
 import math
+import operator
 import re
+from bisect import bisect_left
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal, localcontext
 from collections.abc import Callable
+from functools import reduce
+from itertools import accumulate, pairwise, starmap, takewhile
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 # Chain ids: ethereum-lists/chains (https://github.com/ethereum-lists/chains, browsable as https://chainlist.org). All 28 ids were
@@ -218,22 +224,22 @@ def client_diversity(payload: dict[str, Any]) -> dict[str, Any]:
         if total <= 0:
             raise _Bad("clients", "at least one client needs a node count above zero")
         ordered = sorted(clients, key=lambda c: (-c["nodes"], c["name"].strip().lower()))
-        findings = []
-        shares = []
-        hhi = Decimal(0)
-        for client in ordered:
-            nodes = client["nodes"]
-            share = Decimal(nodes) * 100 / total
-            hhi += share * share
-            shares.append({"client": client["name"].strip(), "nodes": nodes, "share_pct": round(float(share), 4)})
-            cid = client["name"].strip().lower()
+        percents = [(client, Decimal(client["nodes"]) * 100 / total) for client in ordered]
+        hhi = sum((share * share for _, share in percents), Decimal(0))
+        shares = [{"client": client["name"].strip(), "nodes": client["nodes"], "share_pct": round(float(share), 4)} for client, share in percents]
+
+        def concentration_finding(client: dict[str, Any], share: Decimal) -> dict[str, Any] | None:
+            nodes, cid = client["nodes"], client["name"].strip().lower()
             # exact integer cross-multiplication: share >= 2/3 is 3*nodes >= 2*total, share > 1/2 is 2*nodes > total, share > 1/3 is 3*nodes > total
             if 3 * nodes >= 2 * total:
-                findings.append(_finding(f"supermajority:{cid}", "blocker", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: at 2/3 or more a bug can be finalized as canonical"))
-            elif 2 * nodes > total:
-                findings.append(_finding(f"majority:{cid}", "major", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: a bug can fork the majority away from the rest"))
-            elif 3 * nodes > total:
-                findings.append(_finding(f"stall-risk:{cid}", "minor", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: its failure can stop finality"))
+                return _finding(f"supermajority:{cid}", "blocker", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: at 2/3 or more a bug can be finalized as canonical")
+            if 2 * nodes > total:
+                return _finding(f"majority:{cid}", "major", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: a bug can fork the majority away from the rest")
+            if 3 * nodes > total:
+                return _finding(f"stall-risk:{cid}", "minor", f"{cid} runs {float(share):.2f}% of the {payload['layer']} layer: its failure can stop finality")
+            return None
+
+        findings = list(filter(None, starmap(concentration_finding, percents)))
         active = sum(1 for c in clients if c["nodes"] > 0)
         findings = _ordered(findings)
         return {
@@ -335,8 +341,8 @@ def rpc_failover_plan(payload: dict[str, Any]) -> dict[str, Any]:
         names = [_label("providers", p["name"]).strip().lower() for p in providers]
         if any(not n for n in names) or len(set(names)) != len(names):
             raise _Bad("providers", "provider names must be unique, non-blank and compared ignoring case")
-        eligible, ineligible = [], []
-        for p in providers:
+
+        def exclusion_reasons(p: dict[str, Any]) -> list[str]:
             reasons = []
             if _dec(p["error_rate_pct"]) > _dec(payload["max_error_rate_pct"]):
                 reasons.append("error-rate")
@@ -344,10 +350,11 @@ def rpc_failover_plan(payload: dict[str, Any]) -> dict[str, Any]:
                 reasons.append("block-lag")
             if payload["need_archive"] and not p["archive"]:
                 reasons.append("no-archive")
-            if reasons:
-                ineligible.append({"name": p["name"].strip(), "reason": "+".join(reasons)})
-            else:
-                eligible.append(p)
+            return reasons
+
+        judged = [(p, exclusion_reasons(p)) for p in providers]
+        eligible = [p for p, reasons in judged if not reasons]
+        ineligible = [{"name": p["name"].strip(), "reason": "+".join(reasons)} for p, reasons in judged if reasons]
         eligible.sort(key=lambda p: (_dec(p["p95_latency_ms"]), _dec(p["error_rate_pct"]), p["name"].strip().lower()))
         ineligible.sort(key=lambda r: r["name"].lower())
         demand = _dec(payload["demand_rps"])
@@ -368,8 +375,7 @@ def rpc_failover_plan(payload: dict[str, Any]) -> dict[str, Any]:
             findings.append(_finding("capacity-short", "major", f"eligible rate limits total {float(capacity):.1f} rps for a demand of {float(needed(len(eligible))):.1f} rps including hedge load"))
         if len(eligible) >= 2 and not survives:
             findings.append(_finding("no-n-minus-1", "minor", "losing the largest eligible provider leaves too little rate limit for the demand"))
-        for row in ineligible:
-            findings.append(_finding(f"provider-excluded:{row['name'].lower()}", "info", f"{row['name']} excluded: {row['reason']}"))
+        findings.extend(_finding(f"provider-excluded:{row['name'].lower()}", "info", f"{row['name']} excluded: {row['reason']}") for row in ineligible)
         findings = _ordered(findings)
         hedge = float(math.ceil(_dec(eligible[0]["p95_latency_ms"]))) if len(eligible) >= 2 else -1.0
         primary_share = (min(Decimal(100), _dec(eligible[0]["rate_limit_rps"]) * 100 / needed(len(eligible))) if eligible else Decimal(0))
@@ -400,18 +406,23 @@ def _attacker_success(q: float, z: int) -> float:
     p = 1.0 - q
     ratio = q / p
     lam = z * ratio
-    total = 0.0
     log_lam = math.log(lam)
-    for k in range(z + 1):
-        total += math.exp(-lam + k * log_lam - math.lgamma(k + 1)) * ratio ** (z - k)
-    k = z + 1
-    while True:
-        term = math.exp(-lam + k * log_lam - math.lgamma(k + 1))
+
+    def poisson(k: int) -> float:
+        return math.exp(-lam + k * log_lam - math.lgamma(k + 1))
+
+    # reduce, not sum(): float sum() compensates rounding and would change the last bits
+    head = reduce(operator.add, (poisson(k) * ratio ** (z - k) for k in range(z + 1)), 0.0)
+
+    def add_tail_term(state: tuple[float, int]) -> tuple[float, int] | kernel.Land[float]:
+        total, k = state
+        term = poisson(k)
         total += term
         if term < 1e-18 * max(total, 1e-300) or k > z + 5000:
-            break
-        k += 1
-    return min(1.0, total)
+            return kernel.Land(total)
+        return total, k + 1
+
+    return min(1.0, kernel.drive(add_tail_term, (head, z + 1)))
 
 
 def confirmation_depth(payload: dict[str, Any]) -> dict[str, Any]:
@@ -435,16 +446,11 @@ def confirmation_depth(payload: dict[str, Any]) -> dict[str, Any]:
             if epsilon >= 1.0:
                 after = 0  # losing the whole value is tolerated: the block that holds the transaction is enough
             else:
-                lo, hi = 1, MAX_NAKAMOTO_DEPTH
-                if _attacker_success(q, hi) > epsilon:
+                if _attacker_success(q, MAX_NAKAMOTO_DEPTH) > epsilon:
                     raise _Bad("attacker_share", "no depth within 2000 blocks keeps the catch-up probability under loss_tolerance_usd / value_at_risk_usd at this attacker share")
-                while lo < hi:
-                    mid = (lo + hi) // 2
-                    if _attacker_success(q, mid) <= epsilon:
-                        hi = mid
-                    else:
-                        lo = mid + 1
-                after = lo
+                depths = range(1, MAX_NAKAMOTO_DEPTH)
+                # the smallest depth that is safe; MAX_NAKAMOTO_DEPTH (checked above) when none before it is
+                after = 1 + bisect_left(depths, True, key=lambda z: _attacker_success(q, z) <= epsilon)
             depth, basis, tag = max(after, reorg) + 1, "nakamoto", "latest"
             if reorg > after:
                 basis = "reorg-history"
@@ -546,9 +552,8 @@ def indexer_lag(payload: dict[str, Any]) -> dict[str, Any]:
         stamps = [_ts("samples", s["observed_at"]) for s in samples]
         if any(b <= a for a, b in zip(stamps, stamps[1:])):
             raise _Bad("samples", "samples must be listed with strictly increasing observed_at")
-        for s in samples:
-            if s["indexed_block"] > s["head_block"]:
-                raise _Bad("samples", "indexed_block exceeds head_block in a sample: the head source is behind the indexer")
+        if any(s["indexed_block"] > s["head_block"] for s in samples):
+            raise _Bad("samples", "indexed_block exceeds head_block in a sample: the head source is behind the indexer")
         if any(b["head_block"] < a["head_block"] for a, b in zip(samples, samples[1:])):
             raise _Bad("samples", "head_block decreased between samples")
         first, last = samples[0], samples[-1]
@@ -681,19 +686,18 @@ def fee_policy(payload: dict[str, Any]) -> dict[str, Any]:
         latest = _gwei_to_wei(payload["latest_base_fee_gwei"])
         next_fee = _next_base_fee(latest, payload["latest_gas_used"], limit, elasticity, denominator)
         assumed_used = int(_dec(payload["assumed_fullness"]) * limit)
-        projected = worst = next_fee
-        for _ in range(horizon - 1):
-            projected = _next_base_fee(projected, assumed_used, limit, elasticity, denominator)
-            worst = _next_base_fee(worst, limit, limit, elasticity, denominator)
+
+        def fee_after_horizon(used: int) -> int:
+            return reduce(lambda fee, _: _next_base_fee(fee, used, limit, elasticity, denominator), range(horizon - 1), next_fee)
+
+        projected, worst = fee_after_horizon(assumed_used), fee_after_horizon(limit)
         priority_cap, fee_cap = _gwei_to_wei(payload["priority_cap_gwei"]), _gwei_to_wei(payload["max_fee_cap_gwei"])
         wanted = _gwei_to_wei(payload["priority_fee_gwei"])
         priority = min(wanted, priority_cap)
         uncapped = worst + priority
         max_fee = min(uncapped, fee_cap)
-        survived, base = 0, next_fee
-        while survived < 200 and base <= max_fee:
-            survived += 1
-            base = _next_base_fee(base, limit, limit, elasticity, denominator)
+        full_block_fees = accumulate(range(199), lambda base, _: _next_base_fee(base, limit, limit, elasticity, denominator), initial=next_fee)
+        survived = sum(1 for _ in takewhile(lambda base: base <= max_fee, full_block_fees))
         effective_tip = max(0, min(priority, max_fee - next_fee))
         findings = []
         if next_fee > fee_cap:
@@ -739,9 +743,11 @@ def stuck_transactions(payload: dict[str, Any]) -> dict[str, Any]:
         labels = [_label("accounts", a["account"]).strip().lower() for a in accounts]
         if len(set(labels)) != len(labels):
             raise _Bad("accounts", "account labels must be unique ignoring case")
-        findings, replacements = [], []
-        gap_accounts = missing_total = stuck_total = queued_total = 0
-        for label, account in sorted(zip(labels, accounts), key=lambda pair: pair[0]):
+        findings: list[dict[str, Any]] = []
+        replacements: list[dict[str, Any]] = []
+        tally: Counter[str] = Counter()
+
+        def review_account(label: str, account: dict[str, Any]) -> None:
             confirmed = account["confirmed_nonce"]
             pending = sorted(account["pending"], key=lambda t: t["nonce"])
             nonces = [t["nonce"] for t in pending]
@@ -749,31 +755,26 @@ def stuck_transactions(payload: dict[str, Any]) -> dict[str, Any]:
                 raise _Bad("accounts", f"account {label} lists one nonce twice: a node holds one transaction per nonce")
             if nonces and nonces[0] < confirmed:
                 raise _Bad("accounts", f"account {label} lists a pending nonce below its confirmed nonce")
-            for tx in pending:
+
+            def check_transaction(tx: dict[str, Any]) -> None:
                 seen = _ts("accounts", tx["first_seen_at"])
                 if seen > as_of:
                     raise _Bad("accounts", f"account {label} nonce {tx['nonce']} was first seen after as_of")
                 if _gwei_to_wei(tx["max_priority_fee_gwei"]) > _gwei_to_wei(tx["max_fee_gwei"]):
                     raise _Bad("accounts", f"account {label} nonce {tx['nonce']} has a priority fee above its max fee")
-            expected, executable = confirmed, []
-            for tx in pending:
-                if tx["nonce"] != expected:
-                    break
-                executable.append(tx)
-                expected += 1
-            queued = pending[len(executable):]
+
+            kernel.each(check_transaction, pending)
+            ready = next((offset for offset, tx in enumerate(pending) if tx["nonce"] != confirmed + offset), len(pending))
+            executable, queued = pending[:ready], pending[ready:]
             if queued:
-                gaps, cursor = [], confirmed
-                for n in nonces:
-                    if n > cursor:
-                        gaps.append((cursor, n - 1))
-                    cursor = n + 1
+                gaps = [(below + 1, nonce - 1) for below, nonce in pairwise([confirmed - 1, *nonces]) if nonce > below + 1]
                 missing = sum(hi - lo + 1 for lo, hi in gaps)
-                gap_accounts += 1
-                missing_total += missing
-                queued_total += len(queued)
+                tally["gap_accounts"] += 1
+                tally["missing"] += missing
+                tally["queued"] += len(queued)
                 findings.append(_finding(f"nonce-gap:{label}", "major", f"account {label} misses {missing} nonce(s) (gaps {_gap_text(gaps)}): {len(queued)} transaction(s) wait unexecutable; fill each gap with a replacement or a 0-value self-transfer"))
-            for tx in executable:
+
+            def flag_if_stuck(tx: dict[str, Any]) -> None:
                 max_fee, prio = _gwei_to_wei(tx["max_fee_gwei"]), _gwei_to_wei(tx["max_priority_fee_gwei"])
                 age = int((as_of - _ts("accounts", tx["first_seen_at"])).total_seconds())
                 reasons = []
@@ -782,8 +783,8 @@ def stuck_transactions(payload: dict[str, Any]) -> dict[str, Any]:
                 if age >= limit_s:
                     reasons.append("aged")
                 if not reasons:
-                    continue
-                stuck_total += 1
+                    return
+                tally["stuck"] += 1
                 # go-ethereum's txpool (legacypool list.Add) refuses a replacement unless BOTH fee fields are strictly higher
                 # and at least pricebump (default 10) percent higher: so a zero tip needs at least 1 wei, not a 0 bump
                 bump_prio = max(-(-prio * PRICE_BUMP_PERCENT // 100), prio + 1)
@@ -791,15 +792,19 @@ def stuck_transactions(payload: dict[str, Any]) -> dict[str, Any]:
                 replacements.append({"account": label, "nonce": tx["nonce"], "min_max_fee_gwei": _wei_to_gwei(bump_fee), "min_priority_fee_gwei": _wei_to_gwei(bump_prio)})
                 severity = "major" if "underpriced" in reasons else "minor"
                 findings.append(_finding(f"stuck:{label}:{tx['nonce']}", severity, f"account {label} nonce {tx['nonce']} is {'+'.join(reasons)} ({age // 60} min old): replace with max fee >= {_wei_to_gwei(bump_fee)} and priority >= {_wei_to_gwei(bump_prio)} gwei"))
+
+            kernel.each(flag_if_stuck, executable)
+
+        kernel.each_star(review_account, sorted(zip(labels, accounts), key=lambda pair: pair[0]))
         findings = _ordered(findings)
         replacements.sort(key=lambda r: (r["account"], r["nonce"]))
         return {
             "state": "SUCCESS",
             "accounts_checked": len(accounts),
-            "gap_accounts": gap_accounts,
-            "missing_nonces": missing_total,
-            "queued_count": queued_total,
-            "stuck_count": stuck_total,
+            "gap_accounts": tally["gap_accounts"],
+            "missing_nonces": tally["missing"],
+            "queued_count": tally["queued"],
+            "stuck_count": tally["stuck"],
             "replacements": replacements,
             "verdict": _verdict(findings),
             "findings": findings,
@@ -821,19 +826,28 @@ def validator_slashing_risk(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         instances = payload["instances"]
-        seen = set()
-        for inst in instances:
+        seen: set[tuple[str, str]] = set()
+
+        def check_instance(inst: dict[str, Any]) -> None:
             _label("instances", inst["key_ref"])
             _label("instances", inst["host"])
             pair = (_key_identity(inst["key_ref"]), inst["host"])
             if pair in seen:
                 raise _Bad("instances", "one key_ref appears twice on the same host")
             seen.add(pair)
+
+        kernel.each(check_instance, instances)
         by_key: dict[str, list[dict[str, Any]]] = {}
-        for inst in instances:
+
+        def group_by_key(inst: dict[str, Any]) -> None:
             by_key.setdefault(_key_identity(inst["key_ref"]), []).append(inst)
-        findings, double_keys, unprotected = [], [], 0
-        for key in sorted(by_key):
+
+        kernel.each(group_by_key, instances)
+        findings: list[dict[str, Any]] = []
+        double_keys: list[str] = []
+
+        def assess_key(key: str) -> int:
+            """Append the findings for one key; return how many of its instances lack slashing protection."""
             group = sorted(by_key[key], key=lambda i: i["host"])
             active = [i for i in group if i["role"] == "active"]
             if len(active) >= 2:
@@ -845,24 +859,28 @@ def validator_slashing_risk(payload: dict[str, Any]) -> dict[str, Any]:
                     findings.append(_finding(f"double-sign:{key}", "blocker", f"key {key} is active on {hosts}: two signers for one key produce slashable double votes or proposals"))
             elif not active:
                 findings.append(_finding(f"no-active-instance:{key}", "info", f"key {key} has standby instances only: nothing is validating with it"))
-            for inst in group:
+
+            def assess_instance(inst: dict[str, Any]) -> bool:
                 guard, host = inst["slashing_protection"], inst["host"]
                 if inst["role"] == "active":
-                    if guard == "none":
-                        unprotected += 1
-                        findings.append(_finding(f"no-slashing-db:{key}:{host}", "major", f"active key {key} on {host} has no slashing-protection database"))
-                    continue
+                    if guard != "none":
+                        return False
+                    findings.append(_finding(f"no-slashing-db:{key}:{host}", "major", f"active key {key} on {host} has no slashing-protection database"))
+                    return True
                 if guard == "none":
-                    unprotected += 1
                     findings.append(_finding(f"standby-unprotected:{key}:{host}", "major", f"standby key {key} on {host} has no slashing protection: a failover can re-sign what the active host signed"))
                 elif guard == "local_db":
-                    unprotected += 1
                     findings.append(_finding(f"standby-stale-history:{key}:{host}", "major", f"standby key {key} on {host} has an empty local database: import the active host's EIP-3076 interchange file before activation"))
                 if guard != "shared_signer":
                     if not inst["doppelganger_check"]:
                         findings.append(_finding(f"standby-no-doppelganger:{key}:{host}", "minor", f"standby key {key} on {host} starts without a doppelganger check"))
                     if inst["failover_wait_epochs"] < 2:
                         findings.append(_finding(f"failover-too-fast:{key}:{host}", "major", f"standby key {key} on {host} activates after {inst['failover_wait_epochs']} epoch(s): wait at least 2 epochs after the active host stops (this tool's policy; Lighthouse doppelganger protection itself waits 2-3 epochs)"))
+                return guard in ("none", "local_db")
+
+            return sum(map(assess_instance, group))
+
+        unprotected = sum(map(assess_key, sorted(by_key)))
         findings = _ordered(findings)
         return {
             "state": "SUCCESS",
@@ -917,8 +935,10 @@ def bridge_monitor(payload: dict[str, Any]) -> dict[str, Any]:
         messages = payload["messages"]
         if len({m["id"] for m in messages}) != len(messages):
             raise _Bad("messages", "message ids must be unique")
-        delivered_lags, pending_ages = [], []
-        for index, m in sorted(enumerate(messages), key=lambda pair: pair[1]["id"]):
+        delivered_lags: list[Decimal] = []
+        pending_ages: list[Decimal] = []
+
+        def record_message(index: int, m: dict[str, Any]) -> None:
             sent = _ts("messages", m["sent_at"])
             if sent > as_of:
                 raise _Bad("messages", f"message #{index} was sent after as_of")
@@ -929,6 +949,8 @@ def bridge_monitor(payload: dict[str, Any]) -> dict[str, Any]:
                 delivered_lags.append(_secs(done - sent))
             else:
                 pending_ages.append(_secs(as_of - sent))
+
+        kernel.each_star(record_message, sorted(enumerate(messages), key=lambda pair: pair[1]["id"]))
         overdue = sum(1 for a in pending_ages if a > limit_s)
         late = sum(1 for lag in delivered_lags if lag > limit_s)
         delivered_lags.sort()

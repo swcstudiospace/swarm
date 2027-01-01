@@ -515,12 +515,14 @@ def run_bundle(
     states.append(BUNDLE_QUEUED)
     states.append(BUNDLE_RUNNING)
     lane_verdicts: dict[str, str] = {}
-    all_passed = True
-    for lane in lane_names:
+
+    def run_lane(lane: str) -> bool:
         passed, verdict = _coerce_verdict(run(lane, digest))
         lane_verdicts[lane] = verdict
-        if not passed:
-            all_passed = False
+        return passed
+
+    # A list, not a generator: every lane runs even after one has failed.
+    all_passed = all([run_lane(lane) for lane in lane_names])
     verdict = "verified" if all_passed else "failed"
     states.append(BUNDLE_VERIFIED if all_passed else BUNDLE_FAILED)
 

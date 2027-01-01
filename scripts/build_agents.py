@@ -28,6 +28,10 @@ import re
 import shlex
 import stat
 import sys
+from collections.abc import Callable
+from functools import reduce
+from itertools import accumulate, groupby, islice, takewhile
+from operator import itemgetter, truediv
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,6 +44,7 @@ import _install_cursor  # noqa: E402
 import _install_omp  # noqa: E402
 import _install_substrate  # noqa: E402
 from swarm.workspace import CLAUDE_TOOLS  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 CLAUDE_DIR = ROOT / ".claude" / "agents"
 GROK_DIR = ROOT / ".grok" / "agents"
@@ -163,7 +168,7 @@ _CURSOR_COMMON = """You are running as a Cursor subagent inside the AgentSwarm (
 - Only write inside your single-writer artifact zone (see <outputs>). To change anything else, describe the request in your final report for A01 to route.
 - Cloud sessions are advisory. No signing key is present (SWARM_ED25519_KEY is unset and SWARM_REQUIRE_KEY is unset). Gate scripts record nothing. Nothing this session produces counts as APPROVED. The merge gate is Greptile, run by Desk Quality.
 - A missing signing key (SWARM_ED25519_KEY, SWARM_SIGNING_KEY and SWARM_REQUIRE_KEY unset) is the expected Cursor state and is not E-DEP. Accept an unsigned task.assign from the parent session or a01-orchestrator, and do not sign. A gate call is a non-recording preview under the rule below, so report every gate result as advisory. This overrides the body rules that agents reject unsigned assignments and that a missing signing key means E-DEP. A missing Task Store, python3 or git is still E-DEP.
-- Run every gate script (qa_gate, rev_gate, sec_gate, rel_plan) only as a non-recording preview through python3, with SWARM_AGENT_SESSION=1 in its environment, for example SWARM_AGENT_SESSION=1 python3 "$SWARM_ROOT/scripts/qa_gate.py" --root <target repo> --task-id <id> --correlation-id <id> --json. The script then writes an advisory envelope file and records no verdict rows. Do not use bun scripts/ts/sec_gate.ts for this preview: that twin returns scan JSON and appends a script.sec_gate event, and it does not write the advisory envelope. The security preview is python3 "$SWARM_ROOT/scripts/sec_gate.py". Never set SWARM_SIGNING_KEY, SWARM_ED25519_KEY or SWARM_ALLOW_INSECURE_DEV_KEY, never sign or record a verdict, and never ingest a gate result or transition any task to APPROVED or DONE. A gate result that fails, is refused or is unrecorded is advisory, never a pass. When a gate child returns, A01 does not leave that task leased: A01 transitions it to BLOCKED with reason "advisory preview recorded no verdict rows; human records the gate", stops the scheduling loop, and does not spawn tasks that depend on it. Those dependents stay unscheduled. The handoff records no verdict rows and is not APPROVED.
+- Run every gate script (qa_gate, rev_gate, sec_gate, rel_plan) only as a non-recording preview through python3, with SWARM_AGENT_SESSION=1 in its environment, for example SWARM_AGENT_SESSION=1 python3 "$SWARM_ROOT/scripts/qa_gate.py" --root <target repo> --task-id <id> --correlation-id <id> --json. The script then writes an advisory envelope file and records no verdict rows. Do not use bun scripts/ts/sec_gate.ts for this preview: use the python3 form. The security preview is python3 "$SWARM_ROOT/scripts/sec_gate.py". Never set SWARM_SIGNING_KEY, SWARM_ED25519_KEY or SWARM_ALLOW_INSECURE_DEV_KEY, never sign or record a verdict, and never ingest a gate result or transition any task to APPROVED or DONE. A gate result that fails, is refused or is unrecorded is advisory, never a pass. When a gate child returns, A01 does not leave that task leased: A01 transitions it to BLOCKED with reason "advisory preview recorded no verdict rows; human records the gate", stops the scheduling loop, and does not spawn tasks that depend on it. Those dependents stay unscheduled. The handoff records no verdict rows and is not APPROVED.
 - Do not start an unattended headless runner (scripts/swarm_run.py, hooks/autonomous_run.py) from a Cursor session, even when an assignment asks for one. This overrides the shared runner rule about an operator's assignment. Dispatch only as the nesting rule below says.
 - Finish with: (1) a short markdown summary, (2) exactly one fenced json block that is your task.result (or gate verdict) payload as defined in <output_format>. Set "state" to IN_REVIEW when work is complete, FAILED with an "error" {code,message} from the shared taxonomy when it is not, or BLOCKED with "needs" when an input is missing.
 - Fail closed. Respect autonomy ceilings: for anything at L3/L4, stop and report "state": "BLOCKED", "needs": "human-approval: …".
@@ -240,11 +245,11 @@ _CURSOR_ONLY_SUBSTITUTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "A10": (
         (
             "  bun scripts/ts/sec_gate.ts --task-id T-884 [--allow-list .swarm/sec-allow.json] [--strict] [--timeout 600] [--json]",
-            "  The bun twin scripts/ts/sec_gate.ts does not write an advisory envelope. Use the python3 command above for the Cursor preview.",
+            "  Use the python3 command above, not the bun twin, for the Cursor preview.",
         ),
         (
             "    - bun scripts/ts/sec_gate.ts --task-id $TASK --correlation-id $CORR --json",
-            "    - The bun security twin does not write an advisory envelope. Use the python3 command above.",
+            "    - Use the python3 command above, not the bun security twin.",
         ),
         (
             "2. Run `sec_gate.py` / `sec_gate.ts` once with --task-id <your gate task id>; the script records the signed verdict on each gate_for target itself. Fail-closed. Emit security gate.verdict.",
@@ -252,7 +257,7 @@ _CURSOR_ONLY_SUBSTITUTIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         (
             "2. Run python3 and bun twins for: sec_gate.",
-            "2. Run python3 scripts/sec_gate.py for the security gate. The bun security twin does not write the advisory envelope.",
+            "2. Run python3 scripts/sec_gate.py for the security gate, not the bun security twin.",
         ),
     ),
 }
@@ -266,12 +271,15 @@ CURSOR_BODY_SUBSTITUTIONS: dict[str, tuple[tuple[str, str], ...]] = {
 
 def _apply_substitutions(table: dict[str, tuple[tuple[str, str], ...]], runtime: str, agent_id: str, body: str) -> str:
     """Rewrite grant and branch lines. Raises if an expected pattern is absent or duplicated."""
-    for old, new in table.get(agent_id, ()):
-        count = body.count(old)
+
+    def substitute(text: str, pair: tuple[str, str]) -> str:
+        old, new = pair
+        count = text.count(old)
         if count != 1:
             raise ValueError(f"{agent_id}: {runtime} substitution pattern found {count} times, expected 1: {old}")
-        body = body.replace(old, new, 1)
-    return body
+        return text.replace(old, new, 1)
+
+    return reduce(substitute, table.get(agent_id, ()), body)
 
 
 def apply_shared_substitutions(agent_id: str, body: str) -> str:
@@ -523,13 +531,11 @@ def _role_line(agent: dict) -> str:
 
 def _script_globs(agent: dict) -> list[str]:
     """Literal script paths this role owns, plus the TypeScript twin of each Python script."""
-    globs: list[str] = []
-    for script in agent["scripts"]:
-        globs.append(script)
+    def with_twin(script: str) -> tuple[str, ...]:
         name = Path(script).name
-        if name.endswith(".py"):
-            globs.append(f"scripts/ts/{name[:-3]}.ts")
-    return globs
+        return (script, f"scripts/ts/{name[:-3]}.ts") if name.endswith(".py") else (script,)
+
+    return [glob for script in agent["scripts"] for glob in with_twin(script)]
 
 
 def _glob_match(path: str, pattern: str) -> bool:
@@ -569,44 +575,54 @@ def resolve_owner(doc: dict, path: str) -> dict:
     how the shared ``code_checks`` paths (claimed by both A05 and A06) resolve.
     """
     empty = {"seat": None, "role_id": None, "kind": None, "glob": None, "via": None}
-    best_route: tuple[int, str, str, str] | None = None
-    for route in doc.get("routing") or []:
-        for pattern in route.get("path_globs") or []:
-            if not _glob_match(path, pattern):
-                continue
-            cand = (len(pattern), route["kind"], route["seat"], pattern)
-            if best_route is None or cand[0] > best_route[0] or (cand[0] == best_route[0] and cand[1] < best_route[1]):
-                best_route = cand
+    # Candidates are (glob length, kind or role id, seat, glob): longest glob wins, then the lowest kind/id.
+    def rank(cand: tuple[int, str, str, str]) -> tuple[int, str]:
+        return -cand[0], cand[1]
+
+    best_route = min(
+        (
+            (len(pattern), route["kind"], route["seat"], pattern)
+            for route in doc.get("routing") or []
+            for pattern in route.get("path_globs") or []
+            if _glob_match(path, pattern)
+        ),
+        key=rank,
+        default=None,
+    )
     if best_route is not None:
         return {"seat": best_route[2], "role_id": None, "kind": best_route[1], "glob": best_route[3], "via": "routing"}
-    best: tuple[int, str, str, str] | None = None
-    for role in doc.get("roles") or []:
-        for pattern in role.get("path_globs") or []:
-            if not _glob_match(path, pattern):
-                continue
-            cand = (len(pattern), role["id"], role["seat"], pattern)
-            if best is None or cand[0] > best[0] or (cand[0] == best[0] and cand[1] < best[1]):
-                best = cand
+    best = min(
+        (
+            (len(pattern), role["id"], role["seat"], pattern)
+            for role in doc.get("roles") or []
+            for pattern in role.get("path_globs") or []
+            if _glob_match(path, pattern)
+        ),
+        key=rank,
+        default=None,
+    )
     if best is None:
         return empty
     return {"seat": best[2], "role_id": best[1], "kind": None, "glob": best[3], "via": "role"}
 
 
+def _seat_entry(agent: dict) -> dict:
+    home, seat = _ROLE_HOME[agent["id"]]
+    return {
+        "autonomy_ceiling": agent["autonomy_ceiling"],
+        "code": agent["code"],
+        "home": home,
+        "id": agent["id"],
+        "lane": agent["lane"],
+        "path_globs": sorted(set(_DESK_GLOBS.get(agent["id"], ())) | set(_script_globs(agent))),
+        "seat": seat,
+        "slug": agent["slug"],
+        "verification_tools": list(_SEAT_VERIFICATION[seat]),
+    }
+
+
 def _seat_map(agents: list[dict]) -> dict:
-    roles = []
-    for agent in sorted(agents, key=lambda a: a["slug"]):
-        home, seat = _ROLE_HOME[agent["id"]]
-        roles.append({
-            "autonomy_ceiling": agent["autonomy_ceiling"],
-            "code": agent["code"],
-            "home": home,
-            "id": agent["id"],
-            "lane": agent["lane"],
-            "path_globs": sorted(set(_DESK_GLOBS.get(agent["id"], ())) | set(_script_globs(agent))),
-            "seat": seat,
-            "slug": agent["slug"],
-            "verification_tools": list(_SEAT_VERIFICATION[seat]),
-        })
+    roles = [_seat_entry(agent) for agent in sorted(agents, key=lambda a: a["slug"])]
     routing = [
         {
             "kind": kind,
@@ -622,6 +638,23 @@ def _seat_map(agents: list[dict]) -> dict:
         "routing": routing,
         "schema": SEAT_MAP_SCHEMA,
     }
+
+
+def _role_section(agent: dict) -> list[str]:
+    home, seat = _ROLE_HOME[agent["id"]]
+    ceiling = ", ".join(f"{key}={value}" for key, value in sorted(agent["autonomy_ceiling"].items()))
+    scripts = [s for s in agent["scripts"] if s not in _RUNNER_SCRIPTS]
+    script_txt = ", ".join(f"`$SWARM_ROOT/{s}`" for s in scripts) or "(none)"
+    return [
+        f"### {agent['id']} {agent['code']} ({agent['slug']})",
+        "",
+        f"- Prompt: `$SWARM_ROOT/{agent['prompt']}`",
+        f"- Role: {_role_line(agent)}",
+        f"- Home: `{home}`. Seat: `{seat}`.",
+        f"- Autonomy ceiling: {ceiling}.",
+        f"- Scripts: {script_txt}.",
+        "",
+    ]
 
 
 def _lane_skill(lane: str, members: list[dict]) -> str:
@@ -657,21 +690,7 @@ def _lane_skill(lane: str, members: list[dict]) -> str:
         "## Roles",
         "",
     ]
-    for agent in members:
-        home, seat = _ROLE_HOME[agent["id"]]
-        ceiling = ", ".join(f"{key}={value}" for key, value in sorted(agent["autonomy_ceiling"].items()))
-        scripts = [s for s in agent["scripts"] if s not in _RUNNER_SCRIPTS]
-        script_txt = ", ".join(f"`$SWARM_ROOT/{s}`" for s in scripts) or "(none)"
-        lines += [
-            f"### {agent['id']} {agent['code']} ({agent['slug']})",
-            "",
-            f"- Prompt: `$SWARM_ROOT/{agent['prompt']}`",
-            f"- Role: {_role_line(agent)}",
-            f"- Home: `{home}`. Seat: `{seat}`.",
-            f"- Autonomy ceiling: {ceiling}.",
-            f"- Scripts: {script_txt}.",
-            "",
-        ]
+    lines.extend(line for agent in members for line in _role_section(agent))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -690,11 +709,11 @@ def render_grokbot(agents: list[dict]) -> dict[str, str]:
     files = {
         "grokbot/swarm/seat-map.json": json.dumps(_seat_map(agents), indent=2, sort_keys=True) + "\n",
     }
-    by_lane: dict[str, list[dict]] = {}
-    for agent in agents:
-        by_lane.setdefault(agent["lane"], []).append(agent)
-    for lane in sorted(by_lane):
-        files[f"grokbot/skills/swarm-{lane}/SKILL.md"] = _lane_skill(lane, by_lane[lane])
+    lane_of = itemgetter("lane")
+    files.update(
+        (f"grokbot/skills/swarm-{lane}/SKILL.md", _lane_skill(lane, list(members)))
+        for lane, members in groupby(sorted(agents, key=lane_of), key=lane_of)
+    )
     return files
 
 
@@ -718,13 +737,16 @@ def install_targets() -> list[Path]:
 
 def _generated_symlink() -> Path | None:
     """A generated directory, or a parent of one up to ROOT, that is a symlink."""
-    for base in (CLAUDE_DIR, GROK_DIR, CURSOR_DIR, OMP_AGENTS_DIR, OMP_SKILLS_DIR, GROKBOT_SWARM_DIR, GROKBOT_SKILLS_DIR):
-        cur = base
-        while cur != ROOT and cur != cur.parent:
-            if cur.is_symlink():
-                return cur
-            cur = cur.parent
-    return None
+    bases = (CLAUDE_DIR, GROK_DIR, CURSOR_DIR, OMP_AGENTS_DIR, OMP_SKILLS_DIR, GROKBOT_SWARM_DIR, GROKBOT_SKILLS_DIR)
+    return next(
+        (
+            cur
+            for base in bases
+            for cur in takewhile(lambda p: p != ROOT and p != p.parent, (base, *base.parents))
+            if cur.is_symlink()
+        ),
+        None,
+    )
 
 
 def _classify_target_stat(st: os.stat_result, target: Path) -> str | None:
@@ -803,11 +825,11 @@ def _safe_write_text(target: Path, content: str) -> str | None:
             refusal = f"{target} changed after the check"
         if refusal is None:
             os.ftruncate(fd, 0)
-            data = content.encode("utf-8")
-            view = memoryview(data)
-            while view:
-                n = os.write(fd, view)
-                view = view[n:]
+
+            def write_some(view: memoryview) -> memoryview | kernel.Land[None]:
+                return view[os.write(fd, view):] if view else kernel.Land(None)
+
+            kernel.drive(write_some, memoryview(content.encode("utf-8")))
     except OSError as exc:
         refusal = f"{target} cannot be written ({exc.strerror})"
     finally:
@@ -853,11 +875,9 @@ def _contained(p: Path, base: Path) -> bool:
         return False
     if not rel.parts or ".." in rel.parts:
         return False
-    cur = base
-    for part in rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return False
+    below = islice(accumulate(rel.parts, truediv, initial=base), 1, None)
+    if any(path.is_symlink() for path in below):
+        return False
     return True
 
 
@@ -877,6 +897,16 @@ def _unlink_orphan(orphan: Path) -> None:
         orphan.unlink()
 
 
+def _sort_skill_orphan(directory: Path, base: Path, removable: list[Path], unsafe: list[Path]) -> None:
+    """File an orphaned skill directory under `removable` (its SKILL.md) or `unsafe` (escapes `base`)."""
+    if not _contained(directory, base):
+        unsafe.append(directory)
+        return
+    skill = directory / "SKILL.md"
+    if skill.is_symlink() or skill.exists():
+        (removable if _contained(skill, base) else unsafe).append(skill)
+
+
 def _omp_orphans(slugs: set[str]) -> tuple[list[Path], list[Path]]:
     """(removable, unsafe) generated omp entries the manifest no longer produces.
 
@@ -885,19 +915,19 @@ def _omp_orphans(slugs: set[str]) -> tuple[list[Path], list[Path]]:
     """
     removable: list[Path] = []
     unsafe: list[Path] = []
-    for p in OMP_AGENTS_DIR.glob("*.md"):
+
+    def sort_agent_file(p: Path) -> None:
         if p.stem not in slugs:
             (removable if _contained(p, OMP_AGENTS_DIR) else unsafe).append(p)
+
+    kernel.each(sort_agent_file, OMP_AGENTS_DIR.glob("*.md"))
     known_skills = slugs | {"swarm-orchestrate"} | {s.name for s in load_skills(ROOT) if s.name}
-    for d in (OMP_SKILLS_DIR.iterdir() if OMP_SKILLS_DIR.is_dir() else []):
-        if d.name in known_skills:
-            continue
-        if not _contained(d, OMP_SKILLS_DIR):
-            unsafe.append(d)
-            continue
-        skill = d / "SKILL.md"
-        if skill.is_symlink() or skill.exists():
-            (removable if _contained(skill, OMP_SKILLS_DIR) else unsafe).append(skill)
+
+    def sort_skill_dir(d: Path) -> None:
+        if d.name not in known_skills:
+            _sort_skill_orphan(d, OMP_SKILLS_DIR, removable, unsafe)
+
+    kernel.each(sort_skill_dir, OMP_SKILLS_DIR.iterdir() if OMP_SKILLS_DIR.is_dir() else [])
     return sorted(removable), sorted(unsafe)
 
 
@@ -907,9 +937,12 @@ def _cursor_orphans(slugs: set[str]) -> tuple[list[Path], list[Path]]:
     unsafe: list[Path] = []
     if not CURSOR_DIR.is_dir():
         return removable, unsafe
-    for p in CURSOR_DIR.glob("*.md"):
+
+    def sort_rule(p: Path) -> None:
         if p.stem not in slugs:
             (removable if _contained(p, CURSOR_DIR) else unsafe).append(p)
+
+    kernel.each(sort_rule, CURSOR_DIR.glob("*.md"))
     return sorted(removable), sorted(unsafe)
 
 
@@ -924,15 +957,12 @@ def _grokbot_orphans(lane_dirs: set[str]) -> tuple[list[Path], list[Path]]:
     if not GROKBOT_SKILLS_DIR.is_dir():
         return removable, unsafe
     known = set(lane_dirs) | {"swarm-cloud-dispatch"}
-    for directory in GROKBOT_SKILLS_DIR.iterdir():
-        if not directory.name.startswith("swarm-") or directory.name in known:
-            continue
-        if not _contained(directory, GROKBOT_SKILLS_DIR):
-            unsafe.append(directory)
-            continue
-        skill = directory / "SKILL.md"
-        if skill.is_symlink() or skill.exists():
-            (removable if _contained(skill, GROKBOT_SKILLS_DIR) else unsafe).append(skill)
+
+    def sort_lane_dir(directory: Path) -> None:
+        if directory.name.startswith("swarm-") and directory.name not in known:
+            _sort_skill_orphan(directory, GROKBOT_SKILLS_DIR, removable, unsafe)
+
+    kernel.each(sort_lane_dir, GROKBOT_SKILLS_DIR.iterdir())
     return sorted(removable), sorted(unsafe)
 
 
@@ -973,15 +1003,14 @@ def _load_hook_config(path: Path) -> dict:
             raise HookConfigError(f"{path} is not a regular file")
         if info.st_size > _HOOK_JSON_CAP:
             raise HookConfigError(f"{path} is larger than {_HOOK_JSON_CAP} bytes")
-        parts: list[bytes] = []
-        total = 0
-        while total <= _HOOK_JSON_CAP:
-            chunk = os.read(fd, _HOOK_JSON_CAP + 1 - total)
-            if chunk == b"":
-                break
-            parts.append(chunk)
-            total += len(chunk)
-        raw = b"".join(parts)
+
+        def read_more(data: bytes) -> bytes | kernel.Land[bytes]:
+            if len(data) > _HOOK_JSON_CAP:
+                return kernel.Land(data)
+            chunk = os.read(fd, _HOOK_JSON_CAP + 1 - len(data))
+            return data + chunk if chunk else kernel.Land(data)
+
+        raw = kernel.drive(read_more, b"")
     except OSError as exc:
         raise HookConfigError(f"{path} could not be read ({exc.strerror})") from exc
     finally:
@@ -1003,52 +1032,79 @@ def _load_hook_config(path: Path) -> dict:
     return data
 
 
-def _is_a01_complete(hook: object) -> bool:
-    """True when the command's argv runs `hooks/on_a01_complete.py`.
+def _hook_scripts(hook: object, name: str) -> list[PurePosixPath]:
+    """The argv paths of the hook's command that name `hooks/<name>`.
 
     Quoting is parsed, so a checkout path that contains a space still matches. The filename has to be exact — a
     look-alike such as `check_on_a01_complete.py` does not — and its parent directory has to be named `hooks`.
     A command shlex cannot parse is not a match: a reinstall must not delete a hook it cannot read."""
     if not isinstance(hook, dict):
-        return False
+        return []
     command = hook.get("command", "")
     if not isinstance(command, str) or not command.strip():
-        return False
+        return []
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError:
-        return False
-    for token in tokens:
-        path = PurePosixPath(token)
-        if path.name == "on_a01_complete.py" and path.parent.name == "hooks":
-            return True
-    return False
+        return []
+    paths = (PurePosixPath(token) for token in tokens)
+    return [p for p in paths if p.name == name and p.parent.name == "hooks"]
+
+
+def _is_a01_complete(hook: object) -> bool:
+    return bool(_hook_scripts(hook, "on_a01_complete.py"))
+
+
+def _is_swarm_prompt_hook(hook: object) -> bool:
+    """True for a `user_prompt_submit.py` registration this installer wrote: an absolute path into a swarm checkout, or
+    one whose file is gone (a moved checkout, which would fail every prompt). The name is common, so a user's own
+    `.claude/hooks/user_prompt_submit.py` or any relative command is not ours."""
+    return any(p.is_absolute() and (not os.path.exists(p) or os.path.isfile(p.parent.parent / "swarm" / "taskstore.py"))
+               for p in map(Path, _hook_scripts(hook, "user_prompt_submit.py")))
+
+
+def _set_hook(hooks: dict, event: str, is_ours: Callable[[object], bool], command: str, enabled: bool) -> None:
+    """With `enabled` exactly one of our hooks (`command`) is registered for `event`, otherwise none. Hooks that are not
+    ours are never touched."""
+    ours = {"hooks": [{"type": "command", "command": command}]}
+    entries = hooks.get(event)
+    if not isinstance(entries, list):
+        if enabled:
+            hooks[event] = [ours]
+        return
+
+    def without_ours(entry: object) -> list:
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        if not isinstance(inner, list) or not any(is_ours(h) for h in inner):
+            return [entry]
+        rest = [h for h in inner if not is_ours(h)]
+        return [{**entry, "hooks": rest}] if rest else []
+
+    kept = [item for entry in entries for item in without_ours(entry)]
+    if enabled:
+        kept.append(ours)
+    if kept:
+        hooks[event] = kept
+    else:
+        hooks.pop(event, None)
 
 
 def _set_a01_complete_hook(hooks: dict, complete_cmd: str, enabled: bool) -> None:
-    """Make the `Stop` entry of a hooks mapping match the request: with `enabled` exactly one a01-complete hook (this
-    checkout's path) is registered, otherwise none. Other Stop hooks are never touched."""
-    complete_hook = {"hooks": [{"type": "command", "command": complete_cmd}]}
-    stop = hooks.get("Stop")
-    if not isinstance(stop, list):
-        if enabled:
-            hooks["Stop"] = [complete_hook]
-        return
-    kept = []
-    for entry in stop:
-        inner = entry.get("hooks") if isinstance(entry, dict) else None
-        if not isinstance(inner, list) or not any(_is_a01_complete(h) for h in inner):
-            kept.append(entry)
-            continue
-        rest = [h for h in inner if not _is_a01_complete(h)]
-        if rest:
-            kept.append({**entry, "hooks": rest})
-    if enabled:
-        kept.append(complete_hook)
-    if kept:
-        hooks["Stop"] = kept
-    else:
-        hooks.pop("Stop", None)
+    _set_hook(hooks, "Stop", _is_a01_complete, complete_cmd, enabled)
+
+
+def _publish_text(path: Path, text: str, root: Path) -> None:
+    """`_write_text_nofollow`'s refusals, then a staged `os.replace`: a failed write leaves the old file whole."""
+    refusal = _target_refusal(path, root)
+    if refusal is not None:
+        raise _install_omp.UnsafeDestination(f"refusing to write {path} ({refusal})")
+    staged = _install_cursor._stage_text(path, text, root)
+    try:
+        if path.exists():
+            os.chmod(staged, stat.S_IMODE(path.stat().st_mode))  # a private settings file stays private
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _write_text_nofollow(path: Path, text: str, root: Path) -> None:
@@ -1068,13 +1124,11 @@ def merge_claude_settings(workspace: Path, settings_path: Path, hook_cmd: str, w
     data = _load_hook_config(settings_path)
     data.setdefault("enabledPlugins", data.get("enabledPlugins", {}))
     hooks = data.setdefault("hooks", {})
-    hooks["UserPromptSubmit"] = [
-        {"hooks": [{"type": "command", "command": hook_cmd}]}
-    ]
+    _set_hook(hooks, "UserPromptSubmit", _is_swarm_prompt_hook, hook_cmd, True)
     # n3/n8: the Stop hook that fires the after-orchestrate trigger (on_a01_complete.py, which can detach an unattended
     # runner) is registered only on request; a reinstall without the flag removes an earlier registration of it.
     _set_a01_complete_hook(hooks, hook_cmd.replace("user_prompt_submit.py", "on_a01_complete.py"), with_a01_complete_hook)
-    _write_text_nofollow(settings_path, json.dumps(data, indent=2) + "\n", workspace)
+    _publish_text(settings_path, json.dumps(data, indent=2) + "\n", workspace)
 
 
 def write_grok_hooks(workspace: Path, path: Path, hook_cmd: str, with_a01_complete_hook: bool = False) -> None:
@@ -1093,14 +1147,19 @@ def _workspace_hooks(workspace: Path) -> tuple[Path, Path]:
 
 def _workspace_copies(workspace: Path) -> list[tuple[Path, Path]]:
     """(source, destination) pairs of the Claude/Grok workspace copy."""
-    pairs = []
-    for agent in load_manifest():
+
+    def agent_copies(agent: dict) -> list[tuple[Path, Path]]:
         slug = agent["slug"]
-        pairs.append((CLAUDE_DIR / f"{slug}.md", workspace / ".claude" / "agents" / f"{slug}.md"))
-        pairs.append((GROK_DIR / f"{slug}.md", workspace / ".grok" / "agents" / f"{slug}.md"))
+        copies = [
+            (CLAUDE_DIR / f"{slug}.md", workspace / ".claude" / "agents" / f"{slug}.md"),
+            (GROK_DIR / f"{slug}.md", workspace / ".grok" / "agents" / f"{slug}.md"),
+        ]
         skill_src = ROOT / "skills" / slug / "SKILL.md"
         if skill_src.exists():
-            pairs.append((skill_src, workspace / ".claude" / "skills" / "agent-swarm" / slug / "SKILL.md"))
+            copies.append((skill_src, workspace / ".claude" / "skills" / "agent-swarm" / slug / "SKILL.md"))
+        return copies
+
+    pairs = [pair for agent in load_manifest() for pair in agent_copies(agent)]
     orch = ROOT / "skills" / "orchestrate" / "SKILL.md"
     if orch.exists():
         pairs.append((orch, workspace / ".claude" / "skills" / "agent-swarm" / "orchestrate" / "SKILL.md"))
@@ -1118,9 +1177,11 @@ def install_workspace(workspace: Path, dry_run: bool = False, with_a01_complete_
     settings, grok_hook = _workspace_hooks(workspace)
     pairs = _workspace_copies(workspace)
     if dry_run:
-        for src, dest in pairs:
+        def announce_copy(src: Path, dest: Path) -> None:
             print(f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}")
-        print(f"dry-run: would set the UserPromptSubmit hook in {settings} (replacing existing ones): {hook_cmd}")
+
+        kernel.each_star(announce_copy, pairs)
+        print(f"dry-run: would set the swarm UserPromptSubmit hook in {settings} (other hooks are kept): {hook_cmd}")
         if with_a01_complete_hook:
             print(f"dry-run: would set the Stop (a01-complete) hook in {settings}: {complete_cmd}")
             print(f"dry-run: would write {grok_hook}: {hook_cmd} + Stop for on_a01_complete")
@@ -1130,11 +1191,14 @@ def install_workspace(workspace: Path, dry_run: bool = False, with_a01_complete_
                   "an earlier registration of it would be removed")
         return
     skills_src = ROOT / "skills"
-    for src, dest in pairs:
+
+    def install_copy(src: Path, dest: Path) -> None:
         if src.is_relative_to(skills_src):
             _write_text_nofollow(dest, src.read_text(encoding="utf-8").replace("$SWARM_ROOT", str(root)), workspace)
         else:
             _copy_file(src, dest, workspace)
+
+    kernel.each_star(install_copy, pairs)
     merge_claude_settings(workspace, settings, hook_cmd, with_a01_complete_hook)
     write_grok_hooks(workspace, grok_hook, hook_cmd, with_a01_complete_hook)
 
@@ -1194,8 +1258,7 @@ def main() -> int:
         if not problem:
             # T-07-18: a present hook file that is not a JSON object must not be replaced with {}.
             try:
-                for path in _workspace_hooks(workspace):
-                    _load_hook_config(path)
+                kernel.each(_load_hook_config, _workspace_hooks(workspace))
             except HookConfigError as exc:
                 problem = f"error: refusing to install into {workspace}: {exc}; nothing was written"
         if not problem and not args.no_substrate:
@@ -1238,9 +1301,8 @@ def main() -> int:
     CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
     GROK_DIR.mkdir(parents=True, exist_ok=True)
     changed, written, blocked = [], [], []
-    for agent in agents:
-        if not _agent_selected(agent, only):
-            continue
+
+    def write_agent(agent: dict) -> None:
         _write_or_check(CLAUDE_DIR / f"{agent['slug']}.md", render_claude(agent, defaults), args.check, changed, written, blocked)
         _write_or_check(GROK_DIR / f"{agent['slug']}.md", render_grok(agent, defaults), args.check, changed, written, blocked)
         _write_or_check(CURSOR_DIR / f"{agent['slug']}.md", render_cursor(agent, defaults), args.check, changed, written, blocked)
@@ -1248,15 +1310,25 @@ def main() -> int:
         _write_or_check(OMP_SKILLS_DIR / agent["slug"] / "SKILL.md", omp_skill(agent), args.check, changed, written, blocked)
         if agent["id"] == "A01":
             _write_or_check(OMP_SKILLS_DIR / "swarm-orchestrate" / "SKILL.md", swarm_orchestrate_skill(), args.check, changed, written, blocked)
+
+    kernel.each(write_agent, (a for a in agents if _agent_selected(a, only)))
     slug_selected = {a["slug"] for a in agents if _agent_selected(a, only)}
-    for skill in sources:
-        if only and skill.owner_dir != SHARED_OWNER and skill.owner_dir not in slug_selected:
-            continue
-        _write_or_check(OMP_SKILLS_DIR / skill.name / "SKILL.md", source_skill(skill), args.check, changed, written, blocked)
-    for rel in sorted(grok_files):
-        if not _grok_rel_selected(rel, agents, only):
-            continue
-        _write_or_check(ROOT / rel, grok_files[rel], args.check, changed, written, blocked)
+
+    def write_file(path: Path, content: str) -> None:
+        _write_or_check(path, content, args.check, changed, written, blocked)
+
+    kernel.each_star(
+        write_file,
+        (
+            (OMP_SKILLS_DIR / skill.name / "SKILL.md", source_skill(skill))
+            for skill in sources
+            if not only or skill.owner_dir == SHARED_OWNER or skill.owner_dir in slug_selected
+        ),
+    )
+    kernel.each_star(
+        write_file,
+        ((ROOT / rel, grok_files[rel]) for rel in sorted(grok_files) if _grok_rel_selected(rel, agents, only)),
+    )
     refused = []
     if blocked and not args.check:
         # A symlinked, hardlinked or swapped file was in the write set. Do not prune; the directory
@@ -1273,11 +1345,14 @@ def main() -> int:
         grok_removable, grok_refused = _grokbot_orphans(lane_dirs)
         removable += grok_removable
         refused += grok_refused
-        for orphan in removable:
+
+        def prune_orphan(orphan: Path) -> None:
             changed.append(str(orphan.relative_to(ROOT)))
             if not args.check:
                 _unlink_orphan(orphan)
                 written.append(f"removed {orphan.relative_to(ROOT)}")
+
+        kernel.each(prune_orphan, removable)
         changed += [str(p.relative_to(ROOT)) for p in refused]
     if args.check:
         print("stale:" if changed else "up-to-date", ", ".join(changed))

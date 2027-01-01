@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding, derive_verdict  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 HEX_RE = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")  # always used with fullmatch
 ALIAS_RE = re.compile(r"^\{([^}]+)\}$")
@@ -74,18 +75,18 @@ def walk(node, path: list[str], inherited: str | None, out: dict):
                                "explicit_type": "$type" in node}
         return
     group_type = node.get("$type", inherited)
-    for k, v in node.items():
-        if not k.startswith("$"):
-            walk(v, path + [k], group_type, out)
+
+    # A comprehension, not a kernel helper: it adds no frame per level, so the recursion limit stays one frame per nesting.
+    [walk(v, path + [k], group_type, out) for k, v in node.items() if not k.startswith("$")]
 
 
 def resolve(value, tokens: dict, depth=0):
-    while isinstance(value, str) and ALIAS_RE.match(value) and depth < 10:
-        ref = ALIAS_RE.match(value).group(1)
-        if ref not in tokens:
-            return None
-        value, depth = tokens[ref]["value"], depth + 1
-    return value
+    """Follow an alias chain, at most 10 hops; None when it names a missing token."""
+    match = ALIAS_RE.match(value) if isinstance(value, str) and depth < 10 else None
+    if match is None:
+        return value
+    ref = match.group(1)
+    return resolve(tokens[ref]["value"], tokens, depth + 1) if ref in tokens else None
 
 
 def check_file(path: Path, args, findings: list, fid) -> dict:
@@ -98,37 +99,46 @@ def check_file(path: Path, args, findings: list, fid) -> dict:
     tokens: dict = {}
     walk(data, [], None, tokens)
     colours = {}
-    for name, t in tokens.items():
+
+    def check_token(name: str, t: dict) -> None:
         if t["type"] is None:
             findings.append(make_finding(fid(), "minor", "schema", f"{name}: no $type (own or inherited)", location=loc))
         val = resolve(t["value"], tokens)
         if val is None:
             findings.append(make_finding(fid(), "major", "alias", f"{name}: alias {t['value']} does not resolve", location=loc))
-            continue
+            return
         if t["type"] == "color":
             if isinstance(val, str) and _is_hex(val):
                 colours[name] = val
             else:
                 findings.append(make_finding(fid(), "major", "color", f"{name}: invalid colour value {val!r}", location=loc))
+
+    kernel.each_star(check_token, tokens.items())
     if not tokens:
         findings.append(make_finding(fid(), "minor", "schema", "no tokens ($value leaves) found", location=loc))
     bg_name = args.background or next((n for n in colours if any(h in n.lower() for h in BG_HINTS)), None)
     pairs = []
     if bg_name and bg_name in colours:
         bg = colours[bg_name]
-        for name, val in colours.items():
-            if name == bg_name or any(h in name.lower() for h in BG_HINTS):
-                continue
+
+        def check_pair(name: str, val: str) -> None:
             try:
                 ratio = contrast(val, bg)
             except ValueError as exc:  # unreachable while _is_hex gates colours; a finding, never a crash for the whole file
                 findings.append(make_finding(fid(), "major", "color", f"{name}: {exc}", location=loc))
-                continue
+                return
             pairs.append({"fg": name, "bg": bg_name, "ratio": ratio, "aa": ratio >= args.min_ratio})
             if ratio < args.min_ratio:
                 findings.append(make_finding(fid(), "major", "contrast",
                                              f"{name} ({val}) on {bg_name} ({bg}) = {ratio}:1 < {args.min_ratio}:1",
                                              location=loc, owner_suggestion="A04"))
+
+        foreground = (
+            (name, val)
+            for name, val in colours.items()
+            if name != bg_name and not any(h in name.lower() for h in BG_HINTS)
+        )
+        kernel.each_star(check_pair, foreground)
     elif args.background:
         findings.append(make_finding(fid(), "major", "input", f"background token {args.background!r} not found", location=loc))
     return {"file": loc, "tokens": len(tokens), "colours": len(colours), "background": bg_name, "contrast": pairs}
@@ -167,8 +177,7 @@ def run(args, ctx) -> dict:
         if not files:
             return {"status": "ok", "summary": "no design-token files (*tokens*.json) found", "files": [],
                     "findings": [], "verdict": "pass"}
-        for f in files:
-            reports.append(check_file(f, args, findings, fid))
+        reports.extend(check_file(f, args, findings, fid) for f in files)
     verdict = derive_verdict(findings)
     return {"status": "ok" if verdict == "pass" else "fail", "verdict": verdict, "files": reports, "findings": findings,
             "summary": f"ux tokens {verdict.upper()} — {len(reports)} check(s), {len(findings)} finding(s)"}

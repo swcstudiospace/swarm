@@ -47,9 +47,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from swarm.atomic_file import write_text_atomic
+from swarm.atomic_file import dir_lock, write_text_atomic
 from swarm.errors import ErrorCode, SwarmError
 from swarm.lease_contract import DEFAULT_TTL_S, MAX_TTL_S, MIN_TTL_S
+from swarm.continuum import kernel
 
 CONTRACT_VERSION = "swarm-foreign-dispatch.v1"
 
@@ -85,10 +86,10 @@ def clamp_ttl(ttl_s: int) -> int:
     return max(MIN_TTL_S, min(MAX_TTL_S, ttl_s))
 
 
-def dispatch_id_for(correlation_id: str, node_id: str, attempt: int) -> str:
-    """The deterministic dispatch id for one attempt of one node."""
+def dispatch_id_for(correlation_id: str, node_id: str, attempt: int, rework_loops: int = 0) -> str:
+    """The deterministic dispatch id for one attempt of one node. A rework keeps the attempt, so it adds its loop."""
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in f"{node_id}")
-    return f"fd-{safe}-a{attempt}"
+    return f"fd-{safe}-a{attempt}" + (f".r{rework_loops}" if rework_loops else "")
 
 
 def build_dispatch(
@@ -102,8 +103,12 @@ def build_dispatch(
     acceptance: Any = (),
     now: datetime,
     ttl_s: int = DEFAULT_TTL_S,
+    rework_loops: int = 0,
+    claim_window_s: float = 0,
 ) -> dict[str, Any]:
-    """Validate inputs and build one dispatch envelope (fail-closed)."""
+    """Validate inputs and build one dispatch envelope (fail-closed).
+
+    The offer can be claimed for the lease TTL after `now`, or for `claim_window_s` when that is longer."""
     if not isinstance(executor, Mapping):
         raise SwarmError(ErrorCode.E_INPUT, "executor must be a mapping naming a foreign executor")
     kind = executor.get("kind")
@@ -120,7 +125,7 @@ def build_dispatch(
     ttl = clamp_ttl(ttl_s)
     return {
         "contract": CONTRACT_VERSION,
-        "dispatch_id": dispatch_id_for(correlation_id, node_id, attempt),
+        "dispatch_id": dispatch_id_for(correlation_id, node_id, attempt, rework_loops),
         "correlation_id": str(correlation_id),
         "graph_id": str(graph_id) if graph_id is not None else None,
         "node_id": str(node_id),
@@ -132,6 +137,7 @@ def build_dispatch(
             "command": command,
         },
         "lease": {"ttl_s": ttl},
+        "claim_window_s": max(ttl, math.ceil(claim_window_s)),
         "offered_at": _iso(now),
     }
 
@@ -168,6 +174,9 @@ class OutboxSurface:
     def _result_path(self, dispatch_id: str) -> Path:
         return self.root / f"{dispatch_id}.result.json"
 
+    def _withdrawn_path(self, dispatch_id: str) -> Path:
+        return self.root / f"{dispatch_id}.withdrawn.json"
+
     @staticmethod
     def _read_json(path: Path) -> dict[str, Any] | None:
         try:
@@ -195,20 +204,32 @@ class OutboxSurface:
         if not self.root.is_dir():
             return []
         return sorted(p.name[:-len(".json")] for p in self.root.glob("*.json")
-                      if not p.name.endswith((".claim.json", ".result.json")))
+                      if not p.name.endswith((".claim.json", ".result.json", ".withdrawn.json")))
 
     def envelope(self, dispatch_id: str) -> dict[str, Any] | None:
         got = self._read_json(self._envelope_path(dispatch_id))
         return got if got is not None else None
 
+    def withdraw(self, dispatch_id: str, *, now: datetime) -> None:
+        """Swarm stopped waiting: nobody may claim this offer any more."""
+        write_text_atomic(self._withdrawn_path(dispatch_id),
+                          json.dumps({"dispatch_id": dispatch_id, "withdrawn_at": _iso(now)}) + "\n")
+
     # -- foreign side -----------------------------------------------
     def claim(self, dispatch_id: str, claimed_by: str, *, now: datetime,
               ttl_s: int | None = None) -> dict[str, Any] | None:
-        """Claim a dispatch (first claim wins). None when not claimable."""
+        """Claim a dispatch (first claim wins; an expired claim may be taken over). None when not claimable."""
         envelope = self.envelope(dispatch_id)
         if envelope is None or self._read_json(self._result_path(dispatch_id)) is not None:
             return None
-        ttl = clamp_ttl(ttl_s if ttl_s is not None else envelope.get("lease", {}).get("ttl_s", DEFAULT_TTL_S))
+        if self._withdrawn_path(dispatch_id).exists():
+            return None
+        lease_ttl = envelope.get("lease", {}).get("ttl_s", DEFAULT_TTL_S)
+        offered = _parse_iso(envelope.get("offered_at"))
+        window = envelope.get("claim_window_s", lease_ttl)
+        if offered is None or now > offered + timedelta(seconds=window):
+            return None
+        ttl = clamp_ttl(ttl_s if ttl_s is not None else lease_ttl)
         claim = {
             "dispatch_id": dispatch_id,
             "claimed_by": str(claimed_by),
@@ -216,26 +237,34 @@ class OutboxSurface:
             "expires_at": _iso(now + timedelta(seconds=ttl)),
             "ttl_s": ttl,
         }
+        text = json.dumps(claim, indent=2, ensure_ascii=False) + "\n"
         try:
             fd = os.open(self._claim_path(dispatch_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            return None
+            with dir_lock(self.root):  # one taker per expired claim; a holder's heartbeat or result waits
+                held = self._read_json(self._claim_path(dispatch_id))
+                expires = _parse_iso((held or {}).get("expires_at"))
+                if expires is None or now <= expires or self._result_path(dispatch_id).exists():
+                    return None
+                write_text_atomic(self._claim_path(dispatch_id), text)
+            return claim
         except OSError:
             return None
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
+            handle.write(text)
         return claim
 
     def heartbeat(self, dispatch_id: str, claimed_by: str, *, now: datetime) -> dict[str, Any] | None:
         """Extend the claim's expiry (holder only). None when not held."""
-        claim = self._read_json(self._claim_path(dispatch_id))
-        if claim is None or claim.get("claimed_by") != claimed_by:
-            return None
-        raw_ttl = claim.get("ttl_s")
-        ttl = int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else DEFAULT_TTL_S
-        claim["expires_at"] = _iso(now + timedelta(seconds=ttl))
-        claim["last_heartbeat_at"] = _iso(now)
-        write_text_atomic(self._claim_path(dispatch_id), json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
+        with dir_lock(self.root):
+            claim = self._read_json(self._claim_path(dispatch_id))
+            if claim is None or claim.get("claimed_by") != claimed_by:
+                return None
+            raw_ttl = claim.get("ttl_s")
+            ttl = int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else DEFAULT_TTL_S
+            claim["expires_at"] = _iso(now + timedelta(seconds=ttl))
+            claim["last_heartbeat_at"] = _iso(now)
+            write_text_atomic(self._claim_path(dispatch_id), json.dumps(claim, indent=2, ensure_ascii=False) + "\n")
         return claim
 
     def complete(self, dispatch_id: str, claimed_by: str, result: Mapping[str, Any], *,
@@ -258,7 +287,10 @@ class OutboxSurface:
             "completed_by": claimed_by,
             "completed_at": _iso(now),
         }
-        write_text_atomic(self._result_path(dispatch_id), json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+        with dir_lock(self.root):
+            if (self._read_json(self._claim_path(dispatch_id)) or {}).get("claimed_by") != claimed_by:
+                raise SwarmError(ErrorCode.E_CONTRACT, f"dispatch {dispatch_id} is not held by {claimed_by!r}")
+            write_text_atomic(self._result_path(dispatch_id), json.dumps(record, indent=2, ensure_ascii=False) + "\n")
         return record
 
     # -- shared reads -------------------------------------------------
@@ -521,8 +553,8 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
         return [_freeze_json_like(item, f"{path}[{index}]", depth + 1, budget)
                 for index, item in enumerate(list(value))]
     if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for key, item in list(value.items()):
+
+        def checked_key(key: Any) -> str:
             if not isinstance(key, str):
                 raise ForeignEnvelopeError(
                     f"foreign dispatch payload {path} keys must be strings, got {type(key).__name__}")
@@ -531,8 +563,10 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
                     f"foreign dispatch payload {path} key exceeds {MAX_PAYLOAD_STRING_CHARS} characters")
             _charge_chars(len(key))
             _require_utf8_encodable(str(key), path)
-            frozen[str(key)] = _freeze_json_like(item, f"{path}.{key}", depth + 1, budget)
-        return frozen
+            return str(key)
+
+        return {checked_key(key): _freeze_json_like(item, f"{path}.{key}", depth + 1, budget)
+                for key, item in list(value.items())}
     raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
 
 
@@ -624,15 +658,11 @@ def _positional_arity(capability: Callable[..., Any]) -> tuple[int, bool]:
         signature = inspect.signature(capability)
     except (TypeError, ValueError):
         return 0, False
-    explicit = 0
-    for param in signature.parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return explicit, True
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            explicit += 1
-        elif param.kind is inspect.Parameter.VAR_KEYWORD:
-            break
-    return explicit, False
+    # Signature orders positional parameters before *args, keyword-only ones and **kwargs.
+    kinds = [param.kind for param in signature.parameters.values()]
+    explicit = sum(
+        kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) for kind in kinds)
+    return explicit, inspect.Parameter.VAR_POSITIONAL in kinds
 
 
 def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
@@ -697,7 +727,10 @@ def _check_payload_bounds(value: Any) -> None:
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements")
         stack.append((child, depth))
 
-    while stack:
+    def scan_next() -> bool | None:
+        nonlocal chars
+        if not stack:
+            return True
         item, depth = stack.pop()
         if depth > MAX_PAYLOAD_DEPTH:
             raise ForeignEnvelopeError(
@@ -713,7 +746,10 @@ def _check_payload_bounds(value: Any) -> None:
             except Exception as exc:
                 raise ForeignEnvelopeError(
                     "foreign dispatch payload mapping is not iterable") from exc
-            for key, sub in pairs:
+
+            def scan_entry(entry: tuple[Any, Any]) -> None:
+                nonlocal chars
+                key, sub = entry
                 if isinstance(key, str):
                     chars += len(key)
                 elif isinstance(key, bool) or key is None:
@@ -731,11 +767,12 @@ def _check_payload_bounds(value: Any) -> None:
                     raise ForeignEnvelopeError(
                         f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
                 _push(sub, depth + 1)
+
+            kernel.each(scan_entry, pairs)
         elif isinstance(item, (list, tuple)):
             # Tuples are counted here (bounded) then fail-closed in
             # _freeze_json_like as not JSON-like.
-            for sub in item:
-                _push(sub, depth + 1)
+            kernel.each(lambda sub: _push(sub, depth + 1), item)
         elif isinstance(item, bool) or item is None:
             chars += 4
         elif isinstance(item, int):
@@ -753,6 +790,9 @@ def _check_payload_bounds(value: Any) -> None:
         if chars > MAX_PAYLOAD_TOTAL_CHARS:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
+        return None
+
+    kernel.unfold(scan_next)
 
 
 def _idempotency_key_for(source: str, operation: str, payload: Any) -> str:
@@ -816,10 +856,12 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     # keys, so stop at one past that instead of materialising a set of
     # an attacker-controlled mapping with millions of keys (pre-auth).
     fields: set[Any] = set()
-    for field in envelope.keys():
-        fields.add(field)
-        if len(fields) > len(RECEIVE_FIELDS):
-            break
+
+    def overflows(key: Any) -> bool | None:
+        fields.add(key)
+        return True if len(fields) > len(RECEIVE_FIELDS) else None
+
+    kernel.first(overflows, envelope.keys())
     if fields != RECEIVE_FIELDS:
         raise ForeignEnvelopeError(
             f"foreign dispatch envelope fields must be exactly {sorted(RECEIVE_FIELDS)}, "
@@ -1110,7 +1152,8 @@ class ForeignReceiver:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
         frozen: dict[str, frozenset[str]] = {}
-        for source, operations in allowed.items():
+
+        def allow_source(source: str, operations: Collection[str]) -> None:
             if not isinstance(source, str) or not source.strip():
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
@@ -1121,12 +1164,15 @@ class ForeignReceiver:
                                  f"ForeignReceiver: duplicate allowlist source after stripping whitespace: {_safe_desc(source)}")
             if isinstance(operations, (str, bytes)) or not isinstance(operations, Collection):
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {_safe_desc(source)} must be a collection of strings, got {_safe_desc(operations)}")
-            ops: set[str] = set()
-            for operation in operations:
+
+            def operation_name(operation: str) -> str:
                 if not isinstance(operation, str) or not operation.strip():
                     raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {_safe_desc(operation)}")
-                ops.add(operation.strip())
-            frozen[stripped_source] = frozenset(ops)
+                return operation.strip()
+
+            frozen[stripped_source] = frozenset(operation_name(operation) for operation in operations)
+
+        kernel.each_star(allow_source, allowed.items())
         if not callable(capability):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: capability must be callable")
         if clock is not None and not callable(clock):
@@ -1157,7 +1203,8 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
         frozen_secrets: dict[str, bytes] = {}
-        for source, secret in secrets.items():
+
+        def add_secret(source: str, secret: str | bytes) -> None:
             if not isinstance(source, str) or not source.strip():
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: secret source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
@@ -1165,6 +1212,8 @@ class ForeignReceiver:
                 raise SwarmError(ErrorCode.E_INPUT,
                                  f"ForeignReceiver: duplicate secret source after stripping whitespace: {_safe_desc(source)}")
             frozen_secrets[stripped_source] = _secret_bytes(secret)
+
+        kernel.each_star(add_secret, secrets.items())
         if set(frozen_secrets) != set(frozen):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: secrets must cover exactly the allowlisted sources "
@@ -1485,16 +1534,20 @@ class ForeignReceiver:
                 except RuntimeError:
                     raise SwarmError(ErrorCode.E_CAPACITY,
                                      "ForeignReceiver: replay store changed during admission; refusing") from None
-                for seen_sig, seen_deadline in _seen_items:
+
+                def prune_or_schedule(seen_sig: str, seen_deadline: Any) -> None:
+                    nonlocal next_deadline
                     try:
                         expired = seen_deadline < now
                     except TypeError:
-                        continue
+                        return
                     if expired:
                         self._seen_signatures.pop(seen_sig, None)
                     elif isinstance(seen_deadline, (int, float)) and not isinstance(seen_deadline, bool) \
                             and seen_deadline < next_deadline:
                         next_deadline = float(seen_deadline)
+
+                kernel.each_star(prune_or_schedule, _seen_items)
                 self._replay_next_prune_at = next_deadline
             if len(self._seen_signatures) >= self._max_replay_entries:
                 raise SwarmError(ErrorCode.E_CAPACITY,
@@ -1527,10 +1580,10 @@ class ForeignReceiver:
             # (at-most-once). Any arity: refuse while its timed-out
             # zombie is still alive (fresh-deadline retry race).
             _logical_key = _idempotency_key_for(source, operation, payload)
-            for _k in [k for k, w in self._timed_out_workers.items() if not w.is_alive()]:
-                del self._timed_out_workers[_k]
-            for _k in [k for k, exp in self._timed_out_keys.items() if exp <= now]:
-                del self._timed_out_keys[_k]
+            kernel.each(self._timed_out_workers.__delitem__,
+                        [k for k, w in self._timed_out_workers.items() if not w.is_alive()])
+            kernel.each(self._timed_out_keys.__delitem__,
+                        [k for k, exp in self._timed_out_keys.items() if exp <= now])
             if _logical_key in self._timed_out_workers:
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: identical dispatch already timed out and its worker "
@@ -1574,16 +1627,19 @@ class ForeignReceiver:
         try:
             remaining = deadline - now
             slice_s = min(max(remaining, 0.001), 0.05)
-            while worker.is_alive():
-                worker.join(timeout=slice_s)
-                if not worker.is_alive():
-                    break
+
+            def supervise(watched: threading.Thread) -> threading.Thread | kernel.Land[None]:
+                if not watched.is_alive():
+                    return kernel.Land(None)
+                watched.join(timeout=slice_s)
+                if not watched.is_alive():
+                    return kernel.Land(None)
                 checked = self._now()
                 if checked > deadline:
                     cancel.set()
-                    worker.join(timeout=0.05)
-                    if not worker.is_alive():
-                        break
+                    watched.join(timeout=0.05)
+                    if not watched.is_alive():
+                        return kernel.Land(None)
                     finished_at_boundary = False
                     with self._worker_lock:
                         if self._active_worker is worker:
@@ -1606,10 +1662,13 @@ class ForeignReceiver:
                                 # timed-out zombie may still side-effect,
                                 # so verbatim replay must stay refused.
                     if finished_at_boundary:
-                        break
+                        return kernel.Land(None)
                     raise ForeignTimeoutError(
                         f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                         f"capability did not return before deadline {deadline!r} (now {checked!r})")
+                return watched
+
+            kernel.drive(supervise, worker)
             with self._worker_lock:
                 try:
                     finished = outcome.get("finished_at")

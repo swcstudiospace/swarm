@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+from functools import partial, reduce
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -28,6 +29,7 @@ from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import agent_finding, check_per_target_keys, issue_gate, load_per_target  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h"}
 TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.[a-z]+$|(^|/)test_[^/]+\.py$")
@@ -38,7 +40,7 @@ CODE_LIKE_RE = re.compile(r"^\s*(#|//)\s*(if|for|while|return|import|from|def|cl
 SECRET_RES = [re.compile(p) for p in (
     r"AKIA[0-9A-Z]{16}", r"\bgh[pousr]_[A-Za-z0-9]{36,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"\bxox[baprs]-[0-9A-Za-z-]{10,}", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
+    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]")]
 PLACEHOLDER_RE = re.compile(r"(?i)example|placeholder|xxx|changeme|dummy|redacted|<[^>]*>|\$\{|\{\{|your[_-]|\.\.\.|…|\*{3}")
 CONTROL_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -47,13 +49,28 @@ def _entropy(s: str) -> float:
     return -sum((c / len(s)) * math.log2(c / len(s)) for c in {ch: s.count(ch) for ch in s}.values())
 
 
+# Repository config and .gitattributes must not choose what the gate reads: no external or textconv driver, every file as
+# text, fixed prefixes, unmerged hunks and paths relative to --root.
+GIT_DIFF = ["git", "-c", "core.quotePath=false", "diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff",
+            "--no-textconv", "--text", "--submodule=short", "--relative", "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def _git_output(root: Path, cmd: list[str]) -> bytes:
+    """The stdout bytes of a git command. A failed command is an error, never an empty change set."""
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, timeout=600)
+    if proc.returncode:
+        # One line: git echoes ref and file names, which must not forge log lines.
+        stderr = " ".join(proc.stderr.decode("utf-8", "replace").split())[-300:]
+        raise SwarmError(ErrorCode.E_DEP, f"git failed (exit {proc.returncode}): {stderr}")
+    return proc.stdout
+
+
 def resolve_base(root: Path, requested: str | None) -> str | None:
     if not which("git") or sh(["git", "rev-parse", "--is-inside-work-tree"], cwd=root).returncode != 0:
         return None
-    for cand in ([requested] if requested else ["HEAD~1", "origin/main"]):
-        if sh(["git", "rev-parse", "--verify", "-q", f"{cand}^{{commit}}"], cwd=root).returncode == 0:
-            return cand
-    return None
+    candidates = [requested] if requested else ["HEAD~1", "origin/main"]
+    return next((cand for cand in candidates
+                 if sh(["git", "rev-parse", "--verify", "-q", f"{cand}^{{commit}}"], cwd=root).returncode == 0), None)
 
 
 def resolve_subject_paths(root: Path, raw_paths: list[str] | None) -> list[Path] | None:
@@ -64,9 +81,8 @@ def resolve_subject_paths(root: Path, raw_paths: list[str] | None) -> list[Path]
     if not raw_paths:
         return None
     root_resolved = root.resolve()
-    resolved: list[Path] = []
-    seen: set[Path] = set()
-    for raw in raw_paths:
+
+    def subject(raw: str) -> Path:
         if not isinstance(raw, str) or not raw.strip():
             raise SwarmError(ErrorCode.E_INPUT, "--path requires a non-empty path relative to --root")
         candidate = Path(raw)
@@ -82,30 +98,20 @@ def resolve_subject_paths(root: Path, raw_paths: list[str] | None) -> list[Path]
             raise SwarmError(ErrorCode.E_INPUT, f"--path {raw!r} leaves the repository root")
         if not target.exists():
             raise SwarmError(ErrorCode.E_INPUT, f"--path {raw!r} does not exist under {root_resolved}")
-        if target not in seen:
-            seen.add(target)
-            resolved.append(target)
-    return resolved
+        return target
+
+    return list(dict.fromkeys(map(subject, raw_paths)))
 
 
 def _rel_in_scopes(rel: str, scopes: list[str]) -> bool:
     rel_path = Path(rel)
-    for scope in scopes:
-        if scope in ("", "."):
-            return True
-        scope_path = Path(scope)
-        if rel_path == scope_path or scope_path in rel_path.parents:
-            return True
-    return False
+    return any(scope in ("", ".") or (scope_path := Path(scope)) == rel_path or scope_path in rel_path.parents
+               for scope in scopes)
 
 
 def _subject_rels(root: Path, scopes: list[Path]) -> list[str]:
     root_resolved = root.resolve()
-    rels = []
-    for scope in scopes:
-        rel = scope.relative_to(root_resolved).as_posix()
-        rels.append("." if rel == "" else rel)
-    return rels
+    return [scope.relative_to(root_resolved).as_posix() or "." for scope in scopes]
 
 
 def collect_changes(root: Path, base: str | None, scopes: list[str] | None = None) -> dict[str, dict]:
@@ -118,58 +124,82 @@ def collect_changes(root: Path, base: str | None, scopes: list[str] | None = Non
 
     def whole(p: Path, rel: str):
         try:
-            text = p.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            data = p.read_bytes()
+        except OSError:
+            data = None
+        # Text is analysed whatever its encoding. Only a file that is not source, not UTF-8 and holds a NUL is binary.
+        # Invalid UTF-8 is tested by a strict decode, never by U+FFFD in the replacement text: a literal U+FFFD in a
+        # valid UTF-8 file is text, and a valid UTF-8 file (NUL included) is analysed.
+        if data is None:
+            changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
+            return
+        try:
+            data.decode("utf-8")
+            undecodable = False
+        except UnicodeDecodeError:
+            undecodable = True
+        text = data.decode("utf-8", "replace")
+        if p.suffix not in CODE_EXTS and b"\0" in data and undecodable:
             changes[rel] = {"added": 0, "deleted": 0, "lines": [], "binary": True}
             return
         lines = text.splitlines()
         changes[rel] = {"added": len(lines), "deleted": 0, "lines": list(enumerate(lines, 1)), "binary": False}
 
     if base is None:
-        for p in iter_files(root):
+        def take_tree_file(p: Path) -> None:
             rel = p.relative_to(root).as_posix()
-            if scopes is not None and not _rel_in_scopes(rel, scopes):
-                continue
-            whole(p, rel)
+            if scopes is None or _rel_in_scopes(rel, scopes):
+                whole(p, rel)
+
+        kernel.each(take_tree_file, iter_files(root))
         # An explicit file inside a directory the whole-tree walk skips is still in scope.
         if scopes is not None:
-            for rel in scopes:
-                if rel in ("", ".") or rel in changes:
-                    continue
-                target = root / rel
-                if target.is_file():
+            def take_scoped_file(rel: str) -> None:
+                if rel not in ("", ".") and rel not in changes and (target := root / rel).is_file():
                     whole(target, rel)
+
+            kernel.each(take_scoped_file, scopes)
         return changes
     end = ["--", "."] if scopes is None else ["--", *(f":(literal){rel}" for rel in scopes)]
-    diff = sh(["git", "diff", "-U0", "--no-color", base, *end], cwd=root).stdout
-    cur, new_no = None, 0
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            rel = line[4:].removeprefix("b/").strip()
+    diff = _git_output(root, [*GIT_DIFF, base, *end])
+    cur, new_no, is_code = None, 0, False
+    # Split on "\n" only: a line holding "\r" or a form feed stays one diff line, so none of it is dropped.
+    def take_diff_line(line: bytes) -> None:
+        nonlocal cur, is_code, new_no
+        if line.startswith(b"+++ "):
+            rel = os.fsdecode(line[4:]).removeprefix("b/").strip()
+            is_code = Path(rel).suffix in CODE_EXTS
             cur = changes.setdefault(rel, {"added": 0, "deleted": 0, "lines": [], "binary": False}) if rel != "/dev/null" else None
-        elif line.startswith("@@") and cur is not None:
-            m = re.search(r"\+(\d+)", line)
+        elif cur is None:
+            return
+        elif line.startswith(b"@@"):
+            m = re.search(rb"\+(\d+)", line)
             new_no = int(m.group(1)) if m else 0
-        elif cur is not None and line.startswith("+") and not line.startswith("+++"):
+        elif line.startswith(b"+") and not line.startswith(b"+++"):
+            cur["binary"] |= not is_code and b"\0" in line
             cur["added"] += 1
-            cur["lines"].append((new_no, line[1:]))
+            cur["lines"] += [(new_no, part) for part in line[1:].decode("utf-8", "replace").splitlines() or [""]]
             new_no += 1
-        elif cur is not None and line.startswith("-") and not line.startswith("---"):
+        elif line.startswith(b"-") and not line.startswith(b"---"):
+            cur["binary"] |= not is_code and b"\0" in line
             cur["deleted"] += 1
-        elif line.startswith("Binary files") and cur is not None:
-            cur["binary"] = True
+
+    kernel.each(take_diff_line, diff.split(b"\n"))
+
+    def blank_binary(change: dict) -> None:
+        if change["binary"]:
+            change.update(added=0, deleted=0, lines=[])
+
+    kernel.each(blank_binary, changes.values())
     skip = {".swarm", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
     # `-z`: names come back as raw bytes, not quoted octal; decoded with the filesystem encoding so the real path is read.
-    if scopes is None:
-        listed = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "."], cwd=root, capture_output=True, timeout=600).stdout
-    else:
-        listed = subprocess.run(
-            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", *(f":(literal){rel}" for rel in scopes)],
-            cwd=root, capture_output=True, timeout=600).stdout
-    for raw in listed.split(b"\0"):
-        rel = os.fsdecode(raw)
+    listed = _git_output(root, ["git", "ls-files", "-z", "--others", "--exclude-standard", *end])
+
+    def take_untracked(rel: str) -> None:
         if rel and not skip & set(Path(rel).parts) and (scopes is None or _rel_in_scopes(rel, scopes)):
             whole(root / rel, rel)
+
+    kernel.each(take_untracked, map(os.fsdecode, listed.split(b"\0")))
     if scopes is not None:
         changes = {rel: ch for rel, ch in changes.items() if _rel_in_scopes(rel, scopes)}
     return changes
@@ -183,20 +213,26 @@ def mechanical_checks(changes: dict[str, dict], max_lines: int, self_path: Path,
         findings.append(make_finding(f"RF-{n[0]:03d}", sev, kind, summary, evidence=evidence, location=loc,
                                      owner_suggestion="A05"))
 
-    src_changed, tests_changed = False, False
-    for rel, ch in sorted(changes.items()):
+    def report_secret(loc: str, match: re.Match[str]) -> None:
+        val = match.group(match.lastindex or 0)
+        if PLACEHOLDER_RE.search(val) or (match.lastindex and _entropy(val) < 3.2):
+            return
+        add("major", "secret", "secret-looking string added (value redacted)", loc, f"value not recorded ({len(val)} chars)")
+
+    def check_file(rel: str, ch: dict) -> None:
         ext = Path(rel).suffix
-        is_code, is_test = ext in CODE_EXTS, bool(TEST_RE.search(rel))
-        src_changed |= is_code and not is_test
-        tests_changed |= is_test
+        is_code = ext in CODE_EXTS
         if ch.get("binary"):
             add("info", "structure", "binary/undecodable file — structural checks only", rel)
-            continue
+            return
         if ch["added"] + ch["deleted"] > max_lines:
             add("major", "size", f"{ch['added'] + ch['deleted']} changed lines exceeds {max_lines}; request a split", rel)
-        run, self_file = 0, (root / rel).resolve() == self_path
+        self_file = (root / rel).resolve() == self_path
         cli = ext != ".py" or any("__main__" in t or "argparse" in t for _, t in ch["lines"])
-        for no, text in ch["lines"]:
+
+        def check_line(run: int, line: tuple[int, str]) -> int:
+            """Check one added line; the answer is the length of the commented-out code run that ends here."""
+            no, text = line
             loc = f"{rel}:{no}"
             if CONTROL_RE.search(text):
                 add("major", "encoding", "invisible/bidi control character (possible Trojan-source)", loc)
@@ -207,13 +243,15 @@ def mechanical_checks(changes: dict[str, dict], max_lines: int, self_path: Path,
             run = run + 1 if (is_code and CODE_LIKE_RE.match(text)) else 0
             if run == 3:
                 add("minor", "dead-code", "commented-out code block (>=3 lines)", loc)
-            for rx in SECRET_RES if not self_file else ():
-                m = rx.search(text)
-                if m:
-                    val = m.group(m.lastindex or 0)
-                    if PLACEHOLDER_RE.search(val) or (m.lastindex and _entropy(val) < 3.2):
-                        continue
-                    add("major", "secret", "secret-looking string added (value redacted)", loc, f"value not recorded ({len(val)} chars)")
+            if not self_file:
+                kernel.each(partial(report_secret, loc), filter(None, (rx.search(text) for rx in SECRET_RES)))
+            return run
+
+        reduce(check_line, ch["lines"], 0)
+
+    kernel.each_star(check_file, sorted(changes.items()))
+    src_changed = any(Path(rel).suffix in CODE_EXTS and not TEST_RE.search(rel) for rel in changes)
+    tests_changed = any(TEST_RE.search(rel) for rel in changes)
     if src_changed and not tests_changed:
         add("minor", "coverage", "source files changed but no test files changed", "tests/")
     return findings

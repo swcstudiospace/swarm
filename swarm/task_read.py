@@ -154,17 +154,13 @@ def _join_value_options(argv: list[str]) -> list[str]:
     """Rewrite `--opt value` pairs to `--opt=value` so dash-led values
     (``--limit --5``, ``--task-id --help``) reach validation as values
     instead of tripping argparse's option detection (exit 2)."""
-    out: list[str] = []
-    i = 0
-    while i < len(argv):
-        tok = argv[i]
-        if tok in _VALUE_OPTIONS and i + 1 < len(argv):
-            out.append(f"{tok}={argv[i + 1]}")
-            i += 2
-        else:
-            out.append(tok)
-            i += 1
-    return out
+    tokens = iter(argv)
+    missing = object()  # unique sentinel: an actual None value token is consumed as --opt=None
+    # An option takes the following token as its value; a trailing option has none and passes through.
+    return [
+        tok if tok not in _VALUE_OPTIONS or (value := next(tokens, missing)) is missing else f"{tok}={value}"
+        for tok in tokens
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:

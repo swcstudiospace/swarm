@@ -16,9 +16,11 @@ import re
 from collections import Counter
 from collections.abc import Hashable, Iterable
 from datetime import date
+from itertools import accumulate, starmap
 from urllib.parse import unquote
 from typing import Any
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 CHANGELOG_ORDER = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
@@ -72,12 +74,9 @@ def _link_path(source: str, target: str) -> str | None:
     path = target.split("#", 1)[0].split("?", 1)[0]
     if not path:
         return source
-    segments = []
-    for segment in path.split("/"):
-        decoded = unquote(segment)
-        if "/" in decoded or "\\" in decoded or "\0" in decoded:
-            return _UNRESOLVABLE
-        segments.append(decoded)
+    segments = [unquote(segment) for segment in path.split("/")]
+    if any("/" in segment or "\\" in segment or "\0" in segment for segment in segments):
+        return _UNRESOLVABLE
     path = "/".join(segments)
     if path.startswith("/"):
         return posixpath.normpath(path.lstrip("/"))
@@ -86,11 +85,14 @@ def _link_path(source: str, target: str) -> str | None:
 
 def _with_parents(files: set[str]) -> set[str]:
     dirs: set[str] = set()
-    for path in files:
-        parent = posixpath.dirname(path)
-        while parent and parent not in dirs:
-            dirs.add(parent)
-            parent = posixpath.dirname(parent)
+
+    def climb(parent: str) -> str | kernel.Land[None]:
+        if not parent or parent in dirs:
+            return kernel.Land(None)
+        dirs.add(parent)
+        return posixpath.dirname(parent)
+
+    kernel.each(lambda path: kernel.drive(climb, posixpath.dirname(path)), files)
     return dirs
 
 
@@ -98,20 +100,15 @@ def docs_link_targets(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         files = {posixpath.normpath(path) for path in payload["files"]}
         known = files | _with_parents(files) | {"."}
-        checked = external = 0
-        broken: list[str] = []
-        for link in payload["links"]:
-            path = _link_path(posixpath.normpath(link["source"]), link["target"])
-            if path is None:
-                external += 1
-                continue
-            checked += 1
-            if path not in known:
-                broken.append(f"{link['source']} -> {link['target']}")
+        resolved = [
+            (link, _link_path(posixpath.normpath(link["source"]), link["target"])) for link in payload["links"]
+        ]
+        local = [(link, path) for link, path in resolved if path is not None]
+        broken = [f"{link['source']} -> {link['target']}" for link, path in local if path not in known]
         return {
             "state": "SUCCESS",
-            "checked": checked,
-            "external": external,
+            "checked": len(local),
+            "external": len(resolved) - len(local),
             "broken_count": len(broken),
             "broken": broken,
         }
@@ -130,11 +127,14 @@ def _heading_anchors(headings: list[str]) -> set[str]:
     """Anchors for ordered headings; repeated slugs get -1, -2 suffixes as GitHub does."""
     occurrences: dict[str, int] = {}
     anchors: set[str] = set()
-    for text in headings:
+
+    def add_anchor(text: str) -> None:
         base = _slug(text)
         seen = occurrences.get(base, 0)
         anchors.add(base if seen == 0 else f"{base}-{seen}")
         occurrences[base] = seen + 1
+
+    kernel.each(add_anchor, headings)
     return anchors
 
 
@@ -161,13 +161,8 @@ def docs_changelog_section_order(payload: dict[str, Any]) -> dict[str, Any]:
         known = [name for name in sections if name in rank]
         unknown = _unique(name for name in sections if name not in rank)
         duplicates = _unique(_duplicates(sections))
-        out_of_order: list[str] = []
-        highest = -1
-        for name in known:
-            if rank[name] < highest:
-                out_of_order.append(name)
-            highest = max(highest, rank[name])
-        out_of_order = _unique(out_of_order)
+        highest = accumulate((rank[name] for name in known), max)
+        out_of_order = _unique(name for name, top in zip(known, highest) if rank[name] < top)
         return {
             "state": "SUCCESS",
             "valid": not (unknown or duplicates or out_of_order),
@@ -182,17 +177,9 @@ def docs_changelog_section_order(payload: dict[str, Any]) -> dict[str, Any]:
 
 def docs_conventional_groups(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        counts = {"added": 0, "changed": 0, "fixed": 0, "other": 0}
-        breaking = 0
-        unparsed: list[str] = []
-        for subject in payload["subjects"]:
-            match = _CONVENTIONAL.match(subject)
-            if match is None:
-                unparsed.append(subject)
-                continue
-            counts[CONVENTIONAL_SECTION.get(match.group(1).lower(), "other")] += 1
-            if match.group(2):
-                breaking += 1
+        matches = [(subject, _CONVENTIONAL.match(subject)) for subject in payload["subjects"]]
+        parsed = [match for _, match in matches if match is not None]
+        counts = Counter(CONVENTIONAL_SECTION.get(match.group(1).lower(), "other") for match in parsed)
         return {
             "state": "SUCCESS",
             "total": len(payload["subjects"]),
@@ -200,8 +187,8 @@ def docs_conventional_groups(payload: dict[str, Any]) -> dict[str, Any]:
             "changed": counts["changed"],
             "fixed": counts["fixed"],
             "other": counts["other"],
-            "breaking": breaking,
-            "unparsed": unparsed,
+            "breaking": sum(1 for match in parsed if match.group(2)),
+            "unparsed": [subject for subject, match in matches if match is None],
         }
 
     return respond(payload, work, ("subjects",))
@@ -219,12 +206,15 @@ def _endpoint_key(text: str) -> tuple[str, str] | None:
 def _endpoint_map(entries: list[str]) -> dict[str, str] | None:
     """Normalized key mapped to first original text; None when an entry is malformed."""
     mapping: dict[str, str] = {}
-    for text in entries:
+
+    def add_or_reject(text: str) -> bool | None:
         parsed = _endpoint_key(text)
         if parsed is None:
-            return None
-        mapping.setdefault(parsed[0], parsed[1])
-    return mapping
+            return True
+        mapping.setdefault(*parsed)
+        return None
+
+    return None if kernel.first(add_or_reject, entries) else mapping
 
 
 def docs_api_endpoint_coverage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -289,18 +279,22 @@ def docs_stale_doc_age(payload: dict[str, Any]) -> dict[str, Any]:
         if as_of is None:
             return _invalid("as_of", "as_of must be a YYYY-MM-DD date")
         limit = payload["max_age_days"]
+
         stale: list[str] = []
         invalid: list[str] = []
         ages: list[int] = []
-        for doc in payload["docs"]:
+
+        def age_doc(doc: Any) -> None:
             verified = _parse_date(doc["last_verified"])
             if verified is None or verified > as_of:
                 invalid.append(doc["path"])
-                continue
+                return
             age = (as_of - verified).days
             ages.append(age)
             if age > limit:
                 stale.append(doc["path"])
+
+        kernel.each(age_doc, payload["docs"])
         total = len(payload["docs"])
         return {
             "state": "SUCCESS",
@@ -328,14 +322,13 @@ def docs_runbook_verified_ratio(payload: dict[str, Any]) -> dict[str, Any]:
         if not tier1:
             return _invalid("runbooks", "no tier-1 runbook supplied")
         limit = payload["max_age_days"]
-        unverified: list[str] = []
-        verified_count = 0
-        for rb in tier1:
+
+        def is_current(rb: Any) -> bool:
             verified = _parse_date(rb["last_verified"])
-            if verified is None or verified > as_of or (as_of - verified).days > limit:
-                unverified.append(rb["runbook_id"])
-            else:
-                verified_count += 1
+            return not (verified is None or verified > as_of or (as_of - verified).days > limit)
+
+        unverified = [rb["runbook_id"] for rb in tier1 if not is_current(rb)]
+        verified_count = len(tier1) - len(unverified)
         verified_pct = round(verified_count * 100 / len(tier1), 2)
         return {
             "state": "SUCCESS",
@@ -405,13 +398,13 @@ def docs_runbook_schema_check(payload: dict[str, Any]) -> dict[str, Any]:
             invalid.append({"runbook_id": runbook_id, "field": field, "reason": reason})
             bad_ids.add(runbook_id)
 
-        for index, rb in enumerate(payload["runbooks"]):
+        def check_runbook(index: int, rb: Any) -> dict[str, str] | None:
             rid = rb["runbook_id"]
             if not rid.strip():
                 return _invalid(f"runbooks[{index}].runbook_id", "runbook_id must not be blank")
             if rid in seen_ids:
                 problem(rid, "runbook_id", f"duplicate runbook_id {rid}")
-                continue
+                return None
             seen_ids.add(rid)
             if _blank(rb.get("title")):
                 problem(rid, "title", "title is missing")
@@ -421,24 +414,35 @@ def docs_runbook_schema_check(payload: dict[str, Any]) -> dict[str, Any]:
             if not steps:
                 problem(rid, "steps", "runbook has no step")
             actions: dict[str, bool] = {}
-            for number, step in enumerate(steps):
+
+            def check_step(number: int, step: Any) -> None:
                 action = step.get("action")
                 if _blank(action):
                     problem(rid, f"steps[{number}].action", "step action is missing")
-                    continue
+                    return
                 if known_set is not None and action not in known_set:
                     problem(rid, f"steps[{number}].action", f"unknown action {action}")
                 actions[action] = actions.get(action, True) and step.get("reversible") is True
-            for action in _unique(rb.get("whitelisted_for_automation") or []):
+
+            kernel.each_star(check_step, enumerate(steps))
+
+            def check_whitelisted(action: str) -> None:
                 if action not in actions:
                     problem(rid, "whitelisted_for_automation", f"action {action} is not a step of this runbook")
                 elif not actions[action]:
                     flagged.append({"runbook_id": rid, "action": action})
+
+            kernel.each(check_whitelisted, _unique(rb.get("whitelisted_for_automation") or []))
             verified = rb.get("last_verified")
             if _blank(verified):
                 problem(rid, "last_verified", "last_verified is missing")
             elif _parse_date(verified) is None:
                 problem(rid, "last_verified", "last_verified must be a YYYY-MM-DD date")
+            return None
+
+        rejected = kernel.first_star(check_runbook, enumerate(payload["runbooks"]))
+        if rejected is not None:
+            return rejected
 
         bad_ids.update(item["runbook_id"] for item in flagged)
         valid_count = len(seen_ids) - len(bad_ids)
@@ -459,7 +463,8 @@ def docs_digest_staleness(payload: dict[str, Any]) -> dict[str, Any]:
 
     def work() -> dict[str, Any]:
         current: dict[str, str] = {}
-        for index, entry in enumerate(payload["current"]):
+
+        def register(index: int, entry: Any) -> dict[str, str] | None:
             artifact, digest = entry["artifact"], entry["digest"]
             if not artifact.strip():
                 return _invalid(f"current[{index}].artifact", "artifact must not be blank")
@@ -467,37 +472,42 @@ def docs_digest_staleness(payload: dict[str, Any]) -> dict[str, Any]:
                 return _invalid(f"current[{index}].digest", "digest must be sha256: followed by 64 lowercase hex characters")
             if current.setdefault(artifact, digest) != digest:
                 return _invalid("current", f"artifact {artifact} is listed with two different digests")
+            return None
+
+        rejected = kernel.first_star(register, enumerate(payload["current"]))
+        if rejected is not None:
+            return rejected
         paths = [doc["path"] for doc in payload["docs"]]
         duplicate = _duplicates(paths)
         if duplicate:
             return _invalid("docs", f"duplicate path {duplicate[0]}")
-        stale: list[dict[str, str]] = []
-        unbound: list[str] = []
-        scopes: set[str] = set()
-        for doc in payload["docs"]:
-            artifact, bound = doc.get("bound_artifact"), doc.get("bound_digest")
-            if _blank(artifact):
-                unbound.append(doc["path"])
-                continue
+
+        def stale_reason(artifact: str, bound: Any) -> str | None:
             if artifact not in current:
-                reason = f"bound artifact {artifact} is not in the current set"
-            elif _blank(bound):
-                reason = "no bound_digest recorded"
-            elif not _DIGEST.fullmatch(bound):
-                reason = "bound_digest is malformed"
-            elif bound != current[artifact]:
-                reason = f"digest of {artifact} changed"
-            else:
-                continue
-            stale.append({"path": doc["path"], "reason": reason})
-            scopes.add(artifact)
+                return f"bound artifact {artifact} is not in the current set"
+            if _blank(bound):
+                return "no bound_digest recorded"
+            if not _DIGEST.fullmatch(bound):
+                return "bound_digest is malformed"
+            if bound != current[artifact]:
+                return f"digest of {artifact} changed"
+            return None
+
+        unbound = [doc["path"] for doc in payload["docs"] if _blank(doc.get("bound_artifact"))]
+        drifted = [
+            (doc, reason)
+            for doc in payload["docs"]
+            if not _blank(artifact := doc.get("bound_artifact"))
+            and (reason := stale_reason(artifact, doc.get("bound_digest"))) is not None
+        ]
+        stale = [{"path": doc["path"], "reason": reason} for doc, reason in drifted]
         return {
             "state": "SUCCESS",
             "total": len(paths),
             "fresh_count": len(paths) - len(stale) - len(unbound),
             "stale": stale,
             "unbound": unbound,
-            "stale_scopes": sorted(scopes),
+            "stale_scopes": sorted({doc["bound_artifact"] for doc, _ in drifted}),
         }
 
     return respond(payload, work, ("current", "docs"))
@@ -512,10 +522,11 @@ def _prose_lines(text: str) -> list[tuple[int, str]]:
     the same quote depth, and the block ends where the quote ends. Limit: blockquotes are the only container
     tracked; a fence inside a list item is matched by its indentation alone.
     """
-    lines: list[tuple[int, str]] = []
     marker = ""
     marker_depth = 0
-    for number, line in enumerate(text.splitlines(), start=1):
+
+    def prose_line(number: int, line: str) -> tuple[int, str] | None:
+        nonlocal marker, marker_depth
         quote = _QUOTE_PREFIX.match(line)
         depth, inner = (quote.group(0).count(">"), line[quote.end():]) if quote else (0, line)
         if marker and depth < marker_depth:
@@ -524,13 +535,14 @@ def _prose_lines(text: str) -> list[tuple[int, str]]:
             closing = _FENCE_CLOSE.match(inner)
             if depth == marker_depth and closing and closing.group(1)[0] == marker[0] and len(closing.group(1)) >= len(marker):
                 marker = ""
-            continue
+            return None
         opening = _FENCE_OPEN.match(inner)
         if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
             marker, marker_depth = opening.group(1), depth
-            continue
-        lines.append((number, _INLINE_CODE.sub(lambda m: " " * len(m.group(0)), line)))
-    return lines
+            return None
+        return number, _INLINE_CODE.sub(lambda m: " " * len(m.group(0)), line)
+
+    return list(filter(None, starmap(prose_line, enumerate(text.splitlines(), start=1))))
 
 
 MAX_REPORTED_VIOLATIONS = 500  # the list is a sample; violation_count and by_term stay exact (the registry also bounds output bytes)
@@ -542,21 +554,31 @@ def docs_terminology_drift(payload: dict[str, Any]) -> dict[str, Any]:
     def work() -> dict[str, Any]:
         owner: dict[str, str] = {}
         preferred_seen: set[str] = set()
-        for index, entry in enumerate(payload["glossary"]):
+
+        def register(index: int, entry: Any) -> dict[str, str] | None:
             preferred = entry["preferred"].strip()
             if not preferred:
                 return _invalid(f"glossary[{index}].preferred", "preferred must not be blank")
             if preferred.lower() in preferred_seen:
                 return _invalid(f"glossary[{index}].preferred", f"duplicate preferred term {preferred}")
             preferred_seen.add(preferred.lower())
-            for term in entry["deprecated"]:
+
+            def claim(term: str) -> str | None:
                 key = " ".join(term.lower().split())
                 if not key:
-                    return _invalid(f"glossary[{index}].deprecated", "deprecated term must not be blank")
+                    return "deprecated term must not be blank"
                 if key == preferred.lower():
-                    return _invalid(f"glossary[{index}].deprecated", f"{term} equals its preferred term")
+                    return f"{term} equals its preferred term"
                 if owner.setdefault(key, preferred) != preferred:
-                    return _invalid(f"glossary[{index}].deprecated", f"{term} is deprecated for two preferred terms")
+                    return f"{term} is deprecated for two preferred terms"
+                return None
+
+            problem = kernel.first(claim, entry["deprecated"])
+            return None if problem is None else _invalid(f"glossary[{index}].deprecated", problem)
+
+        rejected = kernel.first_star(register, enumerate(payload["glossary"]))
+        if rejected is not None:
+            return rejected
         paths = [item["path"] for item in payload["files"]]
         if _duplicates(paths):
             return _invalid("files", f"duplicate path {_duplicates(paths)[0]}")
@@ -592,17 +614,29 @@ def docs_terminology_drift(payload: dict[str, Any]) -> dict[str, Any]:
         violations: list[dict[str, Any]] = []
         count = 0
         by_term: dict[str, int] = {}
-        clean = 0
-        for item in payload["files"]:
+
+        def report(path: str, number: int, found: str) -> None:
+            nonlocal count
+            preferred = preferred_for(found)
+            count += 1
+            if len(violations) < MAX_REPORTED_VIOLATIONS:
+                violations.append({"path": path, "line": number, "found": found, "preferred": preferred})
+            by_term[preferred] = by_term.get(preferred, 0) + 1
+
+        def scan(item: Any) -> bool:
+            """Report every deprecated term in one file; True when the file has none."""
             before = count
-            for number, line in _prose_lines(item["text"]):
-                for m in pattern.finditer(line) if pattern is not None else ():
-                    pref = preferred_for(m.group(0))
-                    count += 1
-                    if len(violations) < MAX_REPORTED_VIOLATIONS:
-                        violations.append({"path": item["path"], "line": number, "found": m.group(0), "preferred": pref})
-                    by_term[pref] = by_term.get(pref, 0) + 1
-            clean += count == before
+            lines = _prose_lines(item["text"])
+            if pattern is not None:
+                matches = (
+                    (item["path"], number, match.group(0))
+                    for number, line in lines
+                    for match in pattern.finditer(line)
+                )
+                kernel.each_star(report, matches)
+            return count == before
+
+        clean = sum(scan(item) for item in payload["files"])
         return {
             "state": "SUCCESS",
             "files_checked": len(paths),

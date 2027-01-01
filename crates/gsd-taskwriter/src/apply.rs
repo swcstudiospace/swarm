@@ -300,6 +300,11 @@ impl TaskStoreWriter {
             .begin()
             .await
             .map_err(|error| ApplyError::store(&error, task_id))?;
+        // The decision's clock is read under the write lock, not before the wait for it.
+        let now = self
+            .approval
+            .as_deref()
+            .map_or(now, |source| source.decision_clock(now));
         let approval = self.approval.as_deref().zip(keys.as_ref());
         match decide_and_apply(&mut tx, request, now, decider, approval, verifier).await {
             Ok(applied) => {
@@ -415,20 +420,27 @@ pub(crate) async fn write_validated(
     if let Some(notes) = &validated.notes {
         columns.push(PlanColumn::Notes(notes));
     }
-    for (index, step) in validated.audit.iter().enumerate() {
-        let last = index + 1 == validated.audit.len();
-        tx.apply_state(&StateChange {
-            task_id,
-            from: &step.from,
-            to: &step.to,
-            columns: if last { &columns } else { &[] },
-            actor: &step.actor,
-            reason: &step.reason,
-            updated_at: now,
-            ts: now,
-        })
-        .await?;
-    }
+    let columns = &columns;
+    let _ = gsd_continuum::try_fold_async(
+        validated.audit.iter().enumerate(),
+        &mut *tx,
+        move |tx, (index, step)| async move {
+            let last = index + 1 == validated.audit.len();
+            tx.apply_state(&StateChange {
+                task_id,
+                from: &step.from,
+                to: &step.to,
+                columns: if last { columns } else { &[] },
+                actor: &step.actor,
+                reason: &step.reason,
+                updated_at: now,
+                ts: now,
+            })
+            .await?;
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue(tx))
+        },
+    )
+    .await?;
     Ok(())
 }
 

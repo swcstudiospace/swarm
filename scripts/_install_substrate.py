@@ -27,17 +27,18 @@ import os
 import sys
 import tomllib
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
-from typing import Mapping, TextIO
+from typing import Any, Mapping, TextIO
 
 ROOT = Path(__file__).resolve().parent.parent
-for _p in (ROOT, ROOT / "scripts"):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+
+sys.path[:0] = [str(p) for p in (ROOT / "scripts", ROOT) if str(p) not in sys.path]
 from _install_omp import unsafe_destinations  # noqa: E402 - the same symlink rule as every other destination
 from swarm import workspace  # noqa: E402
 from swarm.manifest import load_manifest  # noqa: E402
 from swarm.substrate_tee import AGENT_SURFACES  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 SPEC = workspace.SPEC
 SERVER = workspace.SERVER
@@ -155,11 +156,12 @@ def _plan_toml(path: Path, before: str | None) -> tuple[str, str]:
 def plan_mcp(ws: Path, runtimes: list[str]) -> list[FilePlan]:
     """The MCP files to write, grouped by path (Claude and omp share `.mcp.json`). Reads only."""
     by_path: dict[str, FilePlan] = {}
-    for runtime in runtimes:
+
+    def add_runtime(runtime: str) -> None:
         rel = SPEC["runtimes"][runtime]["path"]
         if rel in by_path:
             by_path[rel].runtimes.append(runtime)
-            continue
+            return
         path = ws / rel
         unsafe = unsafe_destinations(ws, [path])
         if unsafe:
@@ -170,22 +172,24 @@ def plan_mcp(ws: Path, runtimes: list[str]) -> list[FilePlan]:
         status, after = (_plan_json if fmt == "json" else _plan_toml)(path, before)
         backup = workspace.file_state(path.with_name(path.name + ".substrate-backup")) if status == "append" else None
         by_path[rel] = FilePlan(path, rel, fmt, [runtime], status, before, after, state, backup)
+
+    kernel.each(add_runtime, runtimes)
     return list(by_path.values())
+
+
+def _describe_file(f: FilePlan) -> list[str]:
+    who = ", ".join(f.runtimes)
+    if f.status == "current":
+        return [f"= {f.rel}: {SERVER} already present ({who})"]
+    added = (SPEC["toml"]["block"].rstrip("\n") if f.fmt == "toml"
+             else json.dumps({"mcpServers": {SERVER: SPEC["json"]}}, indent=2))
+    return [f"{'+ create' if f.status == 'create' else '+ append to'} {f.rel} ({who}):",
+            *(f"    {line}" for line in added.split("\n"))]
 
 
 def describe_mcp(files: list[FilePlan]) -> list[str]:
     """The same lines `swarm-workspace.ts --plan` prints: per file, what is added."""
-    lines = []
-    for f in files:
-        who = ", ".join(f.runtimes)
-        if f.status == "current":
-            lines.append(f"= {f.rel}: {SERVER} already present ({who})")
-            continue
-        lines.append(f"{'+ create' if f.status == 'create' else '+ append to'} {f.rel} ({who}):")
-        added = (SPEC["toml"]["block"].rstrip("\n") if f.fmt == "toml"
-                 else json.dumps({"mcpServers": {SERVER: SPEC["json"]}}, indent=2))
-        lines += [f"    {line}" for line in added.split("\n")]
-    return lines
+    return list(chain.from_iterable(map(_describe_file, files)))
 
 
 # ---------------------------------------------------------------- agent env files
@@ -198,37 +202,34 @@ def location_problem(ws: Path, directory: Path) -> str | None:
         return f"{directory} is inside the workspace {ws}"
     if real.is_relative_to(ROOT.resolve()):
         return f"{directory} is inside the agent-swarm checkout {ROOT}"
-    for parent in (real, *real.parents):
-        if (parent / ".git").exists():
-            return f"{directory} is inside the git checkout {parent}"
-    return None
+    return next((f"{directory} is inside the git checkout {parent}" for parent in (real, *real.parents) if (parent / ".git").exists()), None)
+
+
+def _plan_agent_env(ws: Path, env: Mapping[str, str], agent: dict[str, Any]) -> EnvPlan:
+    surface = AGENT_SURFACES[agent["id"]]
+    var = workspace.server_var(surface)
+    path = workspace.env_file(ws, agent["slug"], env)
+    given = (env.get(var) or "").strip()
+    before = workspace.file_state(path, private=True)
+    try:
+        held: str | None = workspace.token_value(path, before)
+        problem = ""
+    except (workspace.EnvFileProblem, OSError) as e:
+        held, problem = None, str(e)
+    if given and not workspace.valid_token(given):
+        return EnvPlan(agent["id"], surface, var, path, "invalid",
+                       problem=f"{var} holds whitespace or control characters")
+    if given:
+        return EnvPlan(agent["id"], surface, var, path, "current" if held == given else "write", given,
+                       before=before)
+    if held is not None:
+        return EnvPlan(agent["id"], surface, var, path, "keep")
+    missing = not os.path.lexists(path)
+    return EnvPlan(agent["id"], surface, var, path, "missing" if missing else "invalid", problem=problem)
 
 
 def plan_env(ws: Path, env: Mapping[str, str]) -> list[EnvPlan]:
-    plans = []
-    for agent in load_manifest():
-        surface = AGENT_SURFACES[agent["id"]]
-        var = workspace.server_var(surface)
-        path = workspace.env_file(ws, agent["slug"], env)
-        given = (env.get(var) or "").strip()
-        before = workspace.file_state(path, private=True)
-        try:
-            held: str | None = workspace.token_value(path, before)
-            problem = ""
-        except (workspace.EnvFileProblem, OSError) as e:
-            held, problem = None, str(e)
-        if given and not workspace.valid_token(given):
-            plans.append(EnvPlan(agent["id"], surface, var, path, "invalid",
-                                 problem=f"{var} holds whitespace or control characters"))
-        elif given:
-            plans.append(EnvPlan(agent["id"], surface, var, path, "current" if held == given else "write", given,
-                                 before=before))
-        elif held is not None:
-            plans.append(EnvPlan(agent["id"], surface, var, path, "keep"))
-        else:
-            missing = not os.path.lexists(path)
-            plans.append(EnvPlan(agent["id"], surface, var, path, "missing" if missing else "invalid", problem=problem))
-    return plans
+    return [_plan_agent_env(ws, env, agent) for agent in load_manifest()]
 
 
 def operator_instructions(plans: list[EnvPlan], directory: Path) -> str:
@@ -298,6 +299,22 @@ def preflight(ws: Path, runtimes: list[str], env: Mapping[str, str] | None = Non
     return None
 
 
+def _env_action(x: EnvPlan) -> str:
+    """What a real run would do with one agent's env file."""
+    return {"write": f"would write SUBSTRATE_TOKEN from ${x.var}", "current": f"unchanged (matches ${x.var})",
+            "keep": "kept: already holds a token", "missing": f"MISSING: export {x.var} or create the file",
+            "invalid": f"UNUSABLE: {x.problem}"}[x.status]
+
+
+def _outcome(f: FilePlan) -> str:
+    """The line reporting what the install did to one MCP file."""
+    who = ", ".join(f.runtimes)
+    if f.status == "current":
+        return f"substrate: {f.path} already has {SERVER} ({who})"
+    backup = f"; backup at {f.path}.substrate-backup" if f.before is not None else ""
+    return f"substrate: {'created' if f.status == 'create' else 'appended ' + SERVER + ' to'} {f.path} ({who}){backup}"
+
+
 def _write_atomic(path: Path, text: str) -> None:
     with workspace.FileTransaction() as transaction:
         transaction.stage(path, text.encode("utf-8"))
@@ -322,14 +339,10 @@ def install_substrate(ws: Path, runtimes: list[str], dry_run: bool, out: TextIO 
     short = [x for x in p.envs if x.status in ("missing", "invalid")]
     if dry_run:
         say(f"dry-run: {SERVER} MCP entries (agent-substrate packages/projector, spec v{SPEC['version']}):")
-        for line in describe_mcp(p.files):
-            say(line)
+        kernel.each(say, describe_mcp(p.files))
         say(f"dry-run: agent env files in {p.env_dir} (dir 0700, each file 0600 holding one SUBSTRATE_TOKEN line):")
-        for x in p.envs:
-            what = {"write": f"would write SUBSTRATE_TOKEN from ${x.var}", "current": f"unchanged (matches ${x.var})",
-                    "keep": "kept: already holds a token", "missing": f"MISSING: export {x.var} or create the file",
-                    "invalid": f"UNUSABLE: {x.problem}"}[x.status]
-            say(f"  {x.path.name:<26} {what}")
+
+        kernel.each(say, (f"  {x.path.name:<26} {_env_action(x)}" for x in p.envs))
         if short:
             say(operator_instructions(p.envs, p.env_dir))
             return 2
@@ -341,28 +354,24 @@ def install_substrate(ws: Path, runtimes: list[str], dry_run: bool, out: TextIO 
     written = sum(x.status == "write" for x in p.envs)
     try:
         with workspace.FileTransaction() as transaction:
-            for x in p.envs:
-                if x.status == "write":
-                    transaction.stage(x.path, f"{workspace.TOKEN}={x.token}\n".encode("utf-8"),
-                                      private=True, expected=x.before, check_expected=True)
-            for f in p.files:
-                if f.status == "current":
-                    continue
+            def stage_env(x: EnvPlan) -> None:
+                transaction.stage(x.path, f"{workspace.TOKEN}={x.token}\n".encode("utf-8"),
+                                  private=True, expected=x.before, check_expected=True)
+
+            def stage_config(f: FilePlan) -> None:
                 if f.before is not None:
                     transaction.stage(f.path.with_name(f.path.name + ".substrate-backup"),
                                       f.before.encode("utf-8"), expected=f.backup_state, check_expected=True)
                 transaction.stage(f.path, f.after.encode("utf-8"), expected=f.state, check_expected=True)
+
+            kernel.each(stage_env, (x for x in p.envs if x.status == "write"))
+            kernel.each(stage_config, (f for f in p.files if f.status != "current"))
             transaction.commit()
     except (OSError, workspace.EnvFileProblem) as exc:
         say(f"error: substrate install failed: {exc}. Re-run after correcting the problem.")
         return 2
     say(f"substrate: {written} agent env file(s) written in {p.env_dir}, {len(p.envs) - written} unchanged "
         "(0600, one SUBSTRATE_TOKEN each)")
-    for f in p.files:
-        who = ", ".join(f.runtimes)
-        if f.status == "current":
-            say(f"substrate: {f.path} already has {SERVER} ({who})")
-            continue
-        backup = f"; backup at {f.path}.substrate-backup" if f.before is not None else ""
-        say(f"substrate: {'created' if f.status == 'create' else 'appended ' + SERVER + ' to'} {f.path} ({who}){backup}")
+
+    kernel.each(say, map(_outcome, p.files))
     return 0

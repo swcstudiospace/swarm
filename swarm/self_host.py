@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from .graph_compiler import compile_graph
 from .profiles.registry import PROFILE_REGISTRY, ProfileError, load_profile_entrypoint
+from .continuum import kernel
 
 __all__ = [
     "PHASES",
@@ -102,54 +103,57 @@ def run_self_host(
     wave_rows: list[dict[str, Any]] = []
     outcomes: list[dict[str, Any]] = []
 
-    for wave_index, wave in enumerate(record["waves"]):
-        wave_id = f"wave-{wave_index}"
+    def run_phase(phase_id: Any) -> None:
+        phase = by_id[phase_id]
+        profile = phase.get("profile")
+        if profile is None:
+            skipped.append(phase_id)
+            findings.append({
+                "phase": phase_id,
+                "kind": "no-handler",
+                "detail": f"{phase_id} ({phase['title']}) has no importable handler in this lane",
+            })
+            outcomes.append({"capability": phase_id, "failed": True})
+            return
+        try:
+            _module, entrypoint = load_profile_entrypoint(profile, reg)
+        except ProfileError as exc:
+            skipped.append(phase_id)
+            findings.append({"phase": phase_id, "kind": "profile-absent", "detail": str(exc)})
+            outcomes.append({"capability": phase_id, "failed": True})
+            return
+        try:
+            entrypoint({"phase": phase_id, "title": phase["title"]})
+        except TypeError as exc:  # calling convention does not fit this profile
+            skipped.append(phase_id)
+            findings.append({
+                "phase": phase_id, "kind": "profile-incompatible",
+                "detail": (
+                    f"{profile}.{entrypoint.__name__} needs its own arguments ({exc}); "
+                    "the generic self-hosting context cannot drive it — "
+                    "an adapter in the owning lane is the machinery gap"
+                ),
+            })
+            outcomes.append({"capability": phase_id, "failed": True})
+            return
+        except Exception as exc:  # a failing profile is a finding, not a crash
+            skipped.append(phase_id)
+            findings.append({
+                "phase": phase_id, "kind": "profile-failed",
+                "detail": f"{profile}.{entrypoint.__name__} raised {type(exc).__name__}: {exc}",
+            })
+            outcomes.append({"capability": phase_id, "failed": True})
+            return
+        executed.append(phase_id)
+        outcomes.append({"capability": phase_id, "first_pass": True})
+
+    def run_wave(wave_index: int, wave: Any) -> None:
         ids = list(wave)
         start = clock()
-        for phase_id in ids:
-            phase = by_id[phase_id]
-            profile = phase.get("profile")
-            if profile is None:
-                skipped.append(phase_id)
-                findings.append({
-                    "phase": phase_id,
-                    "kind": "no-handler",
-                    "detail": f"{phase_id} ({phase['title']}) has no importable handler in this lane",
-                })
-                outcomes.append({"capability": phase_id, "failed": True})
-                continue
-            try:
-                _module, entrypoint = load_profile_entrypoint(profile, reg)
-            except ProfileError as exc:
-                skipped.append(phase_id)
-                findings.append({"phase": phase_id, "kind": "profile-absent", "detail": str(exc)})
-                outcomes.append({"capability": phase_id, "failed": True})
-                continue
-            try:
-                entrypoint({"phase": phase_id, "title": phase["title"]})
-            except TypeError as exc:  # calling convention does not fit this profile
-                skipped.append(phase_id)
-                findings.append({
-                    "phase": phase_id, "kind": "profile-incompatible",
-                    "detail": (
-                        f"{profile}.{entrypoint.__name__} needs its own arguments ({exc}); "
-                        "the generic self-hosting context cannot drive it — "
-                        "an adapter in the owning lane is the machinery gap"
-                    ),
-                })
-                outcomes.append({"capability": phase_id, "failed": True})
-                continue
-            except Exception as exc:  # a failing profile is a finding, not a crash
-                skipped.append(phase_id)
-                findings.append({
-                    "phase": phase_id, "kind": "profile-failed",
-                    "detail": f"{profile}.{entrypoint.__name__} raised {type(exc).__name__}: {exc}",
-                })
-                outcomes.append({"capability": phase_id, "failed": True})
-                continue
-            executed.append(phase_id)
-            outcomes.append({"capability": phase_id, "first_pass": True})
-        wave_rows.append({"wave_id": str(wave_id), "predicted_s": None, "actual_s": clock() - start})
+        kernel.each(run_phase, ids)
+        wave_rows.append({"wave_id": f"wave-{wave_index}", "predicted_s": None, "actual_s": clock() - start})
+
+    kernel.each_star(run_wave, enumerate(record["waves"]))
 
     score, score_finding = _scorecard(wave_rows, outcomes)
     if score_finding:

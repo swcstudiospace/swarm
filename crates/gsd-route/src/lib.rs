@@ -65,9 +65,7 @@ pub fn to_python_json(value: &Json) -> String {
 }
 
 fn push_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
-        out.push_str("  ");
-    }
+    out.extend(std::iter::repeat_n("  ", level));
 }
 
 fn write_value(value: &Json, level: usize, out: &mut String) {
@@ -84,14 +82,14 @@ fn write_value(value: &Json, level: usize, out: &mut String) {
                 return;
             }
             out.push('[');
-            for (index, item) in items.iter().enumerate() {
+            items.iter().enumerate().for_each(|(index, item)| {
                 if index > 0 {
                     out.push(',');
                 }
                 out.push('\n');
                 push_indent(out, level + 1);
                 write_value(item, level + 1, out);
-            }
+            });
             out.push('\n');
             push_indent(out, level);
             out.push(']');
@@ -102,7 +100,7 @@ fn write_value(value: &Json, level: usize, out: &mut String) {
                 return;
             }
             out.push('{');
-            for (index, (key, item)) in fields.iter().enumerate() {
+            fields.iter().enumerate().for_each(|(index, (key, item))| {
                 if index > 0 {
                     out.push(',');
                 }
@@ -111,7 +109,7 @@ fn write_value(value: &Json, level: usize, out: &mut String) {
                 write_str(key, out);
                 out.push_str(": ");
                 write_value(item, level + 1, out);
-            }
+            });
             out.push('\n');
             push_indent(out, level);
             out.push('}');
@@ -122,24 +120,22 @@ fn write_value(value: &Json, level: usize, out: &mut String) {
 /// Writes a JSON string with Python's `ensure_ascii` escaping.
 fn write_str(text: &str, out: &mut String) {
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) >= 0x20 && (c as u32) < 0x7f => out.push(c),
-            c => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units).iter() {
-                    out.push_str(&format!("\\u{:04x}", unit));
-                }
-            }
+    text.chars().for_each(|ch| match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{08}' => out.push_str("\\b"),
+        '\u{0c}' => out.push_str("\\f"),
+        c if (c as u32) >= 0x20 && (c as u32) < 0x7f => out.push(c),
+        c => {
+            let mut units = [0u16; 2];
+            c.encode_utf16(&mut units).iter().for_each(|unit| {
+                out.push_str(&format!("\\u{:04x}", unit));
+            });
         }
-    }
+    });
     out.push('"');
 }
 
@@ -326,9 +322,10 @@ impl Parser<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
+        self.pos += self.bytes[self.pos..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+            .count();
     }
 
     fn eat(&mut self, byte: u8) -> Option<()> {
@@ -374,7 +371,7 @@ impl Parser<'_> {
         if self.eat(b'}').is_some() {
             return Some(Json::Obj(fields));
         }
-        loop {
+        gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
             self.skip_ws();
             let key = self.string()?;
             self.skip_ws();
@@ -391,11 +388,11 @@ impl Parser<'_> {
             }
             self.skip_ws();
             if self.eat(b',').is_some() {
-                continue;
+                return Some(std::ops::ControlFlow::Continue(()));
             }
-            self.eat(b'}')?;
-            return Some(Json::Obj(fields));
-        }
+            self.eat(b'}').map(std::ops::ControlFlow::Break)
+        })?;
+        Some(Json::Obj(fields))
     }
 
     /// The top-level request object for [`parse_json_request`]: every entry
@@ -409,7 +406,7 @@ impl Parser<'_> {
         if self.eat(b'}').is_some() {
             return Some(Json::Obj(fields));
         }
-        loop {
+        gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
             self.skip_ws();
             let key = self.string()?;
             self.skip_ws();
@@ -427,11 +424,11 @@ impl Parser<'_> {
             fields.push((key, value));
             self.skip_ws();
             if self.eat(b',').is_some() {
-                continue;
+                return Some(std::ops::ControlFlow::Continue(()));
             }
-            self.eat(b'}')?;
-            return Some(Json::Obj(fields));
-        }
+            self.eat(b'}').map(std::ops::ControlFlow::Break)
+        })?;
+        Some(Json::Obj(fields))
     }
 
     fn array(&mut self, depth: usize) -> Option<Json> {
@@ -441,26 +438,28 @@ impl Parser<'_> {
         if self.eat(b']').is_some() {
             return Some(Json::Arr(items));
         }
-        loop {
+        gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
             items.push(self.value(depth + 1)?);
             self.skip_ws();
             if self.eat(b',').is_some() {
-                continue;
+                return Some(std::ops::ControlFlow::Continue(()));
             }
-            self.eat(b']')?;
-            return Some(Json::Arr(items));
-        }
+            self.eat(b']').map(std::ops::ControlFlow::Break)
+        })?;
+        Some(Json::Arr(items))
     }
 
     fn string(&mut self) -> Option<String> {
         self.eat(b'"')?;
         let mut buf: Vec<u8> = Vec::new();
-        loop {
-            let byte = self.peek()?;
-            self.pos += 1;
-            match byte {
-                b'"' => break,
+        gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
+            match self.peek()? {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(std::ops::ControlFlow::Break(()));
+                }
                 b'\\' => {
+                    self.pos += 1;
                     let escape = self.peek()?;
                     self.pos += 1;
                     match escape {
@@ -481,9 +480,18 @@ impl Parser<'_> {
                     }
                 }
                 0x00..=0x1f => return None,
-                other => buf.push(other),
+                _ => {
+                    // Copy the plain run in one go, up to the next byte that needs a decision.
+                    let rest = &self.bytes[self.pos..];
+                    let run = rest
+                        .iter()
+                        .position(|&byte| matches!(byte, b'"' | b'\\' | 0x00..=0x1f))?;
+                    buf.extend_from_slice(&rest[..run]);
+                    self.pos += run;
+                }
             }
-        }
+            Some(std::ops::ControlFlow::Continue(()))
+        })?;
         String::from_utf8(buf).ok()
     }
 
@@ -560,9 +568,10 @@ impl Parser<'_> {
     /// Consumes ASCII digits and returns whether at least one was consumed.
     fn digits(&mut self) -> bool {
         let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
+        self.pos += self.bytes[self.pos..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
         self.pos > start
     }
 }
@@ -621,9 +630,9 @@ impl SeamError {
     #[must_use]
     pub fn with_details(mut self, details: Fields) -> Self {
         self.details = Vec::with_capacity(details.len());
-        for (key, value) in details {
+        details.into_iter().for_each(|(key, value)| {
             upsert(&mut self.details, key, value);
-        }
+        });
         self
     }
 
@@ -705,12 +714,15 @@ pub struct ReadArgs {
 /// routes that call to Python.
 pub fn parse_orch_status_read(argv: &[String]) -> Option<ReadArgs> {
     let mut out = ReadArgs::default();
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
+    let mut tokens = argv.iter();
+    // Not an iterator adapter: a flag may consume the following token as its value.
+    gsd_continuum::try_unfold(|| -> Option<std::ops::ControlFlow<()>> {
+        let Some(token) = tokens.next() else {
+            return Some(std::ops::ControlFlow::Break(()));
+        };
         let (name, inline) = match token.split_once('=') {
             Some((head, value)) if head.starts_with("--") => (head, Some(value.to_string())),
-            _ => (token, None),
+            _ => (token.as_str(), None),
         };
         match name {
             "--json" | "--dry-run" => {
@@ -725,8 +737,7 @@ pub fn parse_orch_status_read(argv: &[String]) -> Option<ReadArgs> {
                 let value = match inline {
                     Some(value) => value,
                     None => {
-                        index += 1;
-                        let next = argv.get(index)?;
+                        let next = tokens.next()?;
                         if next.starts_with('-') {
                             return None;
                         }
@@ -742,8 +753,8 @@ pub fn parse_orch_status_read(argv: &[String]) -> Option<ReadArgs> {
             }
             _ => return None,
         }
-        index += 1;
-    }
+        Some(std::ops::ControlFlow::Continue(()))
+    })?;
     Some(out)
 }
 
@@ -831,20 +842,23 @@ impl Task {
     /// Shapes one `tasks` row: JSON text columns are parsed, `depends_on` must be a list, and `notes` becomes an object.
     /// An integer outside i64 in any column, `notes` included, is refused as Dep (the Python host decides), not read as invalid or emptied.
     pub fn from_row(mut fields: Fields) -> Result<Self, SeamError> {
-        for column in ["inputs", "outputs", "acceptance", "budget", "depends_on"] {
-            let default = if column == "budget" { "{}" } else { "[]" };
-            let parsed = match obj_get(&fields, column) {
-                Some(Json::Str(text)) if !text.is_empty() => row_json(column, text)?,
-                None | Some(Json::Null) | Some(Json::Str(_)) => row_json(column, default)?,
-                Some(_) => {
-                    return Err(SeamError::new(
-                        ErrorCode::Internal,
-                        format!("{column} is not text"),
-                    ))
-                }
-            };
-            upsert(&mut fields, column.to_string(), parsed);
-        }
+        ["inputs", "outputs", "acceptance", "budget", "depends_on"]
+            .into_iter()
+            .try_for_each(|column| {
+                let default = if column == "budget" { "{}" } else { "[]" };
+                let parsed = match obj_get(&fields, column) {
+                    Some(Json::Str(text)) if !text.is_empty() => row_json(column, text)?,
+                    None | Some(Json::Null) | Some(Json::Str(_)) => row_json(column, default)?,
+                    Some(_) => {
+                        return Err(SeamError::new(
+                            ErrorCode::Internal,
+                            format!("{column} is not text"),
+                        ))
+                    }
+                };
+                upsert(&mut fields, column.to_string(), parsed);
+                Ok(())
+            })?;
         let task_id = match obj_get(&fields, "task_id") {
             Some(Json::Str(id)) => id.clone(),
             _ => {
@@ -996,7 +1010,7 @@ fn missing_reasons(
     latest: &[LatestRow],
 ) -> Result<Vec<(String, String)>, SeamError> {
     let mut reasons: Vec<(String, String)> = Vec::new();
-    for gate in gates {
+    gates.iter().try_for_each(|gate| {
         let reason = match latest.iter().find(|(name, _)| name == gate) {
             None => "absent",
             Some((_, fields)) => match obj_get(fields, "envelope_json") {
@@ -1013,7 +1027,8 @@ fn missing_reasons(
             },
         };
         upsert(&mut reasons, gate.clone(), reason.to_string());
-    }
+        Ok(())
+    })?;
     Ok(reasons)
 }
 
@@ -1270,12 +1285,13 @@ fn lane_last_seen(lease: Option<&[(String, Json)]>, walls: &[f64]) -> Option<f64
             }
         }
     }
-    for wall in walls {
-        if *wall > 0.0 && seen.is_none_or(|current| *wall > current) {
-            seen = Some(*wall);
+    walls.iter().copied().fold(seen, |seen, wall| {
+        if wall > 0.0 && seen.is_none_or(|current| wall > current) {
+            Some(wall)
+        } else {
+            seen
         }
-    }
-    seen
+    })
 }
 
 /// `round(value, 3)` as Python renders it: ties (exact in binary) go to the even last digit.
@@ -1315,50 +1331,52 @@ fn derive_presence(
     now_wall: f64,
 ) -> Vec<LanePresence> {
     let mut lanes = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        if task.task_id.is_empty() {
-            continue;
-        }
-        let lease = match task.note("lease") {
-            Json::Obj(fields) => Some(fields.as_slice()),
-            _ => None,
-        };
-        let graph_id = lease
-            .and_then(|fields| presence_text(fields, "graph_id"))
-            .unwrap_or_else(|| PRESENCE_UNBOUND_GRAPH.to_string());
-        let agent = lease
-            .and_then(|fields| presence_text(fields, "agent"))
-            .or_else(|| match task.field("agent_id") {
-                Json::Str(text) if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            });
-        let session = lease.and_then(|fields| presence_text(fields, "session_id"));
-        let ttl_s = presence_ttl(lease);
-        let lane_walls: &[f64] = walls
+    lanes.extend(
+        tasks
             .iter()
-            .find(|(lane, _)| *lane == task.task_id)
-            .map(|(_, list)| list.as_slice())
-            .unwrap_or(&[]);
-        let last_seen_wall = lane_last_seen(lease, lane_walls);
-        let alive = last_seen_wall.is_some_and(|seen| now_wall - seen <= ttl_s as f64);
-        let reason = if alive {
-            None
-        } else if last_seen_wall.is_none() {
-            Some("no-signal".to_string())
-        } else {
-            Some("heartbeat-stale".to_string())
-        };
-        lanes.push(LanePresence {
-            task_id: task.task_id.clone(),
-            graph_id,
-            agent,
-            session,
-            alive,
-            last_seen_wall,
-            ttl_s,
-            reason,
-        });
-    }
+            .filter(|task| !task.task_id.is_empty())
+            .map(|task| {
+                let lease = match task.note("lease") {
+                    Json::Obj(fields) => Some(fields.as_slice()),
+                    _ => None,
+                };
+                let graph_id = lease
+                    .and_then(|fields| presence_text(fields, "graph_id"))
+                    .unwrap_or_else(|| PRESENCE_UNBOUND_GRAPH.to_string());
+                let agent = lease
+                    .and_then(|fields| presence_text(fields, "agent"))
+                    .or_else(|| match task.field("agent_id") {
+                        Json::Str(text) if !text.is_empty() => Some(text.clone()),
+                        _ => None,
+                    });
+                let session = lease.and_then(|fields| presence_text(fields, "session_id"));
+                let ttl_s = presence_ttl(lease);
+                let lane_walls: &[f64] = walls
+                    .iter()
+                    .find(|(lane, _)| *lane == task.task_id)
+                    .map(|(_, list)| list.as_slice())
+                    .unwrap_or(&[]);
+                let last_seen_wall = lane_last_seen(lease, lane_walls);
+                let alive = last_seen_wall.is_some_and(|seen| now_wall - seen <= ttl_s as f64);
+                let reason = if alive {
+                    None
+                } else if last_seen_wall.is_none() {
+                    Some("no-signal".to_string())
+                } else {
+                    Some("heartbeat-stale".to_string())
+                };
+                LanePresence {
+                    task_id: task.task_id.clone(),
+                    graph_id,
+                    agent,
+                    session,
+                    alive,
+                    last_seen_wall,
+                    ttl_s,
+                    reason,
+                }
+            }),
+    );
     lanes
 }
 
@@ -1374,7 +1392,7 @@ fn push_lane(bucket: &mut Fields, key: &str, value: Json) {
 pub fn presence_for(tasks: &[Task], walls: &[(String, Vec<f64>)], now_wall: f64) -> Presence {
     let lanes = derive_presence(tasks, walls, now_wall);
     let mut graphs: Vec<(String, Fields)> = Vec::new();
-    for lane in &lanes {
+    lanes.iter().for_each(|lane| {
         let index = match graphs.iter().position(|(graph, _)| *graph == lane.graph_id) {
             Some(index) => index,
             None => {
@@ -1407,23 +1425,23 @@ pub fn presence_for(tasks: &[Task], walls: &[(String, Vec<f64>)], now_wall: f64)
         } else {
             push_lane(bucket, "dead", jstr(&lane.task_id));
         }
-    }
-    for (_, bucket) in &mut graphs {
+    });
+    graphs.iter_mut().for_each(|(_, bucket)| {
         if let Some(Json::Arr(sessions)) = obj_get_mut(bucket, "sessions") {
             sessions.sort_by(|left, right| match (left, right) {
                 (Json::Str(a), Json::Str(b)) => a.cmp(b),
                 _ => std::cmp::Ordering::Equal,
             });
         }
-    }
+    });
     let mut candidates: Vec<Fields> = Vec::new();
     let mut waiting_lines: Vec<String> = Vec::new();
-    for lane in &lanes {
+    lanes.iter().for_each(|lane| {
         let Some(seen) = lane.last_seen_wall else {
-            continue;
+            return;
         };
         if lane.alive {
-            continue;
+            return;
         }
         let age = round3((now_wall - seen).max(0.0));
         candidates.push(vec![
@@ -1454,7 +1472,7 @@ pub fn presence_for(tasks: &[Task], walls: &[(String, Vec<f64>)], now_wall: f64)
             lane.graph_id,
             py_float(age)
         ));
-    }
+    });
     let lane_rows: Vec<Json> = lanes
         .iter()
         .map(|lane| {
@@ -1546,7 +1564,7 @@ fn status_summary(
         pad("READY", 6),
         "GATES"
     )];
-    for row in rows {
+    lines.extend(rows.iter().map(|row| {
         let gates = if row.gates.is_empty() {
             "-".to_string()
         } else {
@@ -1560,7 +1578,7 @@ fn status_summary(
             Json::Str(name) if !name.is_empty() => name.clone(),
             _ => "?".to_string(),
         };
-        lines.push(format!(
+        format!(
             "{}{}{}{}{}{}{}",
             pad(&row.task_id, 14),
             pad(&agent, 7),
@@ -1569,8 +1587,8 @@ fn status_summary(
             pad(&row.rework.to_string(), 3),
             pad(if row.ready { "yes" } else { "" }, 6),
             gates
-        ));
-    }
+        )
+    }));
     let counts_repr = counts
         .iter()
         .map(|(state, count)| format!("'{state}': {count}"))
@@ -1668,10 +1686,10 @@ pub fn status_list(
     let mut summary = status_summary(rows, counts, &escalated, complete);
     summary.push('\n');
     summary.push_str(&presence.summary_line);
-    for line in &presence.waiting_lines {
+    presence.waiting_lines.iter().for_each(|line| {
         summary.push('\n');
         summary.push_str(line);
-    }
+    });
     vec![
         ("status".to_string(), jstr("ok")),
         ("correlation_id".to_string(), correlation_json(correlation)),

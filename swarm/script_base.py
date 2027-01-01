@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 from .errors import ErrorCode, SwarmError, classify
 from .runlog import emit
+from .continuum import kernel
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -191,9 +192,12 @@ class AgentScript:
         summary = obj.get("summary")
         if summary:
             print(summary)
-        for f in obj.get("findings", []) or []:
+
+        def print_finding(f: Any) -> None:
             print(f"  - [{f.get('severity','?')}] {f.get('id','')} {f.get('summary','')}"
                   + (f"  ({f['location']})" if f.get("location") else ""))
+
+        kernel.each(print_finding, obj.get("findings", []) or [])
         if obj.get("error"):
             print("  error:", json.dumps(obj["error"], indent=2, default=str))
 
@@ -205,9 +209,11 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
     except ProcessLookupError:
         pass
     proc.wait()
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
-            stream.close()
+
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
 
 
 def sh(cmd: list[str] | str, *, cwd: Path | None = None, timeout: int = 600, check: bool = False,
@@ -235,8 +241,11 @@ def which(binary: str) -> bool:
 
 def iter_files(root: Path, *, exts: tuple[str, ...] = (), skip_dirs: tuple[str, ...] = (".git", "node_modules", ".venv", "venv",
                                                                                          "dist", "build", "__pycache__", ".swarm")) -> Iterator[Path]:
-    for p in root.rglob("*"):
-        if any(part in skip_dirs for part in p.parts):
-            continue
-        if p.is_file() and (not exts or p.suffix in exts):
-            yield p
+    # Skipped directories count below `root` only: a checkout that itself sits under build/ or .swarm/ is still scanned.
+    yield from (
+        p
+        for p in root.rglob("*")
+        if not any(part in skip_dirs for part in p.relative_to(root).parts)
+        and p.is_file()
+        and (not exts or p.suffix in exts)
+    )

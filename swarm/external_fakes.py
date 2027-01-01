@@ -12,8 +12,10 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from operator import methodcaller
 from types import TracebackType
 from typing import Any, Literal, Self
+from .continuum import kernel
 
 __all__ = [
     "FakeCi",
@@ -316,10 +318,11 @@ def all_offline_fakes() -> Iterator[dict[str, _FakeServer]]:
     }
     started: list[_FakeServer] = []
     try:
-        for fake in fakes.values():
+        def start_and_track(fake: _FakeServer) -> None:
             fake.start()
             started.append(fake)
+
+        kernel.each(start_and_track, fakes.values())
         yield fakes
     finally:
-        for fake in reversed(started):
-            fake.stop()
+        kernel.each(methodcaller("stop"), reversed(started))

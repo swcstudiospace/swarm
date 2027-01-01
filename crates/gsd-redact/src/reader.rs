@@ -10,6 +10,7 @@
 //! [`name_bare`](crate::patterns::name_bare), [`flag_bare`](crate::patterns::flag_bare) or a caller's own scanner.
 
 use std::cell::{Cell, OnceCell};
+use std::ops::ControlFlow;
 
 use crate::lexer::{us, Lexer, TextTooLong, CLOSE, CLOSED, CONTENT, MAX_LEN, OPEN, UNCLOSED};
 use crate::patterns::{eol_positions, eol_search};
@@ -96,11 +97,8 @@ impl<'a> Reader<'a> {
         if c != Some('\\') {
             return None;
         }
-        let mut r = j;
-        while self.at(r) == Some('\\') {
-            r += 1;
-        }
-        let run = r - j;
+        let run = (j..).take_while(|&r| self.at(r) == Some('\\')).count();
+        let r = j + run;
         match self.at(r) {
             Some(q @ ('"' | '\'')) if run % 2 == 1 => Some((q, r + 1 - i, run)),
             _ => None,
@@ -206,7 +204,10 @@ impl<'a> Reader<'a> {
         // after a closed quote and resets it after a bare word; here a stale value costs nothing, because every use checks the mark's
         // position, and a hit saves the binary search of `Lexer::index`, which a long run of `a'a'a'...` would pay once per quote).
         let mut nxt: Option<usize> = None;
-        while end < n {
+        gsd_continuum::try_unfold(|| {
+            if end >= n {
+                return ControlFlow::Break(());
+            }
             if let Some(nx) = nxt {
                 // The next quote starts exactly here and the lexer closes it: one step, no re-reading (`\\"a\\"\\"b\\"...`).
                 let lex = self.lex();
@@ -219,18 +220,20 @@ impl<'a> Reader<'a> {
                     (end, close, nxt) = (lex.pos_at(t) + 1, close_len(lex.lvl_at(nx)), Some(t + 1));
                     // Python gets here only right after a quoted segment; a stale `nxt` also arrives after a bare word.
                     quoted = true;
-                    continue;
+                    return ControlFlow::Continue(());
                 }
             }
-            let Some(c) = self.at(end) else { break };
+            let Some(c) = self.at(end) else {
+                return ControlFlow::Break(());
+            };
             if matches!(c, '"' | '\'' | '\\' | '$') {
                 let Some((q, oplen, run)) = self.opener(end) else {
                     match bare(s, end) {
                         Some(e) => {
                             (end, quoted) = (e, false);
-                            continue;
+                            return ControlFlow::Continue(());
                         }
-                        None => break,
+                        None => return ControlFlow::Break(()),
                     }
                 };
                 let lex = self.lex();
@@ -241,7 +244,7 @@ impl<'a> Reader<'a> {
                 };
                 let role = k.map_or(CONTENT, |k| lex.role_at(k));
                 if role == CLOSE {
-                    break;
+                    return ControlFlow::Break(());
                 }
                 match k {
                     Some(k) if role == OPEN && lex.lvl_at(k) == run => {
@@ -268,12 +271,13 @@ impl<'a> Reader<'a> {
             } else if quoted && !is_glue_stop(c) {
                 match bare(s, end) {
                     Some(e) => (end, quoted) = (e, false),
-                    None => break,
+                    None => return ControlFlow::Break(()),
                 }
             } else {
-                break;
+                return ControlFlow::Break(());
             }
-        }
+            ControlFlow::Continue(())
+        });
         (end, close)
     }
 
@@ -347,20 +351,27 @@ impl<'a> Reader<'a> {
             .pos
             .partition_point(|&x| usize::try_from(x).map_or(true, |x| x < p))
             .checked_sub(1);
-        let mut o = m.and_then(|m| lex.top().get(m).copied());
-        for _ in 0..4 {
-            let cur = usize::try_from(o?).ok()?;
+        let innermost = m.and_then(|m| lex.top().get(m).copied());
+        // The enclosing quotes from the innermost out; an unclosed (or unreadable) one ends the search with `None`.
+        std::iter::successors(innermost, |&o| {
+            lex.par().get(usize::try_from(o).ok()?).copied()
+        })
+        .take(4)
+        .map_while(|o| {
+            let cur = usize::try_from(o).ok()?;
             if lex.how_at(cur) == UNCLOSED {
                 return None;
             }
             let t = lex.link_at(cur)?;
-            let end = lex.start_at(t);
-            if end == 0 || self.at(end - 1) != Some('=') {
-                return Some(end);
-            }
-            o = lex.par().get(cur).copied();
-        }
-        None
+            Some((t, lex.start_at(t)))
+        })
+        // `="x` opens a value; `==' url` (base64 padding, then a blank or the end) closes the enclosing quote
+        .find(|&(t, end)| {
+            end == 0
+                || self.at(end - 1) != Some('=')
+                || matches!(self.at(end + lex.lvl_at(t) + 1), None | Some(' ' | '\t'))
+        })
+        .map(|(_, end)| end)
     }
 }
 

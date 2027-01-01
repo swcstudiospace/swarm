@@ -5,6 +5,7 @@
  * callingAgent is the single identity resolver (Phase 4 D-01); it alone also reads env SWARM_AGENT.
  */
 import type { ExtensionContext, SessionEntry } from "./omp-api.ts";
+import { unfold } from "./continuum.ts";
 
 type SessionCtx = Pick<ExtensionContext, "sessionManager">;
 
@@ -65,14 +66,16 @@ export function inPlanMode(ctx: SessionCtx): boolean {
   // omp 18.3.1 session/agent-session.ts:6652 runs extension commands; :7156 arms plan-yolo later (prewalk.ts:311)
   if (sessionAgent(ctx).topLevel && planYoloPending(branch)) return true;
   let crossedUser = false;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i];
+  let i = branch.length - 1;
+  // newest entry first
+  return unfold<boolean>(() => {
+    if (i < 0) return false;
+    const e = branch[i--];
     if (e.type === "mode_change") return e.mode === "plan";
     if (e.type === "custom_message" && e.customType === "plan-mode-context") return true;
     if (e.type === "message" && (e.message as { role?: unknown } | undefined)?.role === "user") {
       if (crossedUser) return false;
       crossedUser = true;
     } else if (crossedUser && e.type !== "custom_message") return false;
-  }
-  return false;
+  });
 }

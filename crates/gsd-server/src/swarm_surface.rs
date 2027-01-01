@@ -18,6 +18,7 @@
 //! command, a file path, or an unvalidated state transition.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,27 +69,64 @@ CREATE TABLE IF NOT EXISTS transitions (
 );
 ";
 
-/// Legal FSM moves, mirrored from `swarm/taskstore.py` `LEGAL_TRANSITIONS`.
-/// The table in the Python store stays the source of truth; this mirror is
-/// what the surface validates a requested transition against before it is
-/// attempted, and an illegal attempt is refused and recorded.
+/// Legal FSM moves of the task chart (read by `gsd_route`): what the surface
+/// validates a requested transition against before it is attempted; an illegal
+/// attempt is refused and recorded.
 fn legal_transition(from: &str, to: &str) -> bool {
-    let targets: &[&str] = match from {
-        "CREATED" => &["VALIDATED", "CANCELLED"],
-        "VALIDATED" => &["PLANNED", "BLOCKED", "CANCELLED"],
-        "PLANNED" => &["CLAIMED", "BLOCKED", "FAILED", "CANCELLED"],
-        "CLAIMED" => &["IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_PROGRESS" => &["IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_REVIEW" => &["APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"],
-        "CHANGES_REQUESTED" => &["IN_PROGRESS", "ESCALATED", "CANCELLED"],
-        "APPROVED" => &["DONE", "CANCELLED"],
-        "BLOCKED" => &["PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"],
-        "FAILED" => &["RETRY", "ESCALATED", "CANCELLED"],
-        "RETRY" => &["PLANNED", "CLAIMED", "ESCALATED"],
-        "ESCALATED" => &["PLANNED", "CANCELLED"],
-        _ => &[],
-    };
-    targets.contains(&to)
+    gsd_route::transition_plan::legal_targets(from).is_some_and(|targets| targets.contains(&to))
+}
+
+/// One audited step of the creation walk.
+async fn creation_step(
+    tx: &mut sqlx::SqliteConnection,
+    req: &DispatchReq,
+    from: &str,
+    to: &str,
+    reason: &str,
+) -> Result<(), SwarmError> {
+    if !legal_transition(from, to) {
+        return Err(SwarmError::new(
+            "E_CONTRACT",
+            format!("illegal transition {from} -> {to} for {}", req.task_id),
+        ));
+    }
+    let updated =
+        sqlx::query("UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?")
+            .bind(to)
+            .bind(now_s())
+            .bind(&req.task_id)
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
+    if updated.rows_affected() != 1 {
+        return Err(SwarmError::new("E_UNAVAILABLE", "task store write failed"));
+    }
+    sqlx::query(
+        "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&req.task_id)
+    .bind(from)
+    .bind(to)
+    .bind(&req.agent)
+    .bind(reason)
+    .bind(now_s())
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
+    Ok(())
+}
+
+/// `RETRY_EXHAUSTION_REASON` of `swarm/taskstore.py`: retry metrics key on audit rows carrying it, so no caller may write it.
+const RETRY_EXHAUSTION_REASON: &str = "retry budget exhausted";
+
+/// Whether `err` is `SQLITE_BUSY`, including its extended codes.
+fn is_busy(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .and_then(|code| code.parse::<u32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
 }
 
 /// Configuration for the swarm surface, env-first (`SWARM_*` convention).
@@ -330,8 +368,8 @@ pub struct SwarmSurface {
 /// Decrements the in-flight counter when dropped, so a dropped dispatch
 /// future (e.g. the handler is aborted mid-write after a client
 /// disconnect) still releases its admission slot.
-struct InFlightGuard<'a> {
-    counter: &'a AtomicU64,
+pub(crate) struct InFlightGuard<'a> {
+    pub(crate) counter: &'a AtomicU64,
 }
 
 impl Drop for InFlightGuard<'_> {
@@ -346,10 +384,10 @@ fn truncate_reason(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes.saturating_sub("…".len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = (0..=max_bytes.saturating_sub("…".len()))
+        .rev()
+        .find(|&end| s.is_char_boundary(end))
+        .unwrap_or(0);
     format!("{}…", &s[..end])
 }
 
@@ -407,34 +445,34 @@ impl SwarmSurface {
         })?;
         let manifest: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("agents manifest is not valid JSON: {e}"))?;
-        let mut agents = HashMap::new();
-        for agent in manifest
+        let agents = manifest
             .get("agents")
             .and_then(Value::as_array)
             .ok_or("agents manifest has no `agents` array")?
-        {
-            let Some(id) = agent.get("id").and_then(Value::as_str) else {
-                return Err("agents manifest: agent entry missing string `id`".into());
-            };
-            if id.is_empty() {
-                return Err("agents manifest: agent entry has empty `id`".into());
-            }
-            let Some(caps) = agent.get("capabilities").and_then(Value::as_array) else {
-                return Err(format!(
-                    "agents manifest: agent {id} missing `capabilities` array"
-                ));
-            };
-            let mut capabilities = Vec::with_capacity(caps.len());
-            for cap in caps {
-                let Some(cap) = cap.as_str() else {
-                    return Err(format!(
-                        "agents manifest: agent {id} has non-string capability"
-                    ));
-                };
-                capabilities.push(cap.to_string());
-            }
-            agents.insert(id.to_string(), AgentBinding { capabilities });
-        }
+            .iter()
+            .map(|agent| -> Result<_, String> {
+                let id = agent
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("agents manifest: agent entry missing string `id`")?;
+                if id.is_empty() {
+                    return Err("agents manifest: agent entry has empty `id`".into());
+                }
+                let capabilities = agent
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        format!("agents manifest: agent {id} missing `capabilities` array")
+                    })?
+                    .iter()
+                    .map(|cap| cap.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        format!("agents manifest: agent {id} has non-string capability")
+                    })?;
+                Ok((id.to_string(), AgentBinding { capabilities }))
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
         if agents.is_empty() {
             return Err("agents manifest lists no agents".into());
         }
@@ -447,20 +485,38 @@ impl SwarmSurface {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .map_err(|e| format!("cannot open task store: {e}"))?;
-        for stmt in STORE_SCHEMA.split(';') {
-            let stmt = stmt.trim();
-            if !stmt.is_empty() {
-                sqlx::query(stmt)
-                    .execute(&pool)
-                    .await
-                    .map_err(|e| format!("task store schema init failed: {e}"))?;
+        // The switch to WAL on a new store can report SQLITE_BUSY at once, without
+        // the busy handler, while another opener holds the file: retry it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let options = &options;
+        let pool = gsd_continuum::try_drive((), move |()| async move {
+            match SqlitePoolOptions::new()
+                .max_connections(4)
+                .connect_with(options.clone())
+                .await
+            {
+                Ok(pool) => Ok(ControlFlow::Break(pool)),
+                Err(e) if is_busy(&e) && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(ControlFlow::Continue(()))
+                }
+                Err(e) => Err(format!("cannot open task store: {e}")),
             }
-        }
+        })
+        .await?;
+        let db = &pool;
+        let statements = STORE_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .filter(|stmt| !stmt.is_empty());
+        let _ = gsd_continuum::try_fold_async(statements, (), move |(), stmt| async move {
+            sqlx::query(stmt)
+                .execute(db)
+                .await
+                .map_err(|e| format!("task store schema init failed: {e}"))?;
+            Ok::<_, String>(ControlFlow::<(), ()>::Continue(()))
+        })
+        .await?;
         Ok(Arc::new(Self {
             config,
             agents,
@@ -549,13 +605,15 @@ impl SwarmSurface {
     /// are the cooperative-cancel candidates the caller records).
     pub async fn wait_drained(&self) -> u64 {
         let deadline = tokio::time::Instant::now() + self.config.drain_grace;
-        loop {
+        gsd_continuum::drive((), move |()| async move {
             let n = self.in_flight();
             if n == 0 || tokio::time::Instant::now() >= deadline {
-                return n;
+                return ControlFlow::Break(n);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            ControlFlow::Continue(())
+        })
+        .await
     }
 
     /// Latches store unavailability after a failed store operation so
@@ -569,8 +627,19 @@ impl SwarmSurface {
         self.store_unavailable.store(false, Ordering::SeqCst);
     }
 
-    /// Health slice for this surface.
-    pub fn health(&self) -> SwarmHealth {
+    /// Health slice for this surface. A latched store failure is re-probed here, so a recovered
+    /// store reports `accepting` again even when no task request arrives to clear the latch.
+    pub async fn health(&self) -> SwarmHealth {
+        if let Some(pool) = &self.pool {
+            if self.store_unavailable.load(Ordering::SeqCst)
+                && sqlx::query("SELECT 1 FROM tasks LIMIT 1")
+                    .fetch_optional(pool)
+                    .await
+                    .is_ok()
+            {
+                self.mark_store_available();
+            }
+        }
         let dispatch = if self.pool.is_none() || self.store_unavailable.load(Ordering::SeqCst) {
             "unavailable"
         } else if self.is_draining() {
@@ -613,14 +682,9 @@ impl SwarmSurface {
                 format!("invalid agent id {:?}", req.agent),
             ));
         }
-        if req.title.is_empty() || req.title.len() > 500 {
-            return Err(SwarmError::new("E_INPUT", "title must be 1..=500 bytes"));
-        }
-        if req.acceptance.len() > 10 || req.acceptance.iter().any(|a| a.len() > 1000) {
-            return Err(SwarmError::new(
-                "E_INPUT",
-                "acceptance must be at most 10 entries of at most 1000 bytes",
-            ));
+        // No length caps: the planner and `TaskStore.create` have none (the request body limit bounds both).
+        if req.title.is_empty() {
+            return Err(SwarmError::new("E_INPUT", "title must not be empty"));
         }
         if !matches!(req.risk_class.as_str(), "low" | "medium" | "high") {
             return Err(SwarmError::new(
@@ -794,56 +858,26 @@ impl SwarmSurface {
         .await
         .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
         // The orch_plan creation walk, each step audited in `transitions`.
-        let mut state = "CREATED";
-        for (to, reason) in [
-            ("VALIDATED", format!("brief validated by {}", req.agent)),
-            (
-                "PLANNED",
-                "dispatched via gsd-server swarm surface".to_string(),
-            ),
-        ] {
-            if !legal_transition(state, to) {
-                let _ = tx.rollback().await;
-                return Err(SwarmError::new(
-                    "E_CONTRACT",
-                    format!("illegal transition {state} -> {to} for {}", req.task_id),
-                ));
-            }
-            let updated = sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
-            )
-            .bind(to)
-            .bind(now_s())
-            .bind(&req.task_id)
-            .bind(state)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
-            if updated.rows_affected() != 1 {
-                let _ = tx.rollback().await;
-                return Err(SwarmError::new("E_UNAVAILABLE", "task store write failed"));
-            }
-            sqlx::query(
-                "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&req.task_id)
-            .bind(state)
-            .bind(to)
-            .bind(&req.agent)
-            .bind(&reason)
-            .bind(now_s())
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| SwarmError::new("E_UNAVAILABLE", "task store write failed"))?;
-            state = to;
+        let walk = async {
+            let reason = format!("brief validated by {}", req.agent);
+            creation_step(&mut tx, req, "CREATED", "VALIDATED", &reason).await?;
+            let reason = "dispatched via gsd-server swarm surface";
+            creation_step(&mut tx, req, "VALIDATED", "PLANNED", reason).await
+        };
+        if let Err(error) = walk.await {
+            let _ = tx.rollback().await;
+            return Err(error);
         }
+        let mut state = "PLANNED";
         if let Some(target) = &req.initial_transition {
+            // A claim consumes an attempt, as in `TaskStore.transition`.
             let updated = sqlx::query(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+                "UPDATE tasks SET state = ?, updated_at = ?, attempt = attempt + ? \
+                 WHERE task_id = ? AND state = ?",
             )
             .bind(target)
             .bind(now_s())
+            .bind(i64::from(target == "CLAIMED"))
             .bind(&req.task_id)
             .bind(state)
             .execute(&mut *tx)
@@ -881,6 +915,10 @@ impl SwarmSurface {
     /// is recorded in the surface refusal log (the store's audit table only
     /// holds applied transitions, matching `TaskStore.transition`, which
     /// raises before writing on an illegal move).
+    ///
+    /// `APPROVED`, `CHANGES_REQUESTED` and `RETRY` are refused: `TaskStore.transition` guards them
+    /// with gate verdicts, the signing key, rework bookkeeping and retry budgets, none of which this
+    /// surface can check. `CLAIMED` consumes an attempt and is refused past `max_attempts`.
     pub async fn transition(
         &self,
         task_id: &str,
@@ -896,6 +934,26 @@ impl SwarmSurface {
                     task.state
                 ),
             );
+            self.record_refusal(&err);
+            return Err(err);
+        }
+        let refusal = if matches!(to_state, "APPROVED" | "CHANGES_REQUESTED" | "RETRY") {
+            Some(SwarmError::new(
+                "E_POLICY",
+                format!("{to_state} is guarded: use `orch_status --transition` for {task_id}"),
+            ))
+        } else if reason
+            .strip_prefix(RETRY_EXHAUSTION_REASON)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" for "))
+        {
+            Some(SwarmError::new(
+                "E_CONTRACT",
+                "reason is reserved for retry-budget exhaustion audit rows",
+            ))
+        } else {
+            None
+        };
+        if let Some(err) = refusal {
             self.record_refusal(&err);
             return Err(err);
         }
@@ -921,13 +979,17 @@ impl SwarmSurface {
                 return Err(err);
             }
         };
+        let claim = i64::from(to_state == "CLAIMED");
         let cur = match sqlx::query(
-            "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
+            "UPDATE tasks SET state = ?, updated_at = ?, attempt = attempt + ? \
+             WHERE task_id = ? AND state = ? AND (? = 0 OR attempt < max_attempts)",
         )
         .bind(to_state)
         .bind(now_s())
+        .bind(claim)
         .bind(task_id)
         .bind(&task.state)
+        .bind(claim)
         .execute(&mut *tx)
         .await
         {
@@ -940,9 +1002,24 @@ impl SwarmSurface {
             }
         };
         if cur.rows_affected() != 1 {
+            let exhausted = claim == 1
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT attempt >= max_attempts FROM tasks WHERE task_id = ? AND state = ?",
+                )
+                .bind(task_id)
+                .bind(&task.state)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten()
+                    == Some(true);
             let _ = tx.rollback().await;
             self.mark_store_available();
-            let err = SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"));
+            let err = if exhausted {
+                SwarmError::new("E_POLICY", format!("max_attempts exceeded for {task_id}"))
+            } else {
+                SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"))
+            };
             self.record_refusal(&err);
             return Err(err);
         }
@@ -1184,6 +1261,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_waits_out_another_opener_of_a_new_store() {
+        use sqlx::Connection;
+
+        let dir = std::env::temp_dir().join(format!("gsd-swarm-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let agents_path = dir.join("agents.json");
+        std::fs::write(
+            &agents_path,
+            r#"{"agents":[{"id":"A01","capabilities":["plan.schedule"]}]}"#,
+        )
+        .expect("agents manifest");
+        let store_path = dir.join("tasks.db");
+        // A write lock on the store before it is in WAL mode: the mode switch is refused at once.
+        let options = SqliteConnectOptions::new()
+            .filename(&store_path)
+            .create_if_missing(true);
+        let mut holder = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .expect("holder connects");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .expect("write lock");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sqlx::query("ROLLBACK")
+                .execute(&mut holder)
+                .await
+                .expect("release");
+        });
+        SwarmSurface::open(SwarmConfig {
+            store_path,
+            agents_path,
+            max_in_flight: 4,
+            drain_grace: Duration::from_millis(200),
+        })
+        .await
+        .expect("surface opens once the lock is released");
+        release.await.expect("holder task");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn get_task_latches_store_unavailable_and_success_clears() {
         let dir = std::env::temp_dir().join(format!(
             "gsd-swarm-latch-{}-{}",
@@ -1208,7 +1329,7 @@ mod tests {
         })
         .await
         .expect("surface opens");
-        assert_eq!(surface.health().dispatch, "accepting");
+        assert_eq!(surface.health().await.dispatch, "accepting");
         {
             let pool = surface.pool.as_ref().unwrap();
             sqlx::query("DROP TABLE tasks")
@@ -1218,7 +1339,7 @@ mod tests {
         }
         let err = surface.get_task("SWU-test-1").await.unwrap_err();
         assert_eq!(err.code, "E_UNAVAILABLE");
-        assert_eq!(surface.health().dispatch, "unavailable");
+        assert_eq!(surface.health().await.dispatch, "unavailable");
         {
             let pool = surface.pool.as_ref().unwrap();
             for stmt in STORE_SCHEMA.split(';') {
@@ -1228,9 +1349,10 @@ mod tests {
                 }
             }
         }
+        // No task operation: the health probe alone clears the latch.
+        assert_eq!(surface.health().await.dispatch, "accepting");
         let err = surface.get_task("SWU-test-1").await.unwrap_err();
         assert_eq!(err.code, "E_NOT_FOUND");
-        assert_eq!(surface.health().dispatch, "accepting");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1249,6 +1371,6 @@ mod tests {
         assert_eq!(err.code, "E_UNAVAILABLE");
         assert_eq!(err.status(), 503);
         assert_eq!(surface.refusal_log().len(), 1);
-        assert_eq!(surface.health().dispatch, "unavailable");
+        assert_eq!(surface.health().await.dispatch, "unavailable");
     }
 }

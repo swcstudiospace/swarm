@@ -51,7 +51,7 @@ async fn call(router: Router, method: &str, uri: &str, body: Option<Value>) -> (
 #[tokio::test]
 async fn health_thread_message_result_and_delete_round_trip() {
     let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
-    let router = gsd_server::router(pool);
+    let router = gsd_server::router_with_token(pool, None);
 
     // Health: the server is up.
     let (status, body) = call(router.clone(), "GET", "/health", None).await;
@@ -191,7 +191,7 @@ async fn token_router_rejects_unauthenticated_and_accepts_bearer() {
 #[tokio::test]
 async fn delete_unknown_thread_keeps_tickets_pollable() {
     let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
-    let router = gsd_server::router(pool);
+    let router = gsd_server::router_with_token(pool, None);
     let _ = call(
         router.clone(),
         "POST",
@@ -224,7 +224,7 @@ async fn delete_unknown_thread_keeps_tickets_pollable() {
 #[tokio::test]
 async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
     let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
-    let router = gsd_server::router(pool);
+    let router = gsd_server::router_with_token(pool, None);
     let _ = call(
         router.clone(),
         "POST",
@@ -262,7 +262,7 @@ async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
 #[tokio::test]
 async fn unknown_ticket_result_is_not_found() {
     let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
-    let router = gsd_server::router(pool);
+    let router = gsd_server::router_with_token(pool, None);
     let (status, _) = call(
         router.clone(),
         "POST",
@@ -286,7 +286,7 @@ async fn unknown_ticket_result_is_not_found() {
 #[tokio::test]
 async fn submit_to_unknown_thread_is_bad_request() {
     let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
-    let router = gsd_server::router(pool);
+    let router = gsd_server::router_with_token(pool, None);
     // Nothing was opened: `pool.submit` refuses with `UnknownThread`, which
     // the error mapping sends to `400` (only `ThreadExists`, `Capacity` and
     // `ShuttingDown` have dedicated statuses).

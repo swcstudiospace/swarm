@@ -55,6 +55,9 @@
 //!   `outputs`, `depends_on` or `notes` column Rust cannot read, a task state outside the fourteen;
 //! * a verdict envelope outside the provable JSON subset with a valid signature, an `issued_at` that Python's `float()` reads by a rule Rust
 //!   does not reproduce;
+//! * a gate this planner does not make: a `code.patch` output of a non-gate IN_REVIEW result (the intake gate), an IN_REVIEW result of a
+//!   task with `required_workbooks`, `workbook_ref` or `dispatch_ticket`, and a result with `workbook_steps`. The tool-use gate is
+//!   declined by the selector (`parse_ingest_argv`);
 //! * every refusal of [`decide_transition`] and of [`plan_reconcile`] that is not Python's own answer.
 //!
 //! # Clock
@@ -434,14 +437,14 @@ pub fn ingest_agent_id(result: &Json, task: &Fields) -> Result<String, IngestErr
         Json::Obj(fields) => obj_get(fields, "agent_id").unwrap_or(&NULL),
         _ => &NULL,
     };
-    for candidate in [named, column(task, "agent_id")] {
-        match candidate {
-            Json::Str(text) if !text.is_empty() => return Ok(text.clone()),
-            other if truthy(other) => return not_started("an agent id that is not text"),
-            _ => {}
-        }
+    match [named, column(task, "agent_id")]
+        .into_iter()
+        .find(|candidate| truthy(candidate))
+    {
+        Some(Json::Str(text)) => Ok(text.clone()),
+        Some(_) => not_started("an agent id that is not text"),
+        None => Ok("agent".to_string()),
     }
-    Ok("agent".to_string())
 }
 
 fn event(event_type: &str, payload: Fields) -> EmitEvent {
@@ -562,13 +565,16 @@ impl<'a> Sim<'a> {
             IngestOp::Transition { task_id, plan } => {
                 let row = find_row_mut(&mut self.rows, task_id)?;
                 set(row, "state", jstr(&plan.to));
-                for (name, value) in &plan.columns {
-                    match (name.as_str(), value) {
-                        ("state", _) => {}
-                        (_, Json::Obj(_)) => set(row, name, Json::Str(to_python_dumps(value))),
-                        _ => set(row, name, value.clone()),
-                    }
-                }
+                plan.columns
+                    .iter()
+                    .filter(|(name, _)| name != "state")
+                    .for_each(|(name, value)| {
+                        let value = match value {
+                            Json::Obj(_) => Json::Str(to_python_dumps(value)),
+                            _ => value.clone(),
+                        };
+                        set(row, name, value);
+                    });
                 set(row, "updated_at", Json::Float(now));
                 if plan.audit.iter().any(|step| step.to == "CLAIMED") {
                     self.claims.push(now);
@@ -577,9 +583,9 @@ impl<'a> Sim<'a> {
             IngestOp::SetNotes { task_id, entries } => {
                 let row = find_row_mut(&mut self.rows, task_id)?;
                 let mut notes = notes_of(row)?;
-                for (key, value) in entries {
-                    set(&mut notes, key, value.clone());
-                }
+                entries
+                    .iter()
+                    .for_each(|(key, value)| set(&mut notes, key, value.clone()));
                 set(row, "notes", Json::Str(to_python_dumps(&Json::Obj(notes))));
                 set(row, "updated_at", Json::Float(now));
             }
@@ -713,34 +719,33 @@ impl<'a> Sim<'a> {
             .filter(|facts| facts.row.task_id == target && facts.row.gate == gate)
             .collect();
         rows.sort_by_key(|facts| std::cmp::Reverse(facts.row.id));
-        for facts in rows {
-            let envelope = match (&facts.envelope, facts.sig_ok) {
-                (_, false) | (EnvelopeState::Invalid, _) => continue,
-                (EnvelopeState::Unsupported, true) => {
-                    return not_started("an envelope outside the provable JSON subset")
+        rows.into_iter()
+            .find_map(|facts| {
+                let envelope = match (&facts.envelope, facts.sig_ok) {
+                    (_, false) | (EnvelopeState::Invalid, _) => return None,
+                    (EnvelopeState::Unsupported, true) => {
+                        return Some(not_started("an envelope outside the provable JSON subset"))
+                    }
+                    (EnvelopeState::Valid(envelope), true) => envelope,
+                };
+                let issued_by_this_task =
+                    matches!(&envelope.gate_task, GateTask::Task(issuer) if issuer == self.tid());
+                if !(json_is(&envelope.gate, gate)
+                    && json_is(&envelope.task_id, target)
+                    && issued_by_this_task)
+                {
+                    return None;
                 }
-                (EnvelopeState::Valid(envelope), true) => envelope,
-            };
-            let issued_by_this_task =
-                matches!(&envelope.gate_task, GateTask::Task(issuer) if issuer == self.tid());
-            if !(json_is(&envelope.gate, gate)
-                && json_is(&envelope.task_id, target)
-                && issued_by_this_task)
-            {
-                continue;
-            }
-            match envelope.issued_at {
-                Num::Value(issued) if issued >= since => {
-                    return Ok(match &envelope.verdict {
+                match envelope.issued_at {
+                    Num::Value(issued) if issued >= since => Some(Ok(match &envelope.verdict {
                         Json::Null => None,
                         other => Some(other.clone()),
-                    });
+                    })),
+                    Num::Value(_) | Num::Invalid => None,
+                    Num::Unsupported => Some(not_started("issued_at outside the float() subset")),
                 }
-                Num::Value(_) | Num::Invalid => {}
-                Num::Unsupported => return not_started("issued_at outside the float() subset"),
-            }
-        }
-        Ok(None)
+            })
+            .unwrap_or(Ok(None))
     }
 
     /// `_gate_script_missing`: the targets without a verifying row that the gate script issued during the current lease.
@@ -750,13 +755,14 @@ impl<'a> Sim<'a> {
             ("PLANNED" | "RETRY", _) | (_, None) => return Ok(targets.to_vec()),
             (_, Some(since)) => *since,
         };
-        let mut missing = Vec::new();
-        for target in targets {
-            if self.verdict_since(target, gate, since)?.is_none() {
-                missing.push(target.clone());
-            }
-        }
-        Ok(missing)
+        targets
+            .iter()
+            .filter_map(|target| {
+                self.verdict_since(target, gate, since)
+                    .map(|found| found.is_none().then(|| target.clone()))
+                    .transpose()
+            })
+            .collect()
     }
 
     /// `_review_verdict_mismatch`: the targets whose agent verdict fails while the review row of this lease is not `fail`.
@@ -766,14 +772,17 @@ impl<'a> Sim<'a> {
         targets: &[String],
         result: &Fields,
     ) -> Planned<Vec<String>> {
-        let mut failing: Vec<String> = Vec::new();
-        if let Some(Json::Obj(verdicts)) = obj_get(result, "verdicts") {
-            for (key, entry) in verdicts {
-                if agent_failed(entry)? {
-                    failing.push(key.clone());
-                }
-            }
-        }
+        let mut failing: Vec<String> = match obj_get(result, "verdicts") {
+            Some(Json::Obj(verdicts)) => verdicts
+                .iter()
+                .filter_map(|(key, entry)| {
+                    agent_failed(entry)
+                        .map(|failed| failed.then(|| key.clone()))
+                        .transpose()
+                })
+                .collect::<Planned<_>>()?,
+            _ => Vec::new(),
+        };
         failing.sort();
         failing.dedup();
         let Some(since) = self.claims.last().copied() else {
@@ -787,15 +796,18 @@ impl<'a> Sim<'a> {
         } else {
             failing
         };
-        let mut out = Vec::new();
-        for target in accused {
-            if self
-                .verdict_since(&target, gate, since)?
-                .is_some_and(|recorded| !json_is(&recorded, "fail"))
-            {
-                out.push(target);
-            }
-        }
+        let mut out = accused
+            .into_iter()
+            .filter_map(|target| {
+                self.verdict_since(&target, gate, since)
+                    .map(|found| {
+                        found
+                            .is_some_and(|recorded| !json_is(&recorded, "fail"))
+                            .then_some(target)
+                    })
+                    .transpose()
+            })
+            .collect::<Planned<Vec<_>>>()?;
         out.sort();
         Ok(out)
     }
@@ -834,22 +846,18 @@ impl<'a> Sim<'a> {
 
     /// `store.deps_satisfied(task)`: every dependency of the task is IN_REVIEW, APPROVED or DONE in its correlation.
     fn deps_satisfied(&self) -> Planned<bool> {
-        for dependency in list_column(self.row()?, "depends_on")? {
-            match dependency {
-                Json::Str(id) => {
-                    let satisfied = self.rows.iter().any(|row| {
-                        matches!(column(row, "task_id"), Json::Str(known) if *known == id)
-                            && matches!(column(row, "state"), Json::Str(state) if SATISFIED_STATES.contains(&state.as_str()))
-                    });
-                    if !satisfied {
-                        return Ok(false);
-                    }
-                }
-                Json::Arr(_) | Json::Obj(_) => return not_started("an unhashable dependency"),
-                _ => return Ok(false),
-            }
+        let dependencies = list_column(self.row()?, "depends_on")?;
+        let unsatisfied = dependencies.iter().find(|dependency| {
+            !matches!(dependency, Json::Str(id) if self.rows.iter().any(|row| {
+                matches!(column(row, "task_id"), Json::Str(known) if known == id)
+                    && matches!(column(row, "state"), Json::Str(state) if SATISFIED_STATES.contains(&state.as_str()))
+            }))
+        });
+        match unsatisfied {
+            None => Ok(true),
+            Some(Json::Arr(_) | Json::Obj(_)) => not_started("an unhashable dependency"),
+            Some(_) => Ok(false),
         }
-        Ok(true)
     }
 
     /// `_replay_reply`: the reply the first application of this `(task, attempt, digest)` returned, when it was applied.
@@ -903,7 +911,7 @@ impl<'a> Sim<'a> {
             Some(Json::Str(value)) => Ok(value.clone()),
             Some(_) => not_started(format!("an output {key} is not text")),
         };
-        for output in outputs {
+        outputs.iter().try_for_each(|output| {
             let Json::Obj(fields) = output else {
                 return not_started("an output is not an object");
             };
@@ -914,9 +922,8 @@ impl<'a> Sim<'a> {
                 version: text(fields, "version", "1")?,
                 digest: text(fields, "digest", "")?,
                 producer: self.facts.agent_id.clone(),
-            }))?;
-        }
-        Ok(())
+            }))
+        })
     }
 
     /// `_agent_verdict_feedback`: failing entries of `verdicts{}` become feedback on the gate task's own targets.
@@ -928,9 +935,9 @@ impl<'a> Sim<'a> {
         let Some(Json::Obj(verdicts)) = obj_get(result, "verdicts") else {
             return Ok(());
         };
-        for (target, entry) in verdicts {
+        verdicts.iter().try_for_each(|(target, entry)| {
             if !targets.contains(target) || !agent_failed(entry)? {
-                continue;
+                return Ok(());
             }
             let findings = agent_findings(entry)?;
             self.push(IngestOp::AppendFeedback {
@@ -940,7 +947,31 @@ impl<'a> Sim<'a> {
                     ("source".to_string(), jstr("agent")),
                     ("findings".to_string(), Json::Arr(findings)),
                 ]),
-            })?;
+            })
+        })
+    }
+
+    /// The checks of `apply_result` this planner does not make (workbook read proof, dispatch ticket, workbook steps and the
+    /// `code.patch` intake gate): a call one of them could refuse or redirect is left to Python.
+    fn decline_unported_gates(&self, result: &Fields, reported: &str) -> Planned<()> {
+        if obj_get(result, "workbook_steps").is_some_and(truthy) {
+            return not_started("workbook_steps are validated by Python");
+        }
+        if reported != "IN_REVIEW" {
+            return Ok(());
+        }
+        let notes = self.notes()?;
+        if ["required_workbooks", "workbook_ref", "dispatch_ticket"]
+            .iter()
+            .any(|key| obj_get(&notes, key).is_some_and(truthy))
+        {
+            return not_started("a workbook task's proof is checked by Python");
+        }
+        let code_patch = matches!(obj_get(result, "outputs"), Some(Json::Arr(outputs))
+            if outputs.iter().any(|output| matches!(output, Json::Obj(fields)
+                if obj_get(fields, "kind").is_some_and(|kind| json_is(kind, "code.patch")))));
+        if code_patch && self.gate_of_task()?.is_none() {
+            return not_started("the intake gate of a code.patch result is Python's");
         }
         Ok(())
     }
@@ -981,6 +1012,7 @@ impl<'a> Sim<'a> {
             );
             return Err(self.refuse(error));
         }
+        self.decline_unported_gates(fields, reported)?;
         if reported == "IN_REVIEW" {
             if let Some(error) = self.gate_result_error(fields)? {
                 return self.refuse_gate(error, &snapshot_attempt);
@@ -1128,34 +1160,31 @@ pub fn plan_ingest(facts: &IngestFacts, now: f64) -> Result<IngestPlan, IngestEr
         };
         let plan = plan_reconcile(&stage, !facts.advisory, now)
             .map_err(|refusal| IngestError::NotStarted(refusal.0))?;
-        for op in plan.ops {
-            let op = match op {
-                ReconcileOp::Transition { task_id, plan } => {
-                    if task_id == facts.task_id {
-                        after = plan.to.clone();
-                    }
-                    IngestOp::Transition { task_id, plan }
+        sim.ops.extend(plan.ops.into_iter().map(|op| match op {
+            ReconcileOp::Transition { task_id, plan } => {
+                if task_id == facts.task_id {
+                    after = plan.to.clone();
                 }
-                ReconcileOp::CreateTask(task) => IngestOp::CreateTask(task),
-                ReconcileOp::SetDependsOn {
-                    task_id,
-                    depends_on,
-                } => IngestOp::SetDependsOn {
-                    task_id,
-                    depends_on,
-                },
-                ReconcileOp::SetNotes {
-                    task_id,
-                    key,
-                    value,
-                } => IngestOp::SetNotes {
-                    task_id,
-                    entries: vec![(key, value)],
-                },
-                ReconcileOp::Emit(emitted) => IngestOp::Emit(emitted),
-            };
-            sim.ops.push(op);
-        }
+                IngestOp::Transition { task_id, plan }
+            }
+            ReconcileOp::CreateTask(task) => IngestOp::CreateTask(task),
+            ReconcileOp::SetDependsOn {
+                task_id,
+                depends_on,
+            } => IngestOp::SetDependsOn {
+                task_id,
+                depends_on,
+            },
+            ReconcileOp::SetNotes {
+                task_id,
+                key,
+                value,
+            } => IngestOp::SetNotes {
+                task_id,
+                entries: vec![(key, value)],
+            },
+            ReconcileOp::Emit(emitted) => IngestOp::Emit(emitted),
+        }));
         notes_log = plan.notes_log;
     }
     Ok(IngestPlan {

@@ -34,6 +34,8 @@
 //! one-line change); `registry_lookup("be")` keeps returning `None` until
 //! then, and every other family is unaffected.
 
+use std::ops::ControlFlow;
+
 use ::pyo3::exceptions::PyTypeError;
 use ::pyo3::prelude::*;
 use ::pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -160,18 +162,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for CheckedRouteList {
         let op = "conversion";
         if let Ok(list) = obj.cast::<PyList>() {
             let mut out = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                out.push(item.extract::<CheckedRoute>()?);
-            }
+            list.iter()
+                .try_for_each(|item| item.extract().map(|route: CheckedRoute| out.push(route)))?;
             return Ok(CheckedRouteList(out));
         }
         let tuple = obj
             .cast::<PyTuple>()
             .map_err(|_| be_type_err(op, "list[route] or tuple[route]", &be_type_name(&obj)))?;
         let mut out = Vec::with_capacity(tuple.len());
-        for item in tuple.iter() {
-            out.push(item.extract::<CheckedRoute>()?);
-        }
+        tuple
+            .iter()
+            .try_for_each(|item| item.extract().map(|route: CheckedRoute| out.push(route)))?;
         Ok(CheckedRouteList(out))
     }
 }
@@ -199,40 +200,55 @@ fn is_param_name(name: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// Port of the Flask pass of `norm_path`: `<(?:\w+:)?(\w+)>` -> `{name}`.
-fn sub_flask(s: &str) -> String {
+/// Index of the first char at or after `from` that fails `keep`, or the
+/// end of the input.
+fn run_end(chars: &[char], from: usize, keep: impl Fn(char) -> bool) -> usize {
+    chars[from..]
+        .iter()
+        .position(|&ch| !keep(ch))
+        .map_or(chars.len(), |rel| from + rel)
+}
+
+/// Left-to-right rewrite of `s`. At each position `step` either writes a
+/// replacement and returns the index to resume at, or returns `None`
+/// without writing, which copies the current char.
+fn rewrite(s: &str, mut step: impl FnMut(&[char], usize, &mut String) -> Option<usize>) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some((name, next)) = match_flask(&chars, i) {
-                out.push('{');
-                out.push_str(&name);
-                out.push('}');
-                i = next;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
+    gsd_continuum::fold_until(0, |i| {
+        let Some(&ch) = chars.get(i) else {
+            return ControlFlow::Break(());
+        };
+        ControlFlow::Continue(step(&chars, i, &mut out).unwrap_or_else(|| {
+            out.push(ch);
+            i + 1
+        }))
+    });
     out
 }
 
+/// Port of the Flask pass of `norm_path`: `<(?:\w+:)?(\w+)>` -> `{name}`.
+fn sub_flask(s: &str) -> String {
+    rewrite(s, |chars, i, out| {
+        if chars[i] != '<' {
+            return None;
+        }
+        let (name, next) = match_flask(chars, i)?;
+        out.push('{');
+        out.push_str(&name);
+        out.push('}');
+        Some(next)
+    })
+}
+
 fn match_flask(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut k = start + 1;
-    while k < chars.len() && is_word(chars[k]) {
-        k += 1;
-    }
-    let mut j = start + 1;
-    if k > j && k < chars.len() && chars[k] == ':' {
-        j = k + 1;
-    }
-    let begin = j;
-    while j < chars.len() && is_word(chars[j]) {
-        j += 1;
-    }
+    let k = run_end(chars, start + 1, is_word);
+    let begin = if k > start + 1 && k < chars.len() && chars[k] == ':' {
+        k + 1
+    } else {
+        start + 1
+    };
+    let j = run_end(chars, begin, is_word);
     if j > begin && j < chars.len() && chars[j] == '>' {
         return Some((chars[begin..j].iter().collect(), j + 1));
     }
@@ -241,93 +257,60 @@ fn match_flask(chars: &[char], start: usize) -> Option<(String, usize)> {
 
 /// Port of the chi pass of `norm_path`: `\{(\w+):[^}]*\}` -> `{name}`.
 fn sub_chi(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if let Some((name, next)) = match_chi(&chars, i) {
-                out.push('{');
-                out.push_str(&name);
-                out.push('}');
-                i = next;
-                continue;
-            }
+    rewrite(s, |chars, i, out| {
+        if chars[i] != '{' {
+            return None;
         }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+        let (name, next) = match_chi(chars, i)?;
+        out.push('{');
+        out.push_str(&name);
+        out.push('}');
+        Some(next)
+    })
 }
 
 fn match_chi(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut j = start + 1;
-    let begin = j;
-    while j < chars.len() && is_word(chars[j]) {
-        j += 1;
-    }
-    if j == begin || j >= chars.len() || chars[j] != ':' {
+    let begin = start + 1;
+    let colon = run_end(chars, begin, is_word);
+    if colon == begin || colon >= chars.len() || chars[colon] != ':' {
         return None;
     }
-    let name: String = chars[begin..j].iter().collect();
-    j += 1;
-    while j < chars.len() && chars[j] != '}' {
-        j += 1;
-    }
-    if j >= chars.len() {
+    let close = run_end(chars, colon + 1, |ch| ch != '}');
+    if close >= chars.len() {
         return None;
     }
-    Some((name, j + 1))
+    Some((chars[begin..colon].iter().collect(), close + 1))
 }
 
 /// Port of the Express pass of `norm_path`: `:(\w+)` -> `{name}`.
 /// Runs after the chi pass, exactly like the Python pipeline.
 fn sub_express(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ':' && i + 1 < chars.len() && is_word(chars[i + 1]) {
-            let mut j = i + 1;
-            while j < chars.len() && is_word(chars[j]) {
-                j += 1;
-            }
-            out.push('{');
-            for ch in &chars[i + 1..j] {
-                out.push(*ch);
-            }
-            out.push('}');
-            i = j;
-            continue;
+    rewrite(s, |chars, i, out| {
+        if !(chars[i] == ':' && i + 1 < chars.len() && is_word(chars[i + 1])) {
+            return None;
         }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+        let j = run_end(chars, i + 1, is_word);
+        out.push('{');
+        out.extend(&chars[i + 1..j]);
+        out.push('}');
+        Some(j)
+    })
 }
 
 /// Port of the anonymising pass of `norm_path`: `\{[^}]+\}` -> `{}`.
 /// `+` (not `*`): a literal `{}` survives, like the Python original.
 fn sub_anon(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != '}' {
-                j += 1;
-            }
-            if j < chars.len() && j > i + 1 {
-                out.push_str("{}");
-                i = j + 1;
-                continue;
-            }
+    rewrite(s, |chars, i, out| {
+        if chars[i] != '{' {
+            return None;
         }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+        let j = run_end(chars, i + 1, |ch| ch != '}');
+        if j < chars.len() && j > i + 1 {
+            out.push_str("{}");
+            return Some(j + 1);
+        }
+        None
+    })
 }
 
 /// Pure port of `be_contract_conformance.norm_path`. No PyO3 types, so
@@ -352,37 +335,22 @@ pub fn norm_path(path: &str) -> String {
 /// Port of the `_PARAM_FORM` substitution of `a05_tools._route_shape`:
 /// `\{[^{}/]*\}|:[A-Za-z_][A-Za-z0-9_]*` -> `{}`. Pure, no PyO3 types.
 fn sub_param_form(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
+    rewrite(s, |chars, i, out| {
         if chars[i] == '{' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != '{' && chars[j] != '}' && chars[j] != '/' {
-                j += 1;
-            }
+            let j = run_end(chars, i + 1, |ch| !matches!(ch, '{' | '}' | '/'));
             if j < chars.len() && chars[j] == '}' {
                 out.push_str("{}");
-                i = j + 1;
-                continue;
+                return Some(j + 1);
             }
-            out.push(chars[i]);
-            i += 1;
-            continue;
+            return None;
         }
         if chars[i] == ':' && i + 1 < chars.len() && is_name_start(chars[i + 1]) {
-            let mut j = i + 2;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
+            let j = run_end(chars, i + 2, |ch| ch.is_ascii_alphanumeric() || ch == '_');
             out.push_str("{}");
-            i = j;
-            continue;
+            return Some(j);
         }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+        None
+    })
 }
 
 /// Pure port of `a05_tools._route_shape`. No PyO3 types.
@@ -420,7 +388,7 @@ pub fn openapi_params(template: &str) -> Result<BePathParams, BridgeError> {
     }
     let mut names: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
-    for ch in template.chars() {
+    template.chars().try_for_each(|ch| {
         if ch == '{' {
             if current.is_some() {
                 return Err(invalid(op, "template", "nested '{' in path template"));
@@ -445,7 +413,8 @@ pub fn openapi_params(template: &str) -> Result<BePathParams, BridgeError> {
         } else if let Some(cur) = current.as_mut() {
             cur.push(ch);
         }
-    }
+        Ok(())
+    })?;
     if current.is_some() {
         return Err(invalid(op, "template", "unclosed '{' in path template"));
     }
@@ -482,7 +451,7 @@ pub struct BeCollisionReport {
 pub fn route_collisions(routes: &[CheckedRoute]) -> Result<BeCollisionReport, BridgeError> {
     let op = "be_route_collision";
     let mut groups: Vec<((String, String), Vec<String>)> = Vec::new();
-    for (index, route) in routes.iter().enumerate() {
+    routes.iter().enumerate().try_for_each(|(index, route)| {
         let method = route.method.trim().to_uppercase();
         let path = route.path.trim().to_owned();
         if method.is_empty() || !path.starts_with('/') {
@@ -500,7 +469,8 @@ pub fn route_collisions(routes: &[CheckedRoute]) -> Result<BeCollisionReport, Br
             Some((_, paths)) => paths.push(path),
             None => groups.push(((method, shape), vec![path])),
         }
-    }
+        Ok(())
+    })?;
     let collisions: Vec<String> = groups
         .into_iter()
         .filter(|(_, paths)| paths.len() > 1)

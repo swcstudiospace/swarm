@@ -7,7 +7,7 @@ Go: go vet, go test.  Rust: cargo clippy, cargo test.
 Each tool is reported as pass / fail / skipped:tool-missing
 every failure becomes
 a finding so the implementing agent can fix before entering IN_REVIEW.
---changed-only scopes file-based tools to `git diff --name-only <diff-base>`.
+--changed-only scopes file-based tools to the tracked changes against <diff-base> plus untracked files.
 """
 from __future__ import annotations
 import json
@@ -17,6 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
+from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 PY = sys.executable
 
@@ -34,16 +36,24 @@ def detect_toolchains(root: Path) -> dict[str, bool]:
 
 
 def changed_files(root: Path, base: str) -> list[str]:
-    proc = sh(["git", "diff", "--name-only", base], cwd=root)
-    if proc.returncode != 0:
-        return []
-    return [f for f in proc.stdout.split("\n") if f.strip() and (root / f).exists()]
+    """Paths under `root`, relative to it: tracked changes against `base` (deletions included) and untracked files."""
+
+    def listed(cmd: list[str]) -> list[str]:
+        proc = sh(cmd, cwd=root)
+        if proc.returncode != 0:
+            raise SwarmError(ErrorCode.E_INPUT,
+                             f"git {cmd[1]} failed for --diff-base {base!r}: {proc.stderr.strip()[:300]}")
+        return [f for f in proc.stdout.split("\0") if f]
+
+    return [*listed(["git", "diff", "-z", "--name-only", "--relative", "--no-renames", base, "--"]),
+            *listed(["git", "ls-files", "-z", "--others", "--exclude-standard"])]
 
 
 def plan(root: Path, tc: dict, scoped: list[str] | None) -> list[dict]:
     """Return tool entries: name, kind, cmd (None ⇒ tool missing), files-aware."""
     def pick(files, exts):
-        return [f for f in files if f.endswith(exts)] if files is not None else []
+        # a deleted file is a change (the project-wide tools run) but not a path to hand to a linter
+        return [f for f in files if f.endswith(exts) and (root / f).is_file()] if files is not None else []
     entries: list[dict] = []
     if tc["python"]:
         pyf = pick(scoped, (".py",))
@@ -98,17 +108,18 @@ def run(args, ctx) -> dict:
                 "summary": f"no changed files vs {args.diff_base}; nothing to check"}
     entries = plan(ctx.root, tc, scoped)
     results, findings, executed = {}, [], []
-    for e in entries:
+
+    def run_tool(e):
         if e["cmd"] is None:
             results[e["name"]] = "skipped:tool-missing"
-            continue
+            return
         try:
             proc = sh(e["cmd"], cwd=ctx.root, timeout=args.timeout)
         except Exception as ex:  # noqa: BLE001 - timeouts / spawn errors become findings
             results[e["name"]] = "fail"
             findings.append(make_finding(f"CC-{len(findings)+1:03d}", "major", e["kind"],
                                          f"{e['name']} could not complete: {type(ex).__name__}", evidence=str(ex)[:500]))
-            continue
+            return
         out = (proc.stdout + proc.stderr).strip()
         # pytest exit 5 = no tests collected: not a failure of the code under test
         ok = proc.returncode == 0 or (e["name"] == "pytest" and proc.returncode == 5)
@@ -119,6 +130,8 @@ def run(args, ctx) -> dict:
             findings.append(make_finding(f"CC-{len(findings)+1:03d}", sev, e["kind"],
                                          f"{e['name']} failed (exit {proc.returncode})", evidence=out[-800:],
                                          owner_suggestion=ctx.agent_id, location=str(ctx.root)))
+
+    kernel.each(run_tool, entries)
     failed = [k for k, v in results.items() if v == "fail"]
     return {"status": "fail" if failed else "ok", "toolchains": [k for k, v in tc.items() if v],
             "changed_files": scoped, "results": results, "findings": findings, "executed": executed,

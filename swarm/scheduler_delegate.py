@@ -63,12 +63,11 @@ class ServerDelegate:
             ("priority", "priority"),
             ("acceptance", "acceptance"),
         ]
-        for payload_key, existing_key in pairs:
-            if existing_key not in existing or existing[existing_key] is None:
-                return False
-            if existing[existing_key] != payload.get(payload_key):
-                return False
-        return True
+
+        return all(
+            existing.get(existing_key) is not None and existing[existing_key] == payload.get(payload_key)
+            for payload_key, existing_key in pairs
+        )
 
     def transition(self, task_id: str, to_state: str, reason: str = "") -> dict[str, Any]:
         return self.client.swarm_transition(task_id, to_state, reason)

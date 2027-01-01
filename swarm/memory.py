@@ -106,6 +106,26 @@ def idempotency_key(correlation_id: str, task_id: str, attempt: int, kind: str, 
     return hashlib.sha256(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _token(value: str) -> str:
+    """``value`` percent-encoded (UTF-8) down to ASCII letters, digits and ``._:-``, so it stays one token with no ``/``."""
+    return "".join(c if c.isascii() and (c.isalnum() or c in "._:-") else "".join(f"%{b:02X}" for b in c.encode("utf-8")) for c in value)
+
+
+def session_source(correlation_id: str, task_id: str) -> str:
+    """The ``source_event`` of every swarm write: a session reference to the run and task.
+
+    ``session:`` marks it as a reference rather than a ledger event id, and it is not proof: the entry keeps its trust level.
+    It is built from the write's own ids only, so a caller cannot name another source and every retry of one logical write
+    names the same one. Each id is percent-encoded into one ASCII token. A reference over the 256 characters the substrate
+    accepts is replaced by its sha256.
+    """
+    ids = (_text(correlation_id, "correlation_id"), _text(task_id, "task_id"))
+    source = "session:swarm/" + "/".join(_token(value) for value in ids)
+    if len(source) > 256:
+        return "session:swarm/sha256:" + hashlib.sha256(source.encode("ascii")).hexdigest()
+    return source
+
+
 def resolve_scope(scope: str, *, graph_id: str | None = None, repo: str | None = None, surface: str | None = None) -> str:
     """Swarm scope -> substrate scope: graph -> ``graph:<id>``, repo -> ``repo:<owner/name>``, agent -> ``agent:<surface>``, global."""
     if scope not in SCOPES:
@@ -150,16 +170,13 @@ def _embedding_plane(reply: Mapping[str, Any] | None) -> str | None:
     try:
         if not isinstance(reply, Mapping):
             return None
-        for container in (reply, reply.get("provenance"), reply.get("embeddings"), reply.get("entry")):
-            if not isinstance(container, Mapping):
-                continue
-            for key in ("embedding_plane", "plane"):
-                value = container.get(key)
-                if isinstance(value, str):
-                    plane = _PLANE_ALIASES.get("".join(ch for ch in value.strip().lower() if ch.isalnum()))
-                    if plane is not None:
-                        return plane
-        return None
+
+        containers = (reply, reply.get("provenance"), reply.get("embeddings"), reply.get("entry"))
+        named = (container.get(key) for container in containers if isinstance(container, Mapping)
+                 for key in ("embedding_plane", "plane"))
+        planes = (_PLANE_ALIASES.get("".join(ch for ch in value.strip().lower() if ch.isalnum()))
+                  for value in named if isinstance(value, str))
+        return next((plane for plane in planes if plane is not None), None)
     except Exception:  # noqa: BLE001 - provenance reading never disturbs a write
         return None
 
@@ -194,19 +211,24 @@ def _current_version(scope: str, subject: str | None, conflict_with: str, env: M
     stops as a conflict.
     """
     want = (subject or "").strip().lower()
-    answered = True
-    for query in ([(subject or "").strip()] if want else []) + [""]:
+    unanswered: list[str] = []
+
+    def newest_version(query: str) -> int | None:
         entries = _search(query, scope, 100, env)
         if entries is None:
-            answered = False
-            continue
-        versions = [e["version"] for e in entries
+            unanswered.append(query)
+            return None
+        return max((e["version"] for e in entries
                     if e.get("kind") == "decision"
                     and (e.get("id") == conflict_with or (want and str(e.get("subject") or "").strip().lower() == want))
-                    and isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)]
-        if versions:
-            return True, max(versions)
-    if conflict_with or not answered:
+                    and isinstance(e.get("version"), int) and not isinstance(e.get("version"), bool)),
+                   default=None)
+
+    queries = ([(subject or "").strip()] if want else []) + [""]
+    version = next((found for found in map(newest_version, queries) if found is not None), None)
+    if version is not None:
+        return True, version
+    if conflict_with or unanswered:
         return False, None
     return True, None
 
@@ -218,7 +240,12 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     """One governed swarm memory write. Raises ``SwarmError`` E-INPUT (bad kind/scope/ids) or E-POLICY (the server denied it).
 
     ``subject`` names what a ``decision`` is about: only a decision with a subject is versioned (replacing one needs
-    ``expected_version``). On a version conflict the client re-submits with the version in force that the server reports as
+    ``expected_version``).
+
+    Every write names a ``source_event``, without which the substrate keeps the entry but refuses to forward it to the memory
+    bank: :func:`session_source` of this run and task.
+
+    On a version conflict the client re-submits with the version in force that the server reports as
     ``current_version`` (null: none in force, so without ``expected_version``); an older server that does not report it gets
     the :func:`_current_version` re-read instead. Twice at most. The same ``idempotency_key`` is sent on every POST of this write.
 
@@ -231,7 +258,8 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
         raise SwarmError(ErrorCode.E_INPUT, f"unknown memory kind {kind!r}; expected one of {', '.join(KIND_MAP)}", field="kind")
     target = resolve_scope(scope, graph_id=graph_id, repo=repo, surface=surface)
     key = idempotency_key(correlation_id, task_id, attempt, KIND_MAP[kind], target, text, subject=subject)
-    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key}
+    body: dict[str, Any] = {"scope": target, "kind": KIND_MAP[kind], "text": text, "idempotency_key": key,
+                            "source_event": session_source(correlation_id, task_id)}
     if subject and subject.strip():
         body["subject"] = subject
     if graph_id:
@@ -241,8 +269,8 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
     if expected_version is not None:
         body["expected_version"] = expected_version
 
-    posts = waits = resubmits = 0
-    while True:
+    def post(posts: int, waits: int, resubmits: int) -> WriteOutcome:
+        """One POST with what was spent before it; a retry recurses, at most as deep as the two retry caps allow."""
         got = substrate_client.rest_post("/memory", body, env)
         posts += 1
         if got is None:  # off, unreachable, back-off, or the reply was lost after the server got it: result UNKNOWN, not "nothing written"
@@ -277,16 +305,14 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
                 else:  # an older server (or an unusable value): re-read it
                     readable, version = _current_version(target, body.get("subject"), _str(reply, "conflict_with"), env)
                 if readable:
-                    resubmits += 1
                     if version is None:
                         body.pop("expected_version", None)
                     else:
                         body["expected_version"] = version
-                    continue
+                    return post(posts, waits, resubmits + 1)
             if reason == IN_FLIGHT_REASON and waits < MAX_UNVERIFIED_POSTS - 1:
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                waits += 1
-                continue
+                return post(posts, waits + 1, resubmits)
             return _outcome(CONFLICT, reply, key, posts)
 
         if outcome == "accepted":
@@ -294,11 +320,12 @@ def memory_write(kind: str, scope: str, text: str, *, correlation_id: str, task_
                 return _outcome(ACCEPTED, reply, key, posts)
             if waits < MAX_UNVERIFIED_POSTS - 1:  # same key: the server replays and re-verifies instead of writing again
                 sleep(UNVERIFIED_BACKOFF_S[min(waits, len(UNVERIFIED_BACKOFF_S) - 1)])
-                waits += 1
-                continue
+                return post(posts, waits + 1, resubmits)
             return _outcome(ACCEPTED_UNVERIFIED, reply, key, posts, verified_persisted=False)
 
         return WriteOutcome(UNAVAILABLE, reason=f"outcome.unknown:{outcome}", idempotency_key=key, attempts=posts)
+
+    return post(0, 0, 0)
 
 
 def _search(query: str, scope: str | None, limit: int, env: Mapping[str, str] | None) -> list[dict[str, Any]] | None:

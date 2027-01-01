@@ -29,6 +29,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+from itertools import accumulate, dropwhile
 from typing import Any, cast
 
 from swarm.tools.support import respond, script
@@ -137,9 +138,7 @@ def _pre_key(pre: str | None) -> tuple[Any, ...]:
     """Semver precedence: a release outranks every prerelease of the same core version."""
     if pre is None:
         return (1,)
-    idents = []
-    for ident in pre.split("."):
-        idents.append((0, int(ident), "") if ident.isdigit() else (1, 0, ident))
+    idents = [((0, int(ident), "") if ident.isdigit() else (1, 0, ident)) for ident in pre.split(".")]
     return (0, tuple(idents))
 
 
@@ -279,17 +278,11 @@ def debt_priority(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _license_ids(expression: str) -> set[str]:
     """SPDX identifiers in an expression. AND/OR drop out; the exception after WITH is skipped."""
-    ids: set[str] = set()
-    skip_next = False
-    for token in _LICENSE_TOKEN.findall(expression):
-        upper = token.upper()
-        if skip_next:
-            skip_next = False
-        elif upper == "WITH":
-            skip_next = True
-        elif upper not in ("AND", "OR"):
-            ids.add(token.lower())
-    return ids
+    tokens = _LICENSE_TOKEN.findall(expression)
+    # Entry i says whether token i is the exception name following a WITH.
+    excepted = accumulate(tokens, lambda skip, token: not skip and token.upper() == "WITH", initial=False)
+    return {token.lower() for token, skip in zip(tokens, excepted)
+            if not skip and token.upper() not in ("AND", "OR", "WITH")}
 
 
 def _has_copyleft(ids: set[str]) -> bool:
@@ -320,10 +313,28 @@ def license_change(payload: dict[str, Any]) -> dict[str, Any]:
     return respond(payload, work)
 
 
+def _is_changelog_entry(line: str) -> bool:
+    return line == "-" or line.startswith("- ")
+
+
+def _changelog_line_problem(line: str, *, categorised: bool, has_entry: bool) -> str | None:
+    """Problem with one body line, given whether a category heading and an entry precede it."""
+    if line.startswith("## "):
+        return "unexpected '## ' heading after the release heading"
+    if line.startswith("### "):
+        name = line[4:].strip()
+        return None if name in _CHANGELOG_CATEGORIES else f"unknown category {name!r}"
+    if _is_changelog_entry(line):
+        if not categorised:
+            return "entry appears before any category heading"
+        return None if line[1:].strip() else "empty entry"
+    if line.startswith("  ") and has_entry:
+        return None
+    return f"unrecognized line {line[:40]!r}"
+
+
 def _changelog_problems(entry: str, version: str) -> list[str]:
-    lines = [line.rstrip() for line in entry.splitlines()]
-    while lines and not lines[0]:
-        lines.pop(0)
+    lines = list(dropwhile(lambda line: not line, (line.rstrip() for line in entry.splitlines())))
     if not lines:
         return ["entry is empty"]
     problems: list[str] = []
@@ -341,33 +352,17 @@ def _changelog_problems(entry: str, version: str) -> list[str]:
             problems.append("release heading is missing its date")
         elif _date(stamp) is None:
             problems.append(f"release date {stamp!r} is not a valid YYYY-MM-DD date")
-    categories = 0
-    entries = 0
-    in_category = False
-    for line in lines[1:]:
-        if not line:
-            continue
-        if line.startswith("## "):
-            problems.append("unexpected '## ' heading after the release heading")
-        elif line.startswith("### "):
-            name = line[4:].strip()
-            if name not in _CHANGELOG_CATEGORIES:
-                problems.append(f"unknown category {name!r}")
-            categories += 1
-            in_category = True
-        elif line == "-" or line.startswith("- "):
-            entries += 1
-            if not in_category:
-                problems.append("entry appears before any category heading")
-            elif not line[1:].strip():
-                problems.append("empty entry")
-        elif line.startswith("  ") and entries:
-            continue
-        else:
-            problems.append(f"unrecognized line {line[:40]!r}")
-    if categories == 0:
+    body = [line for line in lines[1:] if line]
+    first_category = next((i for i, line in enumerate(body) if line.startswith("### ")), len(body))
+    first_entry = next((i for i, line in enumerate(body) if _is_changelog_entry(line)), len(body))
+    problems.extend(
+        problem
+        for i, line in enumerate(body)
+        if (problem := _changelog_line_problem(line, categorised=i > first_category, has_entry=i > first_entry))
+    )
+    if first_category == len(body):
         problems.append("no category heading")
-    if entries == 0:
+    if first_entry == len(body):
         problems.append("no entries")
     return problems
 
@@ -434,22 +429,25 @@ def hotfix_decision(payload: dict[str, Any]) -> dict[str, Any]:
     return respond(payload, work)
 
 
+def _range_clause(part: str) -> tuple[str, str, tuple[Any, ...]] | None:
+    match = _RANGE_CLAUSE.fullmatch(part)
+    if match is None:
+        return None
+    parsed = _parse_semver(match[2])
+    if parsed is None:
+        return None
+    core, pre = parsed
+    return match[1], match[2], (core, _pre_key(pre))
+
+
 def _range_clauses(text: str) -> list[tuple[str, str, tuple[Any, ...]]] | None:
     """Parse a comma-separated AND range into (operator, version text, sort key); None when malformed."""
     parts = [part.strip() for part in text.split(",")]
     if not parts or len(parts) > _MAX_RANGE_CLAUSES:
         return None
-    clauses = []
-    for part in parts:
-        match = _RANGE_CLAUSE.fullmatch(part)
-        if match is None:
-            return None
-        parsed = _parse_semver(match[2])
-        if parsed is None:
-            return None
-        core, pre = parsed
-        clauses.append((match[1], match[2], (core, _pre_key(pre))))
-    return clauses
+    # Parsing stops at the first malformed clause (the None sentinel).
+    clauses = list(iter(map(_range_clause, parts).__next__, None))
+    return clauses if len(clauses) == len(parts) else None
 
 
 def version_affected(payload: dict[str, Any]) -> dict[str, Any]:

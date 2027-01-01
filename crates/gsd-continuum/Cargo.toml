@@ -1,0 +1,10 @@
+[package]
+name = "gsd-continuum"
+version = "0.1.0"
+edition = "2021"
+description = "The Continuum kernel: repetition without loop statements"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/swcstudiospace/agent-swarm"
+
+[dependencies]
+pin-project-lite = { workspace = true }

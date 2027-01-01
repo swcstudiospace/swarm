@@ -59,11 +59,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections import deque
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from functools import reduce
+from itertools import accumulate, chain, islice, repeat, starmap, takewhile
 from typing import Any, TypeGuard
 
+from swarm.continuum import kernel
 from swarm.tools.support import respond
 
 _SEVERITY_RANK = {"blocker": 0, "major": 1, "minor": 2, "info": 3}
@@ -204,14 +208,17 @@ class _Bad(Exception):
 
 def _depth_exceeds(value: object, limit: int) -> bool:
     """True when `value` nests deeper than `limit` containers (iterative: no recursion on hostile input)."""
-    stack = [(value, 1)]
-    while stack:
-        node, depth = stack.pop()
-        children: Iterable[object] = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
-        if children and depth > limit:
-            return True
-        stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
-    return False
+
+    def descend(state: tuple[int, list[Any]]) -> tuple[int, list[Any]] | kernel.Land[bool]:
+        depth, level = state  # every container at this depth
+        if not level:
+            return kernel.Land(False)
+        if depth > limit and any(level):
+            return kernel.Land(True)
+        children = chain.from_iterable(node.values() if isinstance(node, dict) else node for node in level)
+        return depth + 1, [child for child in children if isinstance(child, (dict, list))]
+
+    return kernel.drive(descend, (1, [value] if isinstance(value, (dict, list)) else []))
 
 
 def _load_json(text: str, field: str) -> Any:
@@ -236,17 +243,19 @@ def _unpercent(text: str) -> str:
 
 def _anchor(root: Any, name: str) -> Any:
     """The subschema that declares `$anchor`/`$dynamicAnchor` `name` or an `$id` of `#name`; None when there is none."""
-    stack, seen = [root], 0
-    while stack and seen < 200000:
+    stack = [root]
+
+    def pop_node() -> tuple[Any]:
         node = stack.pop()
-        seen += 1
         if isinstance(node, dict):
-            if name in (node.get("$anchor"), node.get("$dynamicAnchor")) or node.get("$id") == f"#{name}":
-                return node
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
-    return None
+        return (node,)
+
+    nodes = islice(kernel.emit_while(lambda: stack, pop_node), 200000)
+    return next((node for node in nodes if isinstance(node, dict)
+                 and (name in (node.get("$anchor"), node.get("$dynamicAnchor")) or node.get("$id") == f"#{name}")), None)
 
 
 _ARRAY_INDEX = re.compile(r"0|[1-9][0-9]{0,8}")  # RFC 6901 array index: ASCII digits, no leading zero
@@ -262,16 +271,16 @@ def _pointer(root: Any, ref: str) -> Any:
         return root
     if not fragment.startswith("/"):
         return _anchor(root, fragment)
-    node = root
-    for part in fragment[1:].split("/"):
+
+    def child(node: Any, part: str) -> Any:
         part = part.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and part in node:
-            node = node[part]
-        elif isinstance(node, list) and _ARRAY_INDEX.fullmatch(part) and int(part) < len(node):
-            node = node[int(part)]
-        else:
-            return None
-    return node
+            return node[part]
+        if isinstance(node, list) and _ARRAY_INDEX.fullmatch(part) and int(part) < len(node):
+            return node[int(part)]
+        return None  # a missing step stays None for every later part
+
+    return reduce(child, fragment[1:].split("/"), root)
 
 
 # --- JSON Schema compatibility ------------------------------------------------------------------------------------
@@ -402,18 +411,20 @@ class _JsonCompare:
         if sum(1 for part in parts if isinstance(part, dict) and {"if", "then", "else"} & part.keys()) > 1:
             return None
         merged: dict[str, Any] = {}
-        for part in parts:
-            for key, value in part.items():
-                if key not in merged:
-                    merged[key] = value
-                elif key in ("properties", "patternProperties") and isinstance(merged[key], dict) and isinstance(value, dict):
-                    merged[key] = {**merged[key], **value}  # a name keeps the constraint of the side that declares it
-                elif key == "required" and isinstance(merged[key], list) and isinstance(value, list):
-                    merged[key] = merged[key] + [name for name in value if name not in merged[key]]
-                elif key == "additionalProperties":
-                    merged[key] = False if merged[key] is False or value is False else value
-                else:
-                    merged[key] = value  # a keyword alone is implied by the conjunction it came from
+
+        def merge_keyword(key: Any, value: Any) -> None:
+            if key not in merged:
+                merged[key] = value
+            elif key in ("properties", "patternProperties") and isinstance(merged[key], dict) and isinstance(value, dict):
+                merged[key] = {**merged[key], **value}  # a name keeps the constraint of the side that declares it
+            elif key == "required" and isinstance(merged[key], list) and isinstance(value, list):
+                merged[key] = merged[key] + [name for name in value if name not in merged[key]]
+            elif key == "additionalProperties":
+                merged[key] = False if merged[key] is False or value is False else value
+            else:
+                merged[key] = value  # a keyword alone is implied by the conjunction it came from
+
+        kernel.each_star(merge_keyword, chain.from_iterable(part.items() for part in parts))
         return merged
 
     def _flat(self, schema: Any, side: str) -> Any:
@@ -460,12 +471,14 @@ class _JsonCompare:
         if any(part is False for part in sub_all):
             return  # the source accepts nothing
         sub_parts = [part for part in sub_all if part is not True]
-        for part in self._conjuncts(sup, sup_side):
+
+        # map() rather than kernel helpers here and below: this walk recurses, so every extra Python frame costs depth.
+        def stops_at(part: Any) -> bool:
             if part is True:
-                continue
+                return False
             if part is False:
                 out.append(("blocker", f"{path}: no longer accepted (the target schema is `false`)"))
-                return
+                return True
             merged: dict[str, Any] | None = None
             candidates: list[Any]
             if not sub_parts:
@@ -476,8 +489,8 @@ class _JsonCompare:
                 merged = self._merged(sub_parts)
                 candidates = sub_parts if merged is None else [*sub_parts, merged]
             trials: list[list[tuple[str, str]]] = []
-            accepted = False
-            for candidate in candidates:
+
+            def accepts(candidate: Any) -> bool:
                 trial: list[tuple[str, str]] = []
                 key = (id(candidate), id(part))
                 if key not in self.stack:  # a pair met again is a $ref cycle, already being decided further up
@@ -488,20 +501,22 @@ class _JsonCompare:
                         self._body(candidate, sub_side, part, sup_side, path, trial)
                     finally:
                         self.stack.discard(key)
-                if not trial:
-                    accepted = True
-                    break
                 trials.append(trial)
-            if accepted:
-                continue
+                return not trial
+
+            if any(map(accepts, candidates)):
+                return False
             if merged is None and len(sub_parts) > 1:
                 out.append(("major", f"{path}: the $ref siblings combine if/then/else, which cannot be merged: "
                                      "compatibility is not proven"))
             else:
                 out.extend(trials[-1])
+            return False
+
+        any(map(stops_at, self._conjuncts(sup, sup_side)))
 
     def _body(self, sub: dict[str, Any], ss: str, sup: dict[str, Any], ps: str, path: str, out: list[tuple[str, str]]) -> None:
-        for keyword in _UNANALYSED:
+        def check_unanalysed(keyword: str) -> None:
             if keyword in sup:
                 text = _canon(sup[keyword])
                 if keyword not in sub or "$ref" in text or _canon(sub[keyword]) != text:
@@ -511,20 +526,23 @@ class _JsonCompare:
                     self.unanalysed.add((path, keyword))
             elif keyword in sub:
                 self.unanalysed.add((path, keyword))
+
+        kernel.each(check_unanalysed, _UNANALYSED)
         sub_alts = next((sub[k] for k in ("anyOf", "oneOf") if isinstance(sub.get(k), list)), None)
         if sub_alts is not None:
             if self._same(sub, ss, sup, ps):
                 return
             # the source is the union of its alternatives, and each one keeps the source keywords beside anyOf/oneOf
             beside = self._beside(sub)
-            for index, alt in enumerate(sub_alts):
-                node = self._with_siblings(beside, alt, ss, f"{path}<alt{index}>", out)
-                if node is not None:
-                    self.compare(node, ss, sup, ps, f"{path}<alt{index}>", out)
+
+            nodes = ((index, self._with_siblings(beside, alt, ss, f"{path}<alt{index}>", out))
+                     for index, alt in enumerate(sub_alts))
+            # deque(starmap()) rather than kernel.each_star where `compare` recurses: no extra Python frame per level
+            deque(starmap(self.compare, ((node, ss, sup, ps, f"{path}<alt{index}>", out)
+                                         for index, node in nodes if node is not None)), maxlen=0)
             return
-        for key in ("anyOf", "oneOf"):
-            if isinstance(sup.get(key), list):
-                self._alternatives(sub, ss, sup[key], ps, key, path, out)
+        kernel.each_star(self._alternatives, ((sub, ss, sup[key], ps, key, path, out)
+                                              for key in ("anyOf", "oneOf") if isinstance(sup.get(key), list)))
         st, pt = self._types(sub, ss), self._types(sup, ps)
         if pt is not None:
             widened = pt | ({"integer"} if "number" in pt else set())
@@ -579,12 +597,13 @@ class _JsonCompare:
 
     def _alternatives(self, sub: Any, ss: str, alts: list[Any], ps: str, key: str, path: str, out: list[tuple[str, str]]) -> None:
         """`sub` against the anyOf/oneOf of the target: some alternative must accept it, and for oneOf exactly one."""
-        covering: list[int] = []
-        for index, alt in enumerate(alts):
+
+        def accepts(alt: Any) -> bool:
             trial: list[tuple[str, str]] = []
             self.compare(sub, ss, alt, ps, path, trial)
-            if not trial:
-                covering.append(index)
+            return not trial
+
+        covering = [index for index, alt in enumerate(alts) if accepts(alt)]
         if not covering:
             out.append(("major", f"{path}: not accepted by any alternative of the target anyOf/oneOf"))
             return
@@ -594,11 +613,10 @@ class _JsonCompare:
             out.append(("major", f"{path}: matches several alternatives of the target oneOf, which accepts exactly one"))
             return
         chosen = covering[0]
-        for index, alt in enumerate(alts):
-            if index != chosen and not (self._disjoint(sub, ss, alt, ps) or self._disjoint(alts[chosen], ps, alt, ps)):
-                out.append(("major", f"{path}: the target oneOf alternatives are not provably mutually exclusive, so a value "
-                                     "valid before can match two of them"))
-                return
+        if any(index != chosen and not (self._disjoint(sub, ss, alt, ps) or self._disjoint(alts[chosen], ps, alt, ps))
+               for index, alt in enumerate(alts)):
+            out.append(("major", f"{path}: the target oneOf alternatives are not provably mutually exclusive, so a value "
+                                 "valid before can match two of them"))
 
     def _disjoint(self, first: Any, fs: str, second: Any, ss: str, depth: int = 0) -> bool:
         """True only when no instance can satisfy both schemas: disjoint type sets, disjoint enum/const values, a value
@@ -626,9 +644,10 @@ class _JsonCompare:
         req_a, req_b = first.get("required"), second.get("required")
         if isinstance(props_a, dict) and isinstance(props_b, dict) and isinstance(req_a, list) and isinstance(req_b, list):
             shared = {n for n in req_a if isinstance(n, str)} & {n for n in req_b if isinstance(n, str)}
-            for name in sorted(shared):
-                if name in props_a and name in props_b and self._disjoint(props_a[name], fs, props_b[name], ss, depth + 1):
-                    return True
+
+            return any(name in props_a and name in props_b
+                       and self._disjoint(props_a[name], fs, props_b[name], ss, depth + 1)
+                       for name in sorted(shared))
         return False
 
     def _const_applies(self, side: str) -> bool:
@@ -662,10 +681,10 @@ class _JsonCompare:
             out.append(("major", f"{path}: value(s) {shown} accepted by the source are not in the target enum"))
 
     def _range(self, sub: dict[str, Any], sup: dict[str, Any], path: str, out: list[tuple[str, str]]) -> None:
-        for low, label in ((True, "lower"), (False, "upper")):
+        def check_bound(low: bool, label: str) -> None:
             wanted = _bound(sup, low)
             if wanted is None:
-                continue
+                return
             have = _bound(sub, low)
             if have is None:
                 ok = False
@@ -676,6 +695,8 @@ class _JsonCompare:
             if not ok:
                 out.append(("major", f"{path}: numeric {label} bound {'removed' if have is None else 'loosened'} "
                                      f"(target {'>' if low and wanted[1] else '>=' if low else '<' if wanted[1] else '<='} {_n(wanted[0])})"))
+
+        kernel.each_star(check_bound, ((True, "lower"), (False, "upper")))
 
     @staticmethod
     def _multiple(sub: dict[str, Any], sup: dict[str, Any], st: set[str] | None, path: str, out: list[tuple[str, str]]) -> None:
@@ -709,10 +730,10 @@ class _JsonCompare:
             width = max(len(items) for items in (sub_items, sup_items) if isinstance(items, list))
             # the source's maxItems bounds the lengths its instances can have: a position past that length never occurs
             longest = sub.get("maxItems") if _is_num(sub.get("maxItems")) and sub["maxItems"] >= 0 else None
-            for index in range(width):
-                if longest is None or index + 1 <= longest:
-                    self.compare(_position(sub_items, sub_extra, index), ss, _position(sup_items, sup_extra, index), ps,
-                                 f"{path}[{index}]", out)
+            deque(starmap(self.compare, (
+                (_position(sub_items, sub_extra, index), ss, _position(sup_items, sup_extra, index), ps, f"{path}[{index}]", out)
+                for index in range(width) if longest is None or index + 1 <= longest
+            )), maxlen=0)
             if longest is None or width + 1 <= longest:
                 self.compare(_position(sub_items, sub_extra, width), ss, _position(sup_items, sup_extra, width), ps,
                              f"{path}[]", out)
@@ -726,23 +747,31 @@ class _JsonCompare:
         sub_req = {r for r in sub.get("required", []) if isinstance(r, str)} if isinstance(sub.get("required"), list) else set()
         sup_req = {r for r in sup.get("required", []) if isinstance(r, str)} if isinstance(sup.get("required"), list) else set()
         self._length(sub, sup, "minProperties", "maxProperties", "property count", path, out)
-        for name in sorted(sup_req - sub_req):
-            out.append(("blocker", f"{path}.{_safe(name, 40)}: required by the target but optional or undeclared in the source"))
-        for name in sorted(set(sub_props) | set(sup_props)):
-            here = f"{path}.{_safe(name, 40)}"
-            sub_side = sub_props.get(name, sub_ap)
-            sup_side = sup_props.get(name, sup_ap)
+        out.extend(
+            ("blocker", f"{path}.{_safe(name, 40)}: required by the target but optional or undeclared in the source")
+            for name in sorted(sup_req - sub_req)
+        )
+
+        def needs_compare(name: str, here: str, sub_side: Any, sup_side: Any) -> bool:
+            """Settle the properties decided without comparing schemas; True when the two schemas still need it."""
             if sub_side is False:
-                continue
+                return False
             if sup_side is False:
                 out.append(("blocker", f"{here}: accepted by the source but rejected by the closed target schema"))
-                continue
+                return False
             if name not in sub_props and sub_ap is True:
                 if self._constrains(sup_side, ps):
                     out.append(("blocker", f"{here}: the source is an open content model and accepts any value here, "
                                            "the target constrains it"))
-                continue
-            self.compare(sub_side, ss, sup_side, ps, here, out)
+                return False
+            return True
+
+        properties = ((name, f"{path}.{_safe(name, 40)}", sub_props.get(name, sub_ap), sup_props.get(name, sup_ap))
+                      for name in sorted(set(sub_props) | set(sup_props)))
+        deque(starmap(self.compare, (
+            (sub_side, ss, sup_side, ps, here, out)
+            for name, here, sub_side, sup_side in properties if needs_compare(name, here, sub_side, sup_side)
+        )), maxlen=0)
         if sup_ap is not True and sub_ap is not False:
             if sup_ap is False:
                 out.append(("blocker", f"{path}: the source accepts undeclared properties but the target is closed "
@@ -803,9 +832,9 @@ def _avro_normalize(schema: Any, namespace: str, names: dict[str, dict[str, Any]
     if isinstance(schema, str):
         if schema in _AVRO_PRIMITIVES:
             return {"k": schema, "lt": "", "dec": None}
-        for candidate in (_avro_qualify(schema, namespace), schema):
-            if candidate in names:
-                return names[candidate]
+        found = next((names[c] for c in (_avro_qualify(schema, namespace), schema) if c in names), None)
+        if found is not None:
+            return found
         raise _Bad(field, f"unknown Avro type reference {_safe(schema, 60)!r}")
     if isinstance(schema, list):
         if not schema:
@@ -827,13 +856,16 @@ def _avro_normalize(schema: Any, namespace: str, names: dict[str, dict[str, Any]
             fields = schema.get("fields")
             if not isinstance(fields, list):
                 raise _Bad(field, f"Avro record {_safe(full, 60)} needs a fields array")
-            node["f"] = []
-            for entry in fields:
+
+            def normalize_field(entry: Any) -> dict[str, Any]:
                 if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or "type" not in entry:
                     raise _Bad(field, f"every field of record {_safe(full, 60)} needs a name and a type")
-                node["f"].append({"name": entry["name"], "t": _avro_normalize(entry["type"], own_ns, names, field),
-                                  "default": "default" in entry,
-                                  "aliases": _avro_aliases(entry, field, "field " + _safe(entry.get("name"), 40))})
+                return {"name": entry["name"], "t": _avro_normalize(entry["type"], own_ns, names, field),
+                        "default": "default" in entry,
+                        "aliases": _avro_aliases(entry, field, "field " + _safe(entry.get("name"), 40))}
+
+            node["f"] = []
+            node["f"].extend(map(normalize_field, fields))
         elif node["k"] == "enum":
             symbols = schema.get("symbols")
             if not isinstance(symbols, list) or not symbols or any(not isinstance(s, str) for s in symbols):
@@ -885,16 +917,17 @@ class _AvroCompare:
 
     def _match(self, w: dict[str, Any], r: dict[str, Any], path: str, out: list[tuple[str, str]]) -> None:
         if w["k"] == "union":
-            for index, branch in enumerate(w["b"]):
-                self.match(branch, r, f"{path}<{index}:{self._label(branch)}>", out)
+            kernel.each_star(self.match, ((branch, r, f"{path}<{index}:{self._label(branch)}>", out)
+                                          for index, branch in enumerate(w["b"])))
             return
         if r["k"] == "union":
-            for branch in r["b"]:
+            def accepts(branch: Any) -> bool:
                 trial: list[tuple[str, str]] = []
                 self.match(w, branch, path, trial)
-                if not trial:
-                    return
-            out.append(("blocker", f"{path}: no branch of the reader union accepts {self._label(w)}"))
+                return not trial
+
+            if not any(map(accepts, r["b"])):
+                out.append(("blocker", f"{path}: no branch of the reader union accepts {self._label(w)}"))
             return
         wk, rk = w["k"], r["k"]
         if wk in _AVRO_PRIMITIVES and rk in _AVRO_PRIMITIVES:
@@ -913,7 +946,8 @@ class _AvroCompare:
                 return
         if wk == "record":
             by_name = {f["name"]: f for f in w["f"]}
-            for rf in sorted(r["f"], key=lambda f: f["name"]):
+
+            def match_reader_field(rf: Any) -> None:
                 source = next((by_name[n] for n in [rf["name"], *rf["aliases"]] if n in by_name), None)
                 here = f"{path}.{_safe(rf['name'], 40)}"
                 if source is None:
@@ -921,6 +955,8 @@ class _AvroCompare:
                         out.append(("blocker", f"{here}: reader field has no default and the writer does not provide it"))
                 else:
                     self.match(source["t"], rf["t"], here, out)
+
+            kernel.each(match_reader_field, sorted(r["f"], key=lambda f: f["name"]))
         elif wk == "enum":
             unknown = sorted(set(w["sym"]) - set(r["sym"]))
             if unknown and not r["default"]:
@@ -1026,7 +1062,8 @@ def cloudevents_check(payload: dict[str, Any]) -> dict[str, Any]:
         values: dict[str, str] = {}
         label: dict[str, str] = {}
         raw: list[tuple[str, str]] = []
-        for entry in attributes:
+
+        def record_attribute(entry: Any) -> dict[str, Any] | None:
             name = entry["name"]
             if name in ("data", "data_base64"):
                 return _invalid("attributes", f"{name!r} is the event payload, not a context attribute: use has_data")
@@ -1034,16 +1071,26 @@ def cloudevents_check(payload: dict[str, Any]) -> dict[str, Any]:
             if name in values:
                 raw.append(("blocker", f"attribute {label[name]} appears more than once"))
             values[name] = entry["value"]
-        for name in sorted(values):
+            return None
+
+        if (rejected := kernel.first(record_attribute, attributes)) is not None:
+            return rejected
+
+        def check_attribute_name(name: str) -> None:
             if not _CE_NAME.match(name):
                 raw.append(("blocker", f"attribute name {label[name]} must use only lower-case a-z and digits 0-9"))
             elif len(name) > 20:
                 raw.append(("minor", f"attribute name {label[name]} is longer than the recommended 20 characters"))
-        for name in _CE_REQUIRED:
+
+        kernel.each(check_attribute_name, sorted(values))
+
+        def require_attribute(name: str) -> None:
             if name not in values:
                 raw.append(("blocker", f"required attribute {name!r} is missing"))
             elif values[name] == "":
                 raw.append(("blocker", f"required attribute {name!r} must not be empty"))
+
+        kernel.each(require_attribute, _CE_REQUIRED)
         if values.get("specversion", "1.0") not in ("", "1.0"):
             raw.append(("blocker", f"specversion is {_safe(values['specversion'], 20)!r}; this check validates CloudEvents 1.0"))
         source = values.get("source")
@@ -1083,14 +1130,10 @@ _ASYNCAPI_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.\-]+)?\Z", re.A
 def _asyncapi_refs(document: Any, raw: list[tuple[str, str]]) -> None:
     """Report every local $ref that does not resolve and every external $ref (not followed)."""
     stack = [("#", document)]
-    seen = 0
-    while stack:
-        where, node = stack.pop()
-        seen += 1
-        if seen > 200000:
-            return
+
+    def inspect_node(where: str, node: Any) -> None:
         if isinstance(node, dict):
-            for key, value in node.items():
+            def inspect_member(key: Any, value: Any) -> None:
                 if key == "$ref" and isinstance(value, str):
                     if not value.startswith("#"):
                         raw.append(("info", f"{_safe(where, 160)}: external $ref {_safe(value, 60)!r} is not resolved by this lint"))
@@ -1098,8 +1141,12 @@ def _asyncapi_refs(document: Any, raw: list[tuple[str, str]]) -> None:
                         raw.append(("major", f"{_safe(where, 160)}: $ref {_safe(value, 60)!r} does not resolve"))
                 else:
                     stack.append((f"{where}/{key}", value))
+
+            kernel.each_star(inspect_member, node.items())
         elif isinstance(node, list):
             stack.extend((f"{where}/{i}", v) for i, v in enumerate(node))
+
+    kernel.each_star(inspect_node, islice(kernel.emit_while(lambda: stack, lambda: (stack.pop(),)), 200000))
 
 
 # Budgets of one AsyncAPI message walk (see _AsyncApiWalk). Each is a fail-closed stop: the walk ends, the document is reported
@@ -1195,8 +1242,9 @@ def _asyncapi_message(message: Any, where: str, chain: tuple[int, ...], walk: _A
     if not isinstance(message, dict):
         walk.raw.append(("major", f"{where}: message must be an object"))
     elif isinstance(message.get("oneOf"), list):
-        for index, alt in enumerate(message["oneOf"]):
-            _asyncapi_message(alt, f"{where}/oneOf/{index}", chain, walk)
+        # deque(starmap()) calls the walk straight from C: a deep oneOf chain spends no extra frames of the recursion limit.
+        deque(starmap(_asyncapi_message, ((alt, f"{where}/oneOf/{index}", chain, walk)
+                                          for index, alt in enumerate(message["oneOf"]))), maxlen=0)
     else:
         walk.keys.add(own if own is not None else ("path", where))
         if "payload" not in message:
@@ -1216,12 +1264,8 @@ def _memo_entry(walk: _AsyncApiWalk, target_id: int, chain: tuple[int, ...]) -> 
     """The memoised walk of the target valid under this chain, or None. A walk is valid when the chain holds exactly the targets it
     walked under, among the targets that walk reached."""
     chain_set = set(chain)
-    for entry in walk.entries.get(target_id, ()):
-        if not walk.charge(1):
-            return None
-        if chain_set.intersection(entry[0]) == entry[1]:
-            return entry
-    return None
+    charged = takewhile(lambda _: walk.charge(1), walk.entries.get(target_id, ()))
+    return next((entry for entry in charged if chain_set.intersection(entry[0]) == entry[1]), None)
 
 
 def _replay(walk: _AsyncApiWalk, entry: tuple[Any, ...], where: str, ref: str) -> None:
@@ -1237,13 +1281,10 @@ def _replay(walk: _AsyncApiWalk, entry: tuple[Any, ...], where: str, ref: str) -
         else:
             walk.reach.update(reached)
             walk.raw.extend([(sev, where + text) for sev, text in relative])
-    for kind, value in keys:
-        if kind == "self":
-            walk.keys.add(("ref", ref))
-        elif kind == "path":
-            walk.keys.add(("path", where + value))
-        else:
-            walk.keys.add((kind, value))
+    walk.keys.update(
+        ("ref", ref) if kind == "self" else ("path", where + value) if kind == "path" else (kind, value)
+        for kind, value in keys
+    )
 
 
 def _walk_top(walk: _AsyncApiWalk, message: Any, where: str) -> None:
@@ -1273,9 +1314,11 @@ def asyncapi_lint(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("document", "the document needs an `asyncapi` version string such as 3.0.0")
         major = int(match.group(1))
         info = document.get("info")
-        for key in ("title", "version"):
-            if not isinstance(info, dict) or not isinstance(info.get(key), str) or not info[key]:
-                raw.append(("blocker", f"info.{key} is required"))
+        raw.extend(
+            ("blocker", f"info.{key} is required")
+            for key in ("title", "version")
+            if not isinstance(info, dict) or not isinstance(info.get(key), str) or not info[key]
+        )
         channels = document.get("channels")
         default_ct = isinstance(document.get("defaultContentType"), str) and bool(document["defaultContentType"])
         operations_seen = 0
@@ -1291,23 +1334,28 @@ def asyncapi_lint(payload: dict[str, Any]) -> dict[str, Any]:
             elif not channels:
                 raw.append(("minor", "channels is empty: the document describes no channel"))
             operation_ids: dict[str, str] = {}
-            for name in sorted(channels):
-                channel, cn = channels[name], _safe(name, 60)
+            channel_map: dict[str, Any] = channels
+
+            def check_channel(name: Any) -> int:
+                """Lint one 2.x channel and answer how many operations it declares."""
+                channel, cn = channel_map[name], _safe(name, 60)
                 if not isinstance(channel, dict):
                     raw.append(("major", f"channels/{cn}: channel must be an object"))
-                    continue
+                    return 0
                 declared = channel.get("parameters")
                 if declared is not None and not isinstance(declared, dict):
                     raw.append(("major", f"channels/{cn}: parameters must be an object, so no parameter of {cn} is declared"))
                     declared = {}
-                for param in re.findall(r"\{([^{}]+)\}", name):
-                    if param not in (declared or {}):
-                        raw.append(("major", f"channels/{cn}: parameter {{{_safe(param, 40)}}} is not declared under parameters"))
+                raw.extend(
+                    ("major", f"channels/{cn}: parameter {{{_safe(param, 40)}}} is not declared under parameters")
+                    for param in re.findall(r"\{([^{}]+)\}", name)
+                    if param not in (declared or {})
+                )
                 ops = [k for k in ("publish", "subscribe") if isinstance(channel.get(k), dict)]
                 if not ops and "$ref" not in channel:
                     raw.append(("minor", f"channels/{cn}: no publish or subscribe operation"))
-                for kind in ops:
-                    operations_seen += 1
+
+                def check_operation(kind: str) -> None:
                     operation = channel[kind]
                     where = f"channels/{cn}/{kind}"
                     op_id = operation.get("operationId")
@@ -1322,32 +1370,43 @@ def asyncapi_lint(payload: dict[str, Any]) -> dict[str, Any]:
                                              "but consumers get no contract)"))
                     else:
                         _walk_top(walk, operation["message"], f"{where}/message")
+
+                kernel.each(check_operation, ops)
+                return len(ops)
+
+            operations_seen = sum(map(check_channel, sorted(channel_map)))
             servers: Any = document.get("servers")
-            for name in sorted(servers) if isinstance(servers, dict) else []:
-                server = servers[name]
-                for key in ("url", "protocol"):
-                    if not isinstance(server, dict) or not server.get(key):
-                        if not (isinstance(server, dict) and "$ref" in server):
-                            raw.append(("blocker", f"servers/{_safe(name, 60)}: {key} is required"))
+            raw.extend(
+                ("blocker", f"servers/{_safe(name, 60)}: {key} is required")
+                for name in (sorted(servers) if isinstance(servers, dict) else [])
+                for key in ("url", "protocol")
+                if not isinstance(servers[name], dict) or not (servers[name].get(key) or "$ref" in servers[name])
+            )
         else:
             channels = channels if isinstance(channels, dict) else {}
-            for name in sorted(channels):
+
+            def check_messages(name: Any) -> None:
                 channel, cn = channels[name], _safe(name, 60)
                 if isinstance(channel, dict) and "$ref" in channel:
-                    continue
+                    return
                 msgs = channel.get("messages") if isinstance(channel, dict) else None
                 if not isinstance(msgs, dict) or not msgs:
                     raw.append(("minor", f"channels/{cn}: no messages declared"))
-                    continue
-                for msg_name in sorted(msgs):
+                    return
+
+                def walk_message(msg_name: Any) -> None:
                     _walk_top(walk, msgs[msg_name], f"channels/{cn}/messages/{_safe(msg_name, 60)}")
+
+                kernel.each(walk_message, sorted(msgs))
+
+            kernel.each(check_messages, sorted(channels))
             operations: Any = document.get("operations")
-            for name in sorted(operations) if isinstance(operations, dict) else []:
-                operations_seen += 1
+
+            def check_declared_operation(name: Any) -> None:
                 operation, where = operations[name], f"operations/{_safe(name, 60)}"
                 if not isinstance(operation, dict):
                     raw.append(("major", f"{where}: operation must be an object"))
-                    continue
+                    return
                 if operation.get("action") not in ("send", "receive"):
                     raw.append(("blocker", f"{where}: action must be send or receive"))
                 ref = operation.get("channel")
@@ -1355,13 +1414,18 @@ def asyncapi_lint(payload: dict[str, Any]) -> dict[str, Any]:
                     raw.append(("blocker", f"{where}: channel must be a $ref to #/channels/..."))
                 elif not ref["$ref"].startswith("#/channels/"):
                     raw.append(("major", f"{where}: channel $ref {_safe(ref['$ref'], 60)!r} must point at #/channels/..."))
+
+            operation_names = sorted(operations) if isinstance(operations, dict) else []
+            operations_seen = len(operation_names)
+            kernel.each(check_declared_operation, operation_names)
             servers = document.get("servers")
-            for name in sorted(servers) if isinstance(servers, dict) else []:
-                server = servers[name]
-                if isinstance(server, dict) and "$ref" not in server:
-                    for key in ("host", "protocol"):
-                        if not server.get(key):
-                            raw.append(("blocker", f"servers/{_safe(name, 60)}: {key} is required"))
+            raw.extend(
+                ("blocker", f"servers/{_safe(name, 60)}: {key} is required")
+                for name in (sorted(servers) if isinstance(servers, dict) else [])
+                if isinstance(servers[name], dict) and "$ref" not in servers[name]
+                for key in ("host", "protocol")
+                if not servers[name].get(key)
+            )
         if walk.exhausted:  # the stop is pinned: truncation never cuts it, and the message count is said to be partial
             pinned = [("major", f"{walk.reason}; the message count and the findings list are both partial")]
         else:
@@ -1499,15 +1563,15 @@ def retry_schedule(payload: dict[str, Any]) -> dict[str, Any]:
             return _invalid("max_delay_s", "max_delay_s must be at least base_delay_s")
         attempts, jitter, mode = payload["max_attempts"], payload["jitter"], payload["retry_mode"]
         processing, visibility, budget = _dec(payload["processing_timeout_s"]), _dec(payload["visibility_timeout_s"]), _dec(payload["budget_s"])
-        schedule: list[dict[str, Any]] = []
-        bounds: list[tuple[Decimal, Decimal]] = []
-        delay = base
-        for retry in range(1, attempts):
-            high = min(delay, cap)
-            low = {"none": high, "full": Decimal(0), "equal": high / 2}[jitter]
-            bounds.append((low, high))
-            schedule.append({"retry": retry, "delay_min_s": _r(low, 3), "delay_max_s": _r(high, 3)})
-            delay = high * mult
+        highs = islice(accumulate(repeat(mult), lambda high, factor: min(high * factor, cap), initial=min(base, cap)),
+                       max(attempts - 1, 0))
+        bounds: list[tuple[Decimal, Decimal]] = [
+            ({"none": high, "full": Decimal(0), "equal": high / 2}[jitter], high) for high in highs
+        ]
+        schedule: list[dict[str, Any]] = [
+            {"retry": retry, "delay_min_s": _r(low, 3), "delay_max_s": _r(high, 3)}
+            for retry, (low, high) in enumerate(bounds, 1)
+        ]
         total_min = sum((low for low, _ in bounds), Decimal(0))
         total_max = sum((high for _, high in bounds), Decimal(0))
         worst = total_max + processing * attempts
@@ -1559,17 +1623,21 @@ def dlq_coverage(payload: dict[str, Any]) -> dict[str, Any]:
         if len(set(names)) != len(names):
             return _invalid("consumers", "consumer names must be unique")
         shared: dict[str, list[str]] = {}
-        for c in consumers:
+
+        def register_dlq(c: Any) -> None:
             if c["dlq"]:
                 shared.setdefault(c["dlq"], []).append(c["name"])
+
+        kernel.each(register_dlq, consumers)
         raw: list[tuple[str, str]] = []
         uncovered: list[str] = []
-        for c in sorted(consumers, key=lambda item: item["name"]):
+
+        def audit_consumer(c: Any) -> None:
             name, dlq, covered = _safe(c["name"], 60), _safe(c["dlq"], 60), True
             if not c["dlq"]:
                 raw.append(("blocker", f"{name}: no dead-letter queue configured"))
                 uncovered.append(_safe(c["name"], 80))
-                continue
+                return
             if c["dlq"] == c["queue"]:
                 raw.append(("blocker", f"{name}: the DLQ is the source queue itself"))
                 covered = False
@@ -1597,10 +1665,13 @@ def dlq_coverage(payload: dict[str, Any]) -> dict[str, Any]:
                                      f"{_n(c['source_retention_days'])} d (retention counts from the original enqueue time)"))
             if not covered:
                 uncovered.append(_safe(c["name"], 80))
-        for dlq in sorted(shared):
-            if len(shared[dlq]) > 1:
-                members = ", ".join(sorted(_safe(n, 60) for n in shared[dlq]))
-                raw.append(("info", f"DLQ {_safe(dlq, 60)} is shared by {members}: poison messages of different consumers mix"))
+
+        kernel.each(audit_consumer, sorted(consumers, key=lambda item: item["name"]))
+        raw.extend(
+            ("info", f"DLQ {_safe(dlq, 60)} is shared by {', '.join(sorted(_safe(n, 60) for n in shared[dlq]))}: "
+                     "poison messages of different consumers mix")
+            for dlq in sorted(shared) if len(shared[dlq]) > 1
+        )
         verdict, findings = _wrap(raw, "DL")
         return {"state": "SUCCESS", "consumers": len(consumers), "covered": len(consumers) - len(uncovered),
                 "uncovered_consumers": sorted(uncovered), "verdict": verdict, "findings": findings}
@@ -1832,7 +1903,8 @@ def saga_coverage(payload: dict[str, Any]) -> dict[str, Any]:
                                  "a saga has one commit point"))
         first_pivot = pivots[0] if pivots else len(steps)
         compensation: Callable[[Any], str] = lambda step: step["compensation"].strip()  # noqa: E731 - blank text is no compensating action
-        for index, step in enumerate(steps):
+
+        def check_step(index: int, step: Any) -> None:
             name, kind = _safe(step["name"], 60), step["kind"]
             if kind == "compensable":
                 if not compensation(step):
@@ -1853,6 +1925,8 @@ def saga_coverage(payload: dict[str, Any]) -> dict[str, Any]:
                     raw.append(("major", f"{name}: retriable step is retried until it succeeds and must be idempotent"))
                 if any(later["kind"] in ("compensable", "pivot") for later in steps[index + 1:]):
                     raw.append(("major", f"{name}: retriable step before a later compensable or pivot step is not undone if that step fails"))
+
+        kernel.each_star(check_step, enumerate(steps))
         if not payload["outbox"]:
             raw.append(("major", "no transactional outbox: the state change and the event publish are a dual write that can diverge"))
         compensable = [s for s in steps if s["kind"] == "compensable"]

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from swarm.tools.support import Busy, StillRunning, Waiting, invoke_bounded
+from swarm.continuum import kernel
 
 SCHEMA = "acp.v1"
 REQUIRED = (
@@ -45,17 +46,15 @@ def load_agents(path: Path | None = None) -> dict[str, Any]:
 def routing_table(data: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """One row per agent in agents.json. Endpoints are derived from the agent id."""
     data = data if data is not None else load_agents()
-    table: dict[str, dict[str, Any]] = {}
-    for agent in data.get("agents") or []:
-        if not isinstance(agent, dict) or "id" not in agent:
-            continue
-        agent_id = agent["id"]
-        table[agent_id] = {
-            "endpoint": f"inproc://{agent_id}",
+    return {
+        agent["id"]: {
+            "endpoint": f"inproc://{agent['id']}",
             "accepts": list(agent.get("consumes") or []),
             "produces": list(agent.get("produces") or []),
         }
-    return table
+        for agent in data.get("agents") or []
+        if isinstance(agent, dict) and "id" in agent
+    }
 
 
 def message_allowed(data: dict[str, Any], sender: str, recipient: str, message_type: str) -> bool:
@@ -70,10 +69,14 @@ def message_allowed(data: dict[str, Any], sender: str, recipient: str, message_t
 def tool_allowed(data: dict[str, Any], caller: str, tool_name: str) -> bool:
     from swarm.tool_registry import iter_entries
 
-    for _container, tool in iter_entries(data):
-        if isinstance(tool, dict) and tool.get("name") == tool_name:
-            return caller in (tool.get("permitted_callers") or [])
-    return False
+    return next(
+        (
+            caller in (tool.get("permitted_callers") or [])
+            for _container, tool in iter_entries(data)
+            if isinstance(tool, dict) and tool.get("name") == tool_name
+        ),
+        False,
+    )
 
 
 def validate_envelope(envelope: object) -> list[str]:
@@ -85,10 +88,11 @@ def validate_envelope(envelope: object) -> list[str]:
         errors.append("missing " + ", ".join(missing))
     if "schema" in envelope and envelope["schema"] != SCHEMA:
         errors.append(f"schema must be {SCHEMA}")
-    for key in ("sender", "recipient", "correlation_id", "message_type", "timestamp"):
-        value = envelope.get(key)
-        if key in envelope and (not isinstance(value, str) or not value.strip()):
-            errors.append(f"{key} must be a non-empty string")
+    errors.extend(
+        f"{key} must be a non-empty string"
+        for key in ("sender", "recipient", "correlation_id", "message_type", "timestamp")
+        if key in envelope and (not isinstance(value := envelope.get(key), str) or not value.strip())
+    )
     if "payload" in envelope and not isinstance(envelope["payload"], dict):
         errors.append("payload must be an object")
     hint = envelope.get("timeout_hint_s")
@@ -183,11 +187,11 @@ class Bus:
             )
         history = ["PENDING", "DELIVERED", "IN_PROGRESS"]
         handler = self.handlers.get(recipient)
-        last_error = "peer unreachable"
         # Handlers can mutate the dict they receive. Keep one untouched copy for
         # retries and the dead letter, and hand each attempt its own copy.
         original = copy.deepcopy(envelope)
-        for attempt in range(1, self.max_attempts + 1):
+
+        def attempt_delivery(attempt: int) -> dict[str, Any] | None:
             try:
                 if handler is None:
                     raise ConnectionError("no in-process handler for recipient")
@@ -205,33 +209,30 @@ class Bus:
             except Waiting:
                 # This attempt never reached the peer. Retry it like any other timeout.
                 # Exhaustion keeps the envelope and does not count as a peer failure.
-                last_error = "previous call is still running"
                 if attempt < self.max_attempts:
                     history.append("TIMED_OUT")
                     self.sleep(self._delay(attempt))
-                    continue
+                    return None
                 history.append("DEAD_LETTERED")
-                return self._save(original, "DEAD_LETTERED", attempt, history, last_error)
+                return self._save(original, "DEAD_LETTERED", attempt, history, "previous call is still running")
             except (StillRunning, Busy) as exc:
                 # The handler started and did not finish. Another attempt would run it twice.
                 history.append("DEAD_LETTERED")
                 return self._fail_peer(original, "DEAD_LETTERED", attempt, history, str(exc) or "timeout")
             except TimeoutError as exc:
-                last_error = str(exc) or "timeout"
                 if attempt < self.max_attempts:
                     history.append("TIMED_OUT")
                     self.sleep(self._delay(attempt))
-                    continue
+                    return None
                 history.append("DEAD_LETTERED")
-                return self._fail_peer(original, "DEAD_LETTERED", attempt, history, last_error)
+                return self._fail_peer(original, "DEAD_LETTERED", attempt, history, str(exc) or "timeout")
             except (ConnectionError, OSError) as exc:
-                last_error = str(exc) or "peer unreachable"
                 if attempt < self.max_attempts:
                     history.append("FAILED")
                     self.sleep(self._delay(attempt))
-                    continue
+                    return None
                 history.append("DEAD_LETTERED")
-                return self._fail_peer(original, "DEAD_LETTERED", attempt, history, last_error)
+                return self._fail_peer(original, "DEAD_LETTERED", attempt, history, str(exc) or "peer unreachable")
             except Exception as exc:
                 history.append("FAILED")
                 return self._terminal(
@@ -275,8 +276,11 @@ class Bus:
                 "response": response,
                 "correlation_id": original["correlation_id"],
             }
+
+        if (settled := kernel.first(attempt_delivery, range(1, self.max_attempts + 1))) is not None:
+            return settled
         history.append("DEAD_LETTERED")
-        return self._fail_peer(original, "DEAD_LETTERED", self.max_attempts, history, last_error)
+        return self._fail_peer(original, "DEAD_LETTERED", self.max_attempts, history, "peer unreachable")
 
     def _delay(self, attempt: int) -> float:
         return min(self.backoff_s * float(2 ** (attempt - 1)), self.max_backoff_s)

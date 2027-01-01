@@ -39,6 +39,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
+from .continuum import kernel
 
 __all__ = [
     "LAYERS",
@@ -113,13 +114,16 @@ def _read_store(root: Path) -> dict[str, Any]:
         by_task: dict[str, int] = {}
         spans: dict[str, list[float]] = {}
         task_corr = {str(t.get("task_id")): str(t.get("correlation_id")) for t in out["tasks"]}
-        for tr in transitions:
+
+        def tally_transition(tr: dict[str, Any]) -> None:
             tid = str(tr.get("task_id"))
             by_task[tid] = by_task.get(tid, 0) + 1
             ts = _num(tr.get("ts"))
             corr = task_corr.get(tid)
             if ts is not None and corr:
                 spans.setdefault(corr, []).append(ts)
+
+        kernel.each(tally_transition, transitions)
         out["transitions_by_task"] = by_task
         out["transition_span"] = {
             corr: (max(ts_list) - min(ts_list)) for corr, ts_list in spans.items() if len(ts_list) >= 2
@@ -138,68 +142,74 @@ def _read_store(root: Path) -> dict[str, Any]:
     return out
 
 
+def _plan_prediction(path: Path) -> tuple[str, float] | None:
+    """(correlation, predicted makespan) of one plan record, or None when it has none."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    corr = doc.get("correlation_id")
+    cost = doc.get("cost")
+    if not isinstance(corr, str) or not isinstance(cost, Mapping):
+        return None
+    predicted = _num(cost.get("predicted_makespan_s"))
+    if predicted is None or predicted <= 0:
+        return None
+    return corr, predicted
+
+
 def _read_plans(root: Path) -> dict[str, float]:
     """correlation -> predicted makespan (s) from X5 cost records."""
-    predictions: dict[str, float] = {}
     plans_dir = root / ".swarm" / "plans"
     if not plans_dir.is_dir():
-        return predictions
-    for path in sorted(plans_dir.glob("*.json")):
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, Mapping):
-            continue
-        corr = doc.get("correlation_id")
-        cost = doc.get("cost")
-        if not isinstance(corr, str) or not isinstance(cost, Mapping):
-            continue
-        predicted = _num(cost.get("predicted_makespan_s"))
-        if predicted is not None and predicted > 0:
-            predictions[corr] = predicted
-    return predictions
+        return {}
+    return dict(filter(None, map(_plan_prediction, sorted(plans_dir.glob("*.json")))))
+
+
+def _loopbacks_in(path: Path) -> int:
+    try:
+        if path.suffix == ".gz":
+            stream = gzip.open(path, "rt", encoding="utf-8", errors="replace")
+        else:
+            stream = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    with stream:
+        return sum("graph.child_loopback" in line for line in stream)
 
 
 def _read_child_loopbacks(root: Path) -> int:
     """Count graph.child_loopback events in the workspace runlog(s)."""
-    count = 0
     swarm_dir = root / ".swarm"
     if not swarm_dir.is_dir():
         return 0
     candidates = [swarm_dir / "events.jsonl"] + sorted(swarm_dir.glob("events-*.jsonl.gz"))
-    for path in candidates:
-        try:
-            if path.suffix == ".gz":
-                stream = gzip.open(path, "rt", encoding="utf-8", errors="replace")
-            else:
-                stream = path.open(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        with stream:
-            for line in stream:
-                if "graph.child_loopback" in line:
-                    count += 1
-    return count
+    return sum(map(_loopbacks_in, candidates))
+
+
+def _result_ok(path: Path) -> bool | None:
+    """The ``ok`` flag of one result envelope, or None when it carries none."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(doc, Mapping) and isinstance(doc.get("ok"), bool):
+        return bool(doc["ok"])
+    return None
 
 
 def _read_foreign_results(root: Path) -> list[bool]:
     """ok flags from SW-5 result envelopes under any foreign surface
     in the workspace (bounded walk of .swarm)."""
-    results: list[bool] = []
     swarm_dir = root / ".swarm"
     if not swarm_dir.is_dir():
-        return results
-    for path in sorted(swarm_dir.rglob("*.result.json")):
-        if "foreign" not in path.parts:
-            continue
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(doc, Mapping) and isinstance(doc.get("ok"), bool):
-            results.append(bool(doc["ok"]))
-    return results
+        return []
+    return [
+        ok for path in sorted(swarm_dir.rglob("*.result.json"))
+        if "foreign" in path.parts and (ok := _result_ok(path)) is not None
+    ]
 
 
 def read_workspace(project: str, root: str | Path) -> dict[str, Any]:
@@ -230,12 +240,11 @@ def _median(values: list[float]) -> float:
 
 
 def _metric_makespan(ev: Mapping[str, Any]) -> dict[str, Any]:
-    errors: list[float] = []
-    for corr, predicted in ev["predictions"].items():
-        actual = ev["transition_span"].get(corr)
-        if actual is None or actual <= 0:
-            continue
-        errors.append(abs(actual - predicted) / predicted)
+    errors: list[float] = [
+        abs(actual - predicted) / predicted
+        for corr, predicted in ev["predictions"].items()
+        if (actual := ev["transition_span"].get(corr)) is not None and actual > 0
+    ]
     if not errors:
         return {"value": None, "n": 0, "reason": "no plan cost records paired with run spans in evidence"}
     return {"value": round(_median(errors), 4), "n": len(errors), "kind": "median_relative_error"}
@@ -256,14 +265,17 @@ def _metric_loop_back(ev: Mapping[str, Any]) -> dict[str, Any]:
 
 def _metric_first_pass(ev: Mapping[str, Any]) -> dict[str, Any]:
     first: dict[tuple[str, str], tuple[float, str]] = {}
-    for v in ev["verdicts"]:
+
+    def keep_earliest(v: Any) -> None:
         ts = _num(v.get("ts"))
         if ts is None:
-            continue
+            return
         key = (str(v.get("task_id")), str(v.get("gate")))
         current = first.get(key)
         if current is None or ts < current[0]:
             first[key] = (ts, str(v.get("verdict")))
+
+    kernel.each(keep_earliest, ev["verdicts"])
     if not first:
         return {"value": None, "n": 0, "reason": "no gate verdicts in evidence"}
     passed = sum(1 for _, verdict in first.values() if verdict == "pass")
@@ -282,22 +294,20 @@ def _metric_trace(ev: Mapping[str, Any]) -> dict[str, Any]:
     tasks = ev["tasks"]
     if not tasks:
         return {"value": None, "n": 0, "reason": "no tasks in evidence"}
-    coverage = {layer: 0 for layer in LAYERS}
-    full = 0
-    for task in tasks:
+
+    def layers_present(task: Any) -> dict[str, bool]:
         notes = _notes(task)
-        present = {
+        return {
             "ultrathink": str(task.get("correlation_id")) in ev["phase_correlations"],
             "swarm": ev["transitions_by_task"].get(str(task.get("task_id")), 0) > 0,
             "workbook": isinstance(notes.get("workbook_steps"), Mapping) and bool(notes.get("workbook_steps")),
             "realm": isinstance(notes.get("sandbox_binding"), Mapping),
             "pstack": False,  # host records only; never persisted in a swarm workspace
         }
-        for layer in LAYERS:
-            if present[layer]:
-                coverage[layer] += 1
-        if all(present.values()):
-            full += 1
+
+    presence = [layers_present(task) for task in tasks]
+    coverage = {layer: sum(present[layer] for present in presence) for layer in LAYERS}
+    full = sum(all(present.values()) for present in presence)
     total = len(tasks)
     return {
         "value": round(full / total, 4),
@@ -315,30 +325,30 @@ def compute_scorecard(
 ) -> dict[str, Any]:
     """Compute the scorecard document for one milestone from the given
     (project, workspace root) evidence sources."""
-    projects: list[dict[str, Any]] = []
-    for project, root in workspaces:
+
+    def project_card(project: str, root: str | Path) -> dict[str, Any]:
         ev = read_workspace(project, root)
         correlations = {str(t.get("correlation_id")) for t in ev["tasks"]}
-        projects.append(
-            {
-                "project": project,
-                "evidence": {
-                    "tasks": len(ev["tasks"]),
-                    "correlations": len(correlations),
-                    "verdicts": len(ev["verdicts"]),
-                    "plan_cost_records": len(ev["predictions"]),
-                    "foreign_results": len(ev["foreign_results"]),
-                    "sources": ev["sources"],
-                },
-                "metrics": {
-                    "makespan_prediction_error": _metric_makespan(ev),
-                    "loop_back_rate": _metric_loop_back(ev),
-                    "first_pass_gate_rate": _metric_first_pass(ev),
-                    "foreign_node_success_rate": _metric_foreign(ev),
-                    "trace_completeness": _metric_trace(ev),
-                },
-            }
-        )
+        return {
+            "project": project,
+            "evidence": {
+                "tasks": len(ev["tasks"]),
+                "correlations": len(correlations),
+                "verdicts": len(ev["verdicts"]),
+                "plan_cost_records": len(ev["predictions"]),
+                "foreign_results": len(ev["foreign_results"]),
+                "sources": ev["sources"],
+            },
+            "metrics": {
+                "makespan_prediction_error": _metric_makespan(ev),
+                "loop_back_rate": _metric_loop_back(ev),
+                "first_pass_gate_rate": _metric_first_pass(ev),
+                "foreign_node_success_rate": _metric_foreign(ev),
+                "trace_completeness": _metric_trace(ev),
+            },
+        }
+
+    projects = [project_card(project, root) for project, root in workspaces]
     return {"milestone": milestone, "generated_at": generated_at, "projects": projects}
 
 

@@ -12,6 +12,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from itertools import starmap
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -67,8 +68,8 @@ class MergeLeaseStore:
         next_token = raw.get("next_token")
         if isinstance(next_token, bool) or not isinstance(next_token, int) or next_token < 1:
             raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt merge lease store {self._path}: bad next_token")
-        leases: dict[int, Lease] = {}
-        for key, value in raw["leases"].items():
+
+        def parse_lease(key: Any, value: Any) -> Lease:
             if not isinstance(value, dict):
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt merge lease store {self._path}: bad lease {key!r}")
             try:
@@ -87,7 +88,9 @@ class MergeLeaseStore:
                 or not isinstance(expires, (int, float))
             ):
                 raise SwarmError(ErrorCode.E_INTERNAL, f"corrupt merge lease store {self._path}: malformed lease")
-            leases[pr] = Lease(pr_number=pr, holder=holder, fencing_token=token, expires_at=float(expires))
+            return Lease(pr_number=pr, holder=holder, fencing_token=token, expires_at=float(expires))
+
+        leases = {lease.pr_number: lease for lease in starmap(parse_lease, raw["leases"].items())}
         highest_token = max((lease.fencing_token for lease in leases.values()), default=0)
         self._leases = leases
         self._next_token = max(next_token, highest_token + 1)
@@ -240,18 +243,19 @@ def verify_post_merge(
     checks: Sequence[CheckResult],
 ) -> dict[str, Any]:
     """Verify main build + required checks after merge; on failure request the recorded revert."""
-    by_name: dict[str, CheckResult] = {}
-    for check in checks:
-        by_name[check.name] = check
-    reasons: list[str] = []
-    for name in required_checks:
+    by_name = {check.name: check for check in checks}
+
+    def failure(name: str) -> str | None:
         result = by_name.get(name)
         if result is None:
-            reasons.append(f"required check missing: {name}")
-        elif result.status != "completed":
-            reasons.append(f"required check pending: {name} ({result.status})")
-        elif (result.conclusion or "").strip().lower() not in ALLOWED_CONCLUSIONS:
-            reasons.append(f"required check failed: {name} ({result.conclusion})")
+            return f"required check missing: {name}"
+        if result.status != "completed":
+            return f"required check pending: {name} ({result.status})"
+        if (result.conclusion or "").strip().lower() not in ALLOWED_CONCLUSIONS:
+            return f"required check failed: {name} ({result.conclusion})"
+        return None
+
+    reasons = [reason for name in required_checks if (reason := failure(name)) is not None]
     ok = len(reasons) == 0
     return {
         "ok": ok,

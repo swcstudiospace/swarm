@@ -39,8 +39,8 @@ def test_cell_matches_python(cell: corpus.Cell, tmp_path: Path) -> None:
     shutil.copytree(py_root / ".swarm", probe / ".swarm")
     result = tmp_path / "result.json"
     if not cell.missing:
-        state = "IN_REVIEW" if cell.name in ("review", "escalate", "advisory-skip") else "IN_PROGRESS"
-        result.write_text(json.dumps(corpus.result_body("H-1", state)), encoding="utf-8")
+        state = cell.state or ("IN_REVIEW" if cell.name in ("review", "escalate", "advisory-skip") else "IN_PROGRESS")
+        result.write_text(json.dumps(corpus.result_body("H-1", state, cell.kind)), encoding="utf-8")
     else:
         result = tmp_path / "missing.json"
     py = corpus.run(py_root, cell, "python", result)

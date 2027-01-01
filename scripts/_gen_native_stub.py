@@ -25,6 +25,8 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
+from collections import deque
+from itertools import accumulate, islice
 
 ROOT = Path(__file__).resolve().parent.parent
 STUB_PATH = ROOT / "swarm" / "_native.pyi"
@@ -420,6 +422,67 @@ def probe_runtime_names() -> frozenset[str] | None:
     return frozenset(name for name in dir(module) if not name.startswith("_"))
 
 
+_RUST_TOKEN = re.compile(
+    r"""
+    (?P<line>//[^\n]*)
+    | (?P<block>/\*)
+    # Raw string: r"..." / r#"..."# / br"..." / r##"..."##, only at a token
+    # boundary: the r/br must not be the tail of an identifier (e.g. the r in
+    # bar"..." is not a raw-string prefix).
+    | (?<!\w)b?r(?P<hashes>\#*)"
+    | (?P<string>"[^"\\]*(?:\\[\s\S][^"\\]*)*["\\]?)
+    # Char literal `'x'` / `'\n'` vs lifetime `'a` / `'static`. The closing quote
+    # must follow the full escape (\n, \', \xHH, \u{...}), never a windowed
+    # search that can cross into a following literal.
+    | (?P<escape>'\\(?:u\{[^}\n]*\}|x[0-9a-fA-F]{2}|[^x\n])')
+    | (?P<char>'[^\\]')
+    """,
+    re.VERBOSE,
+)
+_COMMENT_MARK = re.compile(r"/\*|\*/")
+_BRACE = re.compile(r"[{}]")
+_NON_NEWLINE = re.compile(r"[^\n]")
+_CLOSURE_OR_FN = re.compile(r"\bfn\b|\|\||\|[^|]*\|")
+
+
+def _spaces(text: str) -> str:
+    """`text` with everything but newlines blanked."""
+    return _NON_NEWLINE.sub(" ", text)
+
+
+def _block_comment_end(text: str, start: int) -> int:
+    """End of the (nested) block comment opening at `start`, or the end of `text` when unterminated."""
+    depths = accumulate(
+        _COMMENT_MARK.finditer(text, start),
+        lambda state, mark: (state[0] + (1 if mark.group() == "/*" else -1), mark.end()),
+        initial=(0, start),
+    )
+    next(depths)  # the initial state precedes the opener
+    return next((end for depth, end in depths if depth == 0), len(text))
+
+
+def _blank_token(text: str, token: re.Match[str]) -> tuple[int, str]:
+    """(end offset, replacement) for a comment or literal matched by `_RUST_TOKEN`."""
+    start, end = token.span()
+    match token.lastgroup:
+        case "line":
+            return end, " " * (end - start)
+        case "block":
+            end = _block_comment_end(text, start)
+            return end, _spaces(text[start:end])
+        case "hashes":
+            terminator = '"' + token["hashes"]
+            found = text.find(terminator, end)
+            end = len(text) if found < 0 else found + len(terminator)
+            return end, _spaces(text[start:end])
+        case "string":
+            return end, '"' + _spaces(text[start + 1 : end])
+        case "escape":
+            return end, "'" + " " * (end - start - 2) + "'"
+        case _:
+            return end, "' '"
+
+
 def _strip_rust_comments_and_strings(text: str) -> str:
     """Blank Rust comments and string/char literals (preserving newlines).
 
@@ -428,106 +491,102 @@ def _strip_rust_comments_and_strings(text: str) -> str:
     char literals — while leaving lifetimes (``'a``) untouched.
     """
     out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            depth = 1
-            out.append("  ")
-            i += 2
-            while i < n and depth:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    out.append("  ")
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    out.append("  ")
-                    i += 2
-                else:
-                    out.append("\n" if text[i] == "\n" else " ")
-                    i += 1
-            continue
-        # Raw string: r"..." / r#"..."# / br"..." / r##"..."##
-        # Only at a token boundary: the r/br must not be the tail of an
-        # identifier (e.g. the r in bar"..." is not a raw-string prefix).
-        raw_hashes = -1
-        raw_start = i
-        probe = i
-        if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
-            probe = n
-        if probe < n and text[probe] == "b":
-            probe += 1
-        if probe < n and text[probe] == "r":
-            j = probe + 1
-            hashes = 0
-            while j < n and text[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and text[j] == '"':
-                raw_hashes = hashes
-                raw_start = j
-        if raw_hashes >= 0:
-            terminator = '"' + "#" * raw_hashes
-            end = text.find(terminator, raw_start + 1)
-            stop = n if end < 0 else end + len(terminator)
-            out.append("".join("\n" if c == "\n" else " " for c in text[i:stop]))
-            i = stop
-            continue
-        if ch == '"':
-            out.append('"')
-            i += 1
-            while i < n:
-                c = text[i]
-                out.append("\n" if c == "\n" else " ")
-                i += 1
-                if c == "\\" and i < n:
-                    out.append("\n" if text[i] == "\n" else " ")
-                    i += 1
-                elif c == '"':
-                    break
-            continue
-        if ch == "'":
-            # Char literal `'x'` / `'\n'` vs lifetime `'a` / `'static`.
-            j = i + 1
-            if j < n and text[j] == "\\":
-                # Deterministic escape parse (\n, \', \xHH, \u{...}): the
-                # closing quote must follow the full escape, never a
-                # windowed search that can cross into a following literal.
-                k = j + 1
-                end = -1
-                if k + 1 < n and text[k] == "u" and text[k + 1] == "{":
-                    brace = text.find("}", k + 2)
-                    if brace > 0 and brace + 1 < n and text[brace + 1] == "'":
-                        end = brace + 1
-                elif k < n:
-                    esc_end = k + 3 if text[k] == "x" else k + 1
-                    if (
-                        esc_end < n
-                        and text[esc_end] == "'"
-                        and (text[k] != "x" or all(c in "0123456789abcdefABCDEF" for c in text[k + 1 : esc_end]))
-                    ):
-                        end = esc_end
-                if end > 0 and "\n" not in text[i : end + 1]:
-                    out.append("'" + " " * (end - i - 1) + "'")
-                    i = end + 1
-                    continue
-            elif j + 1 < n and text[j + 1] == "'":
-                out.append("' '")
-                i = j + 2
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
+    pos = 0
+
+    def blank_next() -> bool:
+        nonlocal pos
+        token = _RUST_TOKEN.search(text, pos)
+        if token is None:
+            out.append(text[pos:])
+            return False
+        out.append(text[pos : token.start()])
+        pos, blank = _blank_token(text, token)
+        out.append(blank)
+        return True
+
+    deque(iter(blank_next, False), maxlen=0)
     return "".join(out)
+
+
+def _closing_brace(text: str, opening: int) -> int:
+    """Index of the `}` matching the `{` at `opening`, or -1 when unbalanced."""
+    depths = accumulate(
+        _BRACE.finditer(text, opening),
+        lambda state, brace: (state[0] + (1 if brace.group() == "{" else -1), brace.start()),
+        initial=(0, opening),
+    )
+    next(depths)  # the initial state precedes the opener
+    return next((at for depth, at in depths if depth == 0), -1)
+
+
+def _block_header(code: str, opening: int) -> str:
+    """The text introducing the block that opens at `opening`."""
+    start = max(code.rfind(";", 0, opening), code.rfind("}", 0, opening)) + 1
+    return code[start:opening]
+
+
+def _exits_conditionally(prefix: str, opening: int) -> bool:
+    """True when the block at `opening` is a conditional (or bare) block that can exit the function."""
+    end = _closing_brace(prefix, opening)
+    exits = r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)!\s*\("
+    if end < 0 or not re.search(exits, prefix[opening:end]):
+        return False
+    header = _block_header(prefix, opening)
+    if _CLOSURE_OR_FN.search(header):
+        return False  # closure/inner-fn return, not an outer early exit
+    return not header.strip() or bool(re.search(r"\b(?:if|else|match|while|for|loop)\b|cfg!|=\s*$", header))
+
+
+def _is_unconditional(body: str, offset: int) -> bool:
+    """True when the statement at `offset` of the function `body` is always reached."""
+    prefix = body[:offset]
+    if prefix.count("{") - prefix.count("}") != 0:
+        return False  # nested in a block (if false, loop, closure, inner fn, ...)
+    tail = prefix.rsplit(";", 1)[-1]
+    if "#[cfg" in tail.replace(" ", "") or "#[cfg_attr" in tail.replace(" ", ""):
+        return False  # conditionally compiled out (incl. blank-line gaps after the attr)
+    # Conditional early exit in a preceding statement (`if cfg!(...) { return .. }`,
+    # `if x { panic!(..) }`, bare block) makes the registration conditional;
+    # macro-wrapped exits (`bail!`, `return_or!`, ...) fail closed too. Returns
+    # inside closures/inner fns in the header are not outer exits.
+    openings = [brace.start() for brace in re.finditer(r"\{", prefix)]
+    if any(_exits_conditionally(prefix, opening) for opening in openings) or re.search(
+        r"\b\w*(?:return|panic|abort|exit|bail|fail)\w*\s*!", "".join(c for c in prefix if c not in "{}")
+    ):
+        return False
+    # Flatten depth-0 text (drop nested-block contents) and reject code
+    # made unreachable by an earlier unconditional return/panic.
+    depths = accumulate(
+        prefix,
+        lambda depth, ch: depth + 1 if ch == "{" else max(0, depth - 1) if ch == "}" else depth,
+        initial=0,
+    )
+    flat_text = "".join(ch for ch, depth in zip(prefix, islice(depths, 1, None)) if depth == 0 and ch not in "{}")
+    if re.search(r"\breturn\b", flat_text) or re.search(
+        r"\b(?:panic|unreachable|todo|unimplemented)!\s*\(", flat_text
+    ):
+        return False
+    # Fail-closed catch-all (F-19): blank closure/inner-fn bodies (their
+    # returns are not outer exits), then any remaining return, diverging
+    # macro, process::exit, or guaranteed-diverging Err(...)? anywhere
+    # in the prefix -- macro blocks, match arms, later nested blocks --
+    # makes the registration unproven-unconditional. Generic foo()? is
+    # reachable and does not reject (the real prefix is full of it).
+    probe_chars = list(prefix)
+    closures = (
+        (opening, _closing_brace(prefix, opening))
+        for opening in openings
+        if _CLOSURE_OR_FN.search(_block_header(prefix, opening))
+    )
+    spans = [slice(opening, end + 1) for opening, end in closures if end >= 0]
+    deque((probe_chars.__setitem__(span, _spaces(prefix[span])) for span in spans), maxlen=0)
+    return not re.search(
+        r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)\s*!\s*\("
+        r"|\bprocess\s*::\s*exit\s*\(|\bexit\s*\("
+        r"|\bErr\b(?:\s*::\s*<[^;{}]*>)?\s*\([^;{}]*\)\s*\?"
+        r"|\b\w*(?:bail|fail)\w*\s*!",
+        "".join(probe_chars),
+    )
 
 
 def _rust_registers_native_api_version() -> bool:
@@ -548,106 +607,14 @@ def _rust_registers_native_api_version() -> bool:
     open_brace = stripped.find("{", fn.end())
     if open_brace < 0:
         return False
-    depth = 0
-    close_brace = -1
-    for i in range(open_brace, len(stripped)):
-        if stripped[i] == "{":
-            depth += 1
-        elif stripped[i] == "}":
-            depth -= 1
-            if depth == 0:
-                close_brace = i
-                break
+    close_brace = _closing_brace(stripped, open_brace)
     if close_brace < 0:
         return False
     body = stripped[open_brace + 1 : close_brace]
-    for match in re.finditer(
-        r"\bm\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", body
-    ):
-        prefix = body[: match.start()]
-        if prefix.count("{") - prefix.count("}") != 0:
-            continue  # nested in a block (if false, loop, closure, inner fn, ...)
-        tail = prefix.rsplit(";", 1)[-1]
-        if "#[cfg" in tail.replace(" ", "") or "#[cfg_attr" in tail.replace(" ", ""):
-            continue  # conditionally compiled out (incl. blank-line gaps after the attr)
-        # Conditional early exit in a preceding statement (`if cfg!(...) { return .. }`,
-        # `if x { panic!(..) }`, bare block) makes the registration conditional;
-        # macro-wrapped exits (`bail!`, `return_or!`, ...) fail closed too. Returns
-        # inside closures/inner fns in the header are not outer exits.
-        _exit = r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)!\s*\("
-        _conditional_exit = False
-        for _blk in re.finditer(r"\{", prefix):
-            _depth, _end = 0, -1
-            for _i in range(_blk.start(), len(prefix)):
-                if prefix[_i] == "{":
-                    _depth += 1
-                elif prefix[_i] == "}":
-                    _depth -= 1
-                    if _depth == 0:
-                        _end = _i
-                        break
-            if _end < 0 or not re.search(_exit, prefix[_blk.start() : _end]):
-                continue
-            _hdr_start = max(prefix.rfind(";", 0, _blk.start()), prefix.rfind("}", 0, _blk.start())) + 1
-            _hdr = prefix[_hdr_start : _blk.start()]
-            if re.search(r"\bfn\b|\|\||\|[^|]*\|", _hdr):
-                continue  # closure/inner-fn return, not an outer early exit
-            if not _hdr.strip() or re.search(r"\b(?:if|else|match|while|for|loop)\b|cfg!|=\s*$", _hdr):
-                _conditional_exit = True
-                break
-        if _conditional_exit or re.search(r"\b\w*(?:return|panic|abort|exit|bail|fail)\w*\s*!", "".join(c for c in prefix if c not in "{}")):
-            continue
-        # Flatten depth-0 text (drop nested-block contents) and reject code
-        # made unreachable by an earlier unconditional return/panic.
-        flat: list[str] = []
-        inner = 0
-        for ch in prefix:
-            if ch == "{":
-                inner += 1
-            elif ch == "}":
-                inner = max(0, inner - 1)
-            elif inner == 0:
-                flat.append(ch)
-        flat_text = "".join(flat)
-        if re.search(r"\breturn\b", flat_text) or re.search(
-            r"\b(?:panic|unreachable|todo|unimplemented)!\s*\(", flat_text
-        ):
-            continue
-        # Fail-closed catch-all (F-19): blank closure/inner-fn bodies (their
-        # returns are not outer exits), then any remaining return, diverging
-        # macro, process::exit, or guaranteed-diverging Err(...)? anywhere
-        # in the prefix -- macro blocks, match arms, later nested blocks --
-        # makes the registration unproven-unconditional. Generic foo()? is
-        # reachable and does not reject (the real prefix is full of it).
-        _probe_chars = list(prefix)
-        for _blk in re.finditer(r"\{", prefix):
-            _d, _e = 0, -1
-            for _i in range(_blk.start(), len(prefix)):
-                if prefix[_i] == "{":
-                    _d += 1
-                elif prefix[_i] == "}":
-                    _d -= 1
-                    if _d == 0:
-                        _e = _i
-                        break
-            if _e < 0:
-                continue
-            _hs = max(prefix.rfind(";", 0, _blk.start()), prefix.rfind("}", 0, _blk.start())) + 1
-            if re.search(r"\bfn\b|\|\||\|[^|]*\|", prefix[_hs : _blk.start()]):
-                for _i in range(_blk.start(), _e + 1):
-                    if _probe_chars[_i] != "\n":
-                        _probe_chars[_i] = " "
-        _probe_text = "".join(_probe_chars)
-        if re.search(
-            r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)\s*!\s*\("
-            r"|\bprocess\s*::\s*exit\s*\(|\bexit\s*\("
-            r"|\bErr\b(?:\s*::\s*<[^;{}]*>)?\s*\([^;{}]*\)\s*\?"
-            r"|\b\w*(?:bail|fail)\w*\s*!",
-            _probe_text,
-        ):
-            continue
-        return True
-    return False
+    return any(
+        _is_unconditional(body, match.start())
+        for match in re.finditer(r"\bm\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", body)
+    )
 
 
 def reconcile_runtime(runtime_names: frozenset[str]) -> list[str]:

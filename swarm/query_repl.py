@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from .continuum import kernel
 
 
 def _rows(descriptor: Any) -> list[Mapping[str, Any]]:
@@ -29,9 +30,12 @@ def describe_table(descriptor: Any, table: str) -> list[str]:
 
 def show_tables(descriptor: Any) -> dict[str, list[str]]:
     tables: dict[str, list[str]] = {}
-    for row in _rows(descriptor):
+
+    def add_column(row: Mapping[str, Any]) -> None:
         table = row.get("table_name")
         column_name = row.get("column_name")
         if table and column_name:
             tables.setdefault(str(table), []).append(str(column_name))
+
+    kernel.each(add_column, _rows(descriptor))
     return tables

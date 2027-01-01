@@ -7,8 +7,9 @@ typed ``SwarmError(E_INPUT)`` messages rather than partially scheduled.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterator
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
 
 
 __all__ = ["validate_graph", "schedule_waves"]
@@ -32,51 +33,63 @@ def validate_graph(tasks: list[dict[str, Any]]) -> None:
     - ``graph-cycle: a -> b -> a`` (actual cycle path)
     - ``graph-self-loop: <id>``
     """
-    ids: list[str] = []
-    seen: set[str] = set()
-    for task in tasks:
+    ids: dict[str, None] = {}  # insertion-ordered set
+
+    def register(task: dict[str, Any]) -> None:
         tid = _tid(task)
-        if tid in seen:
+        if tid in ids:
             raise SwarmError(ErrorCode.E_INPUT, f"graph-duplicate-id: {tid}")
-        seen.add(tid)
-        ids.append(tid)
+        ids[tid] = None
+
+    kernel.each(register, tasks)
 
     deps_by_id: dict[str, list[str]] = {}
-    for task in tasks:
+
+    def record_deps(task: dict[str, Any]) -> None:
         tid = _tid(task)
         deps = _deps(task)
         if tid in deps:
             raise SwarmError(ErrorCode.E_INPUT, f"graph-self-loop: {tid}")
         deps_by_id[tid] = deps
 
-    for task in tasks:
-        tid = _tid(task)
-        for dep in deps_by_id[tid]:
-            if dep not in seen:
-                raise SwarmError(ErrorCode.E_INPUT, f"graph-dangling-ref: {tid} depends on missing {dep}")
+    kernel.each(record_deps, tasks)
 
-    # Cycle detection: iterative-order-preserving DFS (input order), following
-    # task -> dependency edges. A grey (on-stack) dependency closes a cycle.
+    dangling = next(((tid, dep) for tid, deps in deps_by_id.items() for dep in deps if dep not in ids), None)
+    if dangling is not None:
+        raise SwarmError(ErrorCode.E_INPUT, f"graph-dangling-ref: {dangling[0]} depends on missing {dangling[1]}")
+
+    # Cycle detection: input-order DFS over task -> dependency edges with an explicit stack, so a long
+    # dependency chain cannot hit the recursion limit. A grey (on-stack) dependency closes a cycle.
     WHITE, GREY, BLACK = 0, 1, 2
     color = {tid: WHITE for tid in ids}
     stack: list[str] = []
+    pending: list[Iterator[str]] = []  # the dependencies still to visit, one iterator per node on `stack`
 
-    def visit(node: str) -> None:
-        color[node] = GREY
-        stack.append(node)
-        for dep in deps_by_id[node]:
-            if color[dep] == GREY:
-                start = stack.index(dep)
-                cycle = stack[start:] + [dep]
-                raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
-            if color[dep] == WHITE:
-                visit(dep)
-        stack.pop()
-        color[node] = BLACK
+    def enter(node: str) -> None:
+        if color[node] == GREY:
+            cycle = stack[stack.index(node) :] + [node]
+            raise SwarmError(ErrorCode.E_INPUT, f"graph-cycle: {' -> '.join(str(n) for n in cycle)}")
+        if color[node] == WHITE:
+            color[node] = GREY
+            stack.append(node)
+            pending.append(iter(deps_by_id[node]))
 
-    for tid in ids:
-        if color[tid] == WHITE:
-            visit(tid)
+    def advance() -> bool | None:
+        if not pending:
+            return True
+        dep = next(pending[-1], None)
+        if dep is None:
+            pending.pop()
+            color[stack.pop()] = BLACK
+        else:
+            enter(dep)
+        return None
+
+    def visit(root: str) -> None:
+        enter(root)
+        kernel.unfold(advance)
+
+    kernel.each(visit, ids)
 
 
 def schedule_waves(tasks: list[dict[str, Any]]) -> list[list[str]]:
@@ -91,11 +104,14 @@ def schedule_waves(tasks: list[dict[str, Any]]) -> list[list[str]]:
     deps_by_id: dict[str, set[str]] = {_tid(task): set(_deps(task)) for task in tasks}
     done: set[str] = set()
     waves: list[list[str]] = []
-    remaining = list(ids)
-    while remaining:
+
+    def place_wave(remaining: list[str]) -> list[str] | kernel.Land[list[list[str]]]:
+        if not remaining:
+            return kernel.Land(waves)
         wave = [tid for tid in remaining if deps_by_id[tid] <= done]
         # validate_graph guarantees acyclicity, so wave is never empty here.
         waves.append(wave)
         done.update(wave)
-        remaining = [tid for tid in remaining if tid not in done]
-    return waves
+        return [tid for tid in remaining if tid not in done]
+
+    return kernel.drive(place_wave, ids)

@@ -47,25 +47,26 @@ def parse_python_coverage(path: Path) -> float | None:
     return round(pct, 4) if pct is not None else None
 
 
+def _lcov_count(line: str) -> tuple[str, int] | None:
+    """``("LF" | "LH", count)`` for a well-formed line-total record, else None."""
+    key, sep, value = line.strip().partition(":")
+    if not sep or key not in ("LF", "LH"):
+        return None
+    try:
+        return key, int(value)
+    except ValueError:
+        return None
+
+
 def parse_lcov_coverage(path: Path) -> float | None:
     """lcov: ``100 * sum(LH) / sum(LF)`` over every record; None when no lines were found."""
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
-    found = hit = 0
-    for line in text.splitlines():
-        key, sep, value = line.strip().partition(":")
-        if not sep or key not in ("LF", "LH"):
-            continue
-        try:
-            count = int(value)
-        except ValueError:
-            continue
-        if key == "LF":
-            found += count
-        else:
-            hit += count
+    counts = list(filter(None, map(_lcov_count, text.splitlines())))
+    found = sum(count for key, count in counts if key == "LF")
+    hit = sum(count for key, count in counts if key == "LH")
     if found == 0:
         return None
     return round(100.0 * hit / found, 4)
@@ -102,16 +103,13 @@ def evaluate_surface(name: str, cfg: object, root: Path) -> tuple[dict[str, Any]
 
 def evaluate(config: object, root: Path) -> dict[str, Any]:
     surfaces_cfg = config.get("surfaces") if isinstance(config, dict) else None
-    surfaces: dict[str, dict[str, Any]] = {}
     notes: list[str] = []
     if not isinstance(surfaces_cfg, dict):
         notes.append("skipped:tool-missing — coverage-floors config has no surfaces mapping")
         surfaces_cfg = {}
-    for name, cfg in surfaces_cfg.items():
-        entry, note = evaluate_surface(str(name), cfg, root)
-        surfaces[str(name)] = entry
-        if note:
-            notes.append(note)
+    evaluated = [(str(name), *evaluate_surface(str(name), cfg, root)) for name, cfg in surfaces_cfg.items()]
+    surfaces = {name: entry for name, entry, _ in evaluated}
+    notes.extend(note for _, _, note in evaluated if note)
     below = [name for name, e in surfaces.items() if e["status"] == "below-floor"]
     status = "fail" if below else "ok-with-notes"
     return {"status": status, "surfaces": surfaces, "notes": notes,
@@ -193,22 +191,20 @@ def ratchet_violations(current: object, candidate: object, decision_path: Path |
         if decision is not None and decision.get("schema") not in (None, "coverage-floor-decision/v1"):
             decision_problem = f"unsupported decision schema: {decision.get('schema')!r}"
             decision = None
-    violations: list[str] = []
     current_surfaces = _surfaces_cfg(current)
     candidate_surfaces = _surfaces_cfg(candidate)
-    for name in sorted(set(current_surfaces) | set(candidate_surfaces)):
-        old_cfg = current_surfaces.get(name)
-        new_cfg = candidate_surfaces.get(name)
-        old_floor = _floor_value(old_cfg)
-        new_floor = _floor_value(new_cfg)
-        if old_floor == new_floor:
-            continue
-        if old_floor is not None and new_floor is not None and new_floor > old_floor:
-            continue  # raise is allowed without a decision
-        if decision is None or decision_problem is not None or not _decision_covers(decision, name, old_floor, new_floor):
-            violations.append(
-                f"{name}: floor change {old_floor!r} -> {new_floor!r} requires an approved coverage-floor-decision/v1 record"
-            )
+    floors = (
+        (name, _floor_value(current_surfaces.get(name)), _floor_value(candidate_surfaces.get(name)))
+        for name in sorted(set(current_surfaces) | set(candidate_surfaces))
+    )
+    violations = [
+        f"{name}: floor change {old_floor!r} -> {new_floor!r} requires an approved coverage-floor-decision/v1 record"
+        for name, old_floor, new_floor in floors
+        if old_floor != new_floor
+        # raise is allowed without a decision
+        and not (old_floor is not None and new_floor is not None and new_floor > old_floor)
+        and (decision is None or decision_problem is not None or not _decision_covers(decision, name, old_floor, new_floor))
+    ]
     if decision_path is not None and decision is None and not violations:
         violations.append(decision_problem or f"invalid ratchet decision record: {decision_path}")
     return violations
@@ -229,28 +225,33 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def baseline_report(config: object, report: dict[str, Any], config_path: Path) -> dict[str, Any]:
-    surfaces: dict[str, Any] = {}
     config_surfaces = _surfaces_cfg(config)
     measured = report.get("surfaces") if isinstance(report.get("surfaces"), dict) else {}
-    for name, cfg in config_surfaces.items():
+
+    def baseline_entry(name: str, cfg: Any) -> dict[str, Any]:
         entry = measured.get(name) if isinstance(measured.get(name), dict) else {}
         cfg_dict = cfg if isinstance(cfg, dict) else {}
-        surfaces[str(name)] = {
+        return {
             "baseline": _number(cfg_dict.get("baseline")),
             "floor": _floor_value(cfg_dict),
             "measured": entry.get("coverage_pct"),
             "status": entry.get("status"),
             "report": cfg_dict.get("report"),
         }
-    for name, entry in measured.items():
-        if name not in surfaces and isinstance(entry, dict):
-            surfaces[str(name)] = {
-                "baseline": None,
-                "floor": entry.get("floor"),
-                "measured": entry.get("coverage_pct"),
-                "status": entry.get("status"),
-                "report": None,
-            }
+
+    surfaces = {str(name): baseline_entry(name, cfg) for name, cfg in config_surfaces.items()}
+    # measured surfaces the config does not name; update() inserts pair by pair, so the membership test sees earlier ones
+    surfaces.update(
+        (str(name), {
+            "baseline": None,
+            "floor": entry.get("floor"),
+            "measured": entry.get("coverage_pct"),
+            "status": entry.get("status"),
+            "report": None,
+        })
+        for name, entry in measured.items()
+        if name not in surfaces and isinstance(entry, dict)
+    )
     return {
         "schema": "coverage-baseline/v1",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -278,8 +279,7 @@ def run(args: argparse.Namespace, ctx: Ctx) -> dict[str, Any]:
         decision_path = _resolve(ctx.root, getattr(args, "ratchet_decision", None))
         violations = ratchet_violations(current, candidate, decision_path)
         status = "fail" if violations else "ok"
-        for violation in violations:
-            notes.append(f"ratchet-violation: {violation}")
+        notes.extend(f"ratchet-violation: {violation}" for violation in violations)
         return {"status": status, "ratchet_violations": violations, "notes": notes,
                 "summary": f"coverage floor ratchet check {status} — {len(violations)} violation(s)"}
     config, load_notes, config_path = load_config(ctx.root, getattr(args, "config", None))

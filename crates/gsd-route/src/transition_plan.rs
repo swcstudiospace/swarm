@@ -16,6 +16,8 @@
 //! Python reads the clock several times per transition (`updated_at`, every `ts`, `notes.verdicts_since`); the plan uses the single `now`
 //! for all of them and `now + 0.001` for `verdicts_since`, so a parity test masks exactly those three.
 
+use std::sync::LazyLock;
+
 use gsd_codes::ErrorCode;
 
 use crate::{jstr, obj_get, parse_json, Fields, Json, Task};
@@ -44,24 +46,45 @@ pub const MAX_REWORK_LOOPS: i64 = 2;
 /// Python adds this to the clock for `notes.verdicts_since`, so a verdict row written in the same instant counts as after the rework.
 const VERDICTS_SINCE_OFFSET: f64 = 0.001;
 
+/// The task chart, the one table of transition edges (`LEGAL_TRANSITIONS` of the Python store reads it too).
+const TASK_CHART: &str = include_str!("../../../swarm/continuum/charts/task.chart.json");
+
+/// The parsed task chart; the edges borrow their state names from it.
+static CHART: LazyLock<Json> =
+    LazyLock::new(|| parse_json(TASK_CHART).expect("task.chart.json is valid JSON"));
+
+/// `(state, targets)` of the task chart, built once.
+static EDGES: LazyLock<Vec<(&'static str, Vec<&'static str>)>> = LazyLock::new(|| {
+    let Json::Obj(root) = &*CHART else {
+        panic!("task.chart.json is an object");
+    };
+    let Some(Json::Obj(transitions)) = obj_get(root, "transitions") else {
+        panic!("task.chart.json has a transitions object");
+    };
+    transitions
+        .iter()
+        .map(|(from, targets)| {
+            let Json::Arr(targets) = targets else {
+                panic!("task.chart.json targets of {from} are a list");
+            };
+            let targets = targets
+                .iter()
+                .map(|target| match target {
+                    Json::Str(state) => state.as_str(),
+                    _ => panic!("task.chart.json targets of {from} are state names"),
+                })
+                .collect();
+            (from.as_str(), targets)
+        })
+        .collect()
+});
+
 /// The states reachable from `from` (`LEGAL_TRANSITIONS`), or `None` when `from` is not a state name.
 pub fn legal_targets(from: &str) -> Option<&'static [&'static str]> {
-    Some(match from {
-        "CREATED" => &["VALIDATED", "CANCELLED"],
-        "VALIDATED" => &["PLANNED", "BLOCKED", "CANCELLED"],
-        "PLANNED" => &["CLAIMED", "BLOCKED", "FAILED", "CANCELLED"],
-        "CLAIMED" => &["IN_PROGRESS", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_PROGRESS" => &["IN_REVIEW", "FAILED", "RETRY", "BLOCKED", "CANCELLED"],
-        "IN_REVIEW" => &["APPROVED", "CHANGES_REQUESTED", "FAILED", "CANCELLED"],
-        "CHANGES_REQUESTED" => &["IN_PROGRESS", "ESCALATED", "CANCELLED"],
-        "APPROVED" => &["DONE", "CANCELLED"],
-        "BLOCKED" => &["PLANNED", "CLAIMED", "CANCELLED", "ESCALATED"],
-        "FAILED" => &["RETRY", "ESCALATED", "CANCELLED"],
-        "RETRY" => &["PLANNED", "CLAIMED", "ESCALATED"],
-        "ESCALATED" => &["PLANNED", "CANCELLED"],
-        "DONE" | "CANCELLED" => &[],
-        _ => return None,
-    })
+    EDGES
+        .iter()
+        .find(|(state, _)| *state == from)
+        .map(|(_, targets)| targets.as_slice())
 }
 
 /// Facts about a gated APPROVED the host reads from the store and its key policy; Rust never sees a key or an envelope.
@@ -312,6 +335,17 @@ pub fn decide_transition(
     now: f64,
 ) -> Result<TransitionPlan, TransitionError> {
     let task_id = request.task_id.as_str();
+    // The retry budget is counted from the audit rows, which the facts do not hold, and Python alone writes its reserved
+    // exhaustion reason: both are Python's to answer.
+    if request
+        .reason
+        .strip_prefix("retry budget exhausted")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" for "))
+    {
+        return Err(TransitionError::not_started(
+            "the reason is reserved for retry-budget exhaustion rows",
+        ));
+    }
     let target_known = STATES.contains(&request.to.as_str());
     if !request.manual && !target_known {
         return Err(TransitionError::not_started("not a task state name"));
@@ -353,6 +387,12 @@ pub fn decide_transition(
             ErrorCode::Contract,
             &format!("illegal transition {from} → {} for {task_id}", request.to),
             Some(task_id),
+        ));
+    }
+
+    if request.to == "RETRY" {
+        return Err(TransitionError::not_started(
+            "the retry budget of a RETRY is counted by Python",
         ));
     }
 
@@ -409,13 +449,15 @@ pub fn decide_transition(
     });
 
     let mut columns: Fields = vec![("state".to_string(), jstr(&to))];
-    for (name, value) in [("attempt", attempt), ("rework_loops", rework_loops)] {
-        if let Some(number) = value {
+    [("attempt", attempt), ("rework_loops", rework_loops)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .try_for_each(|(name, number)| -> Result<(), TransitionError> {
             let stored = i64::try_from(number)
                 .map_err(|_| TransitionError::not_started("column value beyond i64"))?;
             columns.push((name.to_string(), Json::Int(stored)));
-        }
-    }
+            Ok(())
+        })?;
     if notes_changed {
         columns.push(("notes".to_string(), Json::Obj(notes)));
     }
@@ -790,5 +832,38 @@ mod tests {
         request.task_id = "T-someone-else".to_string();
         let err = decide_transition(&facts, &request, now).expect_err("mismatch");
         assert_eq!(err.write_state, WriteState::NotStarted);
+    }
+
+    #[test]
+    fn the_retry_budget_and_its_reserved_reason_are_left_to_python() {
+        let row: Fields = [
+            ("task_id", jstr("T-1")),
+            ("state", jstr("FAILED")),
+            ("rework_loops", Json::Int(0)),
+            ("attempt", Json::Int(1)),
+            ("max_attempts", Json::Int(1)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+        let facts = Facts {
+            task: Some(row),
+            approval: None,
+        };
+        let request = |to: &str, reason: &str| Request {
+            task_id: "T-1".to_string(),
+            to: to.to_string(),
+            actor: "A01".to_string(),
+            reason: reason.to_string(),
+            manual: true,
+        };
+        for (to, reason) in [
+            ("RETRY", "again"),
+            ("CANCELLED", "retry budget exhausted"),
+            ("CANCELLED", "retry budget exhausted for FAILED"),
+        ] {
+            let error = decide_transition(&facts, &request(to, reason), 1.0).expect_err(reason);
+            assert_eq!(error.write_state, WriteState::NotStarted, "{to} {reason}");
+        }
     }
 }

@@ -29,6 +29,7 @@ SHARED = "shared"
 MODES = (EXCLUSIVE, SHARED)
 _DRIVE = re.compile(r"^[A-Za-z]:")
 _CLASS = re.compile(r"\[(?:[^\]]|(?<=\[)\])+\]")
+_STARS = re.compile(r"\*\*+")
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -41,15 +42,11 @@ def normalize_pattern(pattern: str) -> str:
     if p.startswith("/") or p.startswith("~") or _DRIVE.match(p):
         raise ValueError(f"claim pattern must be repo-relative, got {pattern!r}")
     directory = p.endswith("/")
-    segments: list[str] = []
-    for seg in p.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            raise ValueError(f"claim pattern must not contain '..': {pattern!r}")
-        if seg == "**" and segments and segments[-1] == "**":
-            continue
-        segments.append(seg)
+    previous = ""
+    # One pass: drop empty and `.` segments; a run of `**` segments means the same as one.
+    segments = [previous := seg for seg in p.split("/") if seg and seg != "." and not (seg == "**" == previous)]
+    if ".." in segments:
+        raise ValueError(f"claim pattern must not contain '..': {pattern!r}")
     if not segments:
         raise ValueError(f"claim pattern is empty: {pattern!r}")
     if directory and segments[-1] != "**":
@@ -99,40 +96,27 @@ def parse_claims(notes: Any) -> list[Claim]:
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
         raise ValueError("notes.claims must be a list")
-    claims: list[Claim] = []
-    for item in raw:
-        if isinstance(item, Claim):
-            claims.append(item)
-        elif isinstance(item, str):
-            claims.append(Claim(item))
-        elif isinstance(item, dict) and "pattern" in item:
-            claims.append(Claim(item["pattern"], item.get("mode", EXCLUSIVE)))
-        else:
-            raise ValueError(f"unsupported claim entry: {item!r}")
-    return claims
+    # The two common shapes are built inline; `_parse_claim` handles the rest.
+    return [item if isinstance(item, Claim) else Claim(item) if isinstance(item, str) else _parse_claim(item) for item in raw]
+
+
+def _parse_claim(item: Any) -> Claim:
+    if isinstance(item, Claim):
+        return item
+    if isinstance(item, str):
+        return Claim(item)
+    if isinstance(item, dict) and "pattern" in item:
+        return Claim(item["pattern"], item.get("mode", EXCLUSIVE))
+    raise ValueError(f"unsupported claim entry: {item!r}")
 
 
 def _tokens(segment: str) -> tuple[str, ...]:
     """Segment glob -> tokens: '*' (any run), '?' (any one char; also stands in for a [..] class), or a literal char."""
-    out: list[str] = []
-    i = 0
-    while i < len(segment):
-        ch = segment[i]
-        if ch == "[":
-            m = _CLASS.match(segment, i)
-            if m:
-                out.append("?")
-                i = m.end()
-                continue
-        if ch == "*":
-            if not out or out[-1] != "*":
-                out.append("*")
-        elif ch == "?":
-            out.append("?")
-        else:
-            out.append("L" + ch)
-        i += 1
-    return tuple(out)
+    if "[" in segment:
+        segment = _CLASS.sub("?", segment)
+    if "**" in segment:
+        segment = _STARS.sub("*", segment)
+    return tuple([c if c in "*?" else "L" + c for c in segment])
 
 
 @lru_cache(maxsize=4096)
@@ -223,9 +207,10 @@ class ClaimTable:
         if not isinstance(owner, str) or not owner.strip():
             raise ValueError(f"owner must be a non-empty string, got {owner!r}")
         requested = list(claims)
-        for index, want in enumerate(requested):
-            if not isinstance(want, Claim):
-                raise TypeError(f"claims[{index}] must be a Claim, got {type(want).__name__}: {want!r}")
+        invalid = next(((index, want) for index, want in enumerate(requested) if not isinstance(want, Claim)), None)
+        if invalid is not None:
+            index, want = invalid
+            raise TypeError(f"claims[{index}] must be a Claim, got {type(want).__name__}: {want!r}")
         with self._lock:
             conflicts = [
                 ClaimConflict(other, held, want)
@@ -239,9 +224,7 @@ class ClaimTable:
                 return ClaimResult(False, tuple(conflicts))
             if requested:
                 mine = self._held.setdefault(owner, [])
-                for want in requested:
-                    if want not in mine:
-                        mine.append(want)
+                mine.extend(want for want in dict.fromkeys(requested) if want not in mine)
             return ClaimResult(True, ())
 
     def release(self, owner: str) -> int:
@@ -352,11 +335,10 @@ class NativeClaimTable:
         candidate pair needs no check (the native table said it conflicts), a key with several keeps those that `_conflicts` accepts.
         """
         wants: dict[str, list[Claim]] = {}
-        for want in requested:
-            wants.setdefault(want.pattern, []).append(want)
+        [wants.setdefault(claim.pattern, []).append(claim) for claim in requested]  # type: ignore[func-returns-value]  # inline: a call per claim is measurable here
         replay: dict[tuple[str, str, str], Iterator[tuple[Claim, Claim]]] = {}
-        conflicts: list[ClaimConflict] = []
-        for holder, held_pattern, want_pattern in raw:
+
+        def resolve(holder: str, held_pattern: str, want_pattern: str) -> ClaimConflict:
             key = (holder, held_pattern, want_pattern)
             pairs = replay.get(key)
             if pairs is None:
@@ -368,8 +350,9 @@ class NativeClaimTable:
                 pairs = iter(candidates if len(candidates) < 2 else [pair for pair in candidates if _conflicts(*pair)])
                 replay[key] = pairs
             want, held = next(pairs)
-            conflicts.append(ClaimConflict(holder, held, want))
-        return tuple(conflicts)
+            return ClaimConflict(holder, held, want)
+
+        return tuple([resolve(*triple) for triple in raw])  # a list comprehension lets an exhausted replay raise
 
     def _fall_back(self, exc: Exception) -> ClaimTable:
         """Replaces the native table by a Python `ClaimTable` holding the journal's claims; the caller repeats the failed call on it."""

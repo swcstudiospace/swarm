@@ -31,24 +31,24 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut iterations = 100usize;
     let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--iterations" {
-            let raw = args
-                .next()
-                .ok_or_else(|| "--iterations requires a value".to_string())?;
-            iterations = raw
-                .parse::<usize>()
-                .map_err(|_| format!("invalid --iterations value {raw:?}"))?;
+    let parse = |raw: &str| {
+        raw.parse::<usize>()
+            .map_err(|_| format!("invalid --iterations value {raw:?}"))
+    };
+    let iterations = std::iter::from_fn(|| {
+        let arg = args.next()?;
+        Some(if arg == "--iterations" {
+            args.next()
+                .ok_or_else(|| "--iterations requires a value".to_string())
+                .and_then(|raw| parse(&raw))
         } else if let Some(raw) = arg.strip_prefix("--iterations=") {
-            iterations = raw
-                .parse::<usize>()
-                .map_err(|_| format!("invalid --iterations value {raw:?}"))?;
+            parse(raw)
         } else {
-            return Err(format!("unknown argument {arg:?}"));
-        }
-    }
+            Err(format!("unknown argument {arg:?}"))
+        })
+    })
+    .try_fold(100, |_, value| value)?;
     if iterations == 0 {
         return Err("--iterations must be at least 1".to_string());
     }
@@ -99,16 +99,16 @@ fn poll_until_terminal(
     thread: &str,
     msg_id: &str,
 ) -> Result<TicketStatus, String> {
-    for _ in 0..POLL_ATTEMPTS {
-        match project.poll(thread, msg_id) {
-            Ok(TicketStatus::Pending) | Ok(TicketStatus::Unknown) => {
+    (0..POLL_ATTEMPTS)
+        .find_map(|_| match project.poll(thread, msg_id) {
+            Ok(TicketStatus::Pending | TicketStatus::Unknown) => {
                 std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
+                None
             }
-            Ok(status) => return Ok(status),
-            Err(err) => return Err(err.message()),
-        }
-    }
-    Err(format!("{msg_id} still pending after timeout"))
+            Ok(status) => Some(Ok(status)),
+            Err(err) => Some(Err(err.message())),
+        })
+        .unwrap_or_else(|| Err(format!("{msg_id} still pending after timeout")))
 }
 
 fn exercise_project(project: &Project, name: &str, iterations: usize, nonce: u64) -> ProjectRun {
@@ -118,15 +118,15 @@ fn exercise_project(project: &Project, name: &str, iterations: usize, nonce: u64
         leaks: 0,
         errors: Vec::new(),
     };
-    for t in 0..THREADS_PER_PROJECT {
+    (0..THREADS_PER_PROJECT).for_each(|t| {
         if let Err(err) = project.open_thread(&format!("t{t}"), "coder") {
             run.failures += 1;
             run.errors
                 .push(format!("{name}: open t{t}: {}", err.message()));
         }
-    }
+    });
     let pid = std::process::id();
-    for i in 0..iterations {
+    (0..iterations).for_each(|i| {
         let thread = format!("t{}", i % THREADS_PER_PROJECT);
         let msg_id = format!("m-{name}-{i}");
         let payload = format!("canary-{name}-{pid}-{nonce}-{i}");
@@ -134,7 +134,7 @@ fn exercise_project(project: &Project, name: &str, iterations: usize, nonce: u64
             run.failures += 1;
             run.errors
                 .push(format!("{name}: submit {msg_id}: {}", err.message()));
-            continue;
+            return;
         }
         match poll_until_terminal(project, &thread, &msg_id) {
             Ok(TicketStatus::Ok(got)) if got == payload => run.checked += 1,
@@ -163,7 +163,7 @@ fn exercise_project(project: &Project, name: &str, iterations: usize, nonce: u64
                 run.errors.push(format!("{name}: {msg_id}: {err}"));
             }
         }
-    }
+    });
     run
 }
 
@@ -209,13 +209,15 @@ fn run(args: &Args) -> Result<Value, String> {
     let checked = alpha_run.checked + beta_run.checked;
 
     // No shared ticket store: each project poll of the other project's message is Unknown.
-    for (project_name, project, other) in [
+    [
         ("alpha", registry.get("alpha"), "beta"),
         ("beta", registry.get("beta"), "alpha"),
-    ] {
+    ]
+    .into_iter()
+    .for_each(|(project_name, project, other)| {
         let Some(project) = project else {
             errors.push(format!("{project_name}: project missing from registry"));
-            continue;
+            return;
         };
         match project.poll("t0", &format!("m-{other}-0")) {
             Ok(TicketStatus::Unknown) => {}
@@ -230,33 +232,35 @@ fn run(args: &Args) -> Result<Value, String> {
                 err.message()
             )),
         }
-    }
+    });
 
     // Durable breaker store evidence: persist one record per project and reload it.
     let now_ms = now_unix_ms();
-    let mut records: Vec<BreakerRecord> = Vec::new();
-    for name in ["alpha", "beta"] {
-        let Some(project) = registry.get(name) else {
-            errors.push(format!("{name}: project missing before shutdown"));
-            continue;
-        };
-        let summary = project.summary();
-        records.push(BreakerRecord {
-            key: name.to_string(),
-            state: summary.state,
-            consecutive_failures: summary.consecutive_failures,
-            failures_total: summary.failures_total,
-            successes_total: summary.successes_total,
-            rejections_total: summary.rejections_total,
-            opened_at_unix_ms: if summary.state == CircuitState::Open {
-                Some(now_ms)
-            } else {
-                None
-            },
-            updated_at_unix_ms: now_ms,
-            seq: 1,
-        });
-    }
+    let records: Vec<BreakerRecord> = ["alpha", "beta"]
+        .into_iter()
+        .filter_map(|name| {
+            let Some(project) = registry.get(name) else {
+                errors.push(format!("{name}: project missing before shutdown"));
+                return None;
+            };
+            let summary = project.summary();
+            Some(BreakerRecord {
+                key: name.to_string(),
+                state: summary.state,
+                consecutive_failures: summary.consecutive_failures,
+                failures_total: summary.failures_total,
+                successes_total: summary.successes_total,
+                rejections_total: summary.rejections_total,
+                opened_at_unix_ms: if summary.state == CircuitState::Open {
+                    Some(now_ms)
+                } else {
+                    None
+                },
+                updated_at_unix_ms: now_ms,
+                seq: 1,
+            })
+        })
+        .collect();
     let store = BreakerStore::new(breaker_dir.join("breakers.json"));
     store
         .save_records(&records)
@@ -287,7 +291,7 @@ fn run(args: &Args) -> Result<Value, String> {
     }
     match ProjectRegistry::new(project_config()) {
         Ok(fresh) => {
-            for name in ["alpha", "beta"] {
+            ["alpha", "beta"].into_iter().for_each(|name| {
                 let payload = format!("restart-{name}");
                 let result = (|| -> Result<(), String> {
                     let project = fresh.get_or_create(name).map_err(|e| e.message())?;
@@ -306,7 +310,7 @@ fn run(args: &Args) -> Result<Value, String> {
                     restart_ok = false;
                     errors.push(format!("restart {name}: {err}"));
                 }
-            }
+            });
             let _ = fresh.shutdown_all(Duration::from_secs(2));
         }
         Err(err) => {

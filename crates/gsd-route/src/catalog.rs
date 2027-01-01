@@ -181,20 +181,25 @@ pub fn parse_catalog_argv(argv: &[String]) -> Option<CatalogArgs> {
         correlation_id: None,
     };
     let mut command = false;
-    let mut index = 0;
-    while index < argv.len() {
-        let token = argv[index].as_str();
-        index += 1;
+    // The flag still waiting for its separate value.
+    let pending = argv.iter().try_fold(None::<&str>, |pending, token| {
+        if let Some(name) = pending {
+            if token.starts_with('-') {
+                return None;
+            }
+            set_flag(&mut out, name, token.clone())?;
+            return Some(None);
+        }
         if !token.starts_with('-') {
             if token != "catalog" || command {
                 return None;
             }
             command = true;
-            continue;
+            return Some(None);
         }
         let (name, inline) = match token.split_once('=') {
-            Some((head, value)) if head.starts_with("--") => (head, Some(value.to_string())),
-            _ => (token, None),
+            Some((head, value)) if head.starts_with("--") => (head, Some(value)),
+            _ => (token.as_str(), None),
         };
         if matches!(name, "--json" | "--dry-run") {
             if inline.is_some() {
@@ -205,7 +210,7 @@ pub fn parse_catalog_argv(argv: &[String]) -> Option<CatalogArgs> {
             } else {
                 out.dry_run = true;
             }
-            continue;
+            return Some(None);
         }
         if !matches!(
             name,
@@ -213,34 +218,35 @@ pub fn parse_catalog_argv(argv: &[String]) -> Option<CatalogArgs> {
         ) {
             return None;
         }
-        let value = match inline {
-            Some(value) => value,
-            None => {
-                let next = argv.get(index)?;
-                if next.starts_with('-') {
-                    return None;
-                }
-                index += 1;
-                next.clone()
+        match inline {
+            Some(value) => {
+                set_flag(&mut out, name, value.to_string())?;
+                Some(None)
             }
-        };
-        match name {
-            "--caller" => out.caller = Some(value),
-            "--kind" => {
-                out.kind = match value.as_str() {
-                    "tools" => Kind::Tools,
-                    "skills" => Kind::Skills,
-                    "all" => Kind::All,
-                    _ => return None,
-                }
-            }
-            "--query" => out.query = Some(value),
-            "--task-id" => out.task_id = Some(value),
-            "--correlation-id" => out.correlation_id = Some(value),
-            _ => {}
+            None => Some(Some(name)),
         }
+    })?;
+    pending.is_none().then_some(out)
+}
+
+/// Stores the value of a flag that takes one; `None` for a `--kind` outside the choices. `--root` is accepted and dropped.
+fn set_flag(out: &mut CatalogArgs, name: &str, value: String) -> Option<()> {
+    match name {
+        "--caller" => out.caller = Some(value),
+        "--kind" => {
+            out.kind = match value.as_str() {
+                "tools" => Kind::Tools,
+                "skills" => Kind::Skills,
+                "all" => Kind::All,
+                _ => return None,
+            }
+        }
+        "--query" => out.query = Some(value),
+        "--task-id" => out.task_id = Some(value),
+        "--correlation-id" => out.correlation_id = Some(value),
+        _ => {}
     }
-    Some(out)
+    Some(())
 }
 
 /// One dict agent of `agents.json`.
@@ -328,29 +334,29 @@ impl Registry {
             return slice_shape();
         };
         let get = |entry: &Json, key: &str| member(entry, key).cloned().unwrap_or(Json::Null);
-        let mut registry = Registry::default();
-        for agent in agents {
-            if !matches!(agent, Json::Obj(_)) {
-                return slice_shape();
-            }
-            registry.agents.push(RegistryAgent {
-                id: get(agent, "id"),
-                slug: get(agent, "slug"),
-            });
+        let is_object = |entry: &Json| matches!(entry, Json::Obj(_));
+        if !agents.iter().chain(tools).all(is_object) {
+            return slice_shape();
         }
-        for tool in tools {
-            if !matches!(tool, Json::Obj(_)) {
-                return slice_shape();
-            }
-            registry.tools.push(RegistryTool {
-                name: get(tool, "name"),
-                purpose: get(tool, "purpose"),
-                side_effect_tier: get(tool, "side_effect_tier"),
-                timeout_s: get(tool, "timeout_s"),
-                permitted_callers: get(tool, "permitted_callers"),
-            });
-        }
-        Ok(registry)
+        Ok(Registry {
+            agents: agents
+                .iter()
+                .map(|agent| RegistryAgent {
+                    id: get(agent, "id"),
+                    slug: get(agent, "slug"),
+                })
+                .collect(),
+            tools: tools
+                .iter()
+                .map(|tool| RegistryTool {
+                    name: get(tool, "name"),
+                    purpose: get(tool, "purpose"),
+                    side_effect_tier: get(tool, "side_effect_tier"),
+                    timeout_s: get(tool, "timeout_s"),
+                    permitted_callers: get(tool, "permitted_callers"),
+                })
+                .collect(),
+        })
     }
 }
 
@@ -407,22 +413,20 @@ fn repr_str(text: &str) -> Option<String> {
     };
     let mut out = String::with_capacity(text.len() + 2);
     out.push(quote);
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", u32::from(c)));
-            }
-            c => out.push(c),
+    text.chars().for_each(|ch| match ch {
+        '\\' => out.push_str("\\\\"),
+        '\t' => out.push_str("\\t"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        c if c == quote => {
+            out.push('\\');
+            out.push(c);
         }
-    }
+        c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
+            out.push_str(&format!("\\x{:02x}", u32::from(c)));
+        }
+        c => out.push(c),
+    });
     out.push(quote);
     Some(out)
 }
@@ -532,15 +536,14 @@ pub fn catalog(args: &CatalogArgs, registry: &Registry, skills: &[SkillRow]) -> 
 }
 
 fn decide(args: &CatalogArgs, registry: &Registry, skills: &[SkillRow]) -> Decided<Reply> {
-    for (id, what) in [
+    let unsafe_id = [
         (&args.task_id, "task id"),
         (&args.correlation_id, "correlation id"),
-    ] {
-        if let Some(id) = id {
-            if let Err(error) = check_safe_id(id, what) {
-                return Ok(refusal(&error, args.json));
-            }
-        }
+    ]
+    .into_iter()
+    .find_map(|(id, what)| check_safe_id(id.as_deref()?, what).err());
+    if let Some(error) = unsafe_id {
+        return Ok(refusal(&error, args.json));
     }
     if args.dry_run && args.caller.is_none() {
         let summary = "dry-run: swarm_tool catalog";
@@ -568,17 +571,14 @@ fn decide(args: &CatalogArgs, registry: &Registry, skills: &[SkillRow]) -> Decid
         matches!(&agent.id, Json::Str(id) if id == wanted)
             || matches!(&agent.slug, Json::Str(slug) if slug == wanted)
     }) else {
-        let mut known = Vec::with_capacity(registry.agents.len());
-        for agent in &registry.agents {
-            match str_scalar(&agent.id) {
-                Some(id) => known.push(id),
-                None => {
-                    return not_started(
-                        "agent-shape: an agent id that is not text prints as a repr",
-                    )
-                }
-            }
-        }
+        let Some(known) = registry
+            .agents
+            .iter()
+            .map(|agent| str_scalar(&agent.id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return not_started("agent-shape: an agent id that is not text prints as a repr");
+        };
         let Some(shown) = repr_str(wanted) else {
             return not_started(
                 "non-ascii-repr: the unknown-caller message embeds the repr of a non-ASCII text",
@@ -625,7 +625,7 @@ fn decide(args: &CatalogArgs, registry: &Registry, skills: &[SkillRow]) -> Decid
 /// The `tools` rows: the tools the caller may call that match, sorted by name.
 fn tool_rows(registry: &Registry, caller: &str, matcher: &Matcher) -> Decided<Vec<Json>> {
     let mut rows: Vec<(&str, Json)> = Vec::new();
-    for tool in &registry.tools {
+    registry.tools.iter().try_for_each(|tool| -> Decided<()> {
         let permitted = match &tool.permitted_callers {
             Json::Arr(items) => items
                 .iter()
@@ -634,7 +634,7 @@ fn tool_rows(registry: &Registry, caller: &str, matcher: &Matcher) -> Decided<Ve
             _ => return not_started("tool-shape: permitted_callers is neither a list nor empty"),
         };
         if !permitted {
-            continue;
+            return Ok(());
         }
         let Json::Str(name) = &tool.name else {
             return not_started(
@@ -650,7 +650,7 @@ fn tool_rows(registry: &Registry, caller: &str, matcher: &Matcher) -> Decided<Ve
                 );
             };
             if !matcher.matches(&name_text, &purpose_text) {
-                continue;
+                return Ok(());
             }
         }
         let tier = match &tool.side_effect_tier {
@@ -666,19 +666,22 @@ fn tool_rows(registry: &Registry, caller: &str, matcher: &Matcher) -> Decided<Ve
                 ("timeout_s".to_string(), tool.timeout_s.clone()),
             ]),
         ));
-    }
+        Ok(())
+    })?;
     rows.sort_by(|left, right| left.0.cmp(right.0));
     Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
 /// The `skills` rows: the caller's own skills, then the shared ones, that match, sorted by name.
 fn skill_rows(skills: &[SkillRow], slug: &str, matcher: &Matcher) -> Vec<Json> {
-    let mut rows: Vec<&SkillRow> = Vec::new();
-    for owner in [slug, SHARED_OWNER] {
-        rows.extend(skills.iter().filter(|skill| {
-            skill.owner == owner && matcher.matches(&skill.name, &skill.description)
-        }));
-    }
+    let mut rows: Vec<&SkillRow> = [slug, SHARED_OWNER]
+        .into_iter()
+        .flat_map(|owner| {
+            skills.iter().filter(move |skill| {
+                skill.owner == owner && matcher.matches(&skill.name, &skill.description)
+            })
+        })
+        .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));
     rows.into_iter()
         .map(|skill| {

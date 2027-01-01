@@ -18,6 +18,8 @@ import re
 import shlex
 import sqlite3
 import sys
+from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -31,6 +33,8 @@ from swarm.results import parse_result, validate_result, apply_result, reconcile
 from swarm.observability import emit_inline_transition  # noqa: E402
 from swarm import substrate_lease  # noqa: E402
 from swarm import engine_select  # noqa: E402
+from swarm import tool_usage  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 
 def ingest(store: TaskStore, path: Path, ctx, *, approve: bool = True) -> dict:
@@ -92,12 +96,15 @@ def finish_transition(
     substrate_lease.settle_mirrored(store, tid, emit=ctx.emit, workspace=ctx.root)
     t = store.get(tid)
     emit_inline_transition(store, t, before, t["state"], reason=reason, root=ctx.root)
-    for event_type, payload, task_id in events(t):
+
+    def emit_transition_event(event_type: str, payload: dict[str, Any], task_id: str | None) -> None:
         # The closed set of this route: a manifest cannot make the selector write another type into the run log, and the literal
         # name keeps the emit site visible to the substrate-tee scanner (tests/test_substrate_tee.py).
         if event_type != "task.transition":
             raise SwarmError(ErrorCode.E_CONTRACT, "effects manifest names an event type this route does not emit")
         ctx.emit("task.transition", payload, task_id=task_id)
+
+    kernel.each_star(emit_transition_event, events(t))
     return t
 
 
@@ -113,6 +120,13 @@ def run(args, ctx) -> dict:
     if args.transition or args.ingest:
         return _write(args, ctx)
     return _status(ctx)
+
+
+def _waiting_line(wait: dict[str, Any]) -> str:
+    line = f"waiting: {wait['task_id']} on {wait['kind']}/{wait['project']} ({wait['foreign_state']})"
+    if wait.get("burn_s") is not None:
+        line += f" burn={wait['burn_s']:.0f}s"
+    return line
 
 
 def _waiting(ctx) -> dict:
@@ -131,12 +145,7 @@ def _waiting(ctx) -> dict:
     store = _open_read_store(ctx.root)
     tasks = store.list(correlation_id=corr) if store is not None else []
     rows = _waiting_mod.explain_waiting(tasks, now_s=_wait_time.time())
-    lines = []
-    for w in rows:
-        line = f"waiting: {w['task_id']} on {w['kind']}/{w['project']} ({w['foreign_state']})"
-        if w.get("burn_s") is not None:
-            line += f" burn={w['burn_s']:.0f}s"
-        lines.append(line)
+    lines = [_waiting_line(w) for w in rows]
     return {
         "status": "ok",
         "correlation_id": corr,
@@ -233,22 +242,25 @@ def _capability_state() -> dict:
             "anchor": "unknown",
         }
         if caps is not None:
-            for attr in ("for_planning", "labels"):
+            def capability_map(attr: str) -> dict | None:
                 fn = getattr(caps, attr, None)
                 if not callable(fn):
-                    continue
+                    return None
                 try:
                     got = fn()
                 except Exception:  # noqa: BLE001 - a map read never breaks the status route
-                    continue
-                if isinstance(got, dict):
-                    nested = got.get("functions")
-                    states = nested if isinstance(nested, dict) else got
-                    for func in functions:
-                        raw = states.get(func)
-                        if isinstance(raw, str) and raw:
-                            functions[func] = raw.rpartition(": ")[2].strip() if ": " in raw else raw
-                    break
+                    return None
+                return got if isinstance(got, dict) else None
+
+            got = kernel.first(capability_map, ("for_planning", "labels"))
+            if got is not None:
+                nested = got.get("functions")
+                states = nested if isinstance(nested, dict) else got
+                functions.update({
+                    func: raw.rpartition(": ")[2].strip() if ": " in raw else raw
+                    for func in functions
+                    if isinstance(raw := states.get(func), str) and raw
+                })
         status = "ok" if any(state != "unknown" for state in functions.values()) else "unknown"
         payload: dict[str, Any] = {"status": status, "functions": functions}
         try:
@@ -278,6 +290,14 @@ def _capability_state() -> dict:
         }
 
 
+def _status_line(row: dict[str, Any]) -> str:
+    gates = ",".join(f"{g}={row['verdicts'].get(g, '·')}" for g in row["gates_required"]) or "-"
+    return (
+        f"{row['task_id']:<14}{row['agent'] or '?':<7}{row['state']:<19}{row['attempt']:<4}{row['rework']:<3}"
+        f"{'yes' if row['ready'] else '':<6}{gates}"
+    )
+
+
 def _status(ctx) -> dict:
     corr = ctx.correlation_id or latest_correlation(ctx.root)
     db = swarm_dir(ctx.root) / "tasks.db"
@@ -304,12 +324,10 @@ def _status(ctx) -> dict:
             "summary": "no tasks (run orch_plan.py first)",
         }
     ready = {t["task_id"] for t in store.ready(corr)}
-    rows, counts = [], {}
-    for t in tasks:
-        counts[t["state"]] = counts.get(t["state"], 0) + 1
+
+    def task_row(t: dict[str, Any]) -> dict[str, Any]:
         verdicts = {g: v["verdict"] for g, v in store.latest_verdicts(t["task_id"]).items()}
-        rows.append(
-            {
+        return {
                 "task_id": t["task_id"],
                 "agent": t["agent_id"],
                 "state": t["state"],
@@ -323,16 +341,13 @@ def _status(ctx) -> dict:
                 "depends_on": t["depends_on"],
                 "outputs": len(t["outputs"]),
             }
-        )
+
+    counts = dict(Counter(t["state"] for t in tasks))
+    rows = [task_row(t) for t in tasks]
     escalated = [r["task_id"] for r in rows if r["state"] == "ESCALATED"]
     done = all(r["state"] in ("DONE", "CANCELLED") for r in rows)
     lines = [f"{'TASK':<14}{'AGENT':<7}{'STATE':<19}{'ATT':<4}{'RW':<3}{'READY':<6}{'GATES'}"]
-    for r in rows:
-        gates = ",".join(f"{g}={r['verdicts'].get(g, '·')}" for g in r["gates_required"]) or "-"
-        lines.append(
-            f"{r['task_id']:<14}{r['agent'] or '?':<7}{r['state']:<19}{r['attempt']:<4}{r['rework']:<3}"
-            f"{'yes' if r['ready'] else '':<6}{gates}"
-        )
+    lines.extend(map(_status_line, rows))
     lines.append(f"\ncounts: {counts}   escalated: {escalated or 'none'}   complete: {done}")
     try:  # X4 presence (advisory): per-graph lane liveness; never blocks dispatch, never fails status
         import time as _presence_time
@@ -348,13 +363,12 @@ def _status(ctx) -> dict:
         presence = {"status": "unavailable", "reason": f"{type(exc).__name__}", "summary": "presence: unavailable"}
         event_count = 0
     lines.append(presence.get('summary', 'presence: unavailable'))
-    for _cand in presence.get("waiting_on_lane") or []:
-        _detail = _cand.get("detail") if isinstance(_cand, dict) else None
-        if isinstance(_detail, dict):
-            lines.append(
-                f"  waiting-on-lane: {_detail.get('lane')} (graph {_detail.get('graph')}, "
-                f"last seen {_detail.get('last_seen_age_s')}s ago)"
-            )
+    lines.extend(
+        f"  waiting-on-lane: {detail.get('lane')} (graph {detail.get('graph')}, "
+        f"last seen {detail.get('last_seen_age_s')}s ago)"
+        for cand in presence.get("waiting_on_lane") or []
+        if isinstance(cand, dict) and isinstance(detail := cand.get("detail"), dict)
+    )
     return {
         "status": "ok",
         "correlation_id": corr,
@@ -385,6 +399,12 @@ def _ledger_proof():
     return mod
 
 
+def _history_row(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {"row": str(entry)}
+    return {k: entry[k] for k in ("from_state", "to_state", "actor", "reason", "ts") if k in entry}
+
+
 def _verify(target: str | None, ctx) -> dict:
     """Proof verdict for one correlation (X6 ledger audit spine, verify mode only).
 
@@ -403,7 +423,8 @@ def _verify(target: str | None, ctx) -> dict:
     tasks = store.list(correlation_id=corr) if store is not None else []
     gate_verdicts: dict[str, dict[str, str]] = {}
     transitions: dict[str, list[dict[str, Any]]] = {}
-    for t in tasks:
+
+    def record_task(t: dict[str, Any]) -> None:
         tid = t["task_id"]
         try:
             latest = store.latest_verdicts(tid)
@@ -414,21 +435,11 @@ def _verify(target: str | None, ctx) -> dict:
             hist = store.history(tid)
         except Exception:  # noqa: BLE001 - same: report, do not fail the proof
             hist = []
-        rows: list[dict[str, Any]] = []
-        for h in hist:
-            if isinstance(h, dict):
-                rows.append({k: h[k] for k in ("from_state", "to_state", "actor", "reason", "ts") if k in h})
-            else:
-                rows.append({"row": str(h)})
-        transitions[tid] = rows
-    seen: dict[str, int] = {}
-    type_counts: dict[str, int] = {}
-    for e in events:
-        etype = e.get("type", "?")
-        type_counts[etype] = type_counts.get(etype, 0) + 1
-        mid = e.get("msg_id")
-        if isinstance(mid, str):
-            seen[mid] = seen.get(mid, 0) + 1
+        transitions[tid] = [_history_row(entry) for entry in hist]
+
+    kernel.each(record_task, tasks)
+    type_counts = dict(Counter(e.get("type", "?") for e in events))
+    seen = Counter(mid for e in events if isinstance(mid := e.get("msg_id"), str))
     duplicates = sorted(m for m, n in seen.items() if n > 1)
     verdict = "local-only"
     chain_state = "local-only-no-chain (records carry no hash/prev; order and coverage only)"
@@ -478,9 +489,11 @@ def _verify(target: str | None, ctx) -> dict:
     ]
     if gaps:
         lines.append("gaps: " + "; ".join(gaps))
-    for tid in sorted(gate_verdicts):
-        lines.append(f"  {tid}: verdicts={gate_verdicts[tid] or 'none recorded'}"
-                     f" transitions={len(transitions.get(tid, []))}")
+    lines.extend(
+        f"  {tid}: verdicts={gate_verdicts[tid] or 'none recorded'}"
+        f" transitions={len(transitions.get(tid, []))}"
+        for tid in sorted(gate_verdicts)
+    )
     lines.append("ledger: " + ledger["status"] + (f" ({ledger['reason']})" if ledger.get("reason") else ""))
     return {
         "status": "ok",
@@ -524,15 +537,15 @@ class _TransitionAction(argparse.Action):
         self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: str | None = None
     ) -> None:
         items = values if isinstance(values, list) else [values]
-        for value in items:
-            if (
-                isinstance(value, str)
-                and value.startswith("-")
-                and len(value) > 1
-                and " " not in value
-                and _NEGATIVE_NUMBER.match(value) is None
-            ):
-                parser.error(f"argument {option_string or '--transition'}: expected 2 arguments")
+        if any(
+            isinstance(value, str)
+            and value.startswith("-")
+            and len(value) > 1
+            and " " not in value
+            and _NEGATIVE_NUMBER.match(value) is None
+            for value in items
+        ):
+            parser.error(f"argument {option_string or '--transition'}: expected 2 arguments")
         setattr(namespace, self.dest, values)
 
 
@@ -609,25 +622,23 @@ def rust_serves(argv: list[str]) -> bool:
     `-`), and `--json` at least once. Everything else is refused: a positional, an unknown or abbreviated flag, `--transition`,
     `--ingest`, `--advisory`, `--reason`, a missing value. The binary answers those with exit 2 E-DEP.
     """
-    json_seen = False
-    index = 0
-    while index < len(argv):
-        head, equals, _ = argv[index].partition("=")
+    tokens = iter(argv)
+
+    def recognized(token: str) -> bool:
+        head, equals, _ = token.partition("=")
         has_inline = bool(equals) and head.startswith("--")  # `--flag=value`; any other `=` belongs to an unknown token
-        name = head if has_inline else argv[index]
+        name = head if has_inline else token
         if name in ("--json", "--dry-run"):
-            if has_inline:
-                return False
-            json_seen = json_seen or name == "--json"
-        elif name in READ_VALUE_FLAGS:
-            if not has_inline:
-                index += 1
-                if index >= len(argv) or argv[index].startswith("-"):
-                    return False
-        else:
+            return not has_inline
+        if name not in READ_VALUE_FLAGS:
             return False
-        index += 1
-    return json_seen
+        if has_inline:
+            return True
+        value = next(tokens, None)
+        return value is not None and not value.startswith("-")
+
+    # A separate value never starts with `-`, so a literal `--json` in an accepted argv is always the flag.
+    return all(map(recognized, tokens)) and "--json" in argv
 
 
 class WriteCall(NamedTuple):
@@ -653,47 +664,49 @@ def parse_write_argv(argv: list[str]) -> WriteCall | None:
     argparse: argparse is the oracle the tests compare it with. SWARM_TASK_ID and SWARM_CORRELATION_ID are the defaults of
     the id flags, as in AgentScript.parser.
     """
-    json_seen = dry_run = False
-    transition: tuple[str, str] | None = None
+    switches: set[str] = set()
+    transitions: list[tuple[str, str]] = []
     values: dict[str, str] = {}
-    index = 0
-    while index < len(argv):
-        head, equals, inline = argv[index].partition("=")
+    tokens = iter(argv)
+
+    def recognized(token: str) -> bool:
+        head, equals, inline = token.partition("=")
         has_inline = bool(equals) and head.startswith("--")  # `--flag=value`; any other `=` belongs to an unknown token
-        name = head if has_inline else argv[index]
+        name = head if has_inline else token
         if name in ("--json", "--dry-run"):
-            if has_inline:
-                return None
-            json_seen = json_seen or name == "--json"
-            dry_run = dry_run or name == "--dry-run"
-        elif name == "--transition":
-            pair = argv[index + 1 : index + 3]
-            if has_inline or transition is not None or len(pair) != 2 or any(not part or part.startswith("-") for part in pair):
-                return None
-            transition = (pair[0], pair[1])
-            index += 2
-        elif name in WRITE_VALUE_FLAGS:
-            slot = "--root" if name == "--repo" else name
-            if slot in values:
-                return None
-            if has_inline:
-                values[slot] = inline
-            else:
-                index += 1
-                if index >= len(argv) or argv[index].startswith("-"):
-                    return None
-                values[slot] = argv[index]
-        else:
-            return None
-        index += 1
-    if not json_seen or transition is None:
+            switches.add(name)
+            return not has_inline
+        if name == "--transition":
+            pair = list(islice(tokens, 2))
+            if has_inline or transitions or len(pair) != 2 or any(not part or part.startswith("-") for part in pair):
+                return False
+            transitions.append((pair[0], pair[1]))
+            return True
+        if name not in WRITE_VALUE_FLAGS:
+            return False
+        slot = "--root" if name == "--repo" else name
+        if slot in values:
+            return False
+        if has_inline:
+            values[slot] = inline
+            return True
+        value = next(tokens, None)
+        if value is None or value.startswith("-"):
+            return False
+        values[slot] = value
+        return True
+
+    if not all(map(recognized, tokens)):
         return None
+    if "--json" not in switches or not transitions:
+        return None
+    target, state = transitions[0]
     return WriteCall(
-        transition[0],
-        transition[1],
+        target,
+        state,
         values.get("--reason", ""),
         values.get("--root", "."),
-        dry_run,
+        "--dry-run" in switches,
         values["--task-id"] if "--task-id" in values else os.environ.get("SWARM_TASK_ID") or None,
         values["--correlation-id"] if "--correlation-id" in values else os.environ.get("SWARM_CORRELATION_ID") or None,
     )
@@ -727,42 +740,54 @@ def parse_ingest_argv(argv: list[str]) -> IngestCall | None:
 
     `--ingest PATH` and `--json` are required. `--advisory`, `--root`/`--repo`, `--task-id` and `--correlation-id` are optional,
     each at most once. A value in its own element that starts with `-`, a repeated value flag, `--dry-run`, `--transition`,
-    `--history`, `--reason` and anything else are outside the grammar, matching `parse_ingest_args`."""
-    values: dict[str, str] = {}
-    json_seen = advisory = False
-    index = 0
-    while index < len(argv):
-        head, equals, inline = argv[index].partition("=")
-        if head in ("--json", "--advisory"):
-            if equals:
-                return None
-            if head == "--json":
-                json_seen = True
-            else:
-                advisory = True
-        elif head in ("--ingest", "--root", "--repo", "--task-id", "--correlation-id"):
-            if equals:
-                value = inline
-            elif index + 1 >= len(argv) or not argv[index + 1] or argv[index + 1].startswith("-"):
-                return None
-            else:
-                index += 1
-                value = argv[index]
-            slot = "--root" if head == "--repo" else head
-            if not value or slot in values:
-                return None
-            values[slot] = value
-        else:
+    `--history`, `--reason` and anything else are outside the grammar, matching `parse_ingest_args`.
+
+    While the tool-use gate is not `off` there is no call to serve: the binary does not make that check."""
+    try:
+        if tool_usage.gate_mode() != "off":
             return None
-        index += 1
-    if not json_seen or "--ingest" not in values:
+    except ValueError:
+        return None  # Python answers, and raises on the unknown mode
+    switches: set[str] = set()
+    values: dict[str, str] = {}
+    tokens = iter(argv)
+
+    def recognized(token: str) -> bool:
+        head, equals, inline = token.partition("=")
+        if head in ("--json", "--advisory"):
+            switches.add(head)
+            return not equals
+        if head not in ("--ingest", "--root", "--repo", "--task-id", "--correlation-id"):
+            return False
+        value = inline if equals else next(tokens, "")
+        if not equals and value.startswith("-"):
+            return False
+        slot = "--root" if head == "--repo" else head
+        if not value or slot in values:
+            return False
+        values[slot] = value
+        return True
+
+    if not all(map(recognized, tokens)):
         return None
-    return IngestCall(values["--ingest"], advisory, values.get("--root", "."), values.get("--task-id"), values.get("--correlation-id"))
+    if "--json" not in switches or "--ingest" not in values:
+        return None
+    return IngestCall(values["--ingest"], "--advisory" in switches, values.get("--root", "."), values.get("--task-id"), values.get("--correlation-id"))
 
 
 def rust_serves_ingest(argv: list[str]) -> bool:
     """True exactly for the argv `parse_ingest_argv` accepts: the `--ingest` grammar the gsd_engine binary serves."""
     return parse_ingest_argv(argv) is not None
+
+
+def _is_effect(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("type"), str)
+        and bool(item["type"])
+        and isinstance(item.get("payload"), dict)
+        and isinstance(item.get("task_id"), (str, type(None)))
+    )
 
 
 def _ingest_events(path: str) -> list[tuple[str, dict[str, Any], str | None]] | None:
@@ -773,18 +798,9 @@ def _ingest_events(path: str) -> list[tuple[str, dict[str, Any], str | None]] | 
         return None
     if not isinstance(body, dict) or not isinstance(body.get("effects"), list):
         return None
-    events = []
-    for item in body["effects"]:
-        if not (
-            isinstance(item, dict)
-            and isinstance(item.get("type"), str)
-            and item["type"]
-            and isinstance(item.get("payload"), dict)
-            and isinstance(item.get("task_id"), (str, type(None)))
-        ):
-            return None
-        events.append((item["type"], item["payload"], item.get("task_id")))
-    return events
+    if not all(map(_is_effect, body["effects"])):
+        return None
+    return [(item["type"], item["payload"], item.get("task_id")) for item in body["effects"]]
 
 
 def _emit_ingest_events(call: IngestCall | None, events: list[tuple[str, dict[str, Any], str | None]]) -> None:
@@ -796,8 +812,8 @@ def _emit_ingest_events(call: IngestCall | None, events: list[tuple[str, dict[st
         False,
         Path(call.root).resolve() if call is not None else Path.cwd(),
     )
-    for event_type, payload, task_id in events:
-        ctx.emit(event_type, payload, task_id=task_id)
+
+    kernel.each_star(lambda event_type, payload, task_id: ctx.emit(event_type, payload, task_id=task_id), events)
 
 
 def _ingest_on_final(call: IngestCall | None, effects_path: str) -> None:
@@ -878,8 +894,10 @@ def _read_manifest(path: str, target: str) -> Manifest | None:
         return None
     if not isinstance(body.get("loop_transitions"), list):
         return None
-    loop_transitions = []
-    for item in body["loop_transitions"]:
+
+    loop_transitions: list[tuple[str, str, str | None]] = []
+
+    def claim_loop_transition(item: Any) -> bool:
         if not (
             isinstance(item, dict)
             and item.get("task_id") == target
@@ -887,31 +905,34 @@ def _read_manifest(path: str, target: str) -> Manifest | None:
             and isinstance(item.get("to"), str)
             and isinstance(item.get("correlation_id"), (str, type(None)))
         ):
-            return None
+            return False
         loop_transitions.append((item["from"], item["to"], item["correlation_id"]))
-    effects = []
-    for item in body["effects"]:
-        if not (
-            isinstance(item, dict)
-            and isinstance(item.get("type"), str)
-            and item["type"]
-            and isinstance(item.get("payload"), dict)
-            and isinstance(item.get("task_id"), (str, type(None)))
-        ):
-            return None
-        effects.append((item["type"], item["payload"], item.get("task_id")))
+        return True
+
+    if not all(map(claim_loop_transition, body["loop_transitions"])) or not all(map(_is_effect, body["effects"])):
+        return None
     post: dict[str, dict[str, Any]] = {}
-    for item in body["post"]:
+
+    def claim_post_step(item: Any) -> bool:
         kind = item.get("kind") if isinstance(item, dict) else None
         if kind not in POST_KINDS or kind in post:
-            return None
+            return False
         post[kind] = item
+        return True
+
+    if not all(map(claim_post_step, body["post"])):
+        return None
     if set(post) != POST_KINDS or post["lease_settle"].get("task_id") != target or post["inline_transition"].get("task_id") != target:
         return None
     inline = post["inline_transition"]
     if not isinstance(inline.get("from"), str) or not isinstance(inline.get("reason"), str):
         return None
-    return Manifest(tuple(effects), inline["from"], inline["reason"], tuple(loop_transitions))
+    return Manifest(
+        tuple((item["type"], item["payload"], item.get("task_id")) for item in body["effects"]),
+        inline["from"],
+        inline["reason"],
+        tuple(loop_transitions),
+    )
 
 
 def _state_before(call: WriteCall) -> str | None:
@@ -954,11 +975,13 @@ def _replay(call: WriteCall, manifest: Manifest, before: str | None) -> dict[str
             from swarm import loop_contract
             from swarm.taskstore import TaskState, transition_guards
 
-            for from_state, to_state, correlation_id in manifest.loop_transitions:
+            def emit_loop_transition(from_state: str, to_state: str, correlation_id: str | None) -> None:
                 loop_contract.emit_transition(
                     table="swarm.taskstore", entity_kind="task", entity_id=call.target,
                     frm=from_state, to=to_state, correlation_id=correlation_id,
                     guards=transition_guards(TaskState(to_state)), state_dir=store.path.parent)
+
+            kernel.each_star(emit_loop_transition, manifest.loop_transitions)
         return finish_transition(
             store,
             ctx,

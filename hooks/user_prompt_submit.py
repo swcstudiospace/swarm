@@ -33,8 +33,10 @@ SDLC = re.compile(
 )
 GSD_AUTONOMOUS = re.compile(r"^\s*/gsd-autonomous(?:\s|$)", re.I | re.A)
 
-ORIGINAL_OPEN = "<original"
-ORIGINAL_CLOSE = "</original>"
+# ASCII case-insensitive tag scanners (parity with omp/src/hooks.ts indexOfAscii). The opening tag must not run on into
+# an identifier character; U+212A (Kelvin) counts as one because it lowercases to ASCII "k".
+_ORIGINAL_OPEN = re.compile(r"<[oO][rR][iI][gG][iI][nN][aA][lL](?![a-zA-Z0-9_\u212a])")
+_ORIGINAL_CLOSE = re.compile(r"</[oO][rR][iI][gG][iI][nN][aA][lL]>")
 
 _KNOWN_EXT = r"(?:ts|tsx|js|jsx|py|rs|md|json|toml|yaml|yml)"
 _BARE_PATH = re.compile(r"[\w.-]+/[\w./-]*\.\w+|[\w.-]+\." + _KNOWN_EXT + r"\b", re.A)
@@ -52,32 +54,6 @@ Do not implement domain work in the parent session.
 """
 
 
-def _index_of_ascii(text: str, needle: str, start: int = 0) -> int:
-    """Forward ASCII case-insensitive index (parity with omp/src/hooks.ts indexOfAscii).
-
-    One forward pass on the original string: a character matches only when its
-    lowercase form has length 1, so U+0130 (lowercasing to two chars) can never
-    shift indexes the way a lowercased copy of the whole prompt would.
-    """
-    n = len(needle)
-    matched = 0
-    for i in range(start, len(text)):
-        low = text[i].lower()
-        if len(low) == 1 and low == needle[matched]:
-            matched += 1
-            if matched == n:
-                return i - n + 1
-            continue
-        matched = 1 if len(low) == 1 and low == needle[0] else 0
-    return -1
-
-
-def _is_ascii_ident_char(ch: str) -> bool:
-    """True for one ASCII identifier character ([a-z0-9_]); multi-char lowercase is not a match."""
-    low = ch.lower()
-    return len(low) == 1 and (("a" <= low <= "z") or ("0" <= low <= "9") or low == "_")
-
-
 def classified_text(prompt: str) -> str:
     """The user's own words: the unescaped <ORIGINAL> of an uplift XML prompt, else the prompt unchanged.
 
@@ -92,31 +68,23 @@ def classified_text(prompt: str) -> str:
         t = prompt.strip()
         if not UPLIFT_ROOT.match(t):
             return prompt
-        from_pos = 0
-        while from_pos < len(t):
-            open_idx = _index_of_ascii(t, ORIGINAL_OPEN, from_pos)
-            if open_idx < 0:
-                return prompt
-            boundary_at = open_idx + len(ORIGINAL_OPEN)
-            boundary = t[boundary_at] if boundary_at < len(t) else ""
-            if boundary and _is_ascii_ident_char(boundary):
-                from_pos = open_idx + len(ORIGINAL_OPEN)
-                continue
-            gt = t.find(">", open_idx)
-            if gt < 0:
-                return prompt
-            close = _index_of_ascii(t, ORIGINAL_CLOSE, gt + 1)
-            if close < 0:
-                return prompt
-            inner = t[gt + 1:close]
-            return (
-                inner.replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", '"')
-                .replace("&apos;", "'")
-                .replace("&amp;", "&")
-            )
-        return prompt
+        opening = _ORIGINAL_OPEN.search(t)
+        if opening is None:
+            return prompt
+        gt = t.find(">", opening.start())
+        if gt < 0:
+            return prompt
+        closing = _ORIGINAL_CLOSE.search(t, gt + 1)
+        if closing is None:
+            return prompt
+        return (
+            t[gt + 1:closing.start()]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", '"')
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+        )
     except Exception:
         return prompt
 
@@ -124,9 +92,9 @@ def classified_text(prompt: str) -> str:
 def extract_prompt(payload: object) -> str:
     if not isinstance(payload, dict):
         return ""
-    for key in ("prompt", "user_prompt"):
-        if isinstance(payload.get(key), str):
-            return payload[key]
+
+    if isinstance(direct := payload.get("prompt"), str) or isinstance(direct := payload.get("user_prompt"), str):
+        return direct
     inputs = payload.get("inputs")
     if isinstance(inputs, dict) and isinstance(inputs.get("prompt"), str):
         return inputs["prompt"]
@@ -164,19 +132,16 @@ def classify(prompt: str) -> bool:
 def estimate_scope(text: str) -> dict:
     """Deterministic scope estimate (design 6.1): distinct path-like tokens and
     the maximum explicit line quantifier, else 0. Same algorithm as the TS copy."""
-    files: set[str] = set()
     if isinstance(text, str):
-        for span_match in _BACKTICK_SPAN.finditer(text):
-            span = span_match.group(1).strip()
-            if not span or any(ch.isspace() for ch in span):
-                continue
-            if "/" in span or _KNOWN_EXT_AT_END.search(span):
-                files.add(span)
-        for path_match in _BARE_PATH.finditer(text):
-            files.add(path_match.group(0))
-        lines = 0
-        for line_match in _LINE_QUANTIFIER.finditer(text):
-            lines = max(lines, int(line_match.group(1)))
+        files = {
+            span
+            for match in _BACKTICK_SPAN.finditer(text)
+            if (span := match.group(1).strip())
+            and not any(ch.isspace() for ch in span)
+            and ("/" in span or _KNOWN_EXT_AT_END.search(span))
+        }
+        files.update(match.group(0) for match in _BARE_PATH.finditer(text))
+        lines = max((int(match.group(1)) for match in _LINE_QUANTIFIER.finditer(text)), default=0)
         return {"files": len(files), "lines": lines}
     return {"files": 0, "lines": 0}
 
@@ -212,9 +177,10 @@ def classify_engagement(prompt: str, env: dict | None = None) -> dict:
         return {"decision": "pass", "reason": "suppressed", "pattern": "NONE", "scope": None}
     if DISPATCH_MARKER in low:
         return {"decision": "pass", "reason": "opt_out_or_dispatch", "pattern": "DISPATCH_MARKER", "scope": None}
-    for token in NEGATIVE:
-        if token in low:
-            return {"decision": "pass", "reason": "opt_out_or_dispatch", "pattern": f"NEGATIVE:{token}", "scope": None}
+
+    negative = next((token for token in NEGATIVE if token in low), None)
+    if negative is not None:
+        return {"decision": "pass", "reason": "opt_out_or_dispatch", "pattern": f"NEGATIVE:{negative}", "scope": None}
     question_match = QUESTION.search(trimmed)
     trivial_match = TRIVIAL.search(trimmed)
     if trimmed.endswith("?") or question_match or trivial_match:

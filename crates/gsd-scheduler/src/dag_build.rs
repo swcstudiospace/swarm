@@ -38,18 +38,23 @@ pub fn build_dag_from(tasks: &[Task], edges: &[Edge]) -> SchedulerResult<BuiltDa
     let index: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
 
     let mut deps: Vec<Vec<usize>> = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    tasks.iter().try_for_each(|task| -> SchedulerResult<()> {
         let mut parents = Vec::with_capacity(task.dependencies.len());
-        for dep in &task.dependencies {
-            push_unique(&mut parents, lookup(&index, &dep.value)?);
-        }
+        task.dependencies
+            .iter()
+            .try_for_each(|dep| -> SchedulerResult<()> {
+                push_unique(&mut parents, lookup(&index, &dep.value)?);
+                Ok(())
+            })?;
         deps.push(parents);
-    }
-    for edge in edges {
+        Ok(())
+    })?;
+    edges.iter().try_for_each(|edge| -> SchedulerResult<()> {
         let from = lookup(&index, endpoint(edge.from.as_ref()))?;
         let to = lookup(&index, endpoint(edge.to.as_ref()))?;
         push_unique(&mut deps[to], from);
-    }
+        Ok(())
+    })?;
 
     let order = topological_order(&deps, &ids)?;
 
@@ -68,9 +73,9 @@ pub fn build_dag_from(tasks: &[Task], edges: &[Edge]) -> SchedulerResult<BuiltDa
         .collect();
 
     let mut dag = TaskDag::new();
-    for &node in &order {
-        dag.add_task(merged[node].clone())?;
-    }
+    order
+        .iter()
+        .try_for_each(|&node| dag.add_task(merged[node].clone()).map(drop))?;
     Ok(BuiltDag { dag, tasks: merged })
 }
 
@@ -78,7 +83,7 @@ pub fn build_dag_from(tasks: &[Task], edges: &[Edge]) -> SchedulerResult<BuiltDa
 fn task_ids(tasks: &[Task]) -> SchedulerResult<Vec<&str>> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(tasks.len());
     let mut ids = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    tasks.iter().try_for_each(|task| -> SchedulerResult<()> {
         let id = task
             .id
             .as_ref()
@@ -91,7 +96,8 @@ fn task_ids(tasks: &[Task]) -> SchedulerResult<Vec<&str>> {
             )));
         }
         ids.push(id);
-    }
+        Ok(())
+    })?;
     Ok(ids)
 }
 
@@ -119,23 +125,27 @@ fn topological_order(deps: &[Vec<usize>], ids: &[&str]) -> SchedulerResult<Vec<u
     let n = deps.len();
     let mut indegree: Vec<usize> = deps.iter().map(Vec::len).collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (node, parents) in deps.iter().enumerate() {
-        for &parent in parents {
-            children[parent].push(node);
-        }
-    }
+    deps.iter().enumerate().for_each(|(node, parents)| {
+        parents
+            .iter()
+            .for_each(|&parent| children[parent].push(node));
+    });
 
     let mut queue: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
     let mut order = Vec::with_capacity(n);
-    while let Some(node) = queue.pop_front() {
+    gsd_continuum::unfold(|| {
+        let Some(node) = queue.pop_front() else {
+            return Some(());
+        };
         order.push(node);
-        for &child in &children[node] {
+        children[node].iter().for_each(|&child| {
             indegree[child] -= 1;
             if indegree[child] == 0 {
                 queue.push_back(child);
             }
-        }
-    }
+        });
+        None
+    });
 
     if order.len() < n {
         let blocked: Vec<&str> = (0..n)

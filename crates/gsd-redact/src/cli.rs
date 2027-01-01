@@ -231,21 +231,17 @@ pub fn cli_blanks_end(s: &[char], pos: usize) -> usize {
 /// takes a blank with it, stays alone before anything else (also at the end of the text) and
 /// ends the run before a `"`.
 pub fn cli_unquoted_match(s: &[char], pos: usize) -> Option<usize> {
-    let mut i = pos;
-    while let Some(&c) = s.get(i) {
-        if c == '\\' {
-            match s.get(i + 1) {
-                Some(&d) if is_blank(d) => i += 2,
-                Some('"') => break,
-                _ => i += 1,
-            }
-        } else if is_cli_stop(c) || c == '"' || c == '\'' {
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    (i > pos).then_some(i)
+    std::iter::successors(Some(pos), |&i| match *s.get(i)? {
+        '\\' => match s.get(i + 1) {
+            Some(&d) if is_blank(d) => Some(i + 2),
+            Some('"') => None,
+            _ => Some(i + 1),
+        },
+        c if is_cli_stop(c) || c == '"' || c == '\'' => None,
+        _ => Some(i + 1),
+    })
+    .last()
+    .filter(|&end| end > pos)
 }
 
 /// `_CLI_UID_GID_RE.fullmatch(s, start, endpos)`: `[0-9]{1,10}:[0-9]{1,10}` over exactly
@@ -305,46 +301,39 @@ fn option_at(s: &[char], i: usize) -> Option<OptionMatch> {
     {
         return None;
     }
-    for lit in ["--user", "--proxy-user", "-u"] {
-        if !lit_at(s, i, lit) {
-            continue;
-        }
-        let end = i + lit.len();
-        match s.get(end) {
-            Some('=') => {
-                return Some(OptionMatch {
-                    start: i,
-                    end: end + 1,
-                    eq: true,
-                    pass: false,
-                })
+    let user = ["--user", "--proxy-user", "-u"]
+        .into_iter()
+        .find_map(|lit| {
+            if !lit_at(s, i, lit) {
+                return None;
             }
-            Some(&c) if is_blank(c) => {
-                return Some(OptionMatch {
-                    start: i,
-                    end,
-                    eq: false,
-                    pass: false,
-                })
-            }
-            _ => {}
-        }
+            let end = i + lit.len();
+            let (end, eq) = match s.get(end) {
+                Some('=') => (end + 1, true),
+                Some(&c) if is_blank(c) => (end, false),
+                _ => return None,
+            };
+            Some(OptionMatch {
+                start: i,
+                end,
+                eq,
+                pass: false,
+            })
+        });
+    if user.is_some() || !lit_at(s, i, "-pass") {
+        return user;
     }
-    if lit_at(s, i, "-pass") {
-        // `(?:in|out)?` is greedy: `in`, then `out`, then nothing, each followed by a blank.
-        for suffix in ["in", "out", ""] {
-            let end = i + "-pass".len() + suffix.len();
-            if lit_at(s, i + "-pass".len(), suffix) && s.get(end).is_some_and(|&c| is_blank(c)) {
-                return Some(OptionMatch {
-                    start: i,
-                    end,
-                    eq: false,
-                    pass: true,
-                });
-            }
-        }
-    }
-    None
+    // `(?:in|out)?` is greedy: `in`, then `out`, then nothing, each followed by a blank.
+    ["in", "out", ""].into_iter().find_map(|suffix| {
+        let end = i + "-pass".len() + suffix.len();
+        (lit_at(s, i + "-pass".len(), suffix) && s.get(end).is_some_and(|&c| is_blank(c)))
+            .then_some(OptionMatch {
+                start: i,
+                end,
+                eq: false,
+                pass: true,
+            })
+    })
 }
 
 /// `_CLI_OPTION_RE.search(s, pos)`: the leftmost match starting at or after `pos`. The
@@ -418,7 +407,7 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
     let mut colon = (1usize, 0usize);
     // end of the last value reported (Python `-1`): a later start (starts only grow) inside that run is covered
     let mut pushed_end = 0usize;
-    for m in cli_options(s) {
+    cli_options(s).for_each(|m| {
         // `_CLI_BLANKS_RE` matches at every position
         let start = if m.eq {
             m.end
@@ -426,7 +415,7 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
             cli_blanks_end(s, m.end)
         };
         if start < pushed_end || start >= n || is_cli_stop(s[start]) {
-            continue; // (a start inside a reported run is covered)
+            return; // (a start inside a reported run is covered)
         }
         let op = rd.opener(start);
         if m.pass {
@@ -445,7 +434,7 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
                     out.push((start + 5, end));
                 }
             }
-            continue;
+            return;
         }
         if let Some((q, oplen, run_len)) = op {
             // the whole `user:pass` is quoted
@@ -454,12 +443,12 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
                 out.push((start, end));
                 pushed_end = end;
             }
-            continue;
+            return;
         }
         if !(run.0 <= start && start < run.1) {
             // the opener check above excludes every quote and quote-escaping backslash, so a word starts here (Python asserts it)
             let Some(word_end) = cli_unquoted_match(s, start) else {
-                continue;
+                return;
             };
             run = (start, word_end);
         }
@@ -472,7 +461,7 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
         }
         let (run_to, colon_at) = (run.1, colon.1);
         if start >= colon_at || colon_at >= run_to {
-            continue; // no user, or no `:` inside the word
+            return; // no user, or no `:` inside the word
         }
         // a user, `:`, a password (both non-empty): bare, or quoted in any form (`curl -u me:'a b'`); a docker uid:gid pair is not a
         // credential
@@ -486,13 +475,13 @@ fn cli_option_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
         {
             run_to
         } else {
-            continue;
+            return;
         };
         if end > p {
             out.push((start, end));
             pushed_end = end;
         }
-    }
+    });
 }
 
 /// `_cli_command_spans` (line 855): the password flag of `mysql -pSECRET`, `docker login -p SECRET`, `sshpass -p`, `redis-cli -a`,
@@ -506,7 +495,7 @@ fn cli_command_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
     // command kinds seen in this segment; `login` expected (1: `login`, 2: `registry login`, 3: after `registry`); a flag's value expected
     let (mut active, mut pending, mut want) = (0u8, 0u8, false);
     let mut prev_end = 0usize;
-    for (start, end) in cli_words(s) {
+    cli_words(s).for_each(|(start, end)| {
         // `(start != prev_end + 1 or s[prev_end] not in " \t") and s[prev_end:start].strip(" \t")`: the gap holds a character that is
         // not a blank, i.e. a newline or `;&|` (the first clause only short-cuts the second)
         if s[prev_end..start].iter().any(|&c| !is_blank(c)) {
@@ -541,7 +530,7 @@ fn cli_command_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
                     if value_end > at + 2 {
                         out.push((at + 2, value_end));
                     }
-                    continue;
+                    return;
                 }
                 if kinds != CLI_MYSQL {
                     want = true; // a bare `-p` is a prompt for mysql, not for the others: the value is the next word
@@ -569,10 +558,12 @@ fn cli_command_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
         }
         // the command name is the last run of name characters (`/usr/bin/mysql`, `$(mysql`), at most 40 of them
         let floor = start.max(end.saturating_sub(41));
-        let mut base_start = end;
-        while base_start > floor && is_cli_name_char(s[base_start - 1]) {
-            base_start -= 1;
-        }
+        let base_start = end
+            - s[floor..end]
+                .iter()
+                .rev()
+                .take_while(|&&c| is_cli_name_char(c))
+                .count();
         if base_start < end && end - base_start <= 40 {
             let base = &s[base_start..end];
             if let Some(kind) = cli_command_kind(base) {
@@ -581,7 +572,7 @@ fn cli_command_spans(rd: &Reader<'_>, out: &mut Vec<(usize, usize)>) {
                 pending = state;
             }
         }
-    }
+    });
 }
 
 /// `_cli_spans` (line 907): every command-line credential span of the text `rd` reads, appended to `out` as `(start, end)` in the

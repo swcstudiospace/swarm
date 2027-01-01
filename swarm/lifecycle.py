@@ -5,10 +5,12 @@ states have no exits. `stalled` is not a state: it is `running` with `since_acti
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 from collections.abc import Mapping
 from enum import Enum
+from pathlib import Path
 
 from .errors import ErrorCode, SwarmError
 from .fsm import allowed as _fsm_allowed
@@ -74,82 +76,35 @@ WAIT_KIND_STATES: dict[str, RunState] = {
 }
 WAIT_KIND_OF_STATE: dict[RunState, str] = {state: kind for kind, state in WAIT_KIND_STATES.items()}
 
-#: kind -> (entry event from `waiting`, resolution event, resolution target from the kind state).
-_KIND_EDGES: dict[str, tuple[RunEvent, RunEvent, RunState]] = {
-    WAIT_DEPENDENCY: (RunEvent.AWAIT_DEPENDENCY, RunEvent.DEPS_SATISFIED, RunState.QUEUED),
-    WAIT_INPUT: (RunEvent.AWAIT_INPUT, RunEvent.INPUT_RECEIVED, RunState.RUNNING),
-    WAIT_REALM: (RunEvent.AWAIT_REALM, RunEvent.REALM_RESOLVED, RunState.RUNNING),
-    WAIT_FOREIGN: (RunEvent.AWAIT_FOREIGN, RunEvent.FOREIGN_RESOLVED, RunState.RUNNING),
-    WAIT_BUS: (RunEvent.AWAIT_BUS, RunEvent.BUS_RESOLVED, RunState.RUNNING),
-    WAIT_PLANE: (RunEvent.AWAIT_PLANE, RunEvent.PLANE_RESOLVED, RunState.RUNNING),
-}
-
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 
-_S, _E = RunState, RunEvent
+#: The run statechart: `transitions` is state -> {event: next state} (event order is table order), `waitKinds`
+#: names each wait kind's `await_*` entry event and its resolution event.
+# The chart ships inside the package (the wheel gate imports this module): a missing file is a broken install.
+_CHART = json.loads((Path(__file__).parent / "continuum" / "charts" / "run.chart.json").read_text(encoding="utf-8"))
 
 #: (state, event) -> next state. `waiting` is further constrained by `wait_kind` (see `_WAIT_KIND_REQUIRED`).
+#: Legacy `waiting` only refines into a kind state (`await_*`, gated by a matching wait_kind, F-66/F-72) or exits:
+#: it has NO direct resolution edges (F-24/F-26). A kind state is entered from `waiting` or `running`.
 TRANSITIONS: dict[tuple[RunState, RunEvent], RunState] = {
-    # Direct resolutions from legacy `waiting` are added below with the
-    # kind-state edges, gated by `wait_kind` (F-36: the documented
-    # wait_kind-gated direct contract direct lifecycle callers rely on).
-    (_S.WAITING, _E.CANCEL): _S.CANCELLED,
-    (_S.WAITING, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-    (_S.WAITING, _E.FINISH_ERROR): _S.FAILED,  # a dependency failed
-    (_S.QUEUED, _E.SLOT_ACQUIRED): _S.STARTING,
-    (_S.QUEUED, _E.CANCEL): _S.CANCELLED,
-    (_S.QUEUED, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-    (_S.STARTING, _E.PROCESS_STARTED): _S.RUNNING,
-    (_S.STARTING, _E.FINISH_ERROR): _S.FAILED,
-    (_S.STARTING, _E.CANCEL): _S.CANCELLED,
-    (_S.STARTING, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-    (_S.RUNNING, _E.BEGIN_HANDOFF): _S.HANDING_OFF,
-    (_S.RUNNING, _E.FINISH_OK): _S.COMPLETED,
-    (_S.RUNNING, _E.FINISH_ERROR): _S.FAILED,
-    (_S.RUNNING, _E.CANCEL): _S.CANCELLED,
-    (_S.RUNNING, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-    (_S.HANDING_OFF, _E.HANDOFF_DONE): _S.COMPLETED,
-    (_S.HANDING_OFF, _E.FINISH_ERROR): _S.FAILED,
-    (_S.HANDING_OFF, _E.CANCEL): _S.CANCELLED,
-    (_S.HANDING_OFF, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-}
-
-# Wait-kind states (U1): entry from legacy `waiting` (gated by wait_kind) or
-# directly from `running` (the entry event itself names the kind; an explicit
-# mismatched `wait_kind` refuses), and exits mirroring `waiting`. The state
-# itself carries the kind, but its resolution still requires the matching
-# explicit `wait_kind` (None is illegal). Legacy `waiting` has NO direct
-# resolution edges (F-24/F-26): TRANSITIONS, `_FSM_EVENT_TABLE`,
-# `can_transition` and the registry agree -- refine via `await_*` first.
-for _kind, (_entry, _resolved, _target) in _KIND_EDGES.items():
-    _ks = WAIT_KIND_STATES[_kind]
-    # F-66/F-72: legacy `waiting` refines into its kind state via the
-    # matching `await_*` entry, gated by an explicit matching wait_kind
-    # (see `_WAIT_KIND_REQUIRED`): `can_transition`/`allowed_events`
-    # refuse/hide it for omission or a mismatched kind, and the registry
-    # carries the same edges. No direct resolution edges from `waiting`.
-    TRANSITIONS[(_S.WAITING, _entry)] = _ks
-    TRANSITIONS[(_S.RUNNING, _entry)] = _ks
-    TRANSITIONS[(_ks, _resolved)] = _target
-    TRANSITIONS[(_ks, _E.CANCEL)] = _S.CANCELLED
-    TRANSITIONS[(_ks, _E.DEADLINE_EXCEEDED)] = _S.TIMED_OUT
-    TRANSITIONS[(_ks, _E.FINISH_ERROR)] = _S.FAILED
-
-#: Events from `waiting` that are only legal for one wait kind (resolution and
-#: wait-kind entry alike; gating applies only from `waiting` itself).
-_WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
-    RunEvent.DEPS_SATISFIED: WAIT_DEPENDENCY,
-    RunEvent.INPUT_RECEIVED: WAIT_INPUT,
-    RunEvent.REALM_RESOLVED: WAIT_REALM,
-    RunEvent.FOREIGN_RESOLVED: WAIT_FOREIGN,
-    RunEvent.BUS_RESOLVED: WAIT_BUS,
-    RunEvent.PLANE_RESOLVED: WAIT_PLANE,
-    **{entry: kind for kind, (entry, _, _) in _KIND_EDGES.items()},
+    (RunState(source), RunEvent(event)): RunState(target)
+    for source, edges in _CHART["transitions"].items()
+    for event, target in edges.items()
 }
 
 #: Entry event -> kind (from `waiting` gated by kind; from `running` the
 #: event names the kind and only a mismatched explicit kind refuses).
-_ENTRY_EVENTS: dict[RunEvent, str] = {entry: kind for kind, (entry, _, _) in _KIND_EDGES.items()}
+_ENTRY_EVENTS: dict[RunEvent, str] = {RunEvent(row["entry"]): kind for kind, row in _CHART["waitKinds"].items()}
+
+#: Kind -> the event that resolves its kind state.
+_RESOLUTION_EVENTS: dict[str, RunEvent] = {kind: RunEvent(row["resolved"]) for kind, row in _CHART["waitKinds"].items()}
+
+#: Events from `waiting` that are only legal for one wait kind (resolution and
+#: wait-kind entry alike; gating applies only from `waiting` itself).
+_WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
+    **{event: kind for kind, event in _RESOLUTION_EVENTS.items()},
+    **_ENTRY_EVENTS,
+}
 
 #: Default per-kind wait deadlines, seconds (validated data; see
 #: `validated_wait_deadlines`). Input waits on a human, hence the longest.
@@ -197,6 +152,10 @@ def _validate_deadline_s(wait_kind: str, value: object) -> float:
     return converted
 
 
+#: hash -> kind, for the F-43 collision refusal and the exact-match lookup in one probe.
+_KIND_BY_HASH: dict[int, str] = {hash(kind): kind for kind in WAIT_KINDS}
+
+
 def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | None:
     """Canonical plain-str wait kind for `value`, or None when unknown/exotic.
 
@@ -219,12 +178,8 @@ def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | No
         # F-43: deterministic refusal -- a hash colliding with a *different*
         # kind refuses outright, even if that hash also matches `plain`
         # (plain-string hash collision), so ordering can never alias it.
-        for cand in WAIT_KINDS:
-            if cand != plain and value_hash == hash(cand):
-                return None
-        for cand in WAIT_KINDS:
-            if cand == plain:
-                return cand
+        if (known := _KIND_BY_HASH.get(value_hash)) is not None:
+            return known if known == plain else None
         if not allow_state:
             return None
         state = RunState(plain)
@@ -249,13 +204,16 @@ def validated_wait_deadlines(overrides: object = None) -> dict[str, float]:
     except Exception as exc:  # noqa: BLE001 - a hostile mapping refuses loudly, never leaks its own error
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"wait deadline overrides mapping could not be read: {_safe_str(exc)}") from exc
-    for kind, value in items:
+
+    def override(kind: object, value: object) -> tuple[str, float]:
         canonical = _canonical_wait_kind(kind, allow_state=False)
         if canonical is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"unknown wait kind {_safe_repr(kind)} in deadline config; expected one of {list(WAIT_KINDS)}",
                              wait_kind=_safe_str(kind))
-        out[canonical] = _validate_deadline_s(canonical, value)
+        return canonical, _validate_deadline_s(canonical, value)
+
+    out.update(override(kind, value) for kind, value in items)
     return out
 
 
@@ -287,10 +245,10 @@ def wait_deadline_s(wait_kind: str | RunState, overrides: object = None) -> floa
     except Exception as exc:  # noqa: BLE001 - a hostile mapping refuses loudly, never leaks its own error
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"wait deadline overrides mapping could not be read: {_safe_str(exc)}") from exc
-    for raw_kind, value in items:
-        if _canonical_wait_kind(raw_kind, allow_state=False) == kind:
-            return _validate_deadline_s(kind, value)
-    return DEFAULT_WAIT_DEADLINES_S[kind]
+
+    return next((_validate_deadline_s(kind, value) for raw_kind, value in items
+                 if _canonical_wait_kind(raw_kind, allow_state=False) == kind),
+                DEFAULT_WAIT_DEADLINES_S[kind])
 
 
 #: Per-kind entry counter (U1): incremented in `next_state` on entry to a
@@ -322,8 +280,8 @@ def reset_wait_kind_entry_counts(counts: Mapping[str, int] | None = None) -> Non
         except Exception as exc:  # noqa: BLE001 - a hostile mapping refuses loudly, never leaks its own error
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"wait-kind entry count snapshot mapping could not be read: {_safe_str(exc)}") from exc
-        restored = {kind: 0 for kind in WAIT_KINDS}
-        for kind, value in items:
+
+        def snapshot_row(kind: object, value: object) -> tuple[str, int]:
             # Canonicalise the key exactly as deadline config does: an
             # unhashable/always-equal str subclass must refuse as
             # E_CONTRACT (never leak TypeError hashing the raw key, never
@@ -341,7 +299,10 @@ def reset_wait_kind_entry_counts(counts: Mapping[str, int] | None = None) -> Non
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"invalid wait-kind entry count {_safe_repr(kind)}={_safe_repr(value)} in snapshot",
                                  wait_kind=_safe_str(kind))
-            restored[canonical] = plain_value
+            return canonical, plain_value
+
+        restored = {kind: 0 for kind in WAIT_KINDS}
+        restored.update(snapshot_row(kind, value) for kind, value in items)
     with _WAIT_KIND_COUNTS_LOCK:
         _WAIT_KIND_ENTRY_COUNTS.update(restored)
 
@@ -383,6 +344,13 @@ def _check_wait_kind(wait_kind: object) -> str | None:
     return canonical
 
 
+def _resolution_refused(st: RunState, ev: RunEvent, wait_kind: str | None) -> bool:
+    """True for a kind state's resolution event without that state's own kind: the gate is not opt-in by omission.
+    The other exits of a kind state (cancel/deadline/finish_error) stay kind-agnostic, mirroring `waiting`."""
+    kind_of_st = WAIT_KIND_OF_STATE.get(st)
+    return kind_of_st is not None and ev is _RESOLUTION_EVENTS[kind_of_st] and wait_kind != kind_of_st
+
+
 def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> list[RunEvent]:
     """Events legal from `state`, in table order. For `waiting`, kind-specific entry events are listed only with their
     matching `wait_kind` (F-58: `wait_kind=None` hides them, exactly as `can_transition` refuses them).
@@ -392,29 +360,16 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
     is listed only with its matching `wait_kind` (the kind must be bound explicitly, F-42)."""
     st = _coerce_state(state)
     wait_kind = _check_wait_kind(wait_kind)
-    out: list[RunEvent] = []
-    for (src, ev) in TRANSITIONS:
-        if src is not st:
-            continue
-        need = _WAIT_KIND_REQUIRED.get(ev) if st is RunState.WAITING else None
-        if need is not None and wait_kind != need:
-            continue
+
+    def listed(ev: RunEvent) -> bool:
+        if st is RunState.WAITING:
+            need = _WAIT_KIND_REQUIRED.get(ev)
+            return need is None or wait_kind == need
         if st is RunState.RUNNING and ev in _ENTRY_EVENTS:
-            if wait_kind != _ENTRY_EVENTS[ev]:
-                continue
-        # Kind states: only the resolution event is kind-scoped (cancel /
-        # deadline / finish_error stay kind-agnostic, mirroring `waiting`).
-        # A mismatched explicit wait_kind -- and omission (None), whose
-        # kind is derivable from the state itself -- hides it, matching
-        # can_transition/next_state, which refuse both. Entry events
-        # never appear here: TRANSITIONS has none from a kind state, so they
-        # cannot leak as allowed exits.
-        kind_of_st = WAIT_KIND_OF_STATE.get(st)
-        if kind_of_st is not None and ev is _KIND_EDGES[kind_of_st][1] \
-                and wait_kind != kind_of_st:
-            continue
-        out.append(ev)
-    return out
+            return wait_kind == _ENTRY_EVENTS[ev]
+        return not _resolution_refused(st, ev, wait_kind)
+
+    return [ev for src, ev in TRANSITIONS if src is st and listed(ev)]
 
 
 def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: str | None = None) -> bool:
@@ -439,15 +394,8 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
         # a caller-asserted (or absent) kind park the run unsorted.
         if wait_kind != _ENTRY_EVENTS[ev]:
             return False
-    else:
-        # Kind-state resolution requires the state's own kind explicitly,
-        # exactly as from legacy `waiting`: None and any mismatched kind are
-        # refused (the gate is not opt-in by omission).
-        # Kind-agnostic exits (cancel/deadline/finish_error) are unaffected.
-        kind_of_st = WAIT_KIND_OF_STATE.get(st)
-        if kind_of_st is not None and ev is _KIND_EDGES[kind_of_st][1] \
-                and wait_kind != kind_of_st:
-            return False
+    elif _resolution_refused(st, ev, wait_kind):
+        return False
     return True
 
 
@@ -465,8 +413,7 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
             why = " (direct resolution from legacy 'waiting' is illegal: refine via its await_* entry into the kind state first)"
         elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
-        elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \
-                and wait_kind != WAIT_KIND_OF_STATE[st]:
+        elif _resolution_refused(st, ev, wait_kind):
             why = f" (event from {st.value!r} requires wait_kind={WAIT_KIND_OF_STATE[st]!r}, got {wait_kind!r})"
         raise SwarmError(
             ErrorCode.E_CONTRACT,
@@ -503,8 +450,8 @@ def _canonical_task_name(value: object) -> str | None:
     """Canonical plain-str task name, or None for exotic/non-str values (F-42).
 
     Mirrors `_canonical_wait_kind`: consults the caller's hash (an exotic
-    str subclass raising from it refuses, never leaks) and matches only by
-    plain-str equality, so a lying `__eq__` cannot alias another row."""
+    str subclass raising from it refuses, never leaks) and returns the plain
+    str, so a lying `__eq__` cannot alias another row."""
     try:
         if isinstance(value, Enum):
             value = value.value
@@ -515,9 +462,6 @@ def _canonical_task_name(value: object) -> str | None:
             return None
     except Exception:  # noqa: BLE001 - exotic subclass dunders refuse as unknown
         return None
-    for cand in ("CREATED", "VALIDATED", "PLANNED", "RETRY", "CHANGES_REQUESTED", *_TASK_TO_RUN):
-        if cand == plain:
-            return cand
     return plain
 
 

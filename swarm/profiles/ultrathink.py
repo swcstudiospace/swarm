@@ -35,6 +35,7 @@ consumes (``state`` / ``seq`` / ``origin`` / ``at``).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
@@ -213,7 +214,8 @@ def build_recall_pack(
 def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
     """Deps-first order (input order tie-break); ValueError on bad input."""
     by_id: dict[str, UpliftNode] = {}
-    for node in nodes:
+
+    def index(node: UpliftNode) -> None:
         if not node.node_id:
             raise ValueError("uplift node with empty node_id")
         if node.node_id in by_id:
@@ -221,22 +223,37 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
         if node.wait_kind is not None and node.wait_kind not in WAIT_KINDS:
             raise ValueError(f"node {node.node_id!r}: unknown wait_kind {node.wait_kind!r}")
         by_id[node.node_id] = node
+
+    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
+    deque(map(index, nodes), maxlen=0)
     ordered: list[UpliftNode] = []
     done: set[str] = set()
-    remaining = list(nodes)
-    while remaining:
-        progressed = False
-        for node in list(remaining):
-            missing = [d for d in node.depends_on if d not in by_id]
-            if missing:
-                raise ValueError(f"node {node.node_id!r}: unknown dependency {missing[0]!r}")
-            if all(d in done for d in node.depends_on):
-                ordered.append(node)
-                done.add(node.node_id)
-                remaining.remove(node)
-                progressed = True
-        if not progressed:
+
+    def deferred(node: UpliftNode) -> bool:
+        """Order ``node`` if its dependencies are done; True when it must wait."""
+        missing = [d for d in node.depends_on if d not in by_id]
+        if missing:
+            raise ValueError(f"node {node.node_id!r}: unknown dependency {missing[0]!r}")
+        if not all(d in done for d in node.depends_on):
+            return True
+        ordered.append(node)
+        done.add(node.node_id)
+        return False
+
+    pending = tuple(nodes)
+
+    def sweep() -> bool:
+        """One pass over the waiting nodes; False when none are left."""
+        nonlocal pending
+        if not pending:
+            return False
+        waiting = tuple(filter(deferred, pending))
+        if len(waiting) == len(pending):
             raise ValueError("uplift DAG has a dependency cycle")
+        pending = waiting
+        return True
+
+    deque(iter(sweep, False), maxlen=0)
     return ordered
 
 
@@ -273,7 +290,7 @@ def execute_uplift_dag(
         result.final_states[node_id] = state
         seq += 1
 
-    for node in _topological(nodes):
+    def run_node(node: UpliftNode) -> None:
         nid = node.node_id
         emit(nid, NodeState.NODE_PLANNED, {"depends_on": list(node.depends_on)})
 
@@ -296,7 +313,7 @@ def execute_uplift_dag(
                     "contract_transition": True,
                 },
             )
-            continue
+            return
 
         result.recall_packs[nid] = build_recall_pack(
             nid, node.query, local_items.get(nid, ())
@@ -343,14 +360,16 @@ def execute_uplift_dag(
                 emit(nid, NodeState.NODE_WAITING_ON_HTIL, detail)
             if nid not in answers:
                 # Still waiting: leave the state; siblings proceed.
-                continue
+                return
             emit(
                 nid,
                 NodeState.NODE_COMPLETED,
                 {"answer": answers[nid], "answer_source": "caller-supplied"},
             )
-            continue
+            return
 
         emit(nid, NodeState.NODE_COMPLETED, {})
+
+    deque(map(run_node, _topological(nodes)), maxlen=0)
 
     return result

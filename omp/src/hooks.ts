@@ -17,6 +17,7 @@ import { callingAgent, sessionAgent } from "./context.ts";
 import { SWARM_SLUGS } from "./guard.ts";
 import { phoenixConfigured, phoenixSessionId, triggerPhoenix } from "./phoenix.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartResult, ExtensionContext } from "./omp-api.ts";
+import { unfold } from "./continuum.ts";
 
 /** Prompts containing these (case-insensitive) are owned by other plugins or explicitly opt out. */
 export const NEGATIVE = ["/uplift", "/think", "explain only", "/all-in-one:"] as const;
@@ -118,15 +119,12 @@ export function estimateScope(text: string): EngagementScope {
     if (token && ((backticked && token.includes("/")) || PATH_WITH_EXTENSION.test(token) || KNOWN_EXTENSION.test(token)))
       files.add(token);
   };
-  for (const match of text.matchAll(/`([^`]+)`/g)) {
-    const span = (match[1] ?? "").trim();
+  (text.match(/`[^`]+`/g) ?? []).forEach((match) => {
+    const span = match.slice(1, -1).trim();
     if (span && !/\s/.test(span) && (span.includes("/") || KNOWN_EXTENSION.test(span))) add(span, true);
-  }
-  for (const token of text.replace(/`/g, " ").split(/\s+/)) add(token);
-  let lines = 0;
-  for (const match of text.matchAll(/(\d+)\s*(?:lines?|loc)\b/gi)) {
-    lines = Math.max(lines, Number.parseInt(match[1] ?? "0", 10) || 0);
-  }
+  });
+  text.replace(/`/g, " ").split(/\s+/).forEach((token) => add(token));
+  const lines = (text.match(/\d+\s*(?:lines?|loc)\b/gi) ?? []).reduce((max, match) => Math.max(max, Number.parseInt(match, 10) || 0), 0);
   return { files: files.size, lines };
 }
 
@@ -192,18 +190,10 @@ const ORIGINAL_CLOSE = "</original>";
  * character, so indexes stay on `text`. U+0130 lowercases to two characters; a lowercased copy of the whole
  * prompt would shift the closing tag. */
 function indexOfAscii(text: string, needle: string, from: number): number {
-  const n = needle.length;
-  let matched = 0;
-  for (let i = from; i < text.length; i++) {
-    const low = text.charAt(i).toLowerCase();
-    if (low.length === 1 && low === needle.charAt(matched)) {
-      matched++;
-      if (matched === n) return i - n + 1;
-      continue;
-    }
-    matched = low.length === 1 && low === needle.charAt(0) ? 1 : 0;
-  }
-  return -1;
+  // without the `u` flag `i` never folds a non-ASCII character onto an ASCII one, and `needle` holds no regex syntax
+  const found = new RegExp(needle, "gi");
+  found.lastIndex = from;
+  return found.exec(text)?.index ?? -1;
 }
 
 /** True for one ASCII identifier character (`[a-z0-9_]`). A multi-character lowercase is not a match. */
@@ -220,13 +210,15 @@ export function classifiedText(prompt: string): string {
   const t = prompt.trim();
   if (!UPLIFT_ROOT.test(t)) return prompt;
   let from = 0;
-  while (from < t.length) {
+  // one `<original` per step: a longer tag name (`<originals`) is passed over
+  return unfold<string>(() => {
+    if (from >= t.length) return prompt;
     const open = indexOfAscii(t, ORIGINAL_OPEN, from);
     if (open < 0) return prompt;
     const boundary = t.charAt(open + ORIGINAL_OPEN.length);
     if (boundary !== "" && isAsciiIdentChar(boundary.toLowerCase())) {
       from = open + ORIGINAL_OPEN.length;
-      continue;
+      return;
     }
     const gt = t.indexOf(">", open);
     if (gt < 0) return prompt;
@@ -239,8 +231,7 @@ export function classifiedText(prompt: string): string {
       .replace(/&quot;/g, '"')
       .replace(/&apos;/g, "'")
       .replace(/&amp;/g, "&");
-  }
-  return prompt;
+  });
 }
 
 /** A POSIX single-quoted word. A runtime root with spaces or quotes stays one shell word (T-07-15). */

@@ -40,36 +40,34 @@ fn parse(argv: &[String]) -> Option<Args> {
     let mut task_id = None;
     let mut correlation_id = None;
     let mut dry_run = false;
-    let mut index = 0;
-    while index < argv.len() {
-        let token = &argv[index];
-        if token == "--json" || token == "--dry-run" {
-            dry_run |= token == "--dry-run";
-            index += 1;
-            continue;
-        }
-        let (name, attached) = token
-            .split_once('=')
-            .map(|(n, v)| (n, Some(v.to_string())))
-            .unwrap_or((token.as_str(), None));
-        let known = matches!(name, "--root" | "--task-id" | "--correlation-id");
-        if !known {
-            return None;
-        }
-        let value = match attached {
-            Some(value) => value,
-            None => {
-                index += 1;
-                argv.get(index)?.clone()
+    // A known option given without `=` takes the next token as its value.
+    let mut pending: Option<&str> = None;
+    argv.iter().try_for_each(|token| {
+        let (name, value) = match pending.take() {
+            Some(name) => (name, token.as_str()),
+            None if token == "--json" => return Some(()),
+            None if token == "--dry-run" => {
+                dry_run = true;
+                return Some(());
             }
+            None => match token.split_once('=') {
+                Some(attached) => attached,
+                None => {
+                    pending = Some(token);
+                    return Some(());
+                }
+            },
         };
         match name {
-            "--root" => root = value,
-            "--task-id" => task_id = Some(value),
-            "--correlation-id" => correlation_id = Some(value),
+            "--root" => root = value.to_string(),
+            "--task-id" => task_id = Some(value.to_string()),
+            "--correlation-id" => correlation_id = Some(value.to_string()),
             _ => return None,
         }
-        index += 1;
+        Some(())
+    })?;
+    if pending.is_some() {
+        return None;
     }
     Some(Args {
         root,
@@ -242,7 +240,7 @@ fn lane_note(notes: &Map<String, Value>) -> Option<String> {
                 .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             let branch = notes.get("branch").and_then(Value::as_str).unwrap_or("");
-            Some(format!("\n## Blast radius\nEdit only these paths: {paths}\nBranch: {branch}\nYou are one replica of your agent. Other replicas are running other blast radii at the same time, each in its own worktree. Stay inside this radius and this branch. Do not review this branch and do not merge it. The join merges every lane, then one Greptile review covers the merged branch.\n"))
+            Some(format!("\n## Blast radius\nEdit only these paths: {paths}\nBranch: {branch}\nYou are one replica of your agent. Other replicas are running other blast radii at the same time, each in its own worktree. Stay inside this radius and this branch. Do not review this branch and do not merge it. The join merges every lane, then one Greptile review covers the merged branch.\nCommit your work on this branch before you report IN_REVIEW. The join refuses a lane worktree with uncommitted changes.\n"))
         }
         Some("join") => {
             let branches = notes.get("merge_branches").and_then(Value::as_array)
@@ -261,11 +259,11 @@ fn uuid4() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    for (i, slot) in bytes.iter_mut().enumerate() {
+    bytes.iter_mut().enumerate().for_each(|(i, slot)| {
         *slot = ((nanos >> ((i % 8) * 8)) as u8)
             .wrapping_add(i as u8)
             .wrapping_mul(17);
-    }
+    });
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -317,13 +315,14 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
     // on the Python path (`orch_assign.py` reads `os.environ`). Either source naming a specialist refuses the call.
     let process_agent = std::env::var("SWARM_AGENT").unwrap_or_default();
     let overlay_agent = env_value(&call.env, "SWARM_AGENT").unwrap_or("");
-    for agent in [overlay_agent, process_agent.as_str()] {
-        if !agent.is_empty() && agent != "A01" && agent != "a01-orchestrator" {
-            return Ok(refusal(
-                "E-POLICY",
-                "specialist assignments require the trusted A01 controller",
-            ));
-        }
+    if [overlay_agent, process_agent.as_str()]
+        .iter()
+        .any(|&agent| !agent.is_empty() && agent != "A01" && agent != "a01-orchestrator")
+    {
+        return Ok(refusal(
+            "E-POLICY",
+            "specialist assignments require the trusted A01 controller",
+        ));
     }
     if args.dry_run {
         return Ok(refusal(
@@ -413,6 +412,13 @@ pub async fn answer(call: &Invocation) -> Result<Reply, SeamError> {
         return Err(before_any_write(SeamError::new(
             ErrorCode::Dep,
             "an assignment with upstream or substrate context is Python's",
+        )));
+    }
+    // `orch_assign.py` resolves the Realm lane of a sandbox-required task before it hands out an assignment.
+    if task.notes.get("sandbox").is_some_and(Value::is_object) {
+        return Err(before_any_write(SeamError::new(
+            ErrorCode::Dep,
+            "the sandbox spawn gate of an assignment is Python's",
         )));
     }
     if !keys.real_key_configured() {

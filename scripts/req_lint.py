@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, iter_files  # noqa: E402
 from swarm.gates import make_finding, derive_verdict  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 AC_RE = re.compile(r"\b(AC-\d[A-Za-z0-9_.]*)\b")
 VAGUE = ["fast", "quick", "quickly", "user-friendly", "user friendly", "intuitive", "easy", "easily",
@@ -27,27 +28,25 @@ MANUAL_RE = re.compile(r"\bmanual(ly)?\b|automated\W*:?\W*false", re.I)
 def _blocks_from_markdown(text: str) -> list[dict]:
     """Split text into one block per AC id occurrence (text until the next AC id)."""
     hits = list(AC_RE.finditer(text))
-    blocks = []
-    for i, m in enumerate(hits):
-        end = hits[i + 1].start() if i + 1 < len(hits) else min(len(text), m.end() + 600)
-        body = text[m.start():end]
-        line = text.count("\n", 0, m.start()) + 1
-        blocks.append({"id": m.group(1), "text": body, "line": line})
-    return blocks
+    return [
+        {"id": m.group(1),
+         "text": text[m.start():hits[i + 1].start() if i + 1 < len(hits) else min(len(text), m.end() + 600)],
+         "line": text.count("\n", 0, m.start()) + 1}
+        for i, m in enumerate(hits)
+    ]
 
 
 def _blocks_from_json(data) -> list[dict]:
     items = data.get("criteria", data.get("acceptance", [])) if isinstance(data, dict) else data
-    blocks = []
-    for i, c in enumerate(items or []):
-        if not isinstance(c, dict):
-            continue
-        text = " ".join(f"{k}: {v}" for k, v in c.items())
-        if c.get("automated") is False:
-            text += " automated: false"
-        blocks.append({"id": str(c.get("id", f"AC-?{i}")), "text": text, "line": i + 1,
-                       "has_gwt": all(k in c for k in ("given", "when", "then"))})
-    return blocks
+    return [
+        {"id": str(c.get("id", f"AC-?{i}")),
+         "text": " ".join(f"{k}: {v}" for k, v in c.items())
+                 + (" automated: false" if c.get("automated") is False else ""),
+         "line": i + 1,
+         "has_gwt": all(k in c for k in ("given", "when", "then"))}
+        for i, c in enumerate(items or [])
+        if isinstance(c, dict)
+    ]
 
 
 def lint_file(path: Path, findings: list, counter: list[int]) -> dict:
@@ -62,8 +61,9 @@ def lint_file(path: Path, findings: list, counter: list[int]) -> dict:
             return {"file": str(path), "criteria": 0}
     else:
         blocks = _blocks_from_markdown(raw)
-    seen, manual = {}, 0
-    for b in blocks:
+    seen: dict = {}
+
+    def lint_block(b: dict) -> None:
         loc = f"{path}:{b['line']}"
         low = b["text"].lower()
 
@@ -84,8 +84,9 @@ def lint_file(path: Path, findings: list, counter: list[int]) -> dict:
         if re.search(r"\b(perf|latency|throughput|load|within|under|response time|p9\d)\b", low) \
                 and not MEASURE_RE.search(b["text"]):
             add("major", "measurable", f"{b['id']} states a performance expectation without a number/unit")
-        if MANUAL_RE.search(b["text"]):
-            manual += 1
+
+    kernel.each(lint_block, blocks)
+    manual = sum(1 for b in blocks if MANUAL_RE.search(b["text"]))
     if blocks and manual / len(blocks) > 0.30:
         counter[0] += 1
         findings.append(make_finding(f"RF-{counter[0]:03d}", "major", "manual-ratio",
@@ -94,17 +95,17 @@ def lint_file(path: Path, findings: list, counter: list[int]) -> dict:
     return {"file": str(path), "criteria": len(blocks), "manual": manual}
 
 
+def _holds_criteria(p: Path) -> bool:
+    if p.suffix == ".json" and "criteria" not in p.name and "acceptance" not in p.name:
+        return False
+    try:
+        return "AC-" in p.read_text(errors="replace")
+    except OSError:
+        return False
+
+
 def discover(root: Path) -> list[Path]:
-    out = []
-    for p in iter_files(root, exts=(".md", ".json")):
-        if p.suffix == ".json" and "criteria" not in p.name and "acceptance" not in p.name:
-            continue
-        try:
-            if "AC-" in p.read_text(errors="replace"):
-                out.append(p)
-        except OSError:
-            continue
-    return sorted(out)
+    return sorted(filter(_holds_criteria, iter_files(root, exts=(".md", ".json"))))
 
 
 def run(args, ctx) -> dict:
@@ -119,9 +120,8 @@ def run(args, ctx) -> dict:
                 make_finding("RF-000", "major", "input", f"file not found: {files[0]}", owner_suggestion="A02")]}
     else:
         files = discover(ctx.root)
-    findings, counter, reports = [], [0], []
-    for f in files:
-        reports.append(lint_file(f, findings, counter))
+    findings, counter = [], [0]
+    reports = [lint_file(f, findings, counter) for f in files]
     total = sum(r.get("criteria", 0) for r in reports)
     if not files:
         return {"status": "ok", "summary": "no acceptance-criteria documents found (nothing containing 'AC-')",

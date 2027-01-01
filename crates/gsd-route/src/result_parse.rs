@@ -137,39 +137,38 @@ fn space_len(text: &str) -> usize {
 fn fenced_objects(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(offset) = text[from..].find(FENCE_OPEN) {
+    gsd_continuum::unfold(|| {
+        let Some(offset) = text[from..].find(FENCE_OPEN) else {
+            return Some(());
+        };
         let start = from + offset;
         let after_word = start + FENCE_OPEN.len();
         let brace = after_word + space_len(&text[after_word..]);
         if !text[brace..].starts_with('{') {
             from = start + 1;
-            continue;
+            return None;
         }
-        match object_end(text, brace + 1) {
-            Some((end, resume)) => {
-                found.push(&text[brace..end]);
-                from = resume;
-            }
-            // Every later start would need a closing `}` after its own brace, which is a subset of the positions that just failed.
-            None => break,
-        }
-    }
+        // Every later start would need a closing `}` after its own brace, which is a subset of the positions that just failed.
+        let Some((end, resume)) = object_end(text, brace + 1) else {
+            return Some(());
+        };
+        found.push(&text[brace..end]);
+        from = resume;
+        None
+    });
     found
 }
 
 /// The lazy `.*?\}\s*```` tail: the first `}` at or after `from` followed by optional whitespace and three backticks.
 /// Returns the end of the object text (after the brace) and where the search resumes (after the backticks).
 fn object_end(text: &str, from: usize) -> Option<(usize, usize)> {
-    let mut at = from;
-    while let Some(offset) = text[at..].find('}') {
-        let after = at + offset + 1;
+    text[from..].match_indices('}').find_map(|(offset, _)| {
+        let after = from + offset + 1;
         let fence = after + space_len(&text[after..]);
-        if text[fence..].starts_with(FENCE) {
-            return Some((after, fence + FENCE.len()));
-        }
-        at = after;
-    }
-    None
+        text[fence..]
+            .starts_with(FENCE)
+            .then(|| (after, fence + FENCE.len()))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -219,9 +218,10 @@ impl Scan<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
+        self.pos += self.bytes[self.pos..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+            .count();
     }
 
     fn eat(&mut self, byte: u8) -> Result<(), Fail> {
@@ -282,7 +282,7 @@ impl Scan<'_> {
         if self.eat(b'}').is_ok() {
             return Ok(Json::Obj(fields));
         }
-        loop {
+        gsd_continuum::try_unfold(|| -> Result<std::ops::ControlFlow<()>, Fail> {
             self.skip_ws();
             let key = self.string()?;
             self.skip_ws();
@@ -297,11 +297,11 @@ impl Scan<'_> {
             }
             self.skip_ws();
             if self.eat(b',').is_ok() {
-                continue;
+                return Ok(std::ops::ControlFlow::Continue(()));
             }
-            self.eat(b'}')?;
-            return Ok(Json::Obj(fields));
-        }
+            self.eat(b'}').map(std::ops::ControlFlow::Break)
+        })?;
+        Ok(Json::Obj(fields))
     }
 
     fn array(&mut self, depth: usize) -> Result<Json, Fail> {
@@ -311,25 +311,25 @@ impl Scan<'_> {
         if self.eat(b']').is_ok() {
             return Ok(Json::Arr(items));
         }
-        loop {
+        gsd_continuum::try_unfold(|| -> Result<std::ops::ControlFlow<()>, Fail> {
             items.push(self.value(depth + 1)?);
             self.skip_ws();
             if self.eat(b',').is_ok() {
-                continue;
+                return Ok(std::ops::ControlFlow::Continue(()));
             }
-            self.eat(b']')?;
-            return Ok(Json::Arr(items));
-        }
+            self.eat(b']').map(std::ops::ControlFlow::Break)
+        })?;
+        Ok(Json::Arr(items))
     }
 
     fn string(&mut self) -> Result<String, Fail> {
         self.eat(b'"')?;
         let mut buf: Vec<u8> = Vec::new();
-        loop {
+        gsd_continuum::try_unfold(|| -> Result<std::ops::ControlFlow<()>, Fail> {
             let byte = self.peek().ok_or(Fail::Syntax)?;
             self.pos += 1;
             match byte {
-                b'"' => break,
+                b'"' => return Ok(std::ops::ControlFlow::Break(())),
                 b'\\' => {
                     let escape = self.peek().ok_or(Fail::Syntax)?;
                     self.pos += 1;
@@ -353,7 +353,8 @@ impl Scan<'_> {
                 0x00..=0x1f => return Err(Fail::Syntax),
                 other => buf.push(other),
             }
-        }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
         // The input is a `&str` and escapes were encoded whole, so `buf` is valid UTF-8; a failure here is a syntax-level impossibility.
         String::from_utf8(buf).map_err(|_| Fail::Syntax)
     }
@@ -448,9 +449,10 @@ impl Scan<'_> {
     /// Consumes ASCII digits and returns whether at least one was consumed.
     fn digits(&mut self) -> bool {
         let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
+        self.pos += self.bytes[self.pos..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
         self.pos > start
     }
 }
@@ -468,12 +470,16 @@ fn object_or_none(parsed: Parsed) -> Result<Option<Json>, NotStarted> {
 ///
 /// `Ok(None)` is Python's `None` (no object found). `Err` means Python's answer is not reproduced here; see the module documentation.
 pub fn parse_result(text: &str) -> Result<Option<Json>, NotStarted> {
-    for raw in fenced_objects(text).into_iter().rev() {
-        match parse_document(raw) {
-            Ok(parsed) => return object_or_none(parsed),
-            Err(Fail::Syntax) => continue,
-            Err(Fail::Abort(why)) => return Err(why),
-        }
+    let fenced = fenced_objects(text)
+        .into_iter()
+        .rev()
+        .find_map(|raw| match parse_document(raw) {
+            Ok(parsed) => Some(object_or_none(parsed)),
+            Err(Fail::Syntax) => None,
+            Err(Fail::Abort(why)) => Some(Err(why)),
+        });
+    if let Some(value) = fenced {
+        return value;
     }
     match parse_document(text) {
         Ok(parsed) => object_or_none(parsed),
@@ -638,22 +644,18 @@ fn py_str_repr(text: &str) -> Option<String> {
     };
     let mut out = String::with_capacity(text.len() + 2);
     out.push(quote);
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
+    text.chars().for_each(|ch| match ch {
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if c == quote => {
+            out.push('\\');
+            out.push(c);
         }
-    }
+        c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+        c => out.push(c),
+    });
     out.push(quote);
     Some(out)
 }
@@ -696,26 +698,28 @@ fn check(
         }
     }
     if let Json::Obj(fields) = value {
-        for key in node.required {
-            if obj_get(fields, key).is_none() {
-                errors.push(format!("{path}/{key}: required"));
-            }
-        }
-        for (key, child) in fields {
+        errors.extend(
+            node.required
+                .iter()
+                .filter(|key| obj_get(fields, key).is_none())
+                .map(|key| format!("{path}/{key}: required")),
+        );
+        fields.iter().try_for_each(|(key, child)| {
             let named = node
                 .properties
                 .iter()
                 .find(|(name, _)| *name == key.as_str())
                 .map(|(_, schema)| *schema);
-            if let Some(schema) = named.or(node.additional) {
-                check(schema, child, &format!("{path}/{key}"), errors)?;
+            match named.or(node.additional) {
+                Some(schema) => check(schema, child, &format!("{path}/{key}"), errors),
+                None => Ok(()),
             }
-        }
+        })?;
     }
     if let (Json::Arr(items), Some(schema)) = (value, node.items) {
-        for (index, item) in items.iter().enumerate() {
-            check(schema, item, &format!("{path}/{index}"), errors)?;
-        }
+        items.iter().enumerate().try_for_each(|(index, item)| {
+            check(schema, item, &format!("{path}/{index}"), errors)
+        })?;
     }
     Ok(())
 }

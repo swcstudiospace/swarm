@@ -31,11 +31,12 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .errors import ErrorCode, SwarmError
 from .observability import CONTROLLER_AGENT, emit_gsd_omp, stream_subagent_status
 from .runlog import emit
+from .continuum import kernel
 
 log = logging.getLogger("swarm.lifecycle")
 
@@ -98,6 +99,24 @@ def agent_max_parallel(agent_id: str | None) -> int | None:
 def _exp_backoff(attempt: int, base: float = 1.0) -> float:
     """Exponential backoff (base * 2**attempt, capped at 60s) plus up to 0.5s jitter."""
     return min(base * 2.0 ** attempt, 60.0) + random.uniform(0, 0.5)
+
+
+_T = TypeVar("_T")
+
+
+def _retry_with_backoff(action: Callable[[], _T]) -> _T:
+    """`action()`, tried up to 5 times with backoff between attempts; the fifth failure is raised."""
+
+    def attempt_once(attempt: int) -> int | kernel.Land[_T]:
+        try:
+            return kernel.Land(action())
+        except Exception:  # noqa: BLE001 - retried with backoff; the last failure is re-raised
+            if attempt == 4:
+                raise
+            time.sleep(_exp_backoff(attempt))
+            return attempt + 1
+
+    return kernel.drive(attempt_once, 0)
 
 
 def _pre_spawn_validate(task_id: str) -> bool:
@@ -200,43 +219,40 @@ class SubagentLifecycleManager:
         _pre_spawn_validate(task_id)
         task_root = self.root if root is None else Path(root)
         corr = correlation_id or self.correlation_id
-        for attempt in range(5):
-            try:
-                _drive_gsd_state("SPAWNING", task_id=task_id, wave="wave1", root=task_root, dry_run=self.dry_run,
-                                 corr=corr)
-                ts = time.time()
-                sid = f"subagent-{task_id}-{uuid.uuid4().hex[:12]}-{int(ts * 1000)}"
-                with self._lock:
-                    self._active[sid] = {
-                        "task_id": task_id,
-                        "correlation_id": corr,
-                        "spawn_ts": ts,
-                        "mono_start": time.monotonic(),
-                        "root": task_root,
-                        "holds_slot": False,
-                        "overdue": False,
-                    }
-                source = f"{CONTROLLER_AGENT}@subagent_lifecycle"
-                emit("subagent.spawn.immediate",
-                     {"subagent_id": sid, "task_id": task_id, "spawn_ts": ts, "max_concurrent": self.max_concurrent,
-                      "wave": "wave1"},
-                     source=source, correlation_id=corr, task_id=task_id, root=task_root, tee=not self.dry_run)
-                emit("spawn.event", {"subagent_id": sid, "task_id": task_id, "slice": task_id}, source=source,
-                     correlation_id=corr, task_id=task_id, root=task_root, tee=not self.dry_run)
-                stream_subagent_status(sid, "spawned", task_id=task_id, phase="launch", wave="wave1", root=task_root,
-                                       dry_run=self.dry_run, corr=corr)
-                emit_gsd_omp("spawn", subagent_id=sid, task_id=task_id, max=self.max_concurrent, wave1="gsd-autonomous",
-                             root=task_root, dry_run=self.dry_run, corr=corr)
-                _drive_gsd_state("RUNNING", subagent_id=sid, task_id=task_id, wave="wave1", root=task_root,
-                                 dry_run=self.dry_run, corr=corr)
-                emit_gsd_omp("consolidated", subagent_id=sid, task_id=task_id, audit="spawn", root=task_root,
+
+        def spawn() -> str:
+            _drive_gsd_state("SPAWNING", task_id=task_id, wave="wave1", root=task_root, dry_run=self.dry_run,
+                             corr=corr)
+            ts = time.time()
+            sid = f"subagent-{task_id}-{uuid.uuid4().hex[:12]}-{int(ts * 1000)}"
+            with self._lock:
+                self._active[sid] = {
+                    "task_id": task_id,
+                    "correlation_id": corr,
+                    "spawn_ts": ts,
+                    "mono_start": time.monotonic(),
+                    "root": task_root,
+                    "holds_slot": False,
+                    "overdue": False,
+                }
+            source = f"{CONTROLLER_AGENT}@subagent_lifecycle"
+            emit("subagent.spawn.immediate",
+                 {"subagent_id": sid, "task_id": task_id, "spawn_ts": ts, "max_concurrent": self.max_concurrent,
+                  "wave": "wave1"},
+                 source=source, correlation_id=corr, task_id=task_id, root=task_root, tee=not self.dry_run)
+            emit("spawn.event", {"subagent_id": sid, "task_id": task_id, "slice": task_id}, source=source,
+                 correlation_id=corr, task_id=task_id, root=task_root, tee=not self.dry_run)
+            stream_subagent_status(sid, "spawned", task_id=task_id, phase="launch", wave="wave1", root=task_root,
+                                   dry_run=self.dry_run, corr=corr)
+            emit_gsd_omp("spawn", subagent_id=sid, task_id=task_id, max=self.max_concurrent, wave1="gsd-autonomous",
+                         root=task_root, dry_run=self.dry_run, corr=corr)
+            _drive_gsd_state("RUNNING", subagent_id=sid, task_id=task_id, wave="wave1", root=task_root,
                              dry_run=self.dry_run, corr=corr)
-                return sid
-            except Exception:  # noqa: BLE001 - retried with backoff; the last failure is re-raised
-                if attempt == 4:
-                    raise
-                time.sleep(_exp_backoff(attempt))
-        raise RuntimeError("spawn backoff exhausted")
+            emit_gsd_omp("consolidated", subagent_id=sid, task_id=task_id, audit="spawn", root=task_root,
+                         dry_run=self.dry_run, corr=corr)
+            return sid
+
+        return _retry_with_backoff(spawn)
 
     def _ctx_of(self, sid: str) -> tuple[Path | None, str | None, str | None]:
         """(workspace root, correlation id, task id) recorded for sid at spawn; manager defaults if untracked."""
@@ -343,16 +359,14 @@ class SubagentLifecycleManager:
             lambda: emit_gsd_omp("consolidated", subagent_id=sid, task_id=task_id, audit="release", root=root,
                                  dry_run=self.dry_run, corr=corr),
         )
-        for step in steps:
-            for attempt in range(5):
-                try:
-                    step()
-                    break
-                except Exception:  # noqa: BLE001 - completion reporting must never break the release
-                    if attempt == 4:
-                        log.warning("completion report for %s failed after 5 attempts", sid, exc_info=True)
-                        break
-                    time.sleep(_exp_backoff(attempt))
+
+        def report(step: Callable[[], object]) -> None:
+            try:
+                _retry_with_backoff(step)
+            except Exception:  # noqa: BLE001 - completion reporting must never break the release
+                log.warning("completion report for %s failed after 5 attempts", sid, exc_info=True)
+
+        kernel.each(report, steps)
 
     def active_count(self) -> int:
         with self._lock:
@@ -372,12 +386,15 @@ class SubagentLifecycleManager:
             active = dict(self._active)
         emit_gsd_omp("omp.register.immediate", subagent_ids=list(active.keys()), session=session_ref,
                      wave1="gsd-autonomous", root=self.root, dry_run=self.dry_run, corr=self.correlation_id)
-        for sid, info in active.items():
+
+        def report_registration(sid: str, info: dict[str, Any]) -> None:
             corr = info.get("correlation_id") or self.correlation_id
             stream_subagent_status(sid, "registered", task_id=info.get("task_id"), phase="omp", wave="wave1",
                                    root=info["root"], dry_run=self.dry_run, corr=corr)
             emit_gsd_omp("status", subagent_id=sid, task_id=info.get("task_id"), omp_status="omp-registered",
                          root=info["root"], dry_run=self.dry_run, corr=corr)
+
+        kernel.each_star(report_registration, active.items())
         emit_gsd_omp("consolidated", audit="register", session=session_ref, root=self.root, dry_run=self.dry_run,
                      corr=self.correlation_id)
         return {"max": self.max_concurrent, "active": list(active.keys()), "count": len(active)}
@@ -386,7 +403,7 @@ class SubagentLifecycleManager:
         _drive_gsd_state("STREAMING", omp_status=status, wave="wave1", root=self.root, dry_run=self.dry_run,
                          corr=self.correlation_id)
         with self._lock:
-            for sid, info in list(self._active.items()):
+            def stream_status(sid: str, info: dict[str, Any]) -> None:
                 root, task_id = info["root"], info.get("task_id")
                 corr = info.get("correlation_id") or self.correlation_id
                 stream_subagent_status(sid, status, task_id=task_id, phase="omp", wave="wave1", root=root,
@@ -395,6 +412,8 @@ class SubagentLifecycleManager:
                              dry_run=self.dry_run, corr=corr)
                 emit_gsd_omp("consolidated", subagent_id=sid, task_id=task_id, audit="stream", omp_status=status,
                              root=root, dry_run=self.dry_run, corr=corr)
+
+            kernel.each_star(stream_status, list(self._active.items()))
 
 
 # Singleton-ish for hook integration without passing everywhere (boring).

@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_file import write_text_atomic
+from .continuum.kernel import first_star
 from .errors import ErrorCode, SwarmError
 from .scheduler_ports import LEGAL_TRANSITIONS, PhaseVerdict
 from .state_store import _db_path, _tx
@@ -85,13 +86,13 @@ _REST_VERDICTS: frozenset[str] = frozenset({
 #: Stage -> verdict for every verdict-as-state target, keyed by both the
 #: mapped stage and the verdict value (plus the alias). Routing a stage
 #: through this table never depends on stage == verdict coinciding.
-_STAGE_TO_VERDICT: dict[str, PhaseVerdict] = {}
-for _v, _s in VERDICT_TO_PHASE_STATE.items():
-    if _v not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN):
-        _STAGE_TO_VERDICT[_s] = _v
-        _STAGE_TO_VERDICT[_v.value] = _v
+_STAGE_TO_VERDICT: dict[str, PhaseVerdict] = {
+    key: verdict
+    for verdict, stage in VERDICT_TO_PHASE_STATE.items()
+    if verdict not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN)
+    for key in (stage, verdict.value)
+}
 _STAGE_TO_VERDICT.update(_VERDICT_ALIASES)
-del _v, _s
 
 
 def _resolve_verdict(verdict: PhaseVerdict | str) -> PhaseVerdict | None:
@@ -177,12 +178,15 @@ def _holds_preserved(existing_holds: list[Any], new_holds: list[Any]) -> bool:
     if not existing_holds:
         return True
     remaining = Counter(json.dumps(h, sort_keys=True) for h in new_holds)
-    for h in existing_holds:
-        key = json.dumps(h, sort_keys=True)
+
+    def survives(hold: Any) -> bool:
+        key = json.dumps(hold, sort_keys=True)
         if remaining.get(key, 0) <= 0:
             return False
         remaining[key] -= 1
-    return True
+        return True
+
+    return all(survives(h) for h in existing_holds)
 
 
 def _now() -> str:
@@ -201,20 +205,13 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     m = _FRONTMATTER_RE.match(text)
     if not m:
         raise SwarmError(ErrorCode.E_INPUT, "STATE.md missing frontmatter block", field="state_md")
-    front: dict[str, Any] = {}
-    for line in m.group(1).splitlines():
-        if not line.strip() or ":" not in line:
-            continue
-        key, _, raw = line.partition(":")
-        front[key.strip()] = raw.strip().strip('"').strip("'")
+    fields = (line.partition(":") for line in m.group(1).splitlines() if line.strip() and ":" in line)
+    front: dict[str, Any] = {key.strip(): raw.strip().strip('"').strip("'") for key, _, raw in fields}
     return front, text[m.end():]
 
 
 def serialize_state_md(frontmatter: dict[str, Any], body: str) -> str:
-    lines = ["---"]
-    for key, value in frontmatter.items():
-        lines.append(f"{key}: {value}")
-    lines.append("---")
+    lines = ["---", *(f"{key}: {value}" for key, value in frontmatter.items()), "---"]
     return "\n".join(lines) + "\n" + body
 
 
@@ -460,15 +457,18 @@ class PhaseStateStore:
             if mapped is not None and _existing_stage == mapped and state is not None:
                 new_ev = state.get("evidence") or {}
                 stored_ev = existing.get("evidence") or {}
-                for key, field in (("verifier_digest", "evidence"),
-                                   ("ruling_ref", "ruling_ref")):
-                    if new_ev.get(key) != stored_ev.get(key):
-                        raise SwarmError(
-                            ErrorCode.E_POLICY,
-                            f"raw put cannot rewrite evidence.{key} of a "
-                            "verdict-parked row; verdict evidence is owned "
-                            "by apply_verdict",
-                            field=field)
+                rewritten = next(
+                    ((key, field) for key, field in (("verifier_digest", "evidence"),
+                                                     ("ruling_ref", "ruling_ref"))
+                     if new_ev.get(key) != stored_ev.get(key)), None)
+                if rewritten is not None:
+                    key, field = rewritten
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        f"raw put cannot rewrite evidence.{key} of a "
+                        "verdict-parked row; verdict evidence is owned "
+                        "by apply_verdict",
+                        field=field)
                 if state.get("awaiting") != existing.get("awaiting"):
                     raise SwarmError(
                         ErrorCode.E_POLICY,
@@ -646,6 +646,12 @@ class PhaseStateStore:
         try:
             with _tx(conn):
                 existing, pending = self._read_conn(conn, phase_id)
+                # A held phase keeps its stage for raw puts too (owner
+                # writes included); same-stage evidence rewrites pass.
+                if existing is not None and _canonical_stage(stage) != _canonical_stage(existing["stage"]):
+                    from .dataplane.schema import refuse_held_phase
+
+                    refuse_held_phase(conn, phase_id)
                 if existing is not None and not owner:
                     self._check_put_fence(existing, stage, verdict, state)
                 elif existing is None and not owner:
@@ -746,14 +752,14 @@ class PhaseStateStore:
             return []
         parsed = json.loads(pending)
         items = list(parsed) if isinstance(parsed, list) else [parsed]
-        out: list[tuple[str | None, dict[str, Any]]] = []
-        for it in items:
+
+        def decode(it: Any) -> tuple[str | None, dict[str, Any]]:
             if isinstance(it, dict) and set(it) == {"_pending_id", "payload"} \
                     and isinstance(it.get("payload"), dict):
-                out.append((it.get("_pending_id"), it["payload"]))
-            else:
-                out.append((None, it))
-        return out
+                return it.get("_pending_id"), it["payload"]
+            return None, it
+
+        return [decode(it) for it in items]
 
     @staticmethod
     def _dump_pending(entries: list[tuple[str | None, dict[str, Any]]]) -> str | None:
@@ -826,10 +832,13 @@ class PhaseStateStore:
                 from . import loop_contract
 
                 last_ev: dict[str, Any] | None = None
-                for entry_id, payload in entries:
+
+                def deliver(entry_id: str | None, payload: dict[str, Any]) -> bool | None:
+                    """Emit one entry and clear it; True stops the flush at a failed emit."""
+                    nonlocal last_ev
                     ev = loop_contract.emit_transition(**payload)
                     if ev is None:
-                        return last_ev
+                        return True
                     last_ev = ev
                     conn = self._conn()
                     try:
@@ -842,16 +851,19 @@ class PhaseStateStore:
                             # remove nothing), and identical payloads
                             # queued meanwhile carry different ids and
                             # stay pending until emitted.
-                            for _i, (_pid, _p) in enumerate(remaining):
-                                if _pid is not None and _pid == entry_id:
-                                    del remaining[_i]
-                                    break
+                            emitted = next((i for i, (pid, _p) in enumerate(remaining)
+                                            if pid is not None and pid == entry_id), None)
+                            if emitted is not None:
+                                del remaining[emitted]
                             conn.execute(
                                 "UPDATE phase_state SET pending_emit_json=?"
                                 " WHERE phase_id=?",
                                 (self._dump_pending(remaining), phase_id))
                     finally:
                         conn.close()
+                    return None
+
+                first_star(deliver, entries)
                 return last_ev
         finally:
             if lock is not None:
@@ -935,6 +947,9 @@ class PhaseStateStore:
                     # F4: no fresh-row bypass — a missing predecessor is
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
+                    from .dataplane.schema import refuse_held_phase
+
+                    refuse_held_phase(conn, phase_id)
                     from_state = _canonical_stage(current["stage"])
                     if (from_state, target) not in LEGAL_TRANSITIONS:
                         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -1010,7 +1025,22 @@ class PhaseStateStore:
         # Emit the in-tx outbox event; a failure leaves it pending for the
         # next (validated) redelivery instead of losing it permanently.
         self._flush_pending(phase_id)
-        return self.get_phase_state(phase_id) if outcome is not None else outcome
+        result = self.get_phase_state(phase_id) if outcome is not None else outcome
+        if outcome is not current:  # a redelivery changed nothing, so there is nothing to mirror
+            self._mirror_transition(current, result, evidence_digest=evidence_digest, ruling_ref=ruling_ref)
+        return result
+
+    def _mirror_transition(self, before: dict[str, Any], after: dict[str, Any], *,
+                           evidence_digest: str | None = None, ruling_ref: str | None = None) -> None:
+        """Wave 4 continuum mirror of one committed phase transition (additive, fail-soft, off unless enabled):
+        dual-write it onto the continuum ledger and flow."""
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_phase_transition(
+                self, before, after, evidence_digest=evidence_digest, ruling_ref=ruling_ref)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
 
     def _check_redelivery(self, current: dict[str, Any], fields: dict[str, Any],
                           evidence_digest: str | None, ruling_ref: str | None,
@@ -1070,15 +1100,15 @@ class PhaseStateStore:
                              "redelivered ruling_ref does not match stored verdict evidence",
                              field="ruling_ref")
         # F45: stored payload that was supplied at verdict time must be
-        # re-supplied (and match, per the loop below); unsupplied stored
+        # re-supplied (and match, per the check below); unsupplied stored
         # debt/awaiting/holds cannot be canonised by redelivery alone.
         # Extra evidence keys beyond digest/ruling can never be
         # re-supplied here, so their presence fails redelivery.
-        for _k in ("debt", "holds"):
-            if current.get(_k) and _k not in fields:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"redelivery requires the stored {_k}",
-                                 field=_k)
+        unsupplied = next((k for k in ("debt", "holds") if current.get(k) and k not in fields), None)
+        if unsupplied is not None:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"redelivery requires the stored {unsupplied}",
+                             field=unsupplied)
         if current.get("awaiting") is not None and "awaiting" not in fields:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivery requires the stored awaiting",
@@ -1088,11 +1118,11 @@ class PhaseStateStore:
                              "stored verdict evidence carries keys not "
                              "supplied by the verdict writer",
                              field="evidence")
-        for key, val in fields.items():
-            if current.get(key) != val:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"redelivered {key} does not match stored verdict payload",
-                                 field=key)
+        mismatched = next((key for key, val in fields.items() if current.get(key) != val), None)
+        if mismatched is not None:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"redelivered {mismatched} does not match stored verdict payload",
+                             field=mismatched)
 
     def transition_phase(self, phase_id: str, to_stage: str, *, correlation_id: str,
                          evidence_digest: str | None = None, ruling_ref: str | None = None,
@@ -1139,6 +1169,9 @@ class PhaseStateStore:
                 # F25: canonicalise a legacy alias-seated stage so the
                 # legal-edge and hold checks see the same stage as
                 # apply_verdict/_check_put_fence.
+                from .dataplane.schema import refuse_held_phase
+
+                refuse_held_phase(conn, phase_id)
                 from_state = _canonical_stage(current["stage"])
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
@@ -1187,7 +1220,9 @@ class PhaseStateStore:
         finally:
             conn.close()
         self._flush_pending(phase_id)
-        return self.get_phase_state(phase_id)
+        result = self.get_phase_state(phase_id)
+        self._mirror_transition(current, result, ruling_ref=ruling_ref)
+        return result
 
     def list_phase_states(self) -> list[dict[str, Any]]:
         conn = self._conn()

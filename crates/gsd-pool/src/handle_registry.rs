@@ -134,24 +134,17 @@ impl HandleRegistry {
     /// The claim must be paired with [`HandleRegistry::register_reserved`]; a claim that is
     /// never registered is a leak of one slot.
     pub(crate) fn reserve(&self) -> PoolResult<()> {
-        let mut current = self.reserved.load(Ordering::Acquire);
-        loop {
-            if current >= self.capacity {
-                return Err(PoolError::Exhausted(format!(
+        self.reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.capacity).then(|| current + 1)
+            })
+            .map(drop)
+            .map_err(|current| {
+                PoolError::Exhausted(format!(
                     "handle registry full: {current} of {} slots in use",
                     self.capacity
-                )));
-            }
-            match self.reserved.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
-            }
-        }
+                ))
+            })
     }
 }
 

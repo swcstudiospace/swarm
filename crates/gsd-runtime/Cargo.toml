@@ -9,6 +9,7 @@ categories = ["asynchronous", "concurrency", "development-tools::profiling"]
 keywords = ["tokio", "deterministic", "replay", "runtime"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 tokio = { workspace = true, features = ["full", "rt-multi-thread", "macros", "io-util", "net", "time", "sync", "fs", "process", "signal"] }
 tokio-uring = { workspace = true }
 bytes = { workspace = true }

@@ -25,26 +25,23 @@ def decompose_task(task: Dict[str, Any]) -> List[Dict[str, Any]]:
         raise ValueError("Task must be a dict")
 
     task_id = task.get("id", "task")
-    subtasks: List[Dict[str, Any]] = []
-
     phases = task.get("phases")
     if isinstance(phases, list):
-        for i, phase in enumerate(phases):
-            desc = phase if isinstance(phase, str) else str(phase)
-            subtasks.append({
+        return [
+            {
                 "id": f"{task_id}_phase_{i}",
-                "description": desc,
+                "description": phase if isinstance(phase, str) else str(phase),
                 "parent": task_id,
-            })
-    else:
-        # fallback to description (or whole as str)
-        desc = task.get("description", str(task))
-        if not isinstance(desc, str):
-            desc = str(desc)
-        subtasks.append({
-            "id": f"{task_id}_0",
-            "description": desc,
-            "parent": task_id,
-        })
+            }
+            for i, phase in enumerate(phases)
+        ]
 
-    return subtasks
+    # fallback to description (or whole as str)
+    desc = task.get("description", str(task))
+    if not isinstance(desc, str):
+        desc = str(desc)
+    return [{
+        "id": f"{task_id}_0",
+        "description": desc,
+        "parent": task_id,
+    }]

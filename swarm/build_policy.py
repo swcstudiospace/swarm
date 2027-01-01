@@ -23,6 +23,8 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+from itertools import accumulate, takewhile
+from operator import sub
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -68,25 +70,31 @@ def dir_size_bytes(path: str | Path) -> int:
     root = Path(path)
     if not root.exists() or root.is_symlink():
         return 0
-    total = 0
-    stack: list[Path] = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(st.st_mode) and not entry.is_symlink():
-                stack.append(Path(entry.path))
-            elif stat.S_ISREG(st.st_mode):
-                total += int(st.st_size)
-    return total
+    pending: list[Path] = [root]
+    # ``pending`` grows while it is walked: every subdirectory found is visited in turn.
+    return sum(_direct_bytes(directory, pending) for directory in pending)
+
+
+def _direct_bytes(directory: Path, pending: list[Path]) -> int:
+    """Bytes of the regular files directly in ``directory``; its subdirectories are queued on ``pending``."""
+    try:
+        with os.scandir(directory) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+    return sum(_entry_bytes(entry, pending) for entry in entries)
+
+
+def _entry_bytes(entry: os.DirEntry[str], pending: list[Path]) -> int:
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return 0
+    if stat.S_ISDIR(st.st_mode) and not entry.is_symlink():
+        pending.append(Path(entry.path))
+    elif stat.S_ISREG(st.st_mode):
+        return int(st.st_size)
+    return 0
 
 
 def _worktree_path(item: Any) -> Path:
@@ -95,6 +103,13 @@ def _worktree_path(item: Any) -> Path:
     else:
         raw = getattr(item, "path", item)
     return Path(str(raw))
+
+
+def _worktree_usage(item: Any) -> dict[str, Any]:
+    wt = _worktree_path(item)
+    target = wt / "target"
+    size = dir_size_bytes(target) if target.is_dir() and not target.is_symlink() else 0
+    return {"path": str(wt), "target": str(target), "target_bytes": size, "bytes": size}
 
 
 def measure_build_output(worktrees: Iterable[Any], shared_cache: Any = None, *,
@@ -121,19 +136,8 @@ def measure_build_output(worktrees: Iterable[Any], shared_cache: Any = None, *,
         shared_path = default if default.exists() else None
         shared_bytes = dir_size_bytes(default) if default.exists() else 0
 
-    per_worktree: list[dict[str, Any]] = []
-    total_worktree = 0
-    for item in worktrees or []:
-        wt = _worktree_path(item)
-        target = wt / "target"
-        size = dir_size_bytes(target) if target.is_dir() and not target.is_symlink() else 0
-        total_worktree += size
-        per_worktree.append({
-            "path": str(wt),
-            "target": str(target),
-            "target_bytes": size,
-            "bytes": size,
-        })
+    per_worktree = [_worktree_usage(item) for item in worktrees or []]
+    total_worktree = sum(row["bytes"] for row in per_worktree)
     total_accounted = total_worktree + shared_bytes
     return {
         "worktrees": per_worktree,
@@ -209,25 +213,17 @@ def ceiling_decision(free_bytes: int, total_bytes: int, *, enforce: bool = False
 # ---------------------------------------------------------------------------
 
 def _entry_target_bytes(entry: Mapping[str, Any]) -> int:
-    for key in ("target_bytes", "size_bytes", "bytes", "target_size"):
-        if entry.get(key) is not None:
-            return int(entry[key])
-    return 0
+    return next((int(entry[key]) for key in ("target_bytes", "size_bytes", "bytes", "target_size") if entry.get(key) is not None), 0)
 
 
 def _entry_last_activity(entry: Mapping[str, Any]) -> float:
-    for key in ("last_activity", "last_activity_epoch", "last_use_epoch_secs",
-                "last_use", "last_activity_secs", "mtime"):
-        if entry.get(key) is not None:
-            return float(entry[key])
-    return 0.0
+    keys = ("last_activity", "last_activity_epoch", "last_use_epoch_secs",
+            "last_use", "last_activity_secs", "mtime")
+    return next((float(entry[key]) for key in keys if entry.get(key) is not None), 0.0)
 
 
 def _entry_running(entry: Mapping[str, Any]) -> bool:
-    for key in ("running_build", "has_live_holder", "live_holder", "running", "is_running"):
-        if entry.get(key):
-            return True
-    return False
+    return any(entry.get(key) for key in ("running_build", "has_live_holder", "live_holder", "running", "is_running"))
 
 
 def _entry_idle(entry: Mapping[str, Any]) -> bool:
@@ -265,21 +261,19 @@ def eviction_plan(entries: Iterable[Mapping[str, Any]], ceiling_bytes: int) -> l
         return []
     candidates = [e for e in rows if _entry_idle(e) and not _entry_running(e)]
     candidates.sort(key=lambda e: (_entry_last_activity(e), str(e.get("path") or "")))
-    plan: list[dict[str, Any]] = []
-    evicted = 0
-    for entry in candidates:
-        if total - evicted <= ceiling:
-            break
-        size = _entry_target_bytes(entry)
-        path = str(entry.get("path") or entry.get("worktree") or "")
-        plan.append({
-            "path": path,
+    sizes = [_entry_target_bytes(e) for e in candidates]
+    # Bytes still on disk before each candidate is evicted; planning stops at the ceiling.
+    remaining = accumulate(sizes, sub, initial=total)
+    over_ceiling = takewhile(lambda row: row[2] > ceiling, zip(candidates, sizes, remaining))
+    return [
+        {
+            "path": str(entry.get("path") or entry.get("worktree") or ""),
             "target_bytes": size,
             "bytes": size,
             "why": "lru-idle-over-ceiling",
-        })
-        evicted += size
-    return plan
+        }
+        for entry, size, _ in over_ceiling
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -294,16 +288,19 @@ def _process_cwd_under(target: Path) -> bool:
         resolved = target.resolve()
     except OSError:
         resolved = target
-    for child in proc.iterdir():
-        if not child.name.isdigit():
-            continue
-        try:
-            cwd = Path(os.readlink(child / "cwd"))
-        except OSError:
-            continue
-        if cwd == resolved or resolved in cwd.parents:
-            return True
-    return False
+
+    return any(_cwd_within(child, resolved) for child in proc.iterdir())
+
+
+def _cwd_within(child: Path, root: Path) -> bool:
+    """True when ``child`` is a ``/proc/<pid>`` entry whose cwd is ``root`` or below it."""
+    if not child.name.isdigit():
+        return False
+    try:
+        cwd = Path(os.readlink(child / "cwd"))
+    except OSError:
+        return False
+    return cwd == root or root in cwd.parents
 
 
 def _flock_held(target: Path) -> bool:
@@ -353,60 +350,47 @@ def execute_eviction(plan: Iterable[Mapping[str, Any]], *,
     else is an ``error`` item and nothing is deleted. Source files are
     never touched: only the ``target`` directory tree is removed.
     """
-    results: list[dict[str, Any]] = []
-    for item in plan or []:
-        raw_path = str(item.get("path") or item.get("worktree") or "")
-        wt = Path(raw_path)
+    return [_evict(item, running_check) for item in plan or []]
+
+
+def _evict(item: Mapping[str, Any], running_check: Callable[[str], bool] | None) -> dict[str, Any]:
+    """Delete one plan item's ``<path>/target`` and report what happened."""
+    raw_path = str(item.get("path") or item.get("worktree") or "")
+
+    def outcome(status: str, freed: int = 0) -> dict[str, Any]:
+        return {"path": raw_path, "freed_bytes": freed, "status": status, "removed": status == "removed"}
+
+    def failed(error: str) -> dict[str, Any]:
+        return {**outcome("error"), "error": error}
+
+    try:
+        resolved_wt = Path(raw_path).resolve()
+    except OSError as exc:
+        return failed(str(exc))
+    target = resolved_wt / "target"
+    # Guard: only ever delete <worktree>/target itself.
+    if target.name != "target" or target.parent != resolved_wt:
+        return failed("resolved target is not <worktree>/target")
+    try:
+        running = (bool(running_check(str(resolved_wt))) if running_check is not None
+                   else default_running_check(target))
+    except Exception as exc:  # predicate failure: fail closed, do not delete
+        return failed(f"running_check failed: {exc}")
+    if running:
+        return outcome("skipped-running")
+    if target.is_symlink():
         try:
-            resolved_wt = wt.resolve()
+            target.unlink()
         except OSError as exc:
-            results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                            "removed": False, "error": str(exc)})
-            continue
-        target = resolved_wt / "target"
-        # Guard: only ever delete <worktree>/target itself.
-        if target.name != "target" or target.parent != resolved_wt:
-            results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                            "removed": False,
-                            "error": "resolved target is not <worktree>/target"})
-            continue
-        try:
-            running = (bool(running_check(str(resolved_wt))) if running_check is not None
-                       else default_running_check(target))
-        except Exception as exc:  # predicate failure: fail closed, do not delete
-            results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                            "removed": False, "error": f"running_check failed: {exc}"})
-            continue
-        if running:
-            results.append({"path": raw_path, "freed_bytes": 0,
-                            "status": "skipped-running", "removed": False})
-            continue
-        if target.is_symlink():
-            freed = 0
-            try:
-                target.unlink()
-            except OSError as exc:
-                results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                                "removed": False, "error": str(exc)})
-                continue
-            results.append({"path": raw_path, "freed_bytes": freed,
-                            "status": "removed", "removed": True})
-            continue
-        if not target.exists():
-            results.append({"path": raw_path, "freed_bytes": 0,
-                            "status": "removed", "removed": True})
-            continue
-        if not target.is_dir():
-            results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                            "removed": False, "error": "target exists and is not a directory"})
-            continue
-        freed = dir_size_bytes(target)
-        try:
-            shutil.rmtree(target)
-        except OSError as exc:
-            results.append({"path": raw_path, "freed_bytes": 0, "status": "error",
-                            "removed": False, "error": str(exc)})
-            continue
-        results.append({"path": raw_path, "freed_bytes": freed,
-                        "status": "removed", "removed": True})
-    return results
+            return failed(str(exc))
+        return outcome("removed")
+    if not target.exists():
+        return outcome("removed")
+    if not target.is_dir():
+        return failed("target exists and is not a directory")
+    freed = dir_size_bytes(target)
+    try:
+        shutil.rmtree(target)
+    except OSError as exc:
+        return failed(str(exc))
+    return outcome("removed", freed)

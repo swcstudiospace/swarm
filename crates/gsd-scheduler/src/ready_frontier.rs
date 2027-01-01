@@ -55,58 +55,55 @@ pub fn ready_frontier(input: &FrontierInput<'_>) -> Vec<TaskId> {
         .iter()
         .map(|(agent, count)| (agent.as_str(), *count))
         .collect();
-    let mut slots = input.free_slots;
-    let mut ready = Vec::new();
 
-    for task in &input.dag.tasks {
-        if slots == 0 {
-            break;
-        }
-        let Some(tid) = task.id.as_ref() else {
-            continue;
-        };
-        let id = tid.value.as_str();
-        if id.is_empty()
-            || input.completed.contains(id)
-            || input.active_claims.contains_key(id)
-            || !task
-                .dependencies
+    input
+        .dag
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            let tid = task.id.as_ref()?;
+            let id = tid.value.as_str();
+            if id.is_empty()
+                || input.completed.contains(id)
+                || input.active_claims.contains_key(id)
+                || !task
+                    .dependencies
+                    .iter()
+                    .all(|dep| input.completed.contains(&dep.value))
+            {
+                return None;
+            }
+
+            let agent = task.subagent_type.as_ref().map_or("", |s| s.value.as_str());
+            let cap = input
+                .agent_max_parallel
+                .get(agent)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let used = running.get(agent).copied().unwrap_or(0);
+            if used >= cap {
+                return None;
+            }
+
+            let wanted: &[PathClaim] = input
+                .requested_claims
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if wanted
                 .iter()
-                .all(|dep| input.completed.contains(&dep.value))
-        {
-            continue;
-        }
+                .any(|claim| held.iter().any(|other| claims_conflict(claim, other)))
+            {
+                return None;
+            }
 
-        let agent = task.subagent_type.as_ref().map_or("", |s| s.value.as_str());
-        let cap = input
-            .agent_max_parallel
-            .get(agent)
-            .copied()
-            .unwrap_or(1)
-            .max(1);
-        let used = running.get(agent).copied().unwrap_or(0);
-        if used >= cap {
-            continue;
-        }
-
-        let wanted: &[PathClaim] = input
-            .requested_claims
-            .get(id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if wanted
-            .iter()
-            .any(|claim| held.iter().any(|other| claims_conflict(claim, other)))
-        {
-            continue;
-        }
-
-        held.extend(wanted.iter());
-        *running.entry(agent).or_insert(0) += 1;
-        slots -= 1;
-        ready.push(tid.clone());
-    }
-    ready
+            held.extend(wanted.iter());
+            *running.entry(agent).or_insert(0) += 1;
+            Some(tid.clone())
+        })
+        .take(input.free_slots)
+        .collect()
 }
 
 #[cfg(test)]

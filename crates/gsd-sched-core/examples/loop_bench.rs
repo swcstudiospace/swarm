@@ -205,50 +205,48 @@ fn bench_loop(tasks: usize, workers: u32, runs: usize) {
     let mut per_dispatch_ns: Vec<u64> = Vec::new();
     let mut per_task_ns: Vec<u64> = Vec::new();
     let (mut passes_total, mut cpu_total, mut cpu_runs) = (0_u64, 0_u64, 0_u64);
-    for round in 0..runs + 5 {
+    let rounds = (0..runs + 5).try_for_each(|round| {
         let stub = Arc::new(Stub::new(tasks));
         let cpu_before = thread_cpu_ns();
         let started = Instant::now();
-        let summary = match run(Arc::clone(&stub) as Arc<dyn SchedulerPorts>, &config) {
-            Ok(summary) => summary,
-            Err(error) => {
-                eprintln!("the loop failed: {error}");
-                return;
+        run(Arc::clone(&stub) as Arc<dyn SchedulerPorts>, &config).map(|summary| {
+            let wall = started.elapsed();
+            let cpu_after = thread_cpu_ns();
+            if round < 5 {
+                return; // warm-up
             }
-        };
-        let wall = started.elapsed();
-        let cpu_after = thread_cpu_ns();
-        if round < 5 {
-            continue; // warm-up
-        }
-        assert_eq!(summary.dispatched, tasks as u64);
-        per_task_ns.push(u64::try_from(wall.as_nanos() / tasks as u128).unwrap_or(u64::MAX));
-        for &(ns, submitted) in stub
-            .pass_ns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
-            all_ns.push(ns);
-            if submitted > 0 {
-                dispatching_ns.push(ns);
-                per_dispatch_ns.push(ns / submitted as u64);
+            assert_eq!(summary.dispatched, tasks as u64);
+            per_task_ns.push(u64::try_from(wall.as_nanos() / tasks as u128).unwrap_or(u64::MAX));
+            stub.pass_ns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .for_each(|&(ns, submitted)| {
+                    all_ns.push(ns);
+                    if submitted > 0 {
+                        dispatching_ns.push(ns);
+                        per_dispatch_ns.push(ns / submitted as u64);
+                    }
+                });
+            passes_total += summary.rounds;
+            if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
+                cpu_total += after - before;
+                cpu_runs += 1;
             }
-        }
-        passes_total += summary.rounds;
-        if let (Some(before), Some(after)) = (cpu_before, cpu_after) {
-            cpu_total += after - before;
-            cpu_runs += 1;
-        }
+        })
+    });
+    if let Err(error) = rounds {
+        eprintln!("the loop failed: {error}");
+        return;
     }
-    for list in [
+    [
         &mut all_ns,
         &mut dispatching_ns,
         &mut per_dispatch_ns,
         &mut per_task_ns,
-    ] {
-        list.sort_unstable();
-    }
+    ]
+    .into_iter()
+    .for_each(|list| list.sort_unstable());
     let cpu_per_pass = if cpu_runs > 0 && passes_total > 0 {
         format!(
             "{:.1}",
@@ -280,17 +278,11 @@ fn bench_pool(workers: usize, jobs: usize) {
         .map(|_| {
             let pool: Pool<u32> = Pool::new(workers);
             let started = Instant::now();
-            for n in 0..jobs {
-                if pool.submit(format!("J{n}"), || 0).is_err() {
-                    return u64::MAX;
-                }
+            if (0..jobs).any(|n| pool.submit(format!("J{n}"), || 0).is_err()) {
+                return u64::MAX;
             }
-            let mut seen = 0;
-            while seen < jobs {
-                if pool.next_completion(Duration::from_secs(5)).is_none() {
-                    return u64::MAX;
-                }
-                seen += 1;
+            if !(0..jobs).all(|_| pool.next_completion(Duration::from_secs(5)).is_some()) {
+                return u64::MAX;
             }
             u64::try_from(started.elapsed().as_nanos() / jobs as u128).unwrap_or(u64::MAX)
         })
@@ -308,9 +300,7 @@ fn per_call_ns(iters: usize, samples: usize, mut call: impl FnMut()) -> f64 {
     let mut times: Vec<f64> = (0..samples)
         .map(|_| {
             let started = Instant::now();
-            for _ in 0..iters {
-                call();
-            }
+            (0..iters).for_each(|_| call());
             started.elapsed().as_nanos() as f64 / iters as f64
         })
         .collect();
@@ -322,7 +312,7 @@ fn bench_primitives() {
     println!(
         "\nper-call cost of the primitives the Python loop runs per pass (median of at least 50 samples):"
     );
-    for rows in [50_usize, 500] {
+    [50_usize, 500].into_iter().for_each(|rows| {
         let data: Vec<(Option<String>, Option<i64>, Option<f64>)> = (0..rows)
             .map(|i| {
                 (
@@ -341,14 +331,14 @@ fn bench_primitives() {
             "  order_ready over {rows:>3} rows        {:>10.1} us",
             ns / 1000.0
         );
-    }
+    });
     let owners: Vec<String> = (0..50).map(|i| format!("T{i}")).collect();
     let patterns: Vec<String> = (0..50).map(|i| format!("src/mod{i}/**")).collect();
     let ns = per_call_ns(4, 50, || {
         let mut table = ClaimTable::new();
-        for (owner, pattern) in owners.iter().zip(&patterns) {
+        owners.iter().zip(&patterns).for_each(|(owner, pattern)| {
             let _ = black_box(table.acquire(owner, &[(pattern.as_str(), ClaimMode::Exclusive)]));
-        }
+        });
     });
     println!(
         "  ClaimTable: 50 acquires, 1 claim each, into a fresh table  {:>10.1} us total, {:>8.1} us per acquire (grows with the table)",
@@ -369,12 +359,12 @@ fn bench_primitives() {
     );
     let ns = per_call_ns(4, 50, || {
         let mut table = ClaimTable::new();
-        for (owner, pattern) in owners.iter().zip(&patterns) {
+        owners.iter().zip(&patterns).for_each(|(owner, pattern)| {
             let _ = table.acquire(owner, &[(pattern.as_str(), ClaimMode::Exclusive)]);
-        }
-        for owner in &owners {
+        });
+        owners.iter().for_each(|owner| {
             black_box(table.release(owner));
-        }
+        });
     });
     println!(
         "  ClaimTable: 50 acquires then 50 releases        {:>10.1} us total",
@@ -424,13 +414,13 @@ fn bench_primitives() {
 fn main() {
     println!("loadavg at start: {}", loadavg());
     println!("pool alone (thread start per job, std::thread):");
-    for (workers, jobs) in [(4, 50), (32, 50), (4, 500), (32, 500)] {
-        bench_pool(workers, jobs);
-    }
+    [(4, 50), (32, 50), (4, 500), (32, 500)]
+        .into_iter()
+        .for_each(|(workers, jobs)| bench_pool(workers, jobs));
     println!("loop with stub ports (zero-cost closures), release build expected:");
-    for (tasks, workers, runs) in [(50, 4, 200), (50, 32, 200), (500, 4, 40), (500, 32, 40)] {
-        bench_loop(tasks, workers, runs);
-    }
+    [(50, 4, 200), (50, 32, 200), (500, 4, 40), (500, 32, 40)]
+        .into_iter()
+        .for_each(|(tasks, workers, runs)| bench_loop(tasks, workers, runs));
     bench_primitives();
     println!("\nloadavg at end: {}", loadavg());
 }

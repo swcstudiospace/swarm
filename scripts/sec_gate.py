@@ -23,6 +23,9 @@ import os
 import re
 import sys
 import time
+import tomllib
+from functools import partial
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -30,16 +33,19 @@ from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import check_per_target_keys, gate_verdict, issue_gate, load_per_target  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".vue", ".svelte"}
 IAC_EXTS = {".tf", ".yaml", ".yml"}
+# Source and config files are scanned whatever their encoding (the rules are ASCII); other files that are not UTF-8 are binary.
+TEXT_EXTS = CODE_EXTS | IAC_EXTS | {".json", ".toml", ".ini", ".cfg", ".conf", ".env", ".properties", ".xml", ".sh"}
 SECRET_RULES = [(n, re.compile(p)) for n, p in (
     ("aws-access-key", r"\bAKIA[0-9A-Z]{16}\b"), ("github-token", r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"),
     ("slack-token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}"), ("stripe-live-key", r"\bsk_live_[0-9a-zA-Z]{24,}"),
     ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"), ("private-key", r"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY( BLOCK)?-----"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-    ("aws-secret-key", r"(?i)aws_secret_access_key\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})"),
-    ("generic-credential", r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]"))]
+    ("aws-secret-key", r"(?i)aws_secret_access_key['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})"),
+    ("generic-credential", r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{16,})['\"]"))]
 PLACEHOLDER_RE = re.compile(r"(?i)example|placeholder|xxx|changeme|dummy|redacted|<[^>]*>|\$\{|\{\{|your[_-]|\.\.\.|…|\*{3}|sample|fake")
 SAST_RULES = [(n, re.compile(p), exts, sev) for n, p, exts, sev in (
     ("py.eval-exec", r"\b(eval|exec)\(\s*[^'\")\s]", {".py"}, "major"),
@@ -54,6 +60,7 @@ IAC_RULES = [(n, re.compile(p), sev) for n, p, sev in (
     ("iac.host-network", r"host(Network|PID|IPC)\s*[:=]\s*true", "major"),
     ("iac.priv-escalation", r"allowPrivilegeEscalation\s*:\s*true|runAsUser\s*:\s*0\b", "minor"))]
 COMMENT_RE = re.compile(r"^\s*(#|//|/\*|\*|--)")
+_NON_SPACE = re.compile(r"\S")
 MAX_SCAN_BYTES = 2_000_000  # an in-scope text file strictly larger than this is not read; it is scan-incomplete
 PREFIX_BYTES = 8192  # bytes read from a file's head to decide it binary before the size check
 AUDITS = [  # (name, manifest globs, binary, command)
@@ -94,9 +101,8 @@ def resolve_subject_paths(root: Path, raw_paths: list[str] | None) -> list[Path]
     if not raw_paths:
         return None
     root_resolved = root.resolve()
-    resolved: list[Path] = []
-    seen: set[Path] = set()
-    for raw in raw_paths:
+
+    def subject(raw: str) -> Path:
         if not isinstance(raw, str) or not raw.strip():
             raise SwarmError(ErrorCode.E_INPUT, "--path requires a non-empty path relative to --root")
         candidate = Path(raw)
@@ -112,10 +118,9 @@ def resolve_subject_paths(root: Path, raw_paths: list[str] | None) -> list[Path]
             raise SwarmError(ErrorCode.E_INPUT, f"--path {raw!r} leaves the repository root")
         if not target.exists():
             raise SwarmError(ErrorCode.E_INPUT, f"--path {raw!r} does not exist under {root_resolved}")
-        if target not in seen:
-            seen.add(target)
-            resolved.append(target)
-    return resolved
+        return target
+
+    return list(dict.fromkeys(map(subject, raw_paths)))
 
 
 def _path_in_scopes(path: Path, scopes: list[Path]) -> bool:
@@ -123,27 +128,25 @@ def _path_in_scopes(path: Path, scopes: list[Path]) -> bool:
         resolved = path.resolve()
     except OSError:
         return False
-    for scope in scopes:
-        if resolved == scope or (scope.is_dir() and resolved.is_relative_to(scope)):
-            return True
-    return False
+    return any(resolved == scope or (scope.is_dir() and resolved.is_relative_to(scope)) for scope in scopes)
 
 
 def _iter_scoped(root: Path, scopes: list[Path]):
-    """Files the whole-tree walk would yield under scopes, plus an explicit file the walk skips."""
+    """The explicit files among scopes, and the files a walk rooted at each scope directory yields."""
     seen: set[Path] = set()
-    for scope in scopes:
-        candidates = [scope] if scope.is_file() else iter_files(scope)
-        for path in candidates:
-            try:
-                key = path.resolve()
-            except OSError:
-                continue
-            if key in seen:
-                continue
-            seen.add(key)
-            yield path
 
+    def unseen(path: Path) -> bool:
+        try:
+            key = path.resolve()
+        except OSError:
+            return False
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
+
+    yield from filter(unseen, chain.from_iterable(
+        [scope] if scope.is_file() else iter_files(scope) for scope in scopes))
 
 
 def scan_files(root: Path, self_path: Path, scopes: list[Path] | None = None) -> tuple[list[dict], dict]:
@@ -154,13 +157,40 @@ def scan_files(root: Path, self_path: Path, scopes: list[Path] | None = None) ->
         findings.append(make_finding(fid(kind, rule, loc), sev, kind, f"{rule}: {summary}", evidence=evidence,
                                      location=loc, ac_ref=cwe, owner_suggestion="A05"))
 
-    files = iter_files(root) if scopes is None else _iter_scoped(root, scopes)
-    for p in files:
+    def report_secret(name: str, match: re.Match[str], loc: str) -> None:
+        val = match.group(match.lastindex) if name in ("generic-credential", "aws-secret-key") else match.group(0)
+        # The placeholder test runs on the captured value. A placeholder word elsewhere on the line, such as a
+        # comment that says `example`, does not make a real token a placeholder.
+        if PLACEHOLDER_RE.search(val):
+            return
+        if name == "generic-credential" and (_entropy(val) < 3.2 or val.isalpha()):
+            return
+        add(name, "critical", "secrets", "credential material committed (value redacted)", loc,
+            evidence=f"value not recorded ({len(val)} chars)", cwe="CWE-798")
+
+    def report_sast(name: str, sev: str, loc: str, line: str) -> None:
+        if name == "sql.string-build" and ("?" in line or "%s" in line):
+            sev = "minor"  # parameterised values, dynamic identifiers only
+        add(name, sev, "sast", "dangerous pattern", loc, evidence=line.strip()[:160],
+            cwe={"sql.string-build": "CWE-89", "js.inner-html": "CWE-79", "py.pickle-load": "CWE-502",
+                 "py.yaml-unsafe-load": "CWE-502"}.get(name, "CWE-94"))
+
+    def scan_line(rel: str, ext: str, no: int, line: str) -> None:
+        loc = f"{rel}:{no}"
+        kernel.each_star(report_secret, [(name, m, loc) for name, rx in SECRET_RULES if (m := rx.search(line))])
+        if ext in CODE_EXTS and not COMMENT_RE.match(line):
+            kernel.each_star(report_sast, [(name, sev, loc, line) for name, rx, exts, sev in SAST_RULES
+                                           if ext in exts and rx.search(line)])
+        if ext in IAC_EXTS and not COMMENT_RE.match(line):
+            kernel.each_star(add, [(name, sev, "iac", "insecure infrastructure setting", loc, line.strip()[:160], "CWE-284")
+                                   for name, rx, sev in IAC_RULES if rx.search(line)])
+
+    def scan_file(p: Path) -> None:
         if p.resolve() == self_path:
-            continue
-        if _binary_prefix(p):
-            continue
+            return
         rel, ext = p.relative_to(root).as_posix(), p.suffix
+        if ext not in TEXT_EXTS and not p.name.startswith(".env") and _binary_prefix(p):
+            return
         size = p.stat().st_size
         if size > MAX_SCAN_BYTES:
             # An in-scope text file over the cap is not read: it is one major scan-incomplete finding (AGENTS.md doctrine).
@@ -168,38 +198,17 @@ def scan_files(root: Path, self_path: Path, scopes: list[Path] | None = None) ->
                                          f"scan-incomplete: scan incomplete, status is fail until every in-scope input is analysed: {rel} is {size} bytes, over the {MAX_SCAN_BYTES}-byte scan cap",
                                          evidence=f"{size} bytes exceeds the {MAX_SCAN_BYTES}-byte scan cap; not analysed",
                                          location=rel))
-            continue
+            return
         try:
-            text = p.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
-            continue
-        for no, line in enumerate(text.splitlines(), 1):
-            loc = f"{rel}:{no}"
-            for name, rx in SECRET_RULES:
-                m = rx.search(line)
-                if not m:
-                    continue
-                val = m.group(m.lastindex) if name in ("generic-credential", "aws-secret-key") else m.group(0)
-                # The placeholder test runs on the captured value. A placeholder word elsewhere on the line, such as a
-                # comment that says `example`, does not make a real token a placeholder.
-                if PLACEHOLDER_RE.search(val):
-                    continue
-                if name == "generic-credential" and (_entropy(val) < 3.2 or val.isalpha()):
-                    continue
-                add(name, "critical", "secrets", "credential material committed (value redacted)", loc,
-                    evidence=f"value not recorded ({len(val)} chars)", cwe="CWE-798")
-            if ext in CODE_EXTS and not COMMENT_RE.match(line):
-                for name, rx, exts, sev in SAST_RULES:
-                    if ext in exts and rx.search(line):
-                        if name == "sql.string-build" and ("?" in line or "%s" in line):
-                            sev = "minor"  # parameterised values, dynamic identifiers only
-                        add(name, sev, "sast", "dangerous pattern", loc, evidence=line.strip()[:160],
-                            cwe={"sql.string-build": "CWE-89", "js.inner-html": "CWE-79", "py.pickle-load": "CWE-502",
-                                 "py.yaml-unsafe-load": "CWE-502"}.get(name, "CWE-94"))
-            if ext in IAC_EXTS and not COMMENT_RE.match(line):
-                for name, rx, sev in IAC_RULES:
-                    if rx.search(line):
-                        add(name, sev, "iac", "insecure infrastructure setting", loc, evidence=line.strip()[:160], cwe="CWE-284")
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            findings.append(make_finding(fid("secrets", "scan-incomplete", rel), "major", "secrets",
+                                         f"scan-incomplete: scan incomplete, status is fail until every in-scope input is analysed: {rel} could not be read",
+                                         evidence=f"{type(exc).__name__}; not analysed", location=rel))
+            return
+        kernel.each_star(partial(scan_line, rel, ext), enumerate(text.splitlines(), 1))
+
+    kernel.each(scan_file, iter_files(root) if scopes is None else _iter_scoped(root, scopes))
     return findings, seen
 
 
@@ -211,45 +220,114 @@ def _audit_env() -> dict[str, str]:
             if key in BINARY_ENV_NAMES or key == "XDG_CONFIG_HOME" or key.startswith("LC_")}
 
 
+def _declares_dependencies(pyproject: Path) -> bool:
+    """False for a pyproject.toml that only configures tools. One that cannot be read or parsed is left to pip-audit to refuse."""
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return "project" in data or "poetry" in data.get("tool", {})
+
+
+def _audit_commands(name: str, root: Path, cmd: list[str]) -> list[list[str]]:
+    """A bare `pip-audit` audits its own Python environment, so it is pointed at the repository's manifests."""
+    if name != "pip-audit":
+        return [cmd]
+    requirements = sorted(p.name for p in root.glob("requirements*.txt"))
+    commands = [cmd + [arg for req in requirements for arg in ("-r", req)]] if requirements else []
+    pyproject = root / "pyproject.toml"
+    if pyproject.exists() and _declares_dependencies(pyproject):
+        commands.append(cmd + ["."])
+    return commands
+
+
+def _govulncheck_counts(out: str) -> tuple[int, int]:
+    """(called, uncalled) distinct vulnerabilities in `govulncheck -json`, a stream of indented objects. A finding whose
+    first trace frame names a function is called. ValueError on output that is not such a stream."""
+    decoder = json.JSONDecoder()
+    seen, called = set(), set()
+
+    def read_message(at: int):
+        start = _NON_SPACE.search(out, at)
+        if start is None:
+            return kernel.Land((len(called), len(seen - called)))
+        message, end = decoder.raw_decode(out, start.start())
+        finding = message.get("finding") if isinstance(message, dict) else None
+        if isinstance(finding, dict):
+            osv, trace = finding.get("osv"), finding.get("trace")
+            if not isinstance(osv, str):
+                raise ValueError("a govulncheck finding has no osv id")
+            seen.add(osv)
+            if isinstance(trace, list) and trace and isinstance(trace[0], dict) and trace[0].get("function"):
+                called.add(osv)
+        return end
+
+    return kernel.drive(read_message, 0)
+
+
+def _audit_counts(name: str, out: str) -> tuple[int, int, int, int]:
+    """(critical, high, other, known-exploited) of one audit tool run."""
+    crit, high, other, kev = 0, 0, 0, 0
+    if name == "govulncheck":
+        try:
+            high, other = _govulncheck_counts(out)
+        except (ValueError, TypeError):
+            high = 1  # the audit did not complete (incl. a non-string/missing osv): fail closed as one major
+        return crit, high, other, kev
+    try:
+        data = json.loads(out) if out.strip().startswith(("{", "[")) else None
+    except json.JSONDecodeError:
+        data = None
+    if name == "npm-audit" and data:
+        v = data.get("metadata", {}).get("vulnerabilities", {})
+        crit, high, other = v.get("critical", 0), v.get("high", 0), v.get("moderate", 0) + v.get("low", 0)
+    elif name == "pip-audit" and data:
+        reports = [json.dumps(vuln).lower()
+                   for d in (data.get("dependencies", data) if isinstance(data, dict) else data)
+                   for vuln in d.get("vulns", [])]
+        high += len(reports)
+        kev += sum("kev" in report or "exploited" in report for report in reports)
+    elif name == "cargo-audit" and data:
+        crit = data.get("vulnerabilities", {}).get("count", 0)
+    return crit, high, other, kev
+
+
 def dep_audit(root: Path, timeout: int, scopes: list[Path] | None = None) -> tuple[list[dict], dict]:
     findings, runs = [], {}
-    for name, globs, binary, cmd in AUDITS:
+
+    def audit(name: str, globs: tuple[str, ...], binary: str, cmd: list[str]) -> None:
         if scopes is None:
             if not any(list(root.glob(g)) for g in globs):
-                continue
+                return
         elif not any(_path_in_scopes(p, scopes) for g in globs for p in root.glob(g)):
-            continue
+            return
+        commands = _audit_commands(name, root, cmd)
+        if not commands:
+            runs[name] = "skipped:no-dependencies"
+            return
         if not which(binary):
             runs[name] = "skipped:tool-missing"
-            continue
-        try:
-            proc = sh(cmd, cwd=root, timeout=timeout, env=_audit_env())
-        except Exception as e:  # noqa: BLE001 - timeout etc. ⇒ fail-closed advisory
-            runs[name] = "fail"
-            findings.append(make_finding(fid("deps", name, "run"), "major", "deps", f"{name} did not complete: {e}"))
-            continue
-        crit, high, other, kev, out = 0, 0, 0, 0, proc.stdout
-        try:
-            data = json.loads(out) if out.strip().startswith(("{", "[")) else None
-        except json.JSONDecodeError:
-            data = None
-        if name == "npm-audit" and data:
-            v = data.get("metadata", {}).get("vulnerabilities", {})
-            crit, high, other = v.get("critical", 0), v.get("high", 0), v.get("moderate", 0) + v.get("low", 0)
-        elif name == "pip-audit" and data:
-            for d in (data.get("dependencies", data) if isinstance(data, dict) else data):
-                for vuln in d.get("vulns", []):
-                    high += 1
-                    kev += int("kev" in json.dumps(vuln).lower() or "exploited" in json.dumps(vuln).lower())
-        elif name == "cargo-audit" and data:
-            crit = data.get("vulnerabilities", {}).get("count", 0)
-        elif name == "govulncheck":
-            high = sum(1 for ln in out.splitlines() if '"finding"' in ln and '"trace"' in ln)
-        if proc.returncode != 0 and not (crit or high or other):
-            # P4-01/P4-02: a non-zero exit that counts no vulnerability did not complete the audit (npm's {"error": ...}
-            # JSON, a govulncheck load failure with no finding lines): fail closed, as an unparseable run does.
-            high = 1
-        runs[name] = "pass" if not (crit or high or other) else "fail"
+            return
+
+        def run_audit(argv: list[str]) -> tuple[tuple[int, int, int, int], str] | None:
+            try:
+                proc = sh(argv, cwd=root, timeout=timeout, env=_audit_env())
+            except Exception as e:  # noqa: BLE001 - timeout etc. ⇒ fail-closed advisory
+                findings.append(make_finding(fid("deps", name, "run"), "major", "deps", f"{name} did not complete: {e}"))
+                return None
+            counts = _audit_counts(name, proc.stdout)
+            if proc.returncode != 0 and not any(counts[:3]):
+                # P4-01/P4-02: a non-zero exit that counts no vulnerability did not complete the audit (npm's {"error": ...}
+                # JSON, a govulncheck load failure with no finding): fail closed, as an unparseable run does.
+                counts = (0, 1, 0, 0)
+            return counts, proc.stdout
+
+        results = [run_audit(argv) for argv in commands]
+        completed = [result for result in results if result is not None]
+        incomplete = len(completed) < len(results)
+        crit, high, other, kev = map(sum, zip((0, 0, 0, 0), *(counts for counts, _ in completed)))
+        out = "".join(stdout for _, stdout in completed)
+        runs[name] = "fail" if incomplete or crit or high or other else "pass"
         if kev or crit:
             findings.append(make_finding(fid("deps", name, "critical"), "blocker" if kev else "critical", "deps",
                                          f"{name}: {crit} critical{' / KEV-listed' if kev else ''} vulnerabilities", evidence=out[-600:]))
@@ -257,6 +335,8 @@ def dep_audit(root: Path, timeout: int, scopes: list[Path] | None = None) -> tup
             findings.append(make_finding(fid("deps", name, "high"), "major", "deps", f"{name}: {high} high vulnerabilities", evidence=out[-600:]))
         elif other:
             findings.append(make_finding(fid("deps", name, "other"), "minor", "deps", f"{name}: {other} moderate/low advisories", evidence=out[-600:]))
+
+    kernel.each_star(audit, AUDITS)
     return findings, runs
 
 
@@ -267,19 +347,21 @@ def apply_allow_list(findings: list[dict], path: str | None) -> tuple[list[dict]
     try:
         raw = json.loads(Path(path).read_text())
         entries = raw.get("allow", raw) if isinstance(raw, dict) else raw
-        for e in entries:
+
+        def admit(e) -> None:
             e = {"id": e} if isinstance(e, str) else e
             if not e.get("justification"):
                 raise SwarmError(ErrorCode.E_POLICY, f"allow-list entry {e.get('id')} lacks a justification")
             if e.get("expires") and time.strptime(e["expires"], "%Y-%m-%d") < time.gmtime():
                 expired.append((e["id"], e["expires"]))
-                continue
+                return
             allow[e["id"]] = e["justification"]
+
+        kernel.each(admit, entries)
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         raise SwarmError(ErrorCode.E_INPUT, f"allow-list {path} is malformed ({type(exc).__name__})") from exc
-    kept, suppressed = [], []
-    for f in findings:
-        (suppressed if f["id"] in allow else kept).append({**f, "justification": allow[f["id"]]} if f["id"] in allow else f)
+    kept = [f for f in findings if f["id"] not in allow]
+    suppressed = [{**f, "justification": allow[f["id"]]} for f in findings if f["id"] in allow]
     # P4-26: an expired suppression no longer applies; the info finding names the entry that lapsed
     kept += [make_finding(fid("allow-list", "expired", str(entry_id)), "info", "allow-list",
                           f"allow-list entry {entry_id} expired on {expires}; its suppression no longer applies")
@@ -300,14 +382,17 @@ def run(args, ctx) -> dict:
     dep_findings, runs = dep_audit(ctx.root, args.timeout, scopes)
     findings += dep_findings
     if args.strict:
-        for name, state in runs.items():
-            if state.startswith("skipped"):
-                findings.append(make_finding(fid("deps", name, "missing"), "major", "deps", f"{name} unavailable ({state}); fail-closed under --strict"))
+        findings.extend(
+            make_finding(fid("deps", name, "missing"), "major", "deps", f"{name} unavailable ({state}); fail-closed under --strict")
+            for name, state in runs.items()
+            if state == "skipped:tool-missing"
+        )
     findings, suppressed = apply_allow_list(findings, args.allow_list)
     blocking = {"major", "critical", "blocker"}
-    for kind in ("secrets", "sast", "iac"):
-        hits = [f for f in findings if f["kind"] == kind and f["severity"] in blocking]
-        runs[kind] = "fail" if hits else ("pass" if counts[kind] or kind != "iac" else "skipped:no-iac")
+    runs.update(
+        (kind, "fail" if any(f["kind"] == kind and f["severity"] in blocking for f in findings)
+         else "pass" if counts[kind] or kind != "iac" else "skipped:no-iac")
+        for kind in ("secrets", "sast", "iac"))
     digest = "sha256:" + hashlib.sha256(json.dumps(sorted(f["id"] for f in findings + suppressed)).encode()).hexdigest()
     # D-13: the agent's per-target findings join the script's own findings on their target only; a target the
     # agent omits gets the script's findings alone

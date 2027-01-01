@@ -45,6 +45,7 @@ import hashlib
 import json
 import re
 from contextlib import nullcontext
+from itertools import chain, takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -55,6 +56,7 @@ from .errors import SwarmError, ErrorCode
 from .gates import BLOCKING_SEVERITY, SEVERITIES, derive_verdict
 from .schema import load_schema, validate
 from .taskstore import LEGAL_TRANSITIONS, TaskStore, TaskState as S
+from .continuum import kernel
 
 if TYPE_CHECKING:
     from .substrate_handoff import HandoffBridge
@@ -62,18 +64,27 @@ if TYPE_CHECKING:
 
 JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 SCHEMA_NAME = "task.result.v1"
+_STALE_ATTEMPT = "E-CONTRACT: result of an earlier attempt; the task has moved on"
 # Emitter callers differ: Ctx.emit takes `task_id=`; the batch reconcile emitter does not (reachable only with approve=False).
 Emit = Callable[..., object]
 
 
 def parse_result(text: str) -> dict[str, Any] | None:
     """Last parseable fenced ```json block, else the whole text as a bare JSON object."""
-    for raw in reversed(JSON_BLOCK.findall(text or "")):
+
+    def parse_block(raw: str) -> dict[str, Any] | None:
         try:
             parsed: dict[str, Any] = json.loads(raw)  # JSON_BLOCK captures one `{...}` object, so the parse is an object
             return parsed
         except json.JSONDecodeError:
-            continue
+            return None
+
+    blocks = JSON_BLOCK.findall(text or "")
+    # The last block almost always parses: try it before setting up a walk over the earlier ones.
+    if blocks and (block := parse_block(blocks.pop())) is not None:
+        return block
+    if (block := kernel.first(parse_block, reversed(blocks))) is not None:
+        return block
     try:
         obj = json.loads(text or "")
     except json.JSONDecodeError:
@@ -180,12 +191,11 @@ def _review_verdict_mismatch(store: TaskStore, task: dict[str, Any], result: dic
     if not failing or since is None:
         return []
     accused = targets if failing - set(targets) else sorted(failing)
-    out = []
-    for t in accused:
-        recorded = store.gate_verdict_value_since(t, gate=notes["gate"], gate_task_id=task["task_id"], since=since)
-        if recorded is not None and recorded != "fail":
-            out.append(t)
-    return sorted(out)
+    return sorted(
+        t for t in accused
+        if store.gate_verdict_value_since(t, gate=notes["gate"], gate_task_id=task["task_id"], since=since)
+        not in (None, "fail")
+    )
 
 
 # Severities that fail a review target (rev_gate's blocking set).
@@ -223,10 +233,12 @@ def _agent_verdict_feedback(store: TaskStore, task: dict[str, Any], result: dict
     if not gate:
         return
     verdicts = result.get("verdicts")
-    for target, v in (verdicts if isinstance(verdicts, dict) else {}).items():
-        if target not in notes.get("gate_for", []) or not agent_failed(v):
-            continue
-        store.append_feedback(target, {"gate": gate, "source": "agent", "findings": agent_findings(v)[0]})
+
+    def add_feedback(target: Any, v: Any) -> None:
+        if target in notes.get("gate_for", []) and agent_failed(v):
+            store.append_feedback(target, {"gate": gate, "source": "agent", "findings": agent_findings(v)[0]})
+
+    kernel.each_star(add_feedback, (verdicts if isinstance(verdicts, dict) else {}).items())
 
 
 class _GateRefused(SwarmError):
@@ -272,7 +284,8 @@ def _workbook_proof_error(task: dict[str, Any], result: dict[str, Any]) -> Swarm
     if not workbooks or result.get("state") != S.IN_REVIEW.value:
         return None
     digests = result.get("workbook_digests")
-    for path in workbooks:
+
+    def proof_error(path: Any) -> SwarmError | None:
         try:
             computed = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         except OSError:
@@ -282,7 +295,9 @@ def _workbook_proof_error(task: dict[str, Any], result: dict[str, Any]) -> Swarm
             return SwarmError(ErrorCode.E_CONTRACT,
                               f"workbook read proof missing or mismatched for {path}",
                               task_id=task["task_id"])
-    return None
+        return None
+
+    return kernel.first(proof_error, workbooks)
 
 
 def _dispatch_ticket_error(task: dict[str, Any]) -> SwarmError | None:
@@ -327,11 +342,13 @@ def _stored_keys(task: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _replay_reply(task: dict[str, Any], *, attempt: int, digest: str) -> str | None:
     """The reply the first application of this (task, attempt, digest) returned, or None when it was not applied."""
-    for e in _stored_keys(task):
-        if e.get("task_id") == task["task_id"] and e.get("attempt") == attempt and e.get("digest") == digest:
-            reply = e.get("reply")
-            return reply if isinstance(reply, str) else None
-    return None
+    applied = next(
+        (e for e in _stored_keys(task)
+         if e.get("task_id") == task["task_id"] and e.get("attempt") == attempt and e.get("digest") == digest),
+        None,
+    )
+    reply = None if applied is None else applied.get("reply")
+    return reply if isinstance(reply, str) else None
 
 
 def _record_key(store: TaskStore, tid: str, *, attempt: int, digest: str, reply: str) -> None:
@@ -352,18 +369,19 @@ def _usage_since(store: TaskStore, tid: str) -> float:
 
 def _usage_spent_elsewhere(store: TaskStore, task: dict[str, Any]) -> frozenset[str]:
     """`msg_id`s of the calls the plan's other tasks already spent: a call counts for one task only."""
-    spent: set[str] = set()
-    for _other_id, raw in store.conn.execute(
-        "SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id<>?",
-        (task["correlation_id"], task["task_id"]),
-    ):
+
+    def spent_ids(raw: str | None) -> list[object]:
         try:
             ids = (json.loads(raw) if raw else {}).get("tool_usage_spent")
         except ValueError:
-            ids = None
-        if isinstance(ids, list):
-            spent.update(str(i) for i in ids)
-    return frozenset(spent)
+            return []
+        return ids if isinstance(ids, list) else []
+
+    rows = store.conn.execute(
+        "SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id<>?",
+        (task["correlation_id"], task["task_id"]),
+    )
+    return frozenset(str(i) for i in chain.from_iterable(spent_ids(raw) for _other_id, raw in rows))
 
 
 def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, emit: Emit) -> list[dict[str, Any]]:
@@ -426,6 +444,17 @@ class UsageProbe:
             exclude=_usage_spent_elsewhere(self._store, task),
         )
         return len(calls)
+
+
+def _add_outputs(store: TaskStore, tid: str, result: dict[str, Any], agent_id: str) -> None:
+    """Record the result's `outputs` as artifacts produced by `agent_id`. The caller's write transaction is open."""
+
+    def add_output(o: Any) -> None:
+        store.add_artifact(tid, kind=o.get("kind", "artifact"), uri=o.get("uri", ""),
+                           version=str(o.get("version", "1")),
+                           digest=o.get("digest", ""), producer=agent_id)
+
+    kernel.each(add_output, result.get("outputs", []) or [])
 
 
 def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, result: dict[str, Any], meta: dict[str, Any],
@@ -500,6 +529,8 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
             kinds = [f["kind"] for f in intake_findings]
             sig = intake_gate.signature(intake_findings)
             with store.transaction():
+                if mode == "headless" and store.get(tid)["attempt"] != task["attempt"]:
+                    return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                 store.append_feedback(tid, {"gate": "intake", "source": "intake", "findings": intake_findings})
                 prior = store.get(tid)["notes_json"].get("intake_failures")
                 failures = dict(prior) if isinstance(prior, dict) else {}
@@ -545,14 +576,14 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                         err = _gate_result_error(store, fresh, result)
                         if err is not None:
                             raise err
+                    # a headless result belongs to the attempt that was dispatched, never to a newer one (as in reject)
+                    if mode == "headless" and fresh["attempt"] != task["attempt"]:
+                        return reject(store, tid, attempt=task["attempt"], reason=_STALE_ATTEMPT, mode=mode, emit=emit)
                     store.transition(tid, target, actor=agent_id, reason=reason)
                     store.set_notes(tid, result=result, meta=meta)
                     if workbook_steps_state is not None:
                         store.set_notes(tid, workbook_steps=workbook_steps_state)
-                    for o in result.get("outputs", []) or []:
-                        store.add_artifact(tid, kind=o.get("kind", "artifact"), uri=o.get("uri", ""),
-                                           version=str(o.get("version", "1")),
-                                           digest=o.get("digest", ""), producer=agent_id)
+                    _add_outputs(store, tid, result, agent_id)
                     if target is S.IN_REVIEW:
                         _agent_verdict_feedback(store, fresh, result)
                     new_state = store.get(tid)["state"]
@@ -574,10 +605,7 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                 store.set_notes(tid, result=result, meta=meta)
                 if workbook_steps_state is not None:
                     store.set_notes(tid, workbook_steps=workbook_steps_state)
-                for o in result.get("outputs", []) or []:
-                    store.add_artifact(tid, kind=o.get("kind", "artifact"), uri=o.get("uri", ""),
-                                       version=str(o.get("version", "1")),
-                                       digest=o.get("digest", ""), producer=agent_id)
+                _add_outputs(store, tid, result, agent_id)
                 new_state = store.get(tid)["state"]
                 if mode == "ingest":
                     _record_key(store, tid, attempt=fresh["attempt"], digest=digest, reply=new_state)
@@ -612,12 +640,8 @@ def _ancestors(task: dict[str, Any], rows: list[dict[str, Any]]) -> set[str]:
     by_id = {row["task_id"]: row for row in rows}
     seen: set[str] = set()
     frontier = list(task["depends_on"])
-    while frontier:
-        dep = frontier.pop()
-        if dep in seen or dep not in by_id:
-            continue
-        seen.add(dep)
-        frontier.extend(by_id[dep]["depends_on"])
+    # Pops newest-first, including what is pushed during the walk.
+    [(seen.add(dep), frontier.extend(by_id[dep]["depends_on"])) for dep in kernel.emit_while(lambda: frontier, lambda: (frontier.pop(),)) if dep not in seen and dep in by_id]  # type: ignore[func-returns-value]
     return seen
 
 
@@ -636,10 +660,9 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
     `stop_requested` (keyword-only, optional) is asked before each next IN_REVIEW target, never inside one: a target
     already admitted completes its transaction, packet, settlement and gate/rerun lineage first. Omitted, it is never
     called."""
-    notes_log = []
-    for t in store.list(correlation_id=corr, state=S.IN_REVIEW.value):
-        if stop_requested is not None and stop_requested():
-            break  # before the next target: every target already acted on is complete, lineage included
+    notes_log: list[str] = []
+
+    def reconcile_target(t: dict[str, Any]) -> None:
         tid = t["task_id"]
         latest = store.latest_verdicts(tid, verified_only=True)
         failing = [g for g in store.required_gates(tid) if latest.get(g, {}).get("verdict") == "fail"]
@@ -679,16 +702,20 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                 # a completed scan (a non-gate task that depends on the target: netchk, polchk, res) holds a result from the
                 # pre-rework artifact too, so it joins its lineage; the consumers that have not finished wait for its rerun
                 lineages: dict[str, list[dict[str, Any]]] = {}
-                for g in store.list(correlation_id=corr):
+
+                def join_lineage(g: dict[str, Any]) -> None:
                     if tid in g["notes_json"].get("gate_for", []) or (not g["notes_json"].get("gate") and tid in g["depends_on"]
                                                                       and not store.required_gates(g["task_id"])):
                         lineages.setdefault(RERUN_SUFFIX.sub("", g["task_id"]), []).append(g)
+
+                kernel.each(join_lineage, store.list(correlation_id=corr))
                 created: dict[str, tuple[str, set[str]]] = {}  # new rerun id → (its gate, its lineage's member ids)
-                for base, members in lineages.items():
+
+                def open_rerun(base: str, members: list[dict[str, Any]]) -> None:
                     g = max(members, key=_rerun_index)
                     if g["state"] not in (S.DONE.value, S.IN_REVIEW.value, S.APPROVED.value,
                                           S.CLAIMED.value, S.IN_PROGRESS.value):
-                        continue
+                        return
                     new_id = f"{base}.r{_rerun_index(g) + 1}"
                     store.create(task_id=new_id, correlation_id=corr, capability=g["capability"],
                                  title=g["title"].removesuffix(" (rerun)") + " (rerun)",
@@ -699,13 +726,16 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                     store.transition(new_id, S.VALIDATED)
                     store.transition(new_id, S.PLANNED, reason="gate rerun")
                     created[new_id] = (g["notes_json"].get("gate"), {m["task_id"] for m in members})
+
+                kernel.each_star(open_rerun, lineages.items())
                 # once every rerun of this rework exists: downstream of any lineage member waits for that lineage's
                 # rerun. A release-gate rerun (it reads the other gate reruns' verdicts and the rollout plan) waits for the
                 # other gate reruns and for the scan reruns upstream of it; a scan downstream of the release gate does not hold it
                 rows = store.list(correlation_id=corr)
-                for d in rows:
+
+                def await_reruns(d: dict[str, Any]) -> None:
                     if d["state"] == S.DONE.value:
-                        continue
+                        return
                     release_rerun = created.get(d["task_id"], ("", set()))[0] == "release"
                     upstream = _ancestors(d, rows) if release_rerun else set()
                     extra = [nid for nid, (gate, mids) in created.items()
@@ -714,7 +744,9 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                                   or (release_rerun and ((gate and gate != "release") or RERUN_SUFFIX.sub("", nid) in upstream)))]
                     if extra:
                         store.update(d["task_id"], depends_on=d["depends_on"] + extra)
-            continue
+
+                kernel.each(await_reruns, rows)
+            return
         # CR-01: a leased (CLAIMED/IN_PROGRESS) gate task of a required gate for this target has no accepted result
         # yet, or its result was refused (review verdict mismatch): a row it recorded may be contradicted, so hold
         # the target until that gate task's result is accepted
@@ -722,7 +754,7 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                   if tid in (g["notes_json"].get("gate_for") or [])
                   and g["state"] in (S.CLAIMED.value, S.IN_PROGRESS.value)}
         if leased.intersection(store.required_gates(tid)):
-            continue
+            return
         # T-05-11: the hold outlives the lease. A passing row counts only once the gate task that recorded it has an
         # accepted result, so a refused gate task ingested FAILED/BLOCKED, or moved FAILED → RETRY, never approves
         # its targets; its live lineage waits (no stall), an ESCALATED/CANCELLED issuer escalates below
@@ -733,14 +765,14 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                 emit("task.approval.skipped", {"task_id": tid, "reason": "advisory ingest: approval not attempted"},
                      task_id=tid)
                 notes_log.append(f"{tid}: advisory, approval not attempted")
-                continue
+                return
             with store.transaction():  # APPROVED without DONE would strand the task in APPROVED: both commit or neither
                 store.transition(tid, S.APPROVED, reason="all required gates pass")
                 store.transition(tid, S.DONE, reason="approved")
             notes_log.append(f"{tid}: DONE")
             if leases is not None:
                 leases.settle(tid)
-            continue
+            return
         # WR-08: a gate absent/expired/... with no gate task left to issue it would stall silently. Escalate once per
         # distinct stall (notes.gate_stall); no transition — A01 or a human decides.
         stall = _stalled_gates(store, t, reasons, corr)
@@ -750,4 +782,8 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                 emit("escalation.request", {"task_id": tid, "reason_code": "E-CONTRACT", "evidence": stall,
                                             "options": ["re-run gate", "human review", "cancel"]})
                 notes_log.append(f"{tid}: gate stall {stall} → escalation.request")
+
+    targets = store.list(correlation_id=corr, state=S.IN_REVIEW.value)
+    # asked before the next target: every target already acted on is complete, lineage included
+    kernel.each(reconcile_target, takewhile(lambda _: stop_requested is None or not stop_requested(), targets))
     return notes_log

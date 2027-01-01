@@ -23,13 +23,14 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from swarm.foreign_dispatch import OutboxSurface  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 
 def _now() -> datetime:
@@ -54,18 +55,26 @@ def _execute(surface: OutboxSurface, envelope: dict, args) -> bool:
     stop = threading.Event()
 
     def _beat() -> None:
-        while not stop.wait(max(1.0, ttl / 3.0)):
+        def beat(period: float) -> float | kernel.Land[None]:
+            if stop.wait(period):
+                return kernel.Land(None)
             surface.heartbeat(dispatch_id, name, now=_now())
+            return period
+
+        kernel.drive(beat, max(1.0, ttl / 3.0))
 
     beater = threading.Thread(target=_beat, daemon=True)
     beater.start()
     try:
         proc = subprocess.run([str(c) for c in command], cwd=str(args.workdir),
-                              capture_output=True, text=True, timeout=args.command_timeout)
+                              capture_output=True, text=True, errors="replace", timeout=args.command_timeout)
         output = (proc.stdout or "") + (proc.stderr or "")
         exit_code: int | None = proc.returncode
     except subprocess.TimeoutExpired:
         output = f"command timed out after {args.command_timeout}s"
+        exit_code = None
+    except OSError as exc:  # a missing or unrunnable binary is this dispatch's failure, not the worker's
+        output = f"command could not start: {exc}"
         exit_code = None
     finally:
         stop.set()
@@ -88,35 +97,43 @@ def _execute(surface: OutboxSurface, envelope: dict, args) -> bool:
     return True
 
 
+class _Poll(NamedTuple):
+    """The serve loop between passes: when to give up, and how many dispatches were served."""
+
+    deadline: float
+    served: int
+
+
 def run(args, ctx) -> dict[str, Any]:
     outbox = Path(args.outbox) if args.outbox else swarm_dir(ctx.root) / "foreign"
     if ctx.dry_run:
         return {"status": "ok", "outbox": str(outbox), "kind": args.kind, "served": 0,
                 "summary": f"dry-run: would serve {args.kind} dispatches from {outbox}"}
     surface = OutboxSurface(outbox)
-    deadline = time.monotonic() + args.max_wait_s
-    served = 0
-    while True:
-        worked = False
-        for dispatch_id in surface.list_dispatch_ids():
-            envelope = surface.envelope(dispatch_id)
-            if envelope is None:
-                continue
-            executor = envelope.get("executor") or {}
-            if executor.get("kind") != args.kind:
-                continue
-            if args.target is not None and executor.get("target") not in (None, args.target):
-                continue
-            if surface.status(dispatch_id, now=_now()) != "offered":
-                continue
-            if _execute(surface, envelope, args):
-                served += 1
-                worked = True
-        if args.once or time.monotonic() > deadline:
-            break
-        if worked:
-            deadline = time.monotonic() + args.max_wait_s
+
+    def serve(dispatch_id: str) -> bool:
+        envelope = surface.envelope(dispatch_id)
+        if envelope is None:
+            return False
+        executor = envelope.get("executor") or {}
+        if executor.get("kind") != args.kind:
+            return False
+        if args.target is not None and executor.get("target") not in (None, args.target):
+            return False
+        if surface.status(dispatch_id, now=_now()) not in ("offered", "expired"):
+            return False
+        return _execute(surface, envelope, args)
+
+    def poll(state: _Poll) -> _Poll | kernel.Land[int]:
+        worked = sum(map(serve, surface.list_dispatch_ids()))
+        served = state.served + worked
+        if args.once or time.monotonic() > state.deadline:
+            return kernel.Land(served)
+        deadline = time.monotonic() + args.max_wait_s if worked else state.deadline
         time.sleep(args.poll_s)
+        return _Poll(deadline, served)
+
+    served = kernel.drive(poll, _Poll(time.monotonic() + args.max_wait_s, 0))
     return {"status": "ok", "outbox": str(outbox), "kind": args.kind, "served": served,
             "summary": f"served {served} dispatch(es) from {outbox}"}
 

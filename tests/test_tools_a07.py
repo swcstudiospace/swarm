@@ -13,6 +13,7 @@ from swarm import tool_registry
 from swarm.tools.a07_tools import (
     data_explain_regression_check,
     data_lock_risk_scan,
+    data_not_null_default_check,
     data_reversible_pair_check,
     data_row_count_reconcile,
 )
@@ -53,6 +54,25 @@ def test_lock_scan_foreign_key_and_check_need_not_valid():
     result = data_lock_risk_scan({"sql": sql})
     assert kinds(result) == [("add-foreign-key-validating", 1), ("add-check-validating", 3)]
     assert result["statement_count"] == 4
+
+
+@pytest.mark.parametrize("sql, column", [
+    ("ALTER TABLE `orders` ADD COLUMN `status` VARCHAR(16) NOT NULL", "orders.status"),
+    ("ALTER TABLE [dbo].[orders] ADD [status] int NOT NULL", "dbo.orders.status"),
+    ('ALTER TABLE public."user-accounts" ADD COLUMN tenant_id uuid NOT NULL', "public.user-accounts.tenant_id"),
+    ('ALTER TABLE "order lines" ADD COLUMN "key" text NOT NULL', "order lines.key"),
+    ("ALTER TABLE `a``b` ADD COLUMN c int NOT NULL", "a`b.c"),
+    ("ALTER TABLE [a]]b] ADD c int NOT NULL", "a]b.c"),
+])
+def test_not_null_check_reads_quoted_identifiers(sql, column):
+    result = data_not_null_default_check({"sql": sql})
+    assert result["checked_columns"] == 1 and result["unsafe_columns"] == [column] and result["safe"] is False
+
+
+@pytest.mark.parametrize("table", ["`orders`", "[dbo].[orders]", 'public."user-accounts"'])
+def test_lock_scan_reads_quoted_identifiers(table):
+    sql = f"ALTER TABLE {table} ADD CONSTRAINT `fk user` FOREIGN KEY (user_id) REFERENCES users (id)"
+    assert kinds(data_lock_risk_scan({"sql": sql})) == [("add-foreign-key-validating", 1)]
 
 
 def test_lock_scan_set_not_null_and_multi_action_alter():

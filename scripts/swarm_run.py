@@ -69,6 +69,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -79,6 +80,7 @@ import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
 from contextlib import contextmanager, nullcontext
+from itertools import chain, count
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -87,13 +89,19 @@ sys.path.insert(0, str(ROOT))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
 from swarm.observability import emit_gsd_omp, stream_subagent_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
-from swarm.taskstore import TaskStore, TaskState as S  # noqa: E402
+from swarm.taskstore import LEGAL_TRANSITIONS, TaskStore, TaskState as S  # noqa: E402
 from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
 from swarm import loop_guard, tool_usage  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 from swarm import scheduler_delegate  # noqa: E402
+from swarm.dataplane import hooks as dataplane  # noqa: E402
+from swarm.dataplane import runner as dataplane_runner  # noqa: E402
+from swarm.dataplane.config import controller_secret, settings as dataplane_settings  # noqa: E402
+from swarm.dataplane.hedge import adopt_branch  # noqa: E402
+from swarm.dataplane.schema import record_state as dataplane_record_state  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
@@ -102,6 +110,7 @@ from swarm.results import (parse_result, validate_result, apply_result, reconcil
                            agent_failed, agent_findings, agent_verdict, UsageProbe)
 from swarm import memory as swarm_memory, nested_graphs, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
+from swarm.hook_trigger import CONTROL_SECRET_ENV  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
 from swarm.limiter import AimdLimiter, detect_rate_limit, env_seconds  # noqa: E402
 from swarm.retry import backoff_s, is_transient  # noqa: E402
@@ -183,16 +192,16 @@ def signer_deny_metadata(controller_env: dict[str, str]) -> str | None:
 
 
 def upstream_context(store: TaskStore, task: dict) -> str:
-    parts = []
-    for dep in task["depends_on"]:
+    def block(dep: str) -> str:
         d = store.get(dep)
         outs = "\n".join(f"  - {o['kind']}: {o['uri']} (v{o['version']})" for o in d["outputs"]) or "  - (no registered artifacts)"
         result = d["notes_json"].get("result") or {}
-        parts.append(
+        return (
             f"### {dep} — {d['title']} ({d['agent_id']}, {d['state']})\n{outs}\n"
             + (f"summary: {result.get('summary_md', '')[:1200]}" if result else "")
         )
-    return "\n".join(parts) or "(no upstream tasks)"
+
+    return "\n".join([block(dep) for dep in task["depends_on"]]) or "(no upstream tasks)"
 
 
 HANDOVER_DEP_CHARS = 1200  # per dependency: the same budget as the upstream summary above
@@ -208,10 +217,11 @@ def _handover_block(dep: str, doc: dict) -> str:
         return text if len(text) <= n else text[: n - 1] + "…"
 
     lines = [f"### {dep} ({doc.get('from_agent') or '?'} → {doc.get('to_agent') or '?'})", f"goal: {clip(doc.get('goal'))}"]
-    for key in ("remaining", "blockers", "open_questions", "constraints"):
+    def section(key: str) -> list[str]:
         items = [clip(i, 160) for i in (doc.get(key) or []) if i][:HANDOVER_LIST_MAX]
-        if items:
-            lines += [f"{key.replace('_', ' ')}:", *(f"- {i}" for i in items)]
+        return [f"{key.replace('_', ' ')}:", *(f"- {i}" for i in items)] if items else []
+
+    lines += [line for key in ("remaining", "blockers", "open_questions", "constraints") for line in section(key)]
     artifacts = [a for a in (doc.get("artifacts") or []) if isinstance(a, dict)][:HANDOVER_LIST_MAX]
     if artifacts:
         lines += [
@@ -239,9 +249,9 @@ def handover_section(task: dict, repo: Path) -> str:
     inspect_fn = getattr(handover, "inspect_handover", None)
     if inspect_fn is None:
         return ""
-    blocks: list[str] = []
     receiver = task.get("agent_id")
-    for dep in task["depends_on"]:
+
+    def usable_block(dep: str) -> str | None:
         try:
             # one inspection decides and supplies the document: the dependency's plan (correlation), staleness and the
             # receiver's own handover first (a task can hand over to several receivers, A15 and A14 of one release), the
@@ -249,9 +259,12 @@ def handover_section(task: dict, repo: Path) -> str:
             status, doc = inspect_fn(dep, root=repo, to_agent=receiver or None, correlation_id=task.get("correlation_id"))
         except (SwarmError, OSError, ValueError) as exc:
             _LOG.debug("handover of %s skipped (%s: %s)", dep, type(exc).__name__, exc)
-            continue
+            return None
         if (status or {}).get("status") in ("ok", "partial") and isinstance(doc, dict):
-            blocks.append(_handover_block(dep, doc))
+            return _handover_block(dep, doc)
+        return None
+
+    blocks = [found for dep in task["depends_on"] if (found := usable_block(dep)) is not None]
     if not blocks:
         return ""
     body = "\n".join(blocks)
@@ -805,7 +818,8 @@ def headless_command(
     controller_env = dict(os.environ)
     deny_metadata = signer_deny_metadata(controller_env) if runtime == "omp" else None
     env, _source, _problem = workspace.child_env(
-        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k != SIGNER_DENY_PATHS}, repo, agent["id"]
+        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k not in CONTROL_SECRET_ENV
+         and not controller_secret(k) and k != SIGNER_DENY_PATHS}, repo, agent["id"]
     )
     if deny_metadata is not None:
         env[SIGNER_DENY_PATHS] = deny_metadata
@@ -901,19 +915,22 @@ def omp_stream_text(stdout: str) -> tuple[str, dict]:
     text parts from the last terminal agent_end, plus — when the session yielded successfully — a trailing fenced
     json block of the yield data, so parse_result (last block wins) takes the yield payload first."""
     session_id, turns, end = None, 0, None
-    for line in stdout.splitlines():
+    def absorb(line: str) -> None:
+        nonlocal session_id, turns, end
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
-            continue
+            return
         if not isinstance(ev, dict):
-            continue
+            return
         if ev.get("type") == "session":
             session_id = ev.get("id")
         elif ev.get("type") == "turn_end":
             turns += 1
         elif ev.get("type") == "agent_end" and ev.get("isTerminal") is not False:
             end = ev
+
+    kernel.each(absorb, stdout.splitlines())
     meta = {"session_id": session_id, "total_cost_usd": None, "num_turns": turns, "is_error": True}
     if end is None:
         return "", meta
@@ -928,19 +945,17 @@ def omp_stream_text(stdout: str) -> tuple[str, dict]:
     )
     meta["total_cost_usd"] = sum(((m.get("usage") or {}).get("cost") or {}).get("total") or 0 for m in assistants)
     meta["is_error"] = last.get("stopReason") in ("error", "aborted")
-    for m in reversed(messages):
-        if m.get("role") != "toolResult" or m.get("toolName") != "yield":
-            continue
-        details = m.get("details")
+    yielded = next((m for m in reversed(messages) if m.get("role") == "toolResult" and m.get("toolName") == "yield"), None)
+    if yielded is not None:
+        details = yielded.get("details")
         details = details if isinstance(details, dict) else {}
-        if m.get("isError") is False and details.get("status") == "success":
+        if yielded.get("isError") is False and details.get("status") == "success":
             if isinstance(details.get("data"), dict):
                 text += f"\n```json\n{json.dumps(details['data'])}\n```"
         else:
             # D-02: an error yield fails the session, whatever json block the assistant text carries (WR-02)
-            meta["yield_error"] = details.get("error") or f"yield status={details.get('status')} isError={m.get('isError')}"
+            meta["yield_error"] = details.get("error") or f"yield status={details.get('status')} isError={yielded.get('isError')}"
             meta["is_error"] = True
-        break
     return text, meta
 
 
@@ -1034,13 +1049,21 @@ def _group_alive(pgid: int) -> bool:
 def _end_group(pgid: int, deadline: float) -> None:
     """Return once no process is left in the group, SIGKILLing what is still there at `deadline` (monotonic). The
     leader's exit proves nothing: a tool with its own pipes can outlive SIGTERM after its parent has gone."""
-    while _group_alive(pgid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    def linger(until: float) -> None:
+        """Wait until the group is empty or `until` (monotonic) has passed."""
+
+        def poll() -> bool | None:
+            if _group_alive(pgid) and time.monotonic() < until:
+                time.sleep(0.05)
+                return None
+            return True
+
+        kernel.unfold(poll)
+
+    linger(deadline)
     if _group_alive(pgid):
         kill_group(pgid, signal.SIGKILL)
-        settle = time.monotonic() + 2  # SIGKILL cannot be caught; what is left is the init process reaping orphans
-        while _group_alive(pgid) and time.monotonic() < settle:
-            time.sleep(0.05)
+        linger(time.monotonic() + 2)  # SIGKILL cannot be caught; what is left is the init process reaping orphans
         if _group_alive(pgid):
             _LOG.error("process group %s still alive after SIGKILL; left running", pgid)
 
@@ -1054,29 +1077,38 @@ def kill_sessions(grace: float = 5, reason: str = SHUTDOWN_REASON) -> None:
         _STOPPING.set()
         _stop_reason = reason
         sessions = list(_SESSIONS.values())
-    for group in sessions:
-        group.stop(reason, grace=grace)
+    kernel.each(lambda group: group.stop(reason, grace=grace), sessions)
     groups = [group.pgid for group in sessions]
     deadline = time.monotonic() + grace
-    while groups and time.monotonic() < deadline:
-        time.sleep(0.1)
-        groups = [g for g in groups if _group_alive(g)]
-    for pgid in groups:
-        kill_group(pgid, signal.SIGKILL)
+
+    def await_exit() -> bool | None:
+        nonlocal groups
+        if groups and time.monotonic() < deadline:
+            time.sleep(0.1)
+            groups = [g for g in groups if _group_alive(g)]
+            return None
+        return True
+
+    kernel.unfold(await_exit)
+    kernel.each(lambda pgid: kill_group(pgid, signal.SIGKILL), groups)
 
 
 def reap_group(proc: subprocess.Popen) -> tuple[str, str]:
     """SIGTERM the child's whole process group, SIGKILL it after STOP_GRACE_S; the partial (stdout, stderr).
     Waits for the leader, then for the group, bounded by STOP_GRACE_S: members still alive at that bound are SIGKILLed."""
     deadline = time.monotonic() + STOP_GRACE_S
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    def signal_and_collect(sig: int) -> tuple[str, str] | None:
         kill_group(proc.pid, sig)
         try:
             out = proc.communicate(timeout=STOP_GRACE_S)
         except subprocess.TimeoutExpired:
-            continue
+            return None
         _end_group(proc.pid, deadline)
         return out
+
+    collected = kernel.first(signal_and_collect, (signal.SIGTERM, signal.SIGKILL))
+    if collected is not None:
+        return collected
     proc.kill()  # a descendant that left the group still holds the pipes
     try:
         proc.wait(timeout=KILL_SETTLE_S)
@@ -1242,14 +1274,17 @@ def _drain(stream, parts: list[str], scan: StderrScan | None, tap: OmpActivity |
             except Exception:  # noqa: BLE001
                 _LOG.warning("activity feed failed", exc_info=True)
 
+    def read_piece() -> bool | None:
+        chunk = stream.read(4096)
+        if not chunk:
+            return True
+        text = decoder.decode(chunk)
+        if text:
+            seen(text)
+        return None
+
     try:
-        while True:
-            chunk = stream.read(4096)
-            if not chunk:
-                break
-            text = decoder.decode(chunk)
-            if text:
-                seen(text)
+        kernel.unfold(read_piece)
         tail = decoder.decode(b"", final=True)
         if tail:
             seen(tail)
@@ -1330,34 +1365,40 @@ def run_agent_headless(agent: dict, prompt: str, repo: Path, args, *, on_session
         threading.Thread(target=_drain, args=(proc.stdout, out_parts, None, tap, read_faults), daemon=True),
         threading.Thread(target=_drain, args=(proc.stderr, err_parts, scan, None, read_faults), daemon=True),
     ]
-    timed_out = False
     drains = pumps[1:]  # stdout and stderr; the leader's exit does not finish either while a tool holds the pipe
+
+    def session_end() -> str | None:
+        """One look at the running session: how it ended, or None after a short wait while it has not."""
+        if scan is not None and scan.hit.is_set():
+            group.kill()  # not stop(): this is not a lost lease, and the result is refused as E-POLICY below
+            return "extension"
+        if group.stopped:  # the lease keeper already signalled the group
+            return "stopped"
+        leader_done = proc.poll() is not None
+        drains_done = not any(pump.is_alive() for pump in drains)
+        # A tool that outlived the leader still holds the pipes. Wait for both drains, and if the task deadline
+        # arrives first, kill the group so close() reaps it instead of forgetting a live child.
+        if time.monotonic() >= deadline and not (leader_done and drains_done):
+            group.kill()
+            return "timeout"
+        if leader_done and drains_done:
+            return "exited"
+        if scan is not None:
+            scan.hit.wait(0.05)
+        else:
+            time.sleep(0.05)
+        return None
+
+    def join_pump(pump: threading.Thread) -> None:
+        if pump.ident is not None:  # join() raises on a thread that was never started
+            pump.join(timeout=STOP_GRACE_S + 2)
+
     try:
         if on_session is not None:
             on_session(group.stop)
-        for pump in pumps:
-            pump.start()
+        kernel.each(lambda pump: pump.start(), pumps)
         deadline = time.monotonic() + args.task_timeout
-        while True:
-            if scan is not None and scan.hit.is_set():
-                group.kill()  # not stop(): this is not a lost lease, and the result is refused as E-POLICY below
-                break
-            if group.stopped:  # the lease keeper already signalled the group
-                break
-            leader_done = proc.poll() is not None
-            drains_done = not any(pump.is_alive() for pump in drains)
-            # A tool that outlived the leader still holds the pipes. Wait for both drains, and if the task deadline
-            # arrives first, kill the group so close() reaps it instead of forgetting a live child.
-            if time.monotonic() >= deadline and not (leader_done and drains_done):
-                timed_out = True
-                group.kill()
-                break
-            if leader_done and drains_done:
-                break
-            if scan is not None:
-                scan.hit.wait(0.05)
-            else:
-                time.sleep(0.05)
+        timed_out = kernel.unfold(session_end) == "timeout"
         try:
             proc.wait(timeout=STOP_GRACE_S + 2)
         except subprocess.TimeoutExpired:
@@ -1367,9 +1408,7 @@ def run_agent_headless(agent: dict, prompt: str, repo: Path, args, *, on_session
             except subprocess.TimeoutExpired:
                 _LOG.warning("child pid %s did not exit after SIGKILL; abandoned", proc.pid)
     finally:
-        for pump in pumps:
-            if pump.ident is not None:  # join() raises on a thread that was never started
-                pump.join(timeout=STOP_GRACE_S + 2)
+        kernel.each(join_pump, pumps)
         if on_session is not None:
             on_session(None)
         group.close()
@@ -1410,6 +1449,8 @@ def dry_run_invocation(task: dict, agent: dict, repo: Path, sdir: Path, args) ->
     # for it before replay. When the agent has no credential, the runner's token is unset so replay does not borrow it.
     stripped = [
         *AGENT_SESSION_STRIPPED,
+        *CONTROL_SECRET_ENV,
+        *sorted(filter(controller_secret, os.environ)),
         *sorted(k for k in os.environ if workspace.carries_token(k) and (token is not None and k != workspace.TOKEN or token is None)),
     ]
     unset = " ".join(f"-u {k}" for k in stripped)
@@ -1436,14 +1477,15 @@ def canned_result(task: dict, agent: dict) -> str:
     if notes.get("gate"):
         fails = simulated_failures()
         verdicts = {}
-        for t in notes["gate_for"]:
+        def verdict_for(t: str) -> dict:
             if f"{t}:{notes['gate']}" in fails:
-                verdicts[t] = {
+                return {
                     "verdict": "fail",
                     "findings": [{"id": "SIM-1", "severity": "major", "kind": "functional", "summary": "simulated gate failure"}],
                 }
-            else:
-                verdicts[t] = {"verdict": "pass", "findings": []}
+            return {"verdict": "pass", "findings": []}
+
+        verdicts = {t: verdict_for(t) for t in notes["gate_for"]}
         payload = {
             "gate": notes["gate"],
             "task_id": task["task_id"],
@@ -1467,13 +1509,13 @@ def canned_result(task: dict, agent: dict) -> str:
             }
     workbooks = notes.get("required_workbooks") or []
     if workbooks:
-        digests = {}
-        for path in workbooks:
+        def digest_of(path: str) -> str | None:
             try:
-                digests[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                return hashlib.sha256(Path(path).read_bytes()).hexdigest()
             except OSError:
-                continue
-        payload["workbook_digests"] = digests
+                return None
+
+        payload["workbook_digests"] = {path: found for path in workbooks if (found := digest_of(path)) is not None}
     return f"dry-run\n```json\n{json.dumps(payload)}\n```"
 
 
@@ -1497,10 +1539,12 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
         str(repo),
         "--json",
     ]
-    for path in task["notes_json"].get("subject_paths") or []:
+    def path_args(path: str) -> tuple[str, str]:
         if gate not in ("review", "security"):
             raise SwarmError(ErrorCode.E_CONTRACT, "subject_paths only apply to review and security", task_id=task["task_id"])
-        cmd += ["--path", path]
+        return "--path", path
+
+    cmd += [part for path in task["notes_json"].get("subject_paths") or [] for part in path_args(path)]
 
     if per_target_findings is not None:
         cmd += ["--per-target-findings", str(per_target_findings)]
@@ -1533,11 +1577,10 @@ FINDINGS_GATES = ("review", "quality", "security")
 
 def _evidence_candidates(results: Path, tid: str, attempt: int, suffix: str):
     """Candidate evidence paths in order: the canonical name first, then `.r<n>` suffixes."""
-    yield results / f"{tid}.a{attempt}{suffix}"
-    n = 1
-    while True:
-        yield results / f"{tid}.a{attempt}.r{n}{suffix}"
-        n += 1
+    return chain(
+        (results / f"{tid}.a{attempt}{suffix}",),
+        (results / f"{tid}.a{attempt}.r{n}{suffix}" for n in count(1)),
+    )
 
 
 def evidence_path(sdir, tid: str, attempt: int, suffix: str = ".md") -> Path:
@@ -1547,10 +1590,7 @@ def evidence_path(sdir, tid: str, attempt: int, suffix: str = ".md") -> Path:
     and debug tooling list the directory. Single-threaded probe only: concurrent writers MUST use
     write_evidence, which reserves the path with O_EXCL instead of check-then-write."""
     results = Path(sdir) / "results"
-    for path in _evidence_candidates(results, tid, attempt, suffix):
-        if not path.exists():
-            return path
-    raise AssertionError("unreachable")
+    return next(path for path in _evidence_candidates(results, tid, attempt, suffix) if not path.exists())
 
 
 def write_evidence(sdir, tid: str, attempt: int, text: str | None, suffix: str = ".md") -> Path:
@@ -1563,15 +1603,16 @@ def write_evidence(sdir, tid: str, attempt: int, text: str | None, suffix: str =
         text = redact_text(text or "")
     results = Path(sdir) / "results"
     results.mkdir(parents=True, exist_ok=True)
-    for path in _evidence_candidates(results, tid, attempt, suffix):
+    def reserve(path: Path) -> Path | None:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            continue
+            return None
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text or "")
         return path
-    raise AssertionError("unreachable")
+
+    return kernel.first(reserve, _evidence_candidates(results, tid, attempt, suffix))  # endless: it always answers
 
 
 def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
@@ -1623,15 +1664,15 @@ def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
 
     stray = sorted(k for k in verdicts if k not in gate_for)
     unattributed = [normalize(f, failed) for k in stray for f, failed in entries(k, gate_for)]
-    per_target = {}
-    for target in gate_for:
-        findings, seen = [], set()
-        for f in [normalize(f, failed) for f, failed in entries(target, [target])] + unattributed:
-            key = json.dumps(f, sort_keys=True, default=str)
-            if key not in seen:
-                seen.add(key)
-                findings.append(f)
-        per_target[target] = findings
+    def deduplicated(target: str) -> list[dict]:
+        unique: dict[str, dict] = {}  # the first of equal findings stands, in first-seen order
+        kernel.each(
+            lambda f: unique.setdefault(json.dumps(f, sort_keys=True, default=str), f),
+            [normalize(f, failed) for f, failed in entries(target, [target])] + unattributed,
+        )
+        return list(unique.values())
+
+    per_target = {target: deduplicated(target) for target in gate_for}
     if coerced:
         emit("gate.findings.coerced", {"task_id": task["task_id"], "coerced": coerced})
     if synthesized:
@@ -1654,43 +1695,59 @@ def dispatchable(
     `stop_requested`, when given, is asked before each next task and before a FAILED task's retry or escalation is
     admitted. An admitted task finishes its transition, emit, packet and settlement; on a stop, the tasks gathered so
     far are returned and nothing more is admitted."""
+    dataplane.sweep(store)
     ready = [t for t in store.ready(corr) if t["task_id"] not in skip]
-    # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
-    for t in store.list(correlation_id=corr, state=S.IN_PROGRESS.value):
-        if stop_requested is not None and stop_requested():
-            return ready
+
+    def stopping() -> bool:
+        return stop_requested is not None and stop_requested()
+
+    def admit_rework(t: dict) -> bool | None:
+        """True on a stop, which ends the whole admission; None to go on."""
+        if stopping():
+            return True
         if t["task_id"] not in skip and t["notes_json"].get("running") is None and store.deps_satisfied(t):
             ready.append(t)
-    for t in store.list(correlation_id=corr, state=S.FAILED.value):
-        if stop_requested is not None and stop_requested():
-            return ready
-        if t["task_id"] in skip:
-            continue
+        return None
+
+    def escalate(tid: str) -> None:
+        leases = handoffs.leases if handoffs is not None else None
+        # FAILED normally released the lease already. If one remains, keep it until the escalation packet lands.
+        with leases.transition(tid) if leases is not None else nullcontext():
+            store.transition(tid, S.ESCALATED, reason="max_attempts reached")
+            emit(
+                "escalation.request",
+                {
+                    "task_id": tid,
+                    "reason_code": "E-CONTRACT",
+                    "evidence": ["max_attempts reached"],
+                    "options": ["human review", "cancel", "re-plan"],
+                },
+            )
+            if handoffs is not None:
+                failed = [h["reason"] for h in store.history(tid) if h["to_state"] == S.FAILED.value]
+                handoffs.escalated(
+                    tid, reason="max_attempts reached" + (f"; last failure: {failed[-1]}" if failed and failed[-1] else "")
+                )
+            if leases is not None:
+                leases.settle(tid)
+
+    def admit_failed(t: dict) -> bool | None:
+        if stopping():
+            return True
+        if t["task_id"] in skip or dataplane.holds_retry(store, t):
+            return None
+        t = store.get(t["task_id"])  # a released quarantine raises the ceiling
         if t["attempt"] < t["max_attempts"]:
             store.transition(t["task_id"], S.RETRY, reason="auto-retry")
             ready.append(store.get(t["task_id"]))
         else:
-            tid = t["task_id"]
-            leases = handoffs.leases if handoffs is not None else None
-            # FAILED normally released the lease already. If one remains, keep it until the escalation packet lands.
-            with leases.transition(tid) if leases is not None else nullcontext():
-                store.transition(tid, S.ESCALATED, reason="max_attempts reached")
-                emit(
-                    "escalation.request",
-                    {
-                        "task_id": tid,
-                        "reason_code": "E-CONTRACT",
-                        "evidence": ["max_attempts reached"],
-                        "options": ["human review", "cancel", "re-plan"],
-                    },
-                )
-                if handoffs is not None:
-                    failed = [h["reason"] for h in store.history(tid) if h["to_state"] == S.FAILED.value]
-                    handoffs.escalated(
-                        tid, reason="max_attempts reached" + (f"; last failure: {failed[-1]}" if failed and failed[-1] else "")
-                    )
-                if leases is not None:
-                    leases.settle(tid)
+            escalate(t["task_id"])
+        return None
+
+    # rework tasks sit in IN_PROGRESS with no running session; treat them as ready too
+    if kernel.first(admit_rework, store.list(correlation_id=corr, state=S.IN_PROGRESS.value)):
+        return ready
+    kernel.first(admit_failed, store.list(correlation_id=corr, state=S.FAILED.value))
     return ready
 
 
@@ -1737,16 +1794,18 @@ def _cost_samples(store) -> dict[str, list[float]]:
         rows = store.list()
     except Exception:
         return {}
-    for task in rows:
+    def sample(task) -> None:
         try:
             if task.get("state") not in _COST_TERMINAL_STATES:
-                continue
+                return
             duration = float(task.get("updated_at") or 0) - float(task.get("created_at") or 0)
             if duration < 0:
-                continue
+                return
             samples.setdefault(_cost_archetype(task), []).append(duration)
         except Exception:  # noqa: BLE001 - one bad row never poisons the distribution
-            continue
+            return
+
+    kernel.each(sample, rows)
     return samples
 
 
@@ -1754,9 +1813,8 @@ def _cost_is_thin(dists, needed: set[str], samples: dict[str, list[float]], min_
     """Thin-data reason, or None when every wave archetype has governing history."""
     if isinstance(dists, dict) and dists.get("thin"):
         return "thin-history"
-    for archetype in needed:
-        if len(samples.get(archetype) or []) < min_samples:
-            return "thin-history"
+    if any(len(samples.get(archetype) or []) < min_samples for archetype in needed):
+        return "thin-history"
     return None
 
 
@@ -1789,12 +1847,9 @@ def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], 
         return None, None, {"mode": "point", "reason": "distributions-failed",
                             "error": type(exc).__name__, "samples": counts}
     # by_id maps task_id -> (task, agent); the archetype comes from the task dict.
-    needed = set()
-    for task_id in ids:
-        pair = by_id.get(task_id)
-        task = pair[0] if isinstance(pair, (tuple, list)) else pair
-        if isinstance(task, dict):
-            needed.add(_cost_archetype(task))
+    pairs = (by_id.get(task_id) for task_id in ids)
+    tasks = (pair[0] if isinstance(pair, (tuple, list)) else pair for pair in pairs)
+    needed = {_cost_archetype(task) for task in tasks if isinstance(task, dict)}
     thin = _cost_is_thin(dists, needed, samples, int(policy.get("min_samples") or _COST_MIN_SAMPLES))
     if thin is not None:
         return None, None, {"mode": "point", "reason": thin, "policy": policy, "samples": counts}
@@ -1847,11 +1902,11 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]], store=None) -> list[tupl
         from swarm import fabric as _fabric
         from swarm import runlog as _runlog
 
-        estimates: dict[str, Any] = {}
-        for task, _agent in batch:
-            entry = (task.get("notes_json") or {}).get("cost_estimate")
-            if entry is not None:
-                estimates[task["task_id"]] = entry
+        estimates: dict[str, Any] = {
+            task["task_id"]: entry
+            for task, _agent in batch
+            if (entry := (task.get("notes_json") or {}).get("cost_estimate")) is not None
+        }
         ordered_ids, predicted = _fabric.order_wave([t["task_id"] for t, _a in batch], estimates)
         by_id = {t["task_id"]: pair for pair in batch for t in [pair[0]]}
         cost_info: dict[str, Any] | None = None
@@ -1918,67 +1973,87 @@ def select_batch(
     batch, waiting, slots, replicas = [], [], max_parallel, dict(running or {})
     skip = skipped if skipped is not None else {}
     open_tid: str | None = None  # the candidate holding a claim or lease that has not joined batch yet
-    try:
-        for t in ready:
-            if stop_requested is not None and stop_requested():
-                break
-            tid = t["task_id"]
-            if slots <= 0:
-                skip.setdefault(tid, "no-free-slot")
-                continue
+    def consider(t: dict) -> bool | None:
+        """Select `t`, or leave it waiting. True ends the selection (a stop); None goes on to the next candidate."""
+        nonlocal slots, open_tid
+        if stop_requested is not None and stop_requested():
+            return True
+        tid = t["task_id"]
+        if slots <= 0:
+            skip.setdefault(tid, "no-free-slot")
+            return None
+        try:
+            owner = dataplane.assignee(store, t)
             try:
-                agent = resolve_agent(t)
+                agent = get_agent(owner) if owner else resolve_agent(t)
             except (KeyError, IndexError):
-                store.transition(tid, S.BLOCKED, reason="no agent for capability")
-                slots -= 1
-                continue
-            ceiling = max(1, int(agent.get("max_parallel") or 1))
-            if replicas.get(agent["id"], 0) >= ceiling:
-                skip[tid] = f"class-ceiling:{agent['id']}"
-                continue  # a later task of another class can still take a free global slot
-            if claims is not None:
-                try:
-                    wanted = parse_claims(t["notes_json"])
-                except ValueError as e:
-                    store.transition(tid, S.BLOCKED, reason=f"E-INPUT: invalid notes.claims: {e}"[:500])
-                    slots -= 1
-                    continue
-                taken = claims.acquire(tid, wanted)
-                if not taken.ok:
-                    skip[tid] = f"claim-conflict:{taken.conflicts[0].owner}"
-                    continue
-            open_tid = tid
-            if stop_requested is not None and stop_requested():  # stopped before any lease: nothing of this one is held
-                if claims is not None:
-                    claims.release(tid)
-                break
-            if leases is not None:
-                claim = leases.acquire(t, agent["id"])
-                if not claim.dispatch:
-                    if claims is not None:
-                        claims.release(tid)
-                    holder = (claim.holder or {}).get("session_id")
-                    waiting.append(f"{tid}: {claim.status}" + (f" (held by {holder})" if holder else ""))
-                    skip[tid] = f"lease:{claim.status}"
-                    open_tid = None
-                    continue
-            if not take_agent_slot(replicas, agent["id"], ceiling):
-                if claims is not None:
-                    claims.release(tid)
-                skip[tid] = f"class-ceiling:{agent['id']}"
-                open_tid = None
-                continue
-            batch.append((t, agent))
-            open_tid = None
+                agent = resolve_agent(t)  # stale award owner (agent left the manifest): static routing may still serve it
+        except (KeyError, IndexError):
+            store.transition(tid, S.BLOCKED, reason="no agent for capability")
             slots -= 1
+            return None
+        ceiling = max(1, int(agent.get("max_parallel") or 1))
+        if replicas.get(agent["id"], 0) >= ceiling:
+            skip[tid] = f"class-ceiling:{agent['id']}"
+            return None  # a later task of another class can still take a free global slot
+        if claims is not None:
+            try:
+                wanted = parse_claims(t["notes_json"])
+            except ValueError as e:
+                store.transition(tid, S.BLOCKED, reason=f"E-INPUT: invalid notes.claims: {e}"[:500])
+                slots -= 1
+                return None
+            taken = claims.acquire(tid, wanted)
+            if not taken.ok:
+                skip[tid] = f"claim-conflict:{taken.conflicts[0].owner}"
+                return None
+        open_tid = tid
+        if stop_requested is not None and stop_requested():  # stopped before any lease: nothing of this one is held
+            if claims is not None:
+                claims.release(tid)
+            return True
+        if leases is not None:
+            claim = leases.acquire(t, agent["id"])
+            if not claim.dispatch:
+                if claims is not None:
+                    claims.release(tid)
+                holder = (claim.holder or {}).get("session_id")
+                waiting.append(f"{tid}: {claim.status}" + (f" (held by {holder})" if holder else ""))
+                skip[tid] = f"lease:{claim.status}"
+                open_tid = None
+                return None
+        deferred = dataplane.admit(store, t)
+        if deferred:
+            if claims is not None:
+                claims.release(tid)
+            if leases is not None:
+                leases.settle(tid)
+            skip[tid] = deferred
+            open_tid = None
+            return None
+        if not take_agent_slot(replicas, agent["id"], ceiling):
+            if claims is not None:
+                claims.release(tid)
+            skip[tid] = f"class-ceiling:{agent['id']}"
+            open_tid = None
+            return None
+        batch.append((t, agent))
+        open_tid = None
+        slots -= 1
+        return None
+
+    def give_back(held: str) -> None:
+        if claims is not None:
+            claims.release(held)
+        if leases is not None:
+            leases.settle(held)
+
+    try:
+        kernel.first(consider, ready)
     except BaseException:
         # the batch is never handed back, so none of it is the caller's: give back what it and the candidate in progress
         # hold, then re-raise
-        for held in [t["task_id"] for t, _agent in batch] + ([open_tid] if open_tid is not None else []):
-            if claims is not None:
-                claims.release(held)
-            if leases is not None:
-                leases.settle(held)
+        kernel.each(give_back, [t["task_id"] for t, _agent in batch] + ([open_tid] if open_tid is not None else []))
         raise
     return _fabric_order_batch(batch, store), waiting
 
@@ -2021,6 +2096,8 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
             acceptance=acceptance or [],
             now=datetime.now(timezone.utc),
             ttl_s=ttl,
+            rework_loops=int(task.get("rework_loops") or 0),
+            claim_window_s=float(getattr(args, "foreign_wait_s", 0) or 0),
         )
     except SwarmError as exc:
         return "", {"returncode": 1, "foreign_error": str(exc)}
@@ -2031,16 +2108,32 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
     wait_s = float(getattr(args, "foreign_wait_s", 0) or envelope["lease"]["ttl_s"])
     deadline = time.monotonic() + wait_s
     result = None
-    while True:
+    run = current_run()
+    if run is not None:
+        run.waiting("foreign", dispatch_id=dispatch_id, target=str(envelope["executor"].get("target") or ""))
+
+    def poll_surface() -> bool | None:
+        nonlocal result
         watch.check("", {})
         result = surface.result_of(dispatch_id)
         if result is not None or time.monotonic() >= deadline:
-            break
+            return True
         time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+        return None
+
+    try:
+        kernel.unfold(poll_surface)
+    finally:
+        if result is None:  # wait bound, cancel or lost lease: a later worker must not run this offer
+            surface.withdraw(dispatch_id, now=datetime.now(timezone.utc))
 
     def _text(payload: dict) -> str:
         return "foreign dispatch " + dispatch_id + "\n```json\n" + json.dumps(payload) + "\n```"
 
+    if result is not None and result.get("state") in ("completed", "failed"):
+        store.set_notes(tid, foreign_wait=None)  # resolved: a stale note must not re-project the task to waiting_foreign
+        if run is not None:
+            run.resumed("foreign")  # a blocked or unanswered dispatch stays waiting on the foreign side
     if result is not None and result.get("state") == "completed":
         ctx.emit("foreign.completed", {"task_id": tid, "dispatch_id": dispatch_id,
                                        "artifacts": result.get("artifacts") or []})
@@ -2119,8 +2212,38 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
     try:
         return _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs)
     finally:
-        if leases is not None:
-            leases.settle(task["task_id"])
+        fleet = getattr(args, "_dataplane", None)
+        try:
+            if fleet is not None:
+                with TaskStore(store_path) as done:
+                    row = done.get(task["task_id"])
+                    note = str(row["notes_json"].get("feedback") or "") or last_failure(done, task["task_id"])
+                fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
+        except Exception:  # noqa: BLE001 - the handover hook is additive; it must not lose the attempt outcome
+            _LOG.warning("data plane handover hook failed", exc_info=True)
+        finally:
+            if leases is not None:
+                leases.settle(task["task_id"])
+
+
+def _fail_attempt(store: TaskStore, tid: str, attempt: int, token: str, reason: str) -> str:
+    """FAIL the row only while it is still this dispatch's: same attempt and same random dispatch token (a peer's
+    rework keeps the attempt but writes its own token). A row that moved on keeps its state, which is returned."""
+    with store.transaction():
+        row = store.get(tid)
+        ours = row["attempt"] == attempt and row["notes_json"].get("running_token") == token
+        if ours and S.FAILED in LEGAL_TRANSITIONS[S(row["state"])]:
+            store.transition(tid, S.FAILED, reason=reason)
+            return S.FAILED.value
+        return str(row["state"])
+
+
+def _clear_running(store: TaskStore, tid: str, attempt: int, token: str) -> None:
+    """Clear the running mark only while it is the one this dispatch set (same attempt and token), never a peer's."""
+    with store.transaction():
+        row = store.get(tid)
+        if row["attempt"] == attempt and row["notes_json"].get("running_token") == token:
+            store.set_notes(tid, running=None, running_deadline=None, running_token=None)
 
 
 def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
@@ -2139,18 +2262,55 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             ctx.emit(
                 "sandbox.refused", {"task_id": tid, "reason": str(e)[:500], **{k: v for k, v in e.details.items() if isinstance(v, str)}}
             )
-            # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
-            state = task["state"]
-            if state == S.CREATED.value:
-                store.transition(tid, S.VALIDATED, reason=f"sandbox lane pre-check: {e}"[:500])
-                state = S.VALIDATED.value
-            if state in (S.VALIDATED.value, S.RETRY.value):
-                store.transition(tid, S.PLANNED, reason=f"sandbox lane pre-check: {e}"[:500])
-            store.transition(tid, S.FAILED, reason=str(e)[:500])
+            with store.transaction():
+                row = store.get(tid)
+                if (row["state"], row["attempt"]) != (task["state"], task["attempt"]) or row["notes_json"].get("running") is not None:
+                    return tid, agent["id"], "SKIPPED"  # a peer runner has the row: it is not this one's to fail
+                # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
+                state = row["state"]
+                if state == S.CREATED.value:
+                    store.transition(tid, S.VALIDATED, reason=f"sandbox lane pre-check: {e}"[:500])
+                    state = S.VALIDATED.value
+                if state in (S.VALIDATED.value, S.RETRY.value):
+                    store.transition(tid, S.PLANNED, reason=f"sandbox lane pre-check: {e}"[:500])
+                store.transition(tid, S.FAILED, reason=str(e)[:500])
             return tid, agent["id"], "FAILED"
-    if task["state"] != S.IN_PROGRESS.value:
-        store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
-        store.transition(tid, S.IN_PROGRESS, reason="lease started")
+    # The claim and the running mark commit together, on the row as it is now: a PLANNED/RETRY task, or a rework
+    # (IN_PROGRESS with no running mark). Anything else belongs to a peer runner or moved on, and is left alone.
+    # A01 is the only writer of notes.dry_run: dry-run gate rows record and count only on flagged tasks,
+    # and a real dispatch clears a flag left by an earlier dry-run
+    # running_deadline is wall-clock time a later process can see. While it is in the future the task is live and
+    # another run leaves it alone; once it passes with notes.running still set, the runner that held it is gone
+    # (T-06-26) and recover_stranded fails it so the retry ladder can pick it up.
+    # A gate task spends one task_timeout in the session and a second in run_gate_script. Its deadline covers both,
+    # plus the grace. Every other task is one timeout plus the grace.
+    # `running` is a wall-clock reading for deadlines only; the dispatch's identity is `running_token`, random per
+    # dispatch and bound here, before every exit that fails or unmarks the row.
+    started = time.time()
+    token = secrets.token_hex(16)
+    timeouts = 2 if task["notes_json"].get("gate") else 1
+    with store.transaction():
+        row = store.get(tid)
+        rework = row["state"] == S.IN_PROGRESS.value and row["notes_json"].get("running") is None
+        if not rework:
+            if row["state"] not in (S.PLANNED.value, S.RETRY.value):
+                return tid, agent["id"], "SKIPPED"
+            store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
+            store.transition(tid, S.IN_PROGRESS, reason="lease started")
+        store.set_notes(
+            tid,
+            running=started,
+            running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
+            running_token=token,
+            dry_run=bool(args.dry_run),
+            retry_after=None,
+        )
+        attempt = store.get(tid)["attempt"]
+    # (attempt, running_token): the token is a str, not the old float start time. Its only reader is
+    # Scheduler._internal_failure (`attempt, mark = task.get("claimed")`), which matches it against notes.running_token
+    # (repo-wide, `task["claimed"]` is written only here; swarm/lease_contract.py and swarm/substrate_lease.py read
+    # `"claimed"` from a lease reply dict, not from this task dict).
+    task["claimed"] = (attempt, token)
     # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
     # against a digest-verified dispatch ticket, and its tools are released (claim state
     # ticketed -> tools-released) here, at claim time, before any session spawns. A ticket
@@ -2164,24 +2324,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             _wd.release_tools(store, store.get(tid))
         except SwarmError as e:
             ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
-            store.transition(tid, S.FAILED, reason=str(e)[:500])
-            return tid, agent["id"], "FAILED"
-    # A01 is the only writer of notes.dry_run: dry-run gate rows record and count only on flagged tasks,
-    # and a real dispatch clears a flag left by an earlier dry-run
-    # running_deadline is wall-clock time a later process can see. While it is in the future the task is live and
-    # another run leaves it alone; once it passes with notes.running still set, the runner that held it is gone
-    # (T-06-26) and recover_stranded fails it so the retry ladder can pick it up.
-    # A gate task spends one task_timeout in the session and a second in run_gate_script. Its deadline covers both,
-    # plus the grace. Every other task is one timeout plus the grace.
-    started = time.time()
-    timeouts = 2 if task["notes_json"].get("gate") else 1
-    store.set_notes(
-        tid,
-        running=started,
-        running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
-        dry_run=bool(args.dry_run),
-        retry_after=None,
-    )
+            outcome = _fail_attempt(store, tid, attempt, token, str(e)[:500])
+            _clear_running(store, tid, attempt, token)
+            return tid, agent["id"], outcome
     _poll_child = None
     if _sandbox_binding is not None:
         # claim record gains sandbox provenance; the session-id event lets substrate S2 join graph -> Realm audit root
@@ -2237,6 +2382,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     watch = DispatchWatch()
     if leases is not None:
         leases.watch(tid, watch.stop)
+    fleet = getattr(args, "_dataplane", None)
+    if fleet is not None:
+        fleet.watching(tid, watch)
     text, meta, raw_recorded = "", {}, False
     handle = current_run()  # the scheduler's RunHandle for this dispatch (None outside a scheduler)
     try:
@@ -2244,11 +2392,15 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         workspace = repo
         if task["notes_json"].get("isolate") == "worktree" and not args.dry_run:
             # same-agent lanes edit disjoint paths; each gets a worktree so they do not share the index
-            workspace = prepare_slice_worktree(repo, sdir / "worktrees" / tid, str(task["notes_json"].get("branch") or ""))
+            # a winning hedge leaves the task's branch checked out in its own worktree
+            tree = Path(task["notes_json"].get("worktree") or sdir / "worktrees" / tid)
+            workspace = prepare_slice_worktree(repo, tree, str(task["notes_json"].get("branch") or ""))
         context = ""
         if handoffs is not None:  # sent before the session starts, so its own context already holds them
             handoffs.dispatched(task, agent["id"])
             context = handoffs.context(tid, agent["id"])
+        if fleet is not None:
+            context += fleet.context(tid, agent["id"])
         prompt = assignment_prompt(
             store, task, agent, workspace, lease_s=leases.lease_s(tid) if leases is not None else None, handoffs=context
         )
@@ -2336,8 +2488,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         write_evidence(sdir, tid, task["attempt"], e.text or "")
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": e.meta})
         store.set_notes(tid, meta=e.meta)
-        store.transition(tid, S.FAILED, reason="E-TIMEOUT: task_timeout exceeded")
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, token, "E-TIMEOUT: task_timeout exceeded")
     except LeaseStopped as e:
         # LEASE-06: the substrate says another session (or nobody) holds the node, or the task moved on elsewhere, so
         # this result is never applied, whether the stop came during the session, the gate script or before the write
@@ -2347,21 +2498,28 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": meta})
         store.set_notes(tid, meta=meta)
         state = store.get(tid)["state"]
-        if state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
+        # only a stop the hedge asked for: a lost lease found first stands, whatever the hedge finished (LEASE-06)
+        win = fleet.take_hedge(tid) if fleet is not None and e.reason.startswith("hedge: ") else None
+        if win is not None and state == S.IN_PROGRESS.value:
+            # the hedge attempt finished first and stopped this one: its result is the task's, from its own branch
+            write_evidence(sdir, tid, task["attempt"], win.text)
+            with store.transaction():
+                adopt_branch(store, task, win.branch, win.worktree)
+                store.set_notes(tid, meta=win.meta, attempt_id=win.attempt_id)
+                outcome = apply_result(store, task, agent_id=agent["id"], result=win.result, meta=win.meta,
+                                       emit=ctx.emit, mode="headless")
+        elif state in substrate_lease.LET_GO:  # moved on in another process (CANCELLED): that transition stands
             outcome = state
         else:
-            store.transition(tid, S.FAILED, reason=e.reason[:500])
-            outcome = "FAILED"
+            outcome = _fail_attempt(store, tid, attempt, token, e.reason[:500])
     except subprocess.TimeoutExpired:
-        store.transition(tid, S.FAILED, reason="E-TIMEOUT: task_timeout exceeded")
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, token, "E-TIMEOUT: task_timeout exceeded")
     except SwarmError as e:
-        store.transition(tid, S.FAILED, reason=str(e)[:500])
-        outcome = "FAILED"
+        outcome = _fail_attempt(store, tid, attempt, token, str(e)[:500])
     finally:
         if leases is not None:
             leases.watch(tid, None)
-        store.set_notes(tid, running=None, running_deadline=None)
+        _clear_running(store, tid, attempt, token)
     # X2 hindsight write-back: the ONE unit-close call site. Builds + offers the lane lesson
     # fail-open — memory down, a skipped offer and any error only record notes["hindsight"].
     try:
@@ -2380,6 +2538,23 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         except Exception:  # noqa: BLE001 - child observation never gates unit close
             pass
     return tid, agent["id"], outcome
+
+
+def hedge_session(store_path: Path, args, ctx) -> dataplane_runner.RunSession:
+    """A second attempt at a stalled task in its own worktree (CF-SWARM-16). It writes no task state: the primary's
+    thread applies its result if it wins."""
+    def run_one(task: dict, agent: dict, workspace: Path, watch) -> tuple[str, dict, dict | None]:
+        with TaskStore(store_path) as store:
+            prompt = assignment_prompt(store, task, agent, workspace)
+            text, meta = run_guarded_session(store, task, agent, prompt, workspace, args, ctx, watch)
+        if meta.get("is_error") or meta.get("returncode") or meta.get("yield_error") or meta.get("extension_error"):
+            return text, meta, None
+        try:
+            return text, meta, validate_result(parse_result(text), task_id=task["task_id"])
+        except SwarmError:
+            return text, meta, None
+
+    return run_one
 
 
 def lease_bridge(args, store_path: Path, corr: str, repo: Path, ctx):
@@ -2440,9 +2615,9 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
     skipped. A SwarmError from the transition skips that row and does not abort the run."""
     now = time.time() if now is None else now
     recovered: list[str] = []
-    for task in store.list(correlation_id=corr, state=S.IN_PROGRESS.value):
+    def recover(task: dict) -> None:
         if _expired_running(task["notes_json"], now, stale_s) is None:
-            continue
+            return
         tid = task["task_id"]
         attempt = task["attempt"]
         try:
@@ -2450,15 +2625,17 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
                 current = store.get(tid)
                 expired = _expired_running(current["notes_json"], now, stale_s)
                 if current["state"] != S.IN_PROGRESS.value or current["attempt"] != attempt or expired is None:
-                    continue
+                    return
                 running, deadline = expired
                 store.transition(tid, S.FAILED, reason="E-TIMEOUT: stranded, the runner left it IN_PROGRESS past its deadline")
-                store.set_notes(tid, running=None, running_deadline=None)
+                store.set_notes(tid, running=None, running_deadline=None, running_token=None)
         except SwarmError:
-            continue
+            return
         if emit is not None:
             emit("task.stranded", {"task_id": tid, "running": running, "running_deadline": deadline})
         recovered.append(tid)
+
+    kernel.each(recover, store.list(correlation_id=corr, state=S.IN_PROGRESS.value))
     return recovered
 
 
@@ -2717,6 +2894,13 @@ class RunHandle:
     def activity(self, **fields) -> None:
         _safe(self.tel.activity, self.run_id, **fields)
 
+    def waiting(self, kind: str, **detail: str) -> None:
+        """running -> waiting_<kind>: the run is held by another project."""
+        _safe(self.tel.transition, self.run_id, f"await_{kind}", wait_kind=kind, wait_detail=detail or None)
+
+    def resumed(self, kind: str) -> None:
+        _safe(self.tel.transition, self.run_id, f"{kind}_resolved")
+
 
 _RUN_LOCAL = threading.local()
 
@@ -2756,8 +2940,7 @@ class OmpActivity:
         *lines, self._buf = (self._buf + chunk).split("\n")
         if len(self._buf) > self.MAX_LINE:
             self._buf = ""  # a pathological line without a newline: drop it rather than grow
-        for line in lines:
-            self._line(line.strip())
+        kernel.each(lambda line: self._line(line.strip()), lines)
 
     def _line(self, line: str) -> None:
         if not line.startswith("{"):
@@ -2794,9 +2977,9 @@ class OmpActivity:
             return f"{name}: {intent.strip()}"
         args = ev.get("args")
         if isinstance(args, dict):
-            for key in self._ARG_KEYS:
-                if isinstance(args.get(key), str) and args[key].strip():
-                    return f"{name} {args[key].strip()}"
+            key = next((k for k in self._ARG_KEYS if isinstance(args.get(k), str) and args[k].strip()), None)
+            if key is not None:
+                return f"{name} {args[key].strip()}"
         return name
 
 
@@ -2964,10 +3147,10 @@ class WorkerPool:
         return future
 
     def _work(self) -> None:
-        while True:
+        def serve() -> bool | None:
             item = self._queue.get()
             if item is None:
-                return
+                return True
             with self._lock:
                 self._queued -= 1
             future, fn, args = item
@@ -2978,28 +3161,32 @@ class WorkerPool:
                     future.set_exception(exc)
             with self._lock:
                 self._idle += 1
+            return None
+
+        kernel.unfold(serve)
 
     def shutdown(self, wait: bool = True) -> None:
         """Stop the workers once the queue is empty. `wait=False` drops calls not yet started and returns at once."""
+        def drop_queued() -> bool | None:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return True
+            if item is not None:
+                self._queued -= 1
+                item[0].cancel()
+            return None
+
         with self._lock:
             first = not self._closed
             self._closed = True
             threads = list(self._threads)
             if not wait:
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is not None:
-                        self._queued -= 1
-                        item[0].cancel()
+                kernel.unfold(drop_queued)
             if first:
-                for _ in threads:
-                    self._queue.put(None)
+                kernel.each(lambda _thread: self._queue.put(None), threads)
         if wait:
-            for thread in threads:
-                thread.join()
+            kernel.each(lambda thread: thread.join(), threads)
 
 
 def _host_admission_enabled() -> bool:
@@ -3019,25 +3206,32 @@ def is_build_task(task: dict) -> bool:
     raw = notes.get("claims") if isinstance(notes, dict) else None
     if isinstance(raw, str):
         raw = [raw]
-    patterns: list[str] = []
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            if isinstance(item, str):
-                patterns.append(item)
-            elif isinstance(item, dict) and item.get("pattern"):
-                patterns.append(str(item["pattern"]))
-            elif getattr(item, "pattern", None):
-                patterns.append(str(item.pattern))
-    for pattern in patterns:
-        pat = pattern.replace("\\", "/").strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        if pat == "crates" or pat.startswith("crates/"):
-            return True
-        if pat.rsplit("/", 1)[-1] in ("Cargo.toml", "Cargo.lock"):
-            return True
+    def pattern_of(item) -> str | None:
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict) and item.get("pattern"):
+            return str(item["pattern"])
+        if getattr(item, "pattern", None):
+            return str(item.pattern)
+        return None
+
+    def is_cargo_path(pattern: str) -> bool:
+        pat = re.sub(r"^(?:\./)+", "", pattern.replace("\\", "/").strip())
+        return pat == "crates" or pat.startswith("crates/") or pat.rsplit("/", 1)[-1] in ("Cargo.toml", "Cargo.lock")
+
+    entries = raw if isinstance(raw, (list, tuple)) else ()
+    patterns = [found for item in entries if (found := pattern_of(item)) is not None]
+    if any(is_cargo_path(pattern) for pattern in patterns):
+        return True
     haystack = f"{task.get('capability') or ''} {task.get('title') or ''}".lower()
     return any(term in haystack for term in ("cargo", "rust", "build"))
+
+
+class _LoopState(NamedTuple):
+    """Scheduler.loop between turns."""
+
+    need_pass: bool  # a scheduling pass is due
+    idle: int  # passes that left ready tasks undispatched with nothing in flight since the last non-retry idle verdict
 
 
 class Scheduler:
@@ -3147,15 +3341,20 @@ class Scheduler:
             self._monitor.join(timeout=5)
         if self.pool is not None:
             self.pool.shutdown(wait=not self.inflight)
-        for item in list(self.inflight.values()):  # abandoned after the kill: the lifecycle slot is not theirs any more
+        def release_abandoned(item: Inflight) -> None:  # abandoned after the kill: the lifecycle slot is not theirs any more
             if item.sid:
                 self.mgr.release(item.sid)
+
+        kernel.each(release_abandoned, list(self.inflight.values()))
         reason = self.cancel.reason
         outcome = "timeout" if reason == "swarm-timeout" else "cancelled"
         why = f"scheduler stopped ({reason})" if reason else "scheduler stopped before the run was dispatched"
-        for run_id in self.book.unsettled():
+
+        def settle_run(run_id: str) -> None:
             _safe(self.tel.finish, run_id, outcome, error=why)
             self.book.done(run_id)
+
+        kernel.each(settle_run, self.book.unsettled())
         _safe(self.tel.flush_live, True)
 
     def abort(self) -> None:
@@ -3170,25 +3369,28 @@ class Scheduler:
         ping_s = max(0.05, self.tel.stall_after_s / 3.0)
         tick = max(0.05, min(WAIT_TICK_S, heartbeat_s / 2.0))
         last_beat = last_ping = time.monotonic()
-        while not self._monitor_stop.wait(tick):
+        def monitor_tick() -> bool | None:
+            nonlocal last_beat, last_ping
+            if self._monitor_stop.wait(tick):
+                return True
             now = time.monotonic()
             try:
                 handles = [i.run for i in list(self.inflight.values()) if i.run.is_started]
                 if now - last_ping >= ping_s:
                     last_ping = now
-                    for handle in handles:
-                        if not handle.streams:
-                            handle.activity()
+                    kernel.each(lambda handle: handle.activity(), (handle for handle in handles if not handle.streams))
                 self.tel.stalled_runs()
                 if now - last_beat >= heartbeat_s:
                     last_beat = now
-                    for handle in handles:
-                        self.tel.heartbeat(handle.run_id)
+                    kernel.each(lambda handle: self.tel.heartbeat(handle.run_id), handles)
                 self.tel.flush_live()
                 if self.timeout_s > 0 and now - self.t0 >= self.timeout_s:
                     self.cancel.request("swarm-timeout")
             except Exception:  # noqa: BLE001 - the monitor must outlive a telemetry fault
                 _LOG.warning("swarm monitor tick failed", exc_info=True)
+            return None
+
+        kernel.unfold(monitor_tick)
 
     # ---- parallelism ---------------------------------------------------------------------------------------------
     def effective_parallel(self) -> int:
@@ -3226,10 +3428,7 @@ class Scheduler:
         try:
             counts = dict(queue_depth_by_reason([d for _t, d in decisions]))
         except Exception:  # noqa: BLE001 - fall back to counting the refused decisions directly
-            counts = {}
-            for _t, d in refused:
-                if d.reason_class:
-                    counts[d.reason_class] = counts.get(d.reason_class, 0) + 1
+            counts = dict(Counter(d.reason_class for _t, d in refused if d.reason_class))
         status: dict = dict(counts)
         if refused:
             status["detail"] = refused[-1][1].detail
@@ -3259,6 +3458,9 @@ class Scheduler:
             self.handoffs.flush(stop_requested=stop)
         if stop():
             return Pass(0, 0, [], None)
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None:
+            fleet.tick()
         ready = dispatchable(store, corr, ctx.emit, handoffs=self.handoffs, skip=frozenset(self.inflight), stop_requested=stop)
         # Host admission (opt-in): probe once for this whole cycle and drop refused tasks before any
         # claim/lease is taken for them; off = `ready` unchanged and no probe call at all.
@@ -3267,7 +3469,8 @@ class Scheduler:
         skipped: dict[str, str] = dict(admission_skipped)
         eligible: list[dict] = []
         backoff_wall: float | None = None
-        for t in order_ready(admitted):
+        def classify(t: dict) -> None:
+            nonlocal backoff_wall
             until = t["notes_json"].get("retry_after")
             if isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
                 skipped[t["task_id"]] = f"backoff:{until - now:.1f}s"
@@ -3276,18 +3479,26 @@ class Scheduler:
                 skipped[t["task_id"]] = "internal-failure"
             else:
                 eligible.append(t)
+
+        kernel.each(classify, order_ready(admitted))
         # telemetry: every task of the plan has a run; those past their dependencies are queued
         tasks = store.list(correlation_id=corr)
         ready_ids = {t["task_id"] for t in ready}
-        for t in tasks:
+
+        def register_run(t: dict) -> Pass | None:
             if stop():  # before each RunBook item: an unregistered task has no run, and close() settles the rest
                 return Pass(len(ready), 0, [], None)
             if t["task_id"] in self.inflight:
-                continue
+                return None
             if t["task_id"] in ready_ids:
                 self.book.seen(t, waiting=False, queue_depth=len(ready))
             elif t["state"] in (S.CREATED.value, S.VALIDATED.value, S.PLANNED.value, S.RETRY.value):
                 self.book.seen(t, waiting=True, queue_depth=len(ready))
+            return None
+
+        stopped_pass = kernel.first(register_run, tasks)
+        if stopped_pass is not None:
+            return stopped_pass
         if stop():
             return Pass(len(ready), 0, [], None)
         eff = self.effective_parallel()
@@ -3300,51 +3511,66 @@ class Scheduler:
         batch, waiting = select_batch(
             store, eligible, free, self.leases, running=per_class, claims=self.claims, skipped=skipped, stop_requested=stop
         )
+        if fleet is not None:
+            refused = {t["task_id"]: (t, a, why) for t, a in batch if (why := fleet.admit(t, a["id"]))}
+            if refused:
+                self._release_unsubmitted([(t, a) for t, a, _why in refused.values()])
+                skipped.update({tid: why for tid, (_t, _a, why) in refused.items()})
+                batch = [(t, a) for t, a in batch if t["task_id"] not in refused]
+                retry_at = now + dataplane_runner.SYNC_S  # the fleet frees capacity on its own time: wait, not spin
+                backoff_wall = retry_at if backoff_wall is None else min(backoff_wall, retry_at)
         self.error_handler.detect_parallel(len(batch), self.mgr.max_concurrent)
         submitted = 0
         admitted: list[tuple[dict, dict]] = []
         if self.delegate is not None:
             pending = list(batch)
+
+            def admit_next() -> bool | None:
+                """Ask the server about the next pair; True once none is left or a stop ends the admissions."""
+                if not pending:
+                    return True
+                t, a = pending[0]
+                if stop():  # before each admission: an unadmitted pair is never started; it is given back below
+                    return True
+                try:
+                    reason = scheduler_delegate.admit_dispatch(self.delegate, t, a)
+                except BaseException:
+                    # A fatal refusal (SwarmError: unreachable, unauthorized, malformed) or an unexpected failure (e.g.
+                    # a malformed task): give back every pair not submitted, the admitted ones included.
+                    self._release_unsubmitted(pending + admitted)
+                    pending.clear()
+                    admitted.clear()
+                    raise
+                pending.pop(0)
+                if reason is not None:
+                    skipped[t["task_id"]] = reason
+                    self._release_unsubmitted([(t, a)])
+                    self.ctx.emit(
+                        "scheduler.delegate.refused",
+                        {"task_id": t["task_id"], "agent": a["id"], "reason": reason},
+                    )
+                    return None
+                admitted.append((t, a))
+                return None
+
             try:
-                while pending:
-                    t, a = pending[0]
-                    if stop():  # before each admission: an unadmitted pair is never started; it is given back below
-                        break
-                    try:
-                        reason = scheduler_delegate.admit_dispatch(self.delegate, t, a)
-                    except SwarmError:
-                        # Fatal refusal (unreachable, unauthorized, malformed): give back every pair not submitted.
-                        self._release_unsubmitted(pending + admitted)
-                        pending = []
-                        admitted = []
-                        raise
-                    except BaseException:
-                        # Unexpected failure (e.g. malformed task): still give back admitted pairs.
-                        self._release_unsubmitted(pending + admitted)
-                        pending = []
-                        admitted = []
-                        raise
-                    pending.pop(0)
-                    if reason is not None:
-                        skipped[t["task_id"]] = reason
-                        self._release_unsubmitted([(t, a)])
-                        self.ctx.emit(
-                            "scheduler.delegate.refused",
-                            {"task_id": t["task_id"], "agent": a["id"], "reason": reason},
-                        )
-                        continue
-                    admitted.append((t, a))
+                kernel.unfold(admit_next)
             finally:
                 if pending:
                     self._release_unsubmitted(pending)
         else:
             admitted = list(batch)
+
+        def submit_next(t: dict, a: dict) -> bool | None:
+            nonlocal submitted
+            if stop():  # before each submission: a pair not yet admitted is never started; it is given back below
+                return True
+            self._submit(t, a)
+            submitted += 1
+            return None
+
         try:
-            for t, a in admitted:
-                if stop():  # before each submission: a pair not yet admitted is never started; it is given back below
-                    break
-                self._submit(t, a)
-                submitted += 1
+            kernel.first_star(submit_next, admitted)
         finally:
             self._release_unsubmitted(admitted[submitted:])
         self._tick(len(ready), submitted, eff, free, skipped)
@@ -3353,10 +3579,12 @@ class Scheduler:
 
     def _tick(self, ready: int, submitted: int, eff: int, free: int, skipped: dict) -> None:
         per_agent: dict[str, dict] = {}
-        for item in self.inflight.values():
+        def tally(item: Inflight) -> None:
             slug = item.agent["slug"]
             row = per_agent.setdefault(slug, {"running": 0, "limit": max(1, int(item.agent.get("max_parallel") or 1))})
             row["running"] += 1
+
+        kernel.each(tally, self.inflight.values())
         reported = dict(list(skipped.items())[:SKIPPED_REPORT_MAX])
         _safe(
             self.tel.scheduler_tick,
@@ -3405,6 +3633,9 @@ class Scheduler:
         item = Inflight(task, agent, run.sid, run, future)
         self.inflight[tid] = item
         self.dispatched += 1
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None and failure is None:
+            fleet.dispatched(task, agent["id"])
         return OpenRun(item, failure)
 
     def _submit(self, task: dict, agent: dict) -> None:
@@ -3431,13 +3662,18 @@ class Scheduler:
     def _release_unsubmitted(self, pairs: list[tuple[dict, dict]]) -> None:
         """Selected pairs this pass did not admit: give back their claims and settle their leases by the task's real
         state. A pair already admitted (in `inflight`) is the worker's: its claims, lease and session are its own."""
-        for t, _agent in pairs:
+        def give_back(t: dict, agent: dict) -> None:
             tid = t["task_id"]
             if tid in self.inflight:
-                continue
+                return
             self.claims.release(tid)
             if self.leases is not None:
                 self.leases.settle(tid)
+            fleet = getattr(self.args, "_dataplane", None)
+            if fleet is not None:
+                fleet.unsubmitted(tid, agent["id"])
+
+        kernel.each_star(give_back, pairs)
 
     # ---- the worker (runs on a pool thread) ------------------------------------------------------------------------
     def _worker(self, task: dict, agent: dict, sid: str, run: RunHandle) -> Done:
@@ -3470,15 +3706,26 @@ class Scheduler:
         try:
             store = TaskStore(self.store_path)
             with store.transaction():
-                state = store.get(tid)["state"]
-                if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
-                    store.transition(tid, S.CLAIMED, reason=f"claimed to record: {reason}"[:500])
-                    state = S.CLAIMED.value
-                if state in (S.CLAIMED.value, S.IN_PROGRESS.value):
-                    store.transition(tid, S.FAILED, reason=reason)
+                row = store.get(tid)
+                state = row["state"]
+                attempt, mark = task.get("claimed") or (task["attempt"], None)
+                notes = row["notes_json"]
+                # A `running` mark without `running_token` is foreign too: it was written by a pre-upgrade runner (another
+                # process), never by a dispatch of this one, which always writes both. Failing it here could fail that
+                # runner's live session, so during a rolling upgrade such a row stays IN_PROGRESS until recover_stranded
+                # fails it (deadline expired, or a legacy deadline-less mark STRANDED_STALE_S old).
+                running_foreign = notes.get("running") is not None and (mark is None or notes.get("running_token") != mark)
+                if row["attempt"] != attempt or running_foreign:
+                    outcome = state  # a peer's claim or a newer attempt: not this worker's to fail or unmark
                 else:
-                    outcome = state  # the row moved on in another process: its state stands
-                store.set_notes(tid, running=None, running_deadline=None)
+                    if state in (S.PLANNED.value, S.RETRY.value, S.BLOCKED.value):
+                        store.transition(tid, S.CLAIMED, reason=f"claimed to record: {reason}"[:500])
+                        state = S.CLAIMED.value
+                    if state in (S.CLAIMED.value, S.IN_PROGRESS.value):
+                        store.transition(tid, S.FAILED, reason=reason)
+                    else:
+                        outcome = state  # the row moved on in another process: its state stands
+                    store.set_notes(tid, running=None, running_deadline=None, running_token=None)
         except Exception:  # noqa: BLE001 - the store itself is the fault: the failure is reported, not recorded
             _LOG.warning("task %s failure could not be recorded", tid, exc_info=True)
         finally:
@@ -3540,6 +3787,9 @@ class Scheduler:
         aid, outcome = done.agent_id, done.outcome
         failed = done.error is not None or outcome == S.FAILED.value
         reason = (done.error or last_failure(self.store, tid)) if failed else ""
+        fleet = getattr(self.args, "_dataplane", None)
+        if fleet is not None:
+            fleet.finished(tid, aid, outcome, reason)
         verdict = self._run_outcome(done, reason)
         if verdict == "ok":
             run.started(None)  # a stubbed or in-process session that never reported a spawn still ran
@@ -3665,17 +3915,18 @@ class Scheduler:
         return "retry"
 
     def loop(self) -> None:
-        need_pass, idle = True, 0
-        while True:
+        def advance(state: _LoopState) -> _LoopState | kernel.Land[None]:
+            """One turn of the control loop: drain on a cancel, make a scheduling pass if one is due, else collect."""
+            need_pass, idle = state
             if self.cancel.event.is_set():
                 self._cancel_drain()
-                return
+                return kernel.Land(None)
             if need_pass and not self.closed and not (self.barrier and self.inflight):
                 need_pass = False
                 res = self._schedule()
                 if self.cancel.event.is_set():  # a partial pass is not idle: no once/budget/idle verdict; drain once
                     self._cancel_drain()
-                    return
+                    return kernel.Land(None)
                 if (
                     self.once
                     or self.extension_down
@@ -3689,27 +3940,31 @@ class Scheduler:
                     if verdict == "stop" or idle >= INTERNAL_FAILURE_LIMIT:
                         if verdict == "retry":
                             self.log.append("stalled: ready tasks could not be dispatched")
-                        return
+                        return kernel.Land(None)
                     if verdict == "sleep":
                         self._sleep_until(res.backoff_wall)
-                    need_pass = True
-                    continue
+                    return _LoopState(True, idle)
             if not self.inflight:
                 if self.closed:
-                    return
-                need_pass = True
-                continue
+                    return kernel.Land(None)
+                return _LoopState(True, idle)
             done = self._wait()
-            for future in done:
-                self._complete(future)
+            kernel.each(self._complete, done)
+            if done or (self._wake_wall is not None and time.time() >= self._wake_wall):
                 need_pass = True
-            if not done and self._wake_wall is not None and time.time() >= self._wake_wall:
-                need_pass = True
+            return _LoopState(need_pass, idle)
+
+        kernel.drive(advance, _LoopState(True, 0))
 
     def _sleep_until(self, wall: float | None) -> None:
         """Wait for a retry's backoff to pass, waking early on a cancel."""
-        while wall is not None and time.time() < wall and not self.cancel.event.is_set():
-            time.sleep(min(WAIT_TICK_S, max(0.0, wall - time.time())))
+        def nap() -> bool | None:
+            if wall is not None and time.time() < wall and not self.cancel.event.is_set():
+                time.sleep(min(WAIT_TICK_S, max(0.0, wall - time.time())))
+                return None
+            return True
+
+        kernel.unfold(nap)
 
     def _cancel_drain(self) -> None:
         """4: write the cooperative flag, give sessions up to SWARM_CANCEL_GRACE_S to leave on their own, then kill the
@@ -3733,16 +3988,21 @@ class Scheduler:
             write_cancel_flag(self.sdir, self.corr, reason, grace)
         except OSError:
             _LOG.warning("cancel flag could not be written; sessions will only see the kill", exc_info=True)
-        deadline = requested + grace
-        while self.inflight and time.monotonic() < deadline and not self.cancel.force.is_set():
-            for future in self._wait():
-                self._complete(future)
+        def drain(until: float, forced: Callable[[], bool]) -> None:
+            """Complete what finishes until nothing is in flight, `until` (monotonic) passes, or `forced()`."""
+
+            def collect() -> bool | None:
+                if not (self.inflight and time.monotonic() < until and not forced()):
+                    return True
+                kernel.each(self._complete, self._wait())
+                return None
+
+            kernel.unfold(collect)
+
+        drain(requested + grace, self.cancel.force.is_set)
         if self.inflight:
             kill_sessions(grace=kill_grace, reason=self.kill_reason)
-            hard = time.monotonic() + kill_grace + KILL_SETTLE_S
-            while self.inflight and time.monotonic() < hard:
-                for future in self._wait():
-                    self._complete(future)
+            drain(time.monotonic() + kill_grace + KILL_SETTLE_S, lambda: False)
             if self.inflight:
                 self.log.append(f"abandoned after kill: {sorted(self.inflight)}")
 
@@ -3813,6 +4073,20 @@ def run(args, ctx) -> dict:
         )
     mode = scheduler_mode()
     engine = scheduler_engine()
+    delegated = os.environ.get(scheduler_delegate.ENV_FLAG, "").strip().lower() == "gsd-server"
+    if engine == "rust" and (delegated or _host_admission_enabled()):
+        # the native loop asks neither gsd-server nor the host probe before a dispatch: refuse, never bypass them
+        raise SwarmError(
+            ErrorCode.E_POLICY,
+            f"GSD_ENGINE=rust does not implement {scheduler_delegate.ENV_FLAG}=gsd-server or SWARM_HOST_ADMISSION=1; "
+            "use GSD_ENGINE=python or unset them",
+        )
+    if engine == "rust" and (dataplane_settings() or dataplane_record_state(store.conn, "CF-SWARM-14", corr) is not None):
+        # nor does it ask for budget, routing or fleet admission, or tick the triggers
+        raise SwarmError(
+            ErrorCode.E_POLICY,
+            "GSD_ENGINE=rust does not implement the data plane (SWARM_DATAPLANE_*) or a run budget; use GSD_ENGINE=python",
+        )
     native = _native_scheduler() if engine == "rust" else None  # before any claim: an incomplete extension refuses here
     swarm_timeout = non_negative_seconds(getattr(args, "swarm_timeout", 0), "--swarm-timeout")
     args.swarm_timeout = swarm_timeout
@@ -3898,6 +4172,10 @@ def run(args, ctx) -> dict:
         fail_streak=fail_streak,
         delegate=delegate,
     )
+    fleet = None if args.dry_run else dataplane_runner.from_env(
+        repo=repo, store_path=store_path, correlation_id=corr, task_timeout_s=args.task_timeout, runtime=args.runtime,
+        run_session=hedge_session(store_path, args, ctx), new_watch=DispatchWatch)
+    setattr(args, "_dataplane", fleet)
     # the native loop composed around this controller; None keeps the Python Scheduler's own start and loop
     rust = _native_execution(sched, native) if native is not None else None
     clear_cancel_flag(sdir, corr)  # a flag left by an earlier run of this plan must not cancel this one
@@ -3910,6 +4188,8 @@ def run(args, ctx) -> dict:
         if leases is not None:
             leases.resume()
             leases.start()
+        if fleet is not None:
+            fleet.start()
         if not args.dry_run:
             recovered = recover_stranded(store, corr, emit=ctx.emit)
             if recovered:
@@ -3936,8 +4216,9 @@ def run(args, ctx) -> dict:
         finally:
             sched.close()
     finally:
-        for s, handler in previous.items():
-            signal.signal(s, signal.SIG_DFL if handler is None else handler)
+        kernel.each_star(
+            lambda s, handler: signal.signal(s, signal.SIG_DFL if handler is None else handler), previous.items()
+        )
         clear_cancel_flag(sdir, corr)
         if leases is not None:
             leases.close()
@@ -3949,10 +4230,10 @@ def run(args, ctx) -> dict:
         if handoffs is not None:  # the packets written so far reach the ledger even when the reconcile fails
             handoffs.flush()
     tasks = store.list(correlation_id=corr)
-    counts: dict[str, int] = {}
-    for t in tasks:
-        counts[t["state"]] = counts.get(t["state"], 0) + 1
+    counts: dict[str, int] = dict(Counter(t["state"] for t in tasks))
     complete = all(t["state"] in (S.DONE.value, S.CANCELLED.value) for t in tasks)
+    if fleet is not None:
+        log += [f"data plane {name}: {what}" for name, what in fleet.close(complete=complete).items()]
     escalated = [t["task_id"] for t in tasks if t["state"] == S.ESCALATED.value]
     if cancel.exit_signum is not None:  # the signal's exit status, once the sessions are gone and the records are final
         raise SystemExit(128 + cancel.exit_signum)

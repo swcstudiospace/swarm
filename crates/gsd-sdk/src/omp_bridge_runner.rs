@@ -25,6 +25,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -249,9 +250,9 @@ impl OmpBridge {
             .await?;
         let environ = child_env(env, swarm_dir, cwd)?;
         let mut command = self.command(&path, args);
-        for key in STRIPPED_ENV {
+        STRIPPED_ENV.iter().for_each(|key| {
             command.env_remove(key);
-        }
+        });
         command.envs(&environ);
         self.drive(script, command, timeout_ms, abort.as_mut())
             .await
@@ -354,20 +355,31 @@ impl OmpBridge {
         };
         let mut signal_abort: Option<AbortKind> = None;
 
-        let exit = loop {
+        // Everything a wake-up reads or changes, borrowed so it outlives the wait.
+        let watched = (
+            wait.as_mut(),
+            deadline.as_mut(),
+            escalation.as_mut(),
+            abort.as_mut(),
+            &mut shutdown_rx,
+            &mut stop,
+            &mut signal_abort,
+        );
+        let exit = gsd_continuum::drive(watched, move |mut watched| async move {
+            let (wait, deadline, escalation, abort, shutdown_rx, stop, signal_abort) = &mut watched;
             let event = tokio::select! {
                 biased;
-                exit = &mut wait => Event::Exited(exit),
-                _ = &mut deadline, if stop.reason.is_none() => Event::Deadline,
-                kind = &mut abort, if signal_abort.is_none() => Event::Abort(kind),
+                exit = &mut *wait => Event::Exited(exit),
+                _ = &mut *deadline, if stop.reason.is_none() => Event::Deadline,
+                kind = &mut *abort, if signal_abort.is_none() => Event::Abort(kind),
                 _ = shutdown_rx.changed(), if stop.reason.is_none() => Event::Shutdown,
-                _ = &mut escalation, if stop.kill_armed => Event::Escalate,
+                _ = &mut *escalation, if stop.kill_armed => Event::Escalate,
             };
             match event {
-                Event::Exited(exit) => break exit,
+                Event::Exited(exit) => return ControlFlow::Break(exit),
                 Event::Deadline => stop.request(StopReason::Timeout, escalation.as_mut()),
                 Event::Abort(kind) => {
-                    signal_abort = Some(kind);
+                    **signal_abort = Some(kind);
                     stop.request(StopReason::Abort, escalation.as_mut());
                 }
                 Event::Shutdown => stop.request(StopReason::Abort, escalation.as_mut()),
@@ -376,7 +388,9 @@ impl OmpBridge {
                     stop.kill_armed = false;
                 }
             }
-        };
+            ControlFlow::Continue(watched)
+        })
+        .await;
         // The child is reaped: from here on the group id is no longer ours to kill, and the
         // escalation timer is cancelled (it is never polled again).
         reap.armed = false;
@@ -492,26 +506,28 @@ struct PipeRead {
 /// Reads a pipe to its end, keeping at most `cap` bytes. Bytes past the cap are read and dropped,
 /// so the child never blocks on a full pipe. A read error ends the read; the bytes read so far
 /// are kept and `errored` is set, which the caller reports as `E-INTERNAL`.
-async fn read_pipe<R>(mut pipe: R, cap: usize) -> PipeRead
+async fn read_pipe<R>(pipe: R, cap: usize) -> PipeRead
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let mut captured = PipeRead::default();
     let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => break,
+    // `drive` rather than an async closure: this future is spawned, so it has to be provably `Send`.
+    let state = (pipe, PipeRead::default(), &mut chunk[..]);
+    gsd_continuum::drive(state, |(mut pipe, mut captured, chunk)| async move {
+        match pipe.read(chunk).await {
+            Ok(0) => return ControlFlow::Break(captured),
             Ok(count) => {
                 captured.overflowed |= append_capped(&mut captured.bytes, &chunk[..count], cap);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
                 captured.errored = true;
-                break;
+                return ControlFlow::Break(captured);
             }
         }
-    }
-    captured
+        ControlFlow::Continue((pipe, captured, chunk))
+    })
+    .await
 }
 
 /// Appends `chunk` to `kept` while `kept` holds fewer than `cap` bytes. Returns whether any byte
@@ -595,9 +611,9 @@ fn child_env(
         .iter()
         .map(|(key, value)| (OsString::from(key.as_str()), OsString::from(value.as_str())))
         .collect();
-    for key in STRIPPED_ENV {
+    STRIPPED_ENV.iter().for_each(|key| {
         env.remove(OsStr::new(key));
-    }
+    });
     env.insert(
         OsString::from("SWARM_DIR"),
         swarm_dir.as_os_str().to_owned(),
@@ -627,15 +643,13 @@ fn absolute(path: &Path) -> Result<PathBuf, BridgeError> {
 /// Removes `.` and `..` lexically, as Node's `path.resolve` does. Symlinks are not resolved.
 fn lexical_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+    path.components().for_each(|component| match component {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
         }
-    }
+        other => out.push(other.as_os_str()),
+    });
     out
 }
 

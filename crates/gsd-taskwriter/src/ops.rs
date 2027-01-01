@@ -67,7 +67,9 @@
 //! guard outside this crate. The test `an_approved_plan_is_never_applied_without_the_hosts_facts` (tests/ingest.rs) fails if the
 //! check is removed.
 
+use std::convert::Infallible;
 use std::fmt;
+use std::ops::ControlFlow;
 
 use gsd_codes::ErrorCode;
 use gsd_route::pydumps::to_python_dumps;
@@ -621,58 +623,79 @@ pub(crate) async fn resolve_and_write(
         rows: Vec::new(),
     };
     let mut steps = Vec::with_capacity(ops.len());
-    for (index, op) in ops.iter().enumerate() {
-        let step = resolve(&mut sim, op, now).await.map_err(|e| e.at(index))?;
-        if guard.is_none() && step.reaches_approved() {
-            return Err(OpsError::approval_refused(
-                step.task_id(),
-                "a transition to APPROVED needs the host's approval facts (apply_ops_approving)",
-            )
-            .at(index));
-        }
-        steps.push(step);
-    }
+    // No step breaks, so the result is only the final state.
+    let _ = gsd_continuum::try_fold_async(
+        ops.iter().enumerate(),
+        (&mut sim, &mut steps),
+        move |(sim, steps), (index, op)| async move {
+            let step = resolve(sim, op, now).await.map_err(|e| e.at(index))?;
+            if guard.is_none() && step.reaches_approved() {
+                return Err(OpsError::approval_refused(
+                    step.task_id(),
+                    "a transition to APPROVED needs the host's approval facts (apply_ops_approving)",
+                )
+                .at(index));
+            }
+            steps.push(step);
+            Ok::<_, OpsError>(ControlFlow::<Infallible, _>::Continue((sim, steps)))
+        },
+    )
+    .await?;
     let tx = sim.tx;
 
     let mut applied = OpsApplied::default();
     let mut touched: Vec<&str> = Vec::new();
-    for (index, step) in steps.iter().enumerate() {
-        #[cfg(feature = "fault-injection")]
-        if index > 0 {
-            tx.faults.hit(PausePoint::BetweenOps).await;
-        }
-        if let (Some(guard), Step::State { task_id, plan, .. }) = (guard, step) {
-            if step.reaches_approved() {
-                attest_approval(tx, guard, task_id, plan, now)
-                    .await
-                    .map_err(|error| error.at(index))?;
+    let _ = gsd_continuum::try_fold_async(
+        steps.iter().enumerate(),
+        (&mut applied, &mut touched, &mut *tx),
+        move |(applied, touched, tx), (index, step)| async move {
+            #[cfg(feature = "fault-injection")]
+            if index > 0 {
+                tx.faults.hit(PausePoint::BetweenOps).await;
             }
-        }
-        write_step(tx, step, now)
-            .await
-            .map_err(|error| OpsError::store(&error, Some(step.task_id())).at(index))?;
-        if !touched.contains(&step.task_id()) {
-            touched.push(step.task_id());
-        }
-        record(&mut applied, step, now);
-    }
-    for task_id in touched {
-        let row = tx
-            .task(task_id)
-            .await
-            .map_err(|error| OpsError::store(&error, None))?
-            .ok_or_else(|| {
-                OpsError::store(
-                    &WriterError::final_error(
-                        ErrorKind::Database,
-                        ErrorCode::Internal,
-                        format!("task {task_id} vanished inside its own transaction"),
-                    ),
-                    None,
-                )
-            })?;
-        applied.tasks.push(row);
-    }
+            if let (Some(guard), Step::State { task_id, plan, .. }) = (guard, step) {
+                if step.reaches_approved() {
+                    attest_approval(tx, guard, task_id, plan, now)
+                        .await
+                        .map_err(|error| error.at(index))?;
+                }
+            }
+            write_step(tx, step, now)
+                .await
+                .map_err(|error| OpsError::store(&error, Some(step.task_id())).at(index))?;
+            if !touched.contains(&step.task_id()) {
+                touched.push(step.task_id());
+            }
+            record(applied, step, now);
+            Ok::<_, OpsError>(ControlFlow::<Infallible, _>::Continue((
+                applied, touched, tx,
+            )))
+        },
+    )
+    .await?;
+    let _ = gsd_continuum::try_fold_async(
+        touched,
+        (&mut applied, &mut *tx),
+        move |(applied, tx), task_id| async move {
+            let row = tx
+                .task(task_id)
+                .await
+                .map_err(|error| OpsError::store(&error, None))?
+                .ok_or_else(|| {
+                    OpsError::store(
+                        &WriterError::final_error(
+                            ErrorKind::Database,
+                            ErrorCode::Internal,
+                            format!("task {task_id} vanished inside its own transaction"),
+                        ),
+                        None,
+                    )
+                })?;
+            applied.tasks.push(row);
+            Ok::<_, OpsError>(ControlFlow::<Infallible, _>::Continue((applied, tx)))
+        },
+    )
+    .await?;
     Ok(applied)
 }
 
@@ -682,16 +705,16 @@ fn record(applied: &mut OpsApplied, step: &Step<'_>, now: f64) {
         Step::State {
             task_id, validated, ..
         } => {
-            for row in validated.audit {
-                applied.audit.push(OpsAudit {
+            applied
+                .audit
+                .extend(validated.audit.iter().map(|row| OpsAudit {
                     task_id: (*task_id).to_string(),
                     from: Some(row.from.clone()),
                     to: row.to.clone(),
                     actor: row.actor.clone(),
                     reason: row.reason.clone(),
                     ts: now,
-                });
-            }
+                }));
             applied.effects.extend_from_slice(validated.effects);
         }
         Step::Create { task, .. } => applied.audit.push(OpsAudit {
@@ -899,7 +922,7 @@ async fn resolve_set_notes<'a>(
     set: &Fields,
     now: f64,
 ) -> Result<Step<'a>, OpsError> {
-    for (index, (key, _)) in set.iter().enumerate() {
+    set.iter().enumerate().try_for_each(|(index, (key, _))| {
         if set[..index].iter().any(|(earlier, _)| earlier == key) {
             return Err(OpsError::unsupported(format!(
                 "set_notes sets the key {key} twice"
@@ -911,15 +934,16 @@ async fn resolve_set_notes<'a>(
                 "set_notes key {key} is a parameter name of TaskStore.set_notes"
             )));
         }
-    }
+        Ok(())
+    })?;
     let row = sim.existing(task_id).await?;
     let mut notes = notes_of(row);
-    for (key, value) in set {
-        match notes.iter_mut().find(|(name, _)| name == key) {
+    set.iter().for_each(
+        |(key, value)| match notes.iter_mut().find(|(name, _)| name == key) {
             Some(slot) => slot.1 = value.clone(),
             None => notes.push((key.clone(), value.clone())),
-        }
-    }
+        },
+    );
     let text = store_notes(row, notes, now)?;
     Ok(Step::Text {
         task_id,
@@ -959,17 +983,18 @@ async fn resolve_create<'a>(
         record_debt(&mut initial, &debt);
     }
     let notes = Json::Obj(initial);
-    for (what, value) in [
+    if let Some((what, _)) = [
         ("inputs", &task.inputs),
         ("acceptance", &task.acceptance),
         ("budget", &task.budget),
         ("notes", &notes),
-    ] {
-        if has_non_finite(value) {
-            return Err(OpsError::unsupported(format!(
-                "create_task: {what} holds a non-finite number"
-            )));
-        }
+    ]
+    .into_iter()
+    .find(|(_, value)| has_non_finite(value))
+    {
+        return Err(OpsError::unsupported(format!(
+            "create_task: {what} holds a non-finite number"
+        )));
     }
     let inputs = if truthy(&task.inputs) {
         task.inputs.clone()
@@ -1271,24 +1296,30 @@ fn plan_from_json(value: &Json) -> Result<TransitionPlan, OpsError> {
         "transition plan",
         &["from", "to", "columns", "audit", "effects"],
     )?;
-    let mut audit = Vec::new();
-    for row in wire.items("audit")? {
-        let row = Wire::new(row, "audit row", &["from", "to", "actor", "reason"])?;
-        audit.push(AuditRow {
-            from: row.text("from")?,
-            to: row.text("to")?,
-            actor: row.text("actor")?,
-            reason: row.text("reason")?,
-        });
-    }
-    let mut effects = Vec::new();
-    for effect in wire.items("effects")? {
-        let effect = Wire::new(effect, "plan effect", &["kind"])?;
-        match effect.text("kind")?.as_str() {
-            "live_refresh" => effects.push(PlanEffect::LiveRefresh),
-            _ => return Err(effect.wrong("kind", "a known effect")),
-        }
-    }
+    let audit = wire
+        .items("audit")?
+        .iter()
+        .map(|row| {
+            let row = Wire::new(row, "audit row", &["from", "to", "actor", "reason"])?;
+            Ok(AuditRow {
+                from: row.text("from")?,
+                to: row.text("to")?,
+                actor: row.text("actor")?,
+                reason: row.text("reason")?,
+            })
+        })
+        .collect::<Result<_, OpsError>>()?;
+    let effects = wire
+        .items("effects")?
+        .iter()
+        .map(|effect| {
+            let effect = Wire::new(effect, "plan effect", &["kind"])?;
+            match effect.text("kind")?.as_str() {
+                "live_refresh" => Ok(PlanEffect::LiveRefresh),
+                _ => Err(effect.wrong("kind", "a known effect")),
+            }
+        })
+        .collect::<Result<_, OpsError>>()?;
     Ok(TransitionPlan {
         from: wire.text("from")?,
         to: wire.text("to")?,
@@ -1329,15 +1360,17 @@ fn task_from_json(value: &Json) -> Result<NewTask, OpsError> {
     task.title = wire.text_or("title", "")?;
     task.parent_id = wire.optional_text("parent_id")?;
     task.dag_depth = wire.int_or("dag_depth", 0)?;
-    for (key, slot) in [
+    [
         ("inputs", &mut task.inputs),
         ("acceptance", &mut task.acceptance),
         ("budget", &mut task.budget),
-    ] {
+    ]
+    .into_iter()
+    .for_each(|(key, slot)| {
         if let Some(found) = wire.find(key) {
             *slot = found.clone();
         }
-    }
+    });
     task.risk_class = wire.text_or("risk_class", "low")?;
     task.priority = wire.text_or("priority", "P2")?;
     match wire.find("depends_on") {

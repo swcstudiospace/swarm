@@ -456,7 +456,7 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-<registry_tools agent="A29" count="37">
+<registry_tools agent="A29" count="39">
 <tool name="dapp_approval_risk" tier="READ"/>
 <tool name="dapp_chain_config_check" tier="READ"/>
 <tool name="dapp_ens_name_check" tier="READ"/>
@@ -476,6 +476,8 @@ Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 <tool name="shared_cancel_check" tier="READ"/>
 <tool name="shared_check_plan" tier="READ"/>
 <tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_dp_read" tier="READ"/>
+<tool name="shared_dp_write" tier="WRITE"/>
 <tool name="shared_escalate" tier="WRITE"/>
 <tool name="shared_escalation_owner" tier="READ"/>
 <tool name="shared_git_head" tier="READ"/>

@@ -305,25 +305,23 @@ class DependencyGuards:
     def snapshot(self) -> list[DependencySnapshot]:
         with self._lock:
             pairs = sorted(set(self._breakers) | set(self._bulkheads))
-        out: list[DependencySnapshot] = []
-        for project, dependency in pairs:
-            breaker = self._get_breaker(project, dependency)
-            bulkhead = self._get_bulkhead(project, dependency)
-            snap = breaker.snapshot(dependency)
-            out.append(
-                DependencySnapshot(
-                    project=project,
-                    dependency=dependency,
-                    state=breaker.state(dependency),
-                    retry_after_s=breaker.retry_after_s(dependency),
-                    failures_total=int(snap.get("failures_total", 0)),
-                    successes_total=int(snap.get("successes_total", 0)),
-                    in_flight=bulkhead.in_flight,
-                    limit=bulkhead.limit,
-                    rejected=bulkhead.rejected,
-                )
-            )
-        return out
+        return [self._snapshot_pair(project, dependency) for project, dependency in pairs]
+
+    def _snapshot_pair(self, project: str, dependency: str) -> DependencySnapshot:
+        breaker = self._get_breaker(project, dependency)
+        bulkhead = self._get_bulkhead(project, dependency)
+        snap = breaker.snapshot(dependency)
+        return DependencySnapshot(
+            project=project,
+            dependency=dependency,
+            state=breaker.state(dependency),
+            retry_after_s=breaker.retry_after_s(dependency),
+            failures_total=int(snap.get("failures_total", 0)),
+            successes_total=int(snap.get("successes_total", 0)),
+            in_flight=bulkhead.in_flight,
+            limit=bulkhead.limit,
+            rejected=bulkhead.rejected,
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {

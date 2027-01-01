@@ -31,6 +31,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .continuum import kernel
+
 CONTRACT_VERSION = "swarm-lease-contract.v1"
 
 MIN_TTL_S = 30
@@ -116,15 +118,12 @@ def _reply_lease_id(reply: dict[str, Any]) -> Any:
 
 
 def _reply_ttl(reply: dict[str, Any], fallback: int) -> int:
-    for candidate in (reply.get("ttl_seconds"),):
-        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
-            return candidate
     lease = reply.get("lease")
-    if isinstance(lease, dict):
-        candidate = lease.get("ttl_seconds")
-        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
-            return candidate
-    return fallback
+    candidates: tuple[object, object] = (
+        reply.get("ttl_seconds"),
+        lease.get("ttl_seconds") if isinstance(lease, dict) else None,
+    )
+    return next((ttl for ttl in candidates if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0), fallback)
 
 
 class LeaseClient:
@@ -251,7 +250,8 @@ class LeaseClient:
             module = importlib.import_module("swarm.substrate_lease")
         except Exception as exc:  # ImportError and any import-time failure
             raise LeaseError("E-DEP", f"swarm.substrate_lease is not importable: {exc}") from exc
-        for attr in ("transport_factory", "make_transport", "transport"):
+
+        def client_from(attr: str) -> LeaseClient | None:
             factory = getattr(module, attr, None)
             if callable(factory):
                 try:
@@ -260,6 +260,10 @@ class LeaseClient:
                     raise LeaseError("E-DEP", f"swarm.substrate_lease.{attr} failed: {exc}") from exc
                 if callable(transport):
                     return cls(transport)
+            return None
+
+        if (client := kernel.first(client_from, ("transport_factory", "make_transport", "transport"))) is not None:
+            return client
         raise LeaseError(
             "E-DEP",
             "swarm.substrate_lease exposes no generic (op, payload) -> dict transport; "

@@ -11511,6 +11511,74 @@ def test_shared_dod_check_partial():
     assert isinstance(result["completed_fraction"], (int, float))
 
 
+def test_shared_dp_read_success():
+    result = call_tool('shared_dp_read', 'A01', {'op': 'list'})
+    assert result["state"] in ('DEPENDENCY_UNAVAILABLE', 'INVALID_INPUT', 'SUCCESS', 'UNAUTHORIZED')
+
+
+def test_shared_dp_read_invalid_input():
+    result = call_tool('shared_dp_read', 'A01', {'op': 'unknown.op'})
+    assert result["state"] == "INVALID_INPUT"
+    assert result["field"]
+
+
+def test_shared_dp_read_unauthorized():
+    result = call_tool('shared_dp_read', 'ghost-agent', {'op': 'list'})
+    assert result["state"] == "UNAUTHORIZED"
+    assert result['caller'] == 'ghost-agent'
+    assert result['target'] == 'shared_dp_read'
+
+
+def test_shared_dp_read_dependency():
+    result = call_tool('shared_dp_read', 'A01', {'op': 'list', 'probe': 'dependency'})
+    assert result["state"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_shared_dp_read_timeout():
+    result = call_tool('shared_dp_read', 'A01', {'op': 'list', 'probe': 'sleep'}, timeout_s=0.05)
+    assert result["state"] == "TIMEOUT"
+
+
+def test_shared_dp_read_partial():
+    result = call_tool('shared_dp_read', 'A01', {'op': 'list', 'probe': 'partial'})
+    assert result["state"] == "PARTIAL_SUCCESS"
+    assert isinstance(result["completed_fraction"], (int, float))
+
+
+def test_shared_dp_write_success():
+    result = call_tool('shared_dp_write', 'A01', {'op': 'subagent.orphans'})
+    assert result["state"] in ('DEPENDENCY_UNAVAILABLE', 'INVALID_INPUT', 'SUCCESS', 'UNAUTHORIZED')
+
+
+def test_shared_dp_write_invalid_input():
+    result = call_tool('shared_dp_write', 'A01', {'op': 'unknown.op'})
+    assert result["state"] == "INVALID_INPUT"
+    assert result["field"]
+
+
+def test_shared_dp_write_unauthorized():
+    result = call_tool('shared_dp_write', 'ghost-agent', {'op': 'subagent.orphans'})
+    assert result["state"] == "UNAUTHORIZED"
+    assert result['caller'] == 'ghost-agent'
+    assert result['target'] == 'shared_dp_write'
+
+
+def test_shared_dp_write_dependency():
+    result = call_tool('shared_dp_write', 'A01', {'op': 'subagent.orphans', 'probe': 'dependency'})
+    assert result["state"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_shared_dp_write_timeout():
+    result = call_tool('shared_dp_write', 'A01', {'op': 'subagent.orphans', 'probe': 'sleep'}, timeout_s=0.05)
+    assert result["state"] == "TIMEOUT"
+
+
+def test_shared_dp_write_partial():
+    result = call_tool('shared_dp_write', 'A01', {'op': 'subagent.orphans', 'probe': 'partial'})
+    assert result["state"] == "PARTIAL_SUCCESS"
+    assert isinstance(result["completed_fraction"], (int, float))
+
+
 def test_shared_escalate_success():
     result = call_tool('shared_escalate', 'A01', {'task_id': 'T-example', 'reason_code': 'blocked', 'summary': 'The input artifact is missing', 'needs': ['the signed design']})
     assert result["state"] in ('INVALID_INPUT', 'SUCCESS')

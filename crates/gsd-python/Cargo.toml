@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 pyo3 = { workspace = true }
 gsd-codes = { path = "../gsd-codes" }
 gsd-failure = { path = "../gsd-failure" }

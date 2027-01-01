@@ -202,23 +202,18 @@ impl<T> FairQueue<T> {
     /// Takes the head message of the thread at the front of the ready ring and marks that
     /// thread in flight. Returns `(thread, msg_id, item)`.
     pub(crate) fn take_next(&mut self) -> Option<(String, String, T)> {
-        while let Some(thread) = self.ready.pop_front() {
-            let Some(entry) = self.threads.get_mut(&thread) else {
-                continue;
-            };
-            let Some(head) = entry.queued.pop_front() else {
-                continue;
-            };
+        // A ready thread with nothing queued is dropped from the ring and the next one is tried.
+        std::iter::from_fn(|| self.ready.pop_front()).find_map(|thread| {
+            let entry = self.threads.get_mut(&thread)?;
             let Queued {
                 msg_id, seq, item, ..
-            } = head;
+            } = entry.queued.pop_front()?;
             entry.in_flight = Some(InFlight {
                 msg_id: msg_id.clone(),
                 seq,
             });
-            return Some((thread, msg_id, item));
-        }
-        None
+            Some((thread, msg_id, item))
+        })
     }
 
     /// Clears the in-flight job of `thread`. The thread rejoins the back of the ring when it has
@@ -277,12 +272,15 @@ impl<T> FairQueue<T> {
     /// Removes every queued message of every thread and returns `(thread, msg_id, item)` in
     /// arrival order. Used by shutdown.
     pub(crate) fn drain_queued(&mut self) -> Vec<(String, String, T)> {
-        let mut drained: Vec<(u64, String, String, T)> = Vec::new();
-        for (thread, entry) in self.threads.iter_mut() {
-            for queued in entry.queued.drain(..) {
-                drained.push((queued.arrival, thread.clone(), queued.msg_id, queued.item));
-            }
-        }
+        let mut drained: Vec<(u64, String, String, T)> =
+            self.threads
+                .iter_mut()
+                .flat_map(|(thread, entry)| {
+                    entry.queued.drain(..).map(move |queued| {
+                        (queued.arrival, thread.clone(), queued.msg_id, queued.item)
+                    })
+                })
+                .collect();
         self.ready.clear();
         drained.sort_by_key(|row| row.0);
         drained

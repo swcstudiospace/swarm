@@ -131,25 +131,31 @@ impl Ticket {
     /// does not cancel the message.
     pub fn wait(&self, timeout: Duration) -> Option<Completed> {
         let mut slot = self.slot.outcome.lock();
-        if slot.is_none() {
-            match Instant::now().checked_add(timeout) {
-                Some(deadline) => {
-                    while slot.is_none() {
-                        if self.slot.done.wait_until(&mut slot, deadline).timed_out() {
-                            break;
-                        }
-                    }
-                }
-                // A timeout too large for an `Instant` never elapses, so the wait lasts until the
-                // outcome arrives. parking_lot's `wait_for` makes the same choice.
-                None => {
-                    while slot.is_none() {
-                        self.slot.done.wait(&mut slot);
-                    }
-                }
-            }
-        }
+        wait_while_deadline(
+            &self.slot.done,
+            &mut slot,
+            Instant::now().checked_add(timeout),
+            |outcome| outcome.is_none(),
+        );
         slot.clone()
+    }
+}
+
+/// Blocks on `condvar` while `pending` holds, until `deadline`.
+///
+/// A `None` deadline stands for a timeout too large for an `Instant`: it never elapses, so the
+/// wait lasts until `pending` turns false. parking_lot's `wait_while_for` makes the same choice.
+fn wait_while_deadline<T>(
+    condvar: &Condvar,
+    guard: &mut MutexGuard<'_, T>,
+    deadline: Option<Instant>,
+    pending: impl FnMut(&mut T) -> bool,
+) {
+    match deadline {
+        Some(deadline) => {
+            condvar.wait_while_until(guard, pending, deadline);
+        }
+        None => condvar.wait_while(guard, pending),
     }
 }
 
@@ -208,15 +214,17 @@ pub(crate) fn builtin_executor() -> Executor {
 
 /// Holds for `hold_ms`, checking `cancel` after each slice, and returns the payload.
 fn run_builtin(msg: &ChatMessage, cancel: &CancelToken) -> Result<Vec<u8>, String> {
-    let mut remaining = msg.hold_ms;
-    while remaining > 0 {
-        let slice = remaining.min(HOLD_SLICE_MS);
-        thread::sleep(Duration::from_millis(slice));
-        remaining -= slice;
+    std::iter::successors(Some(msg.hold_ms), |left| {
+        Some(left.saturating_sub(HOLD_SLICE_MS))
+    })
+    .take_while(|&left| left > 0)
+    .try_for_each(|left| {
+        thread::sleep(Duration::from_millis(left.min(HOLD_SLICE_MS)));
         if cancel.is_cancelled() {
             return Err("cancelled".to_string());
         }
-    }
+        Ok(())
+    })?;
     Ok(msg.payload.clone())
 }
 
@@ -323,24 +331,22 @@ impl Runtime {
             executor,
             live: Arc::new(AtomicUsize::new(0)),
         });
-        let mut workers = Vec::with_capacity(config.workers);
-        for index in 0..config.workers {
-            shared.live.fetch_add(1, Ordering::AcqRel);
-            let worker_shared = Arc::clone(&shared);
-            let spawned = thread::Builder::new()
-                .name(format!("gsd-chat-worker-{index}"))
-                .spawn(move || worker_loop(worker_shared));
-            match spawned {
-                Ok(handle) => workers.push(handle),
-                Err(err) => {
-                    // The closure never ran, so no worker exits to count this one out.
-                    shared.live.fetch_sub(1, Ordering::AcqRel);
-                    shared.state.lock().closed = true;
-                    shared.work.notify_all();
-                    return Err(ChatError::WorkerSpawn(err.to_string()));
-                }
-            }
-        }
+        let workers = (0..config.workers)
+            .map(|index| {
+                shared.live.fetch_add(1, Ordering::AcqRel);
+                let worker_shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name(format!("gsd-chat-worker-{index}"))
+                    .spawn(move || worker_loop(worker_shared))
+                    .map_err(|err| {
+                        // The closure never ran, so no worker exits to count this one out.
+                        shared.live.fetch_sub(1, Ordering::AcqRel);
+                        shared.state.lock().closed = true;
+                        shared.work.notify_all();
+                        ChatError::WorkerSpawn(err.to_string())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             shared,
             workers: Mutex::new(workers),
@@ -391,9 +397,9 @@ impl Runtime {
         let shared = &self.shared;
         let mut state = shared.state.lock();
         // One shutdown at a time: a concurrent call waits for the first report to finish.
-        while state.watch.is_some() {
-            shared.progress.wait(&mut state);
-        }
+        shared
+            .progress
+            .wait_while(&mut state, |state| state.watch.is_some());
         state.closed = true;
         let mut pending: Vec<MessageRef> = state
             .queue
@@ -410,37 +416,35 @@ impl Runtime {
         shared.work.notify_all();
 
         let deadline = Instant::now().checked_add(grace);
-        while state
-            .watch
-            .as_ref()
-            .is_some_and(|watch| !watch.pending.is_empty())
-        {
-            match deadline {
-                Some(deadline) => {
-                    if shared.progress.wait_until(&mut state, deadline).timed_out() {
-                        break;
-                    }
-                }
-                None => shared.progress.wait(&mut state),
-            }
-        }
+        wait_while_deadline(&shared.progress, &mut state, deadline, |state| {
+            state
+                .watch
+                .as_ref()
+                .is_some_and(|watch| !watch.pending.is_empty())
+        });
 
         let watch = state.watch.take().unwrap_or_default();
-        let mut dropped = Vec::new();
-        for (thread_id, msg_id, job) in state.queue.drain_queued() {
-            job.ticket
-                .complete(Completed::Failed(ChatError::ShuttingDown));
-            dropped.push(MessageRef { thread_id, msg_id });
-        }
-        let mut abandoned = Vec::new();
-        for record in std::mem::take(&mut state.in_flight) {
-            // The token is set before the worker is detached (GA-10).
-            record.cancel.cancel();
-            record
-                .ticket
-                .complete(Completed::Failed(ChatError::ShuttingDown));
-            abandoned.push(record.msg_ref);
-        }
+        let dropped = state
+            .queue
+            .drain_queued()
+            .into_iter()
+            .map(|(thread_id, msg_id, job)| {
+                job.ticket
+                    .complete(Completed::Failed(ChatError::ShuttingDown));
+                MessageRef { thread_id, msg_id }
+            })
+            .collect();
+        let abandoned: Vec<MessageRef> = std::mem::take(&mut state.in_flight)
+            .into_iter()
+            .map(|record| {
+                // The token is set before the worker is detached (GA-10).
+                record.cancel.cancel();
+                record
+                    .ticket
+                    .complete(Completed::Failed(ChatError::ShuttingDown));
+                record.msg_ref
+            })
+            .collect();
         let none_running = abandoned.is_empty();
         shared.progress.notify_all();
         drop(state);
@@ -459,19 +463,19 @@ impl Runtime {
     /// join reports a panic is logged at error level.
     fn reap_workers(&self, none_running: bool) {
         let handles = std::mem::take(&mut *self.workers.lock());
-        for handle in handles {
-            if none_running || handle.is_finished() {
+        handles
+            .into_iter()
+            .filter(|handle| none_running || handle.is_finished())
+            .for_each(|handle| {
                 // `run_job` catches executor and budget panics, so a worker loop should not
                 // unwind. If one does, the join reports it here.
-                match handle.join() {
-                    Ok(()) => {}
-                    Err(payload) => tracing::error!(
+                if let Err(payload) = handle.join() {
+                    tracing::error!(
                         error = %panic_text(payload.as_ref(), "worker panicked"),
                         "chat worker thread panicked"
-                    ),
+                    );
                 }
-            }
-        }
+            });
     }
 
     /// Cancels message `msg_id` on thread `thread_id` (CR-03). The decision and the action share
@@ -520,15 +524,19 @@ impl Runtime {
         let mut state = self.shared.state.lock();
         let running = state.queue.in_flight_msg(thread_id)?.map(str::to_owned);
         let mut report = CancelReport::default();
-        for (msg_id, job) in state.queue.drain_thread(thread_id) {
-            job.ticket.complete(Completed::Cancelled);
-            let msg_ref = MessageRef {
-                thread_id: thread_id.to_string(),
-                msg_id,
-            };
-            state.note_cancelled(msg_ref.clone());
-            report.removed.push(msg_ref);
-        }
+        state
+            .queue
+            .drain_thread(thread_id)
+            .into_iter()
+            .for_each(|(msg_id, job)| {
+                job.ticket.complete(Completed::Cancelled);
+                let msg_ref = MessageRef {
+                    thread_id: thread_id.to_string(),
+                    msg_id,
+                };
+                state.note_cancelled(msg_ref.clone());
+                report.removed.push(msg_ref);
+            });
         self.shared.progress.notify_all();
         if let Some(msg_id) = running {
             if let Some(record) = find_in_flight(&state.in_flight, thread_id, &msg_id) {
@@ -547,28 +555,27 @@ impl Runtime {
         let shared = &self.shared;
         let mut state = shared.state.lock();
         state.closed = true;
-        for (_thread_id, _msg_id, job) in state.queue.drain_queued() {
-            job.ticket
-                .complete(Completed::Failed(ChatError::ShuttingDown));
-        }
-        for record in std::mem::take(&mut state.in_flight) {
-            record.cancel.cancel();
-            record
-                .ticket
-                .complete(Completed::Failed(ChatError::ShuttingDown));
-        }
+        state
+            .queue
+            .drain_queued()
+            .into_iter()
+            .for_each(|(_thread_id, _msg_id, job)| {
+                job.ticket
+                    .complete(Completed::Failed(ChatError::ShuttingDown));
+            });
+        std::mem::take(&mut state.in_flight)
+            .into_iter()
+            .for_each(|record| {
+                record.cancel.cancel();
+                record
+                    .ticket
+                    .complete(Completed::Failed(ChatError::ShuttingDown));
+            });
         shared.work.notify_all();
         let deadline = Instant::now().checked_add(grace);
-        while shared.live.load(Ordering::Acquire) > 0 {
-            match deadline {
-                Some(deadline) => {
-                    if shared.progress.wait_until(&mut state, deadline).timed_out() {
-                        break;
-                    }
-                }
-                None => shared.progress.wait(&mut state),
-            }
-        }
+        wait_while_deadline(&shared.progress, &mut state, deadline, |_| {
+            shared.live.load(Ordering::Acquire) > 0
+        });
         let running = shared.live.load(Ordering::Acquire);
         drop(state);
         self.reap_workers(running == 0);
@@ -598,33 +605,30 @@ impl Drop for WorkerExit {
 /// Body of one worker thread: take a job, run it, report it, repeat until closed and empty.
 fn worker_loop(shared: Arc<Shared>) {
     let _exit = WorkerExit(Arc::clone(&shared));
-    while let Some((msg_ref, ticket, cancel, msg)) = next_job(&shared) {
+    std::iter::from_fn(|| next_job(&shared)).for_each(|(msg_ref, ticket, cancel, msg)| {
         let outcome = run_job(&shared, &msg, &cancel);
         finish(&shared, &msg_ref, &ticket, &cancel, outcome);
-    }
+    });
 }
 
 /// Waits for a job and records it as in flight with a fresh cancel token. Returns `None` when
 /// the runtime is closed and nothing is queued.
 fn next_job(shared: &Shared) -> Option<(MessageRef, Ticket, CancelToken, ChatMessage)> {
     let mut state = shared.state.lock();
-    loop {
-        if let Some((thread_id, msg_id, job)) = state.queue.take_next() {
-            let Job { msg, ticket } = job;
-            let msg_ref = MessageRef { thread_id, msg_id };
-            let cancel = CancelToken::default();
-            state.in_flight.push(InFlight {
-                msg_ref: msg_ref.clone(),
-                ticket: ticket.clone(),
-                cancel: cancel.clone(),
-            });
-            return Some((msg_ref, ticket, cancel, msg));
-        }
-        if state.closed {
-            return None;
-        }
-        shared.work.wait(&mut state);
-    }
+    let mut taken = None;
+    shared.work.wait_while(&mut state, |state| {
+        taken = state.queue.take_next();
+        taken.is_none() && !state.closed
+    });
+    let (thread_id, msg_id, Job { msg, ticket }) = taken?;
+    let msg_ref = MessageRef { thread_id, msg_id };
+    let cancel = CancelToken::default();
+    state.in_flight.push(InFlight {
+        msg_ref: msg_ref.clone(),
+        ticket: ticket.clone(),
+        cancel: cancel.clone(),
+    });
+    Some((msg_ref, ticket, cancel, msg))
 }
 
 /// Reserves budget, runs the executor with `cancel`, and releases budget. Every refusal and

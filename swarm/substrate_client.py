@@ -27,6 +27,8 @@ import urllib.error
 import urllib.request
 from typing import IO, Any, Mapping, NamedTuple, Protocol
 
+from .continuum import kernel
+
 _LOG = logging.getLogger(__name__)
 
 TIMEOUT_S = 1.5  # per socket operation; the whole request is also bounded, see DEADLINE_SLACK_S
@@ -196,13 +198,15 @@ class _Reader(Protocol):
 
 def _read_upto(f: _Reader, n: int) -> bytes:
     parts: list[bytes] = []
-    got = 0
-    while got < n:
-        chunk = f.read(n - got)
+
+    def read_part(got: int) -> int | kernel.Land[None]:
+        chunk = f.read(n - got) if got < n else b""
         if not chunk:
-            break
+            return kernel.Land(None)
         parts.append(chunk)
-        got += len(chunk)
+        return got + len(chunk)
+
+    kernel.drive(read_part, 0)
     return b"".join(parts)
 
 
@@ -273,8 +277,11 @@ def _wait_idle(timeout: float) -> bool:
     until = time.monotonic() + timeout
     with _workers_lock:
         workers = list(_workers)
-    for t in workers:
-        t.join(max(0.0, until - time.monotonic()))
+
+    def join_by_deadline(worker: threading.Thread) -> None:
+        worker.join(max(0.0, until - time.monotonic()))
+
+    kernel.each(join_by_deadline, workers)
     with _workers_lock:
         _workers.difference_update([t for t in _workers if not t.is_alive()])
         return not _workers
@@ -340,14 +347,15 @@ def _rpc_response(text: str) -> dict[str, Any] | None:
         candidates = [stripped]
     else:
         candidates = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-    for cand in reversed(candidates):
+
+    def response_of(candidate: str) -> dict[str, Any] | None:
         try:
-            obj = json.loads(cand)
+            obj = json.loads(candidate)
         except ValueError:
-            continue
-        if isinstance(obj, dict) and ("result" in obj or "error" in obj):
-            return obj
-    return None
+            return None
+        return obj if isinstance(obj, dict) and ("result" in obj or "error" in obj) else None
+
+    return kernel.first(response_of, reversed(candidates))
 
 
 class Outcome(NamedTuple):
@@ -404,7 +412,7 @@ def mcp_call_outcome(tool: str, arguments: dict[str, Any], env: Mapping[str, str
             except (TypeError, ValueError):
                 said = None
             if isinstance(said, dict) and "error" in said:
-                return Outcome("refused", None, str(said["error"])[:DETAIL_MAX])
+                return Outcome("refused", said, str(said["error"])[:DETAIL_MAX])
             return Outcome("error", None, str(raw)[:DETAIL_MAX])
         parsed = json.loads(raw)
         if not isinstance(parsed, (dict, list)):

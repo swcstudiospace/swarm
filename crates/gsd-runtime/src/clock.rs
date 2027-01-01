@@ -124,9 +124,9 @@ impl SimClock {
 
     fn notify_waiters(&self) {
         let mut waiters = self.waiters.lock();
-        for waiter in waiters.drain(..) {
+        waiters.drain(..).for_each(|waiter| {
             let _ = waiter.send(());
-        }
+        });
     }
 
     /// Register a waiter for the next time advancement
@@ -168,18 +168,21 @@ impl Clock for SimClock {
                 let target_time =
                     self_clone.virtual_time_ns.load(Ordering::SeqCst) + duration.as_nanos() as u64;
 
-                loop {
-                    if self_clone.virtual_time_ns.load(Ordering::SeqCst) >= target_time {
-                        break;
+                // `drive` rather than an async closure: this future has to be provably `Send`.
+                gsd_continuum::drive(&self_clone, |clock| async move {
+                    if clock.virtual_time_ns.load(Ordering::SeqCst) >= target_time {
+                        return std::ops::ControlFlow::Break(());
                     }
                     // Register before the re-check: an advance that lands after the re-check finds
                     // this waiter, and one that landed before registration is caught by the re-check.
-                    let woken = self_clone.register_waiter();
-                    if self_clone.virtual_time_ns.load(Ordering::SeqCst) >= target_time {
-                        break;
+                    let woken = clock.register_waiter();
+                    if clock.virtual_time_ns.load(Ordering::SeqCst) >= target_time {
+                        return std::ops::ControlFlow::Break(());
                     }
                     let _ = woken.await;
-                }
+                    std::ops::ControlFlow::Continue(clock)
+                })
+                .await;
             })
         } else {
             Box::pin(tokio::time::sleep(duration))

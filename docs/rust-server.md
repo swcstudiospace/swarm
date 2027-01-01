@@ -14,7 +14,7 @@ call; tickets are kept in server state keyed by `(thread_id, msg_id)` so results
 | `DELETE` | `/threads/{id}` | Cancel every message on the thread | `200 {"removed": [...], "signalled": [...]}` (each entry `{"thread_id": "...", "msg_id": "..."}`) |
 | `POST` | `/swarm/dispatch` | Validate + record a swarm task in the Task Store (see below) | `201 {"task_id": "...", "state": "PLANNED"}` |
 | `GET` | `/swarm/tasks/{id}` | Task state read from the Task Store | `200` task row; `404 {"code": "E_NOT_FOUND", ...}` |
-| `POST` | `/swarm/tasks/{id}/transition` | Apply one FSM transition. Body: `{"to_state": "...", "reason": "..."}` (`reason` optional) | `200` task row; `400` `E_CONTRACT` illegal transition, `404` unknown task, `503` `E_UNAVAILABLE` without a swarm surface |
+| `POST` | `/swarm/tasks/{id}/transition` | Apply one FSM transition. Body: `{"to_state": "...", "reason": "..."}` (`reason` optional) | `200` task row; `400` `E_CONTRACT` illegal transition or reserved reason, `403` `E_POLICY` for the guarded targets `APPROVED`, `CHANGES_REQUESTED`, `RETRY` (use `orch_status --transition`) and for `CLAIMED` past `max_attempts`, `404` unknown task, `503` `E_UNAVAILABLE` without a swarm surface |
 | `GET` | `/ready` | Readiness probe (no auth, bypasses admission) | `200 {"status":"ready","degraded":false,"open_circuits":[],"projects":n}`; `503 {"status":"degraded","degraded":true,"open_circuits":[...],"projects":n}` when any project circuit breaker is open |
 
 ## Readiness and liveness
@@ -66,7 +66,7 @@ unchanged `status` field: `{"dispatch": "accepting" | "draining" | "unavailable"
 "max_in_flight": n, "drain_grace_s": n, "refusals": n}`.
 
 `POST /swarm/dispatch` takes the `task.assign` envelope fields — `task_id`, `correlation_id`,
-`capability`, `agent`, `title`, optional `acceptance` (≤10), `risk_class` (`low`|`medium`|`high`),
+`capability`, `agent`, `title`, optional `acceptance`, `risk_class` (`low`|`medium`|`high`),
 `priority` (`P0`–`P3`), and an optional `initial_transition` checked against the Task Store FSM
 from `PLANNED`. Validation happens at the boundary: shape checks plus the capability/agent binding
 from `agents.json` (the named agent must offer the capability, mirroring `swarm/tool_registry.py`

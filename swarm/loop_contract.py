@@ -36,6 +36,7 @@ module never creates an import cycle.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -50,9 +51,15 @@ import json
 import logging
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Callable, Iterator, Protocol, cast
 
 from .errors import ErrorCode, SwarmError
+from .continuum import kernel
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
@@ -241,15 +248,17 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     guard without going through the drift-checked ``edge_guards``."""
     try:
         guards: dict[tuple[Any, Any, Any], Any] = {}
-        for eg in entry.get("edge_guards") or []:
+
+        def register_guard(eg: Any) -> None:
             if not isinstance(eg, dict):
-                continue
+                return
             key = (eg.get("from"), eg.get("to"), eg.get("event"))
             if key in guards:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"duplicate edge guard for edge {key!r}: ambiguous guard definition")
             guards[key] = eg.get("guard")
-        rows: list[dict[str, Any]] = []
+
+        kernel.each(register_guard, entry.get("edge_guards") or [])
         kind, transitions = entry.get("kind"), entry.get("transitions")
         normalised: list[dict[str, Any]] = []
         if kind == "state-successors" and isinstance(transitions, dict):
@@ -259,10 +268,12 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
             normalised = [{"from": a, "to": b, "event": None} for a, b in transitions]
         elif kind == "event-transitions" and isinstance(transitions, list):
             normalised = [{"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions]
-        for row in normalised:
+
+        def attach_guard(row: dict[str, Any]) -> None:
             row["guard"] = guards.get((row["from"], row["to"], row["event"]))
-            rows.append(row)
-        return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
+
+        kernel.each(attach_guard, normalised)
+        return sorted(normalised, key=lambda r: (r["from"], r["to"], r["event"] or ""))
     except SwarmError:
         raise
     except (TypeError, ValueError, KeyError) as exc:
@@ -279,17 +290,16 @@ def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
     record instead of comparing equal after normalisation. The one
     normalisation retained is ``event=None`` == absent (both mean an
     eventless edge); malformed records are kept verbatim."""
-    records: list[Any] = []
+    def comparable(eg: Any) -> Any:
+        if not isinstance(eg, dict):
+            return eg
+        rec: dict[str, Any] = copy.deepcopy(eg)
+        if rec.get("event") is None:
+            rec.pop("event", None)
+        return rec
+
     try:
-        for eg in entry.get("edge_guards") or []:
-            if isinstance(eg, dict):
-                rec: dict[str, Any] = copy.deepcopy(eg)
-                if rec.get("event") is None:
-                    rec.pop("event", None)
-                records.append(rec)
-            else:
-                records.append(eg)
-        return sorted(records, key=lambda r: _canon(r))
+        return sorted((comparable(eg) for eg in entry.get("edge_guards") or []), key=_canon)
     except SwarmError:
         raise
     except (TypeError, ValueError, AttributeError) as exc:
@@ -424,23 +434,30 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             "terminal": sorted(SQ_TERMINAL),
         },
     }
-    for table_id, records in EDGE_GUARDS.items():
+
+    def attach_edge_guards(table_id: str, records: tuple[dict[str, Any], ...]) -> None:
         if not records:
-            continue
+            return
         legal = {(r["from"], r["to"], r["event"]) for r in _normalised_edges(tables[table_id])}
-        attached = []
-        for rec in records:
+
+        def verified(rec: dict[str, Any]) -> dict[str, Any]:
             key = (rec.get("from"), rec.get("to"), rec.get("event"))
             if key not in legal:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"edge guard {rec!r} names an edge {table_id} does not list",
                                  guard=str(rec.get("guard")), table=table_id)
-            attached.append(copy.deepcopy(rec))
+            return copy.deepcopy(rec)
+
         tables[table_id]["edge_guards"] = sorted(
-            attached, key=lambda r: (r["from"], r["to"], r.get("event") or ""))
-    for entry in tables.values():
+            (verified(rec) for rec in records), key=lambda r: (r["from"], r["to"], r.get("event") or ""))
+
+    kernel.each_star(attach_edge_guards, EDGE_GUARDS.items())
+
+    def seal(entry: dict[str, Any]) -> None:
         body = {k: v for k, v in entry.items() if k != "digest"}
         entry["digest"] = _digest(body)
+
+    kernel.each(seal, tables.values())
     return tables
 
 
@@ -547,7 +564,8 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
         tid: {(r["from"], r["to"], r["event"]) for r in _normalised_edges(fresh_entry)}
         for tid, fresh_entry in fresh.items()
     }
-    for table_id, on_disk in tables.items():
+
+    def check_on_disk(table_id: Any, on_disk: Any) -> None:
         if table_id not in fresh:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"registry names unknown table {table_id!r}; known: {sorted(fresh)} "
@@ -560,7 +578,8 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                                  f"edge_guards in table {table_id} must be a list, got "
                                  f"{type(on_disk.get('edge_guards')).__name__}",
                                  table=table_id)
-            for eg in on_disk.get("edge_guards") or []:
+
+            def check_guard(eg: Any) -> None:
                 if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
                         or eg["guard"] not in GUARD_CATALOGUE):
                     raise SwarmError(ErrorCode.E_CONTRACT,
@@ -576,6 +595,8 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"edge guard {eg!r} names an edge {table_id} does not list",
                                      guard=eg["guard"], table=table_id)
+
+            kernel.each(check_guard, on_disk.get("edge_guards") or [])
         if isinstance(on_disk, dict):
             # Completeness, fail-loud here: a subset (removal) must not pass
             # merely because every remaining record is individually legal.
@@ -585,7 +606,10 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                                  f"{on_disk.get('edge_guards')!r} != {fresh[table_id].get('edge_guards')!r}; "
                                  "regenerate with scripts/_gen_loop_contract_registry.py",
                                  table=table_id)
-    for table_id, entry in fresh.items():
+
+    kernel.each_star(check_on_disk, tables.items())
+
+    def check_fresh(table_id: str, entry: dict[str, Any]) -> None:
         on_disk = tables.get(table_id)
         if on_disk is not None and not isinstance(on_disk, dict):
             raise SwarmError(
@@ -610,6 +634,8 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                 "regenerate with scripts/_gen_loop_contract_registry.py",
                 table=table_id,
             )
+
+    kernel.each_star(check_fresh, fresh.items())
     mapping = reg.get("mapping") or {}
     if not isinstance(mapping, dict):
         raise SwarmError(ErrorCode.E_CONTRACT, "registry mapping must be a mapping", table="mapping")
@@ -619,7 +645,8 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     task_states = set(fresh["swarm.taskstore"]["states"])
     run_states = set(fresh["swarm.lifecycle"]["states"])
     stage_states = set(fresh["swarm.workflow"]["states"])
-    for task, row in rows.items():
+
+    def check_mapping_row(task: Any, row: Any) -> None:
         if not isinstance(row, dict):
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} is not a mapping", table="mapping")
         if task not in task_states:
@@ -628,30 +655,88 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown run state {row.get('run')!r}", table="mapping")
         if not isinstance(row.get("stage"), str) or row.get("stage") not in stage_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown stage {row.get('stage')!r}", table="mapping")
+
+    kernel.each_star(check_mapping_row, rows.items())
     _impossible = mapping.get("impossible") or []
     if not isinstance(_impossible, (list, tuple)):
         raise SwarmError(ErrorCode.E_CONTRACT, "registry mapping impossible must be a list", table="mapping")
-    for combo in _impossible:
+
+    def check_combo(combo: Any) -> None:
         if (not isinstance(combo, (list, tuple)) or len(combo) != 4
                 or not all(isinstance(c, str) for c in combo)
                 or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states):
             raise SwarmError(ErrorCode.E_CONTRACT, f"impossible combo {combo!r} names an unknown state", table="mapping")
+
+    kernel.each(check_combo, _impossible)
 
 
 # ---------------------------------------------------------------------------
 # F1 transition-event envelope
 # ---------------------------------------------------------------------------
 
-_SEQ_LOCK = threading.Lock()
+_SEQ_LOCK = threading.RLock()
 _SEQ_BY_LEDGER: dict[str, "itertools.count[int]"] = {}
+_SEQ_HELD: dict[str, int] = {}  # ledger key -> the locked counter fd this process holds
+
+
+@contextlib.contextmanager
+def _ledger_lock(ledger_key: str) -> Iterator[int | None]:
+    """Hold one run-log ledger's ``events.jsonl.seq`` counter under an exclusive flock, so that sequence allocation and
+    the append it numbers are one step across processes. Yields None for a ledger with no counter file (a replacement
+    sink, or a state directory that does not exist or cannot be written)."""
+    prefix, _, path = ledger_key.partition(":")
+    if prefix != "runlog" or path == "default":
+        yield None
+        return
+    with _SEQ_LOCK:
+        if ledger_key in _SEQ_HELD:
+            yield _SEQ_HELD[ledger_key]
+            return
+        try:
+            fd = os.open(f"{path}.seq", os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError:
+            yield None
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            _SEQ_HELD[ledger_key] = fd
+            yield fd
+        finally:
+            _SEQ_HELD.pop(ledger_key, None)
+            os.close(fd)
+
+
+def _max_ledger_seq(log_file: Path) -> int:
+    """The highest transition seq already in the ledger and its archives (0 for none)."""
+    from .runlog import _iter_event_lines
+
+    def seq_of(line: str) -> int:
+        if '"loop.transition"' not in line:
+            return 0
+        try:
+            seq = json.loads(line)["payload"]["seq"]
+        except (ValueError, KeyError, TypeError):
+            return 0
+        return seq if isinstance(seq, int) else 0
+
+    return max(itertools.chain((0,), map(seq_of, _iter_event_lines(log_file))))
 
 
 def _next_seq(ledger_key: str) -> int:
     """The next sequence number for one ledger. The sequence belongs to
-    the ledger the event lands in, not to the process: two processes
-    (or two in-process legs over copies of one store) writing the same
-    logical ledger position produce the same seq, and one process
-    serving two ledgers keeps two honest sequences."""
+    the ledger the event lands in, not to the process: every script run
+    continues the count kept beside a run log, copies of one store at the
+    same position produce the same seq, and one process serving two
+    ledgers keeps two honest sequences."""
+    with _ledger_lock(ledger_key) as fd:
+        if fd is not None:
+            raw = os.pread(fd, 32, 0).strip()
+            last = int(raw) if raw.isdigit() else _max_ledger_seq(Path(ledger_key.partition(":")[2]))
+            digits = b"%d" % (last + 1)
+            os.pwrite(fd, digits, 0)
+            os.ftruncate(fd, len(digits))  # a longer unreadable value must not leave a tail
+            return last + 1
     with _SEQ_LOCK:
         counter = _SEQ_BY_LEDGER.get(ledger_key)
         if counter is None:
@@ -694,14 +779,14 @@ def dropped_events() -> int:
 
 
 def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
-                  state_dir: str | Path | None = None) -> None:
+                  state_dir: str | Path | None = None, tee: bool = True) -> dict[str, Any] | None:
     try:
         from .runlog import emit as runlog_emit
     except ImportError:
-        return
-    runlog_emit("loop.transition", event, source="swarm.loop_contract",
-                correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None,
-                root=root, state_dir=state_dir)
+        return None
+    return runlog_emit("loop.transition", event, source="swarm.loop_contract",
+                       correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None,
+                       root=root, state_dir=state_dir, tee=tee)
 
 
 _APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
@@ -801,7 +886,7 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     The registry is scoped by ledger identity (the same keying
     ``_next_seq`` uses): ``seq`` is only unique within its ledger, so
     one ledger's record never suppresses another's. First apply
-    remembers the record's key, appends it to the recent-events ring and
+    stores the record, appends it to the recent-events ring and
     counts it (orphan when no ``graph_id`` parent); a duplicate only
     increments the duplicate counter.
     """
@@ -814,8 +899,11 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
             return False
         _APPLIED_KEYS.add(key)
         _APPLIED[key] = ev
-        while len(_APPLIED) > 512:
+
+        def evict_oldest(_: int) -> None:
             _APPLIED.popitem(last=False)
+
+        kernel.each(evict_oldest, range(len(_APPLIED) - 512))
         _RING.append(ev)
         _APPLIED_COUNT += 1
         if _got_correlated(ev):
@@ -990,7 +1078,8 @@ def _load_wait_kind_key() -> bytes:
 
             key_file = Path(os.environ["SWARM_WAIT_KIND_KEY_FILE"]) if os.environ.get("SWARM_WAIT_KIND_KEY_FILE") else swarm_dir() / "wait-kind.key"
             key_file.parent.mkdir(parents=True, exist_ok=True)
-            for _ in range(50):
+
+            def claim_or_read(_: int) -> bytes | None:
                 try:
                     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
@@ -1016,15 +1105,19 @@ def _load_wait_kind_key() -> bytes:
                                              "pre-existing wait-kind key file does not match "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
                                              "refusing to trust it")
-                        _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
-                    continue
+                    return None
                 try:
                     key = secrets.token_bytes(32)
                     view = memoryview(key.hex().encode("ascii"))
-                    while view:
-                        view = view[os.write(fd, view):]
+
+                    def write_rest(rest: memoryview) -> memoryview | kernel.Land[None]:
+                        if not rest:
+                            return kernel.Land(None)
+                        return rest[os.write(fd, rest):]
+
+                    kernel.drive(write_rest, view)
                     os.fsync(fd)
                 except OSError as exc:
                     try:
@@ -1039,8 +1132,12 @@ def _load_wait_kind_key() -> bytes:
                                      f"cannot create wait-kind key file {key_file}: {exc}") from exc
                 else:
                     os.close(fd)
-                _WAIT_KIND_KEY = key
                 return key
+
+            found = kernel.first(claim_or_read, range(50))
+            if found is not None:
+                _WAIT_KIND_KEY = found
+                return found
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"wait-kind key file {key_file} stayed empty/invalid; refusing ephemeral per-process wait-kind key fallback")
         except SwarmError:
@@ -1077,20 +1174,11 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
 def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
                           episode: Any, attempt: Any = 0,
                           issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
-    """:func:`_sign_wait_kind_proof` for callers that do not own the run state:
-    requires owner authority (SWARM_ATTESTATION_MINT_TOKEN)."""
-    _require_mint_authority()
-    return _sign_wait_kind_proof(entity_id, event, wait_kind, episode=episode, attempt=attempt,
-                                 issued_at=issued_at, nonce=nonce)
-
-
-def _sign_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
-                          episode: Any, attempt: Any = 0,
-                          issued_at: float | None = None, nonce: str | None = None) -> dict[str, Any]:
     """Owner-side wait-kind proof bound to entity/event/kind plus the
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -1135,16 +1223,18 @@ def _bounded_file_digest(path: Any) -> str | None:
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
             return None
         h = hashlib.sha256()
-        total = 0
-        while True:
+
+        def absorb_chunk(total: int) -> int | kernel.Land[str | None]:
             chunk = os.read(fd, 65536)
             if not chunk:
-                break
+                return kernel.Land(h.hexdigest())
             total += len(chunk)
             if total > MAX_EVIDENCE_BYTES:
-                return None
+                return kernel.Land(None)
             h.update(chunk)
-        return h.hexdigest()
+            return total
+
+        return kernel.drive(absorb_chunk, 0)
     except (OSError, ValueError, TypeError):
         return None
     finally:
@@ -1434,9 +1524,11 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     events — a transition the table actually lists."""
     if not isinstance(ev, dict):
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event must be a mapping, got {type(ev).__name__}")
-    for key in ("contract", "contract_version", "kind", "table", "table_version", "table_digest", "entity", "to"):
-        if key not in ev:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
+
+    required = ("contract", "contract_version", "kind", "table", "table_version", "table_digest", "entity", "to")
+    missing = next((key for key in required if key not in ev), None)
+    if missing is not None:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {missing!r}")
     if ev.get("phase_id") is not None and not isinstance(ev.get("phase_id"), str):
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev.get('phase_id')!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
@@ -1591,39 +1683,62 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     sink owns its destination and ignores them."""
     global _dropped
     ledger_key = _ledger_key(root, state_dir)
-    try:
-        ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
-                                    frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, guards=guards, phase_id=phase_id,
-                                    ledger_key=ledger_key, gate_ref=gate_ref,
-                                    evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
-    except Exception as exc:  # noqa: BLE001
-        _dropped += 1
-        if guards or table in ("swarm.lifecycle", "swarm.workbook"):
-            # Fail-closed for guarded transitions: a build failure must
-            # not be silently dropped while the caller proceeds as if
-            # the transition were audited (see Telemetry._apply).
+    default_sink = _sink is None or _sink is _default_sink
+    if default_sink:
+        # The counter lives beside the run log, so its directory must exist before the first allocation.
+        try:
+            if state_dir is not None:
+                Path(state_dir).mkdir(parents=True, exist_ok=True)
+            else:
+                from .paths import swarm_dir
+
+                swarm_dir(root, create=True)
+        except OSError:
+            pass  # the sink below fails and counts the drop
+    record: dict[str, Any] | None = None
+    # Held from allocation to append: a later seq written first would make a cursor reader drop the earlier one.
+    with _ledger_lock(ledger_key):
+        try:
+            ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
+                                        frm=frm, to=to, event=event, graph_id=graph_id,
+                                        correlation_id=correlation_id, guards=guards, phase_id=phase_id,
+                                        ledger_key=ledger_key, gate_ref=gate_ref,
+                                        evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
+        except Exception as exc:  # noqa: BLE001
+            _dropped += 1
+            if guards or table in ("swarm.lifecycle", "swarm.workbook"):
+                # Fail-closed for guarded transitions: a build failure must
+                # not be silently dropped while the caller proceeds as if
+                # the transition were audited (see Telemetry._apply).
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"loop transition event build failed for {table}: {exc}", table=table) from exc
+            return None  # unguarded: fail-open (legacy contract), counted above.
+        try:
+            validate_event(ev)
+        except SwarmError:
+            _dropped += 1
+            raise  # fail-closed: the specific contract/guard error surfaces
+        except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
+            _dropped += 1
             raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"loop transition event build failed for {table}: {exc}", table=table) from exc
-        return None  # unguarded: fail-open (legacy contract), counted above.
-    try:
-        validate_event(ev)
-    except SwarmError:
-        _dropped += 1
-        raise  # fail-closed: the specific contract/guard error surfaces
-    except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
-        _dropped += 1
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-    if not apply_transition_event(ev, ledger_key=ledger_key):
-        return ev  # replayed record: already effective, sink not re-fired
-    try:
-        if _sink is None:
-            _default_sink(ev, root=root, state_dir=state_dir)
-        else:
-            _sink(ev)
-    except Exception:  # noqa: BLE001 - fail-open by contract
-        _dropped += 1
+                             f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+        if not apply_transition_event(ev, ledger_key=ledger_key):
+            return ev  # replayed record: already effective, sink not re-fired
+        try:
+            if default_sink:
+                record = _default_sink(ev, root=root, state_dir=state_dir, tee=False)
+            else:
+                assert _sink is not None
+                _sink(ev)
+        except Exception:  # noqa: BLE001 - fail-open by contract
+            _dropped += 1
+    if record is not None:  # outside the lock: the tee is a network call
+        try:
+            from .substrate_tee import tee
+
+            tee(record, root)
+        except Exception:  # noqa: BLE001 - the local log is the source of truth
+            pass
     return ev
 
 
@@ -1790,11 +1905,10 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                          f"unknown start state {start!r} for {table_id}",
                          table=table_id)
     ctx = dict(context or {})
-    edges: dict[str, list[dict[str, Any]]] = {}
-    for row in _normalised_edges(entry):
-        edges.setdefault(row["from"], []).append(row)
-    for rows in edges.values():
-        rows.sort(key=lambda r: (r["to"], r["event"] or ""))
+    # _normalised_edges sorts by (from, to, event), so each group keeps successor order.
+    edges: dict[str, list[dict[str, Any]]] = {
+        frm: list(rows) for frm, rows in itertools.groupby(_normalised_edges(entry), key=lambda r: r["from"])
+    }
     path, guard_log = [start], []
     skipped_log: list[Any] = []
     used_edges: set[tuple[Any, Any, Any]] = set()
@@ -1826,8 +1940,9 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                 "skipped": skipped_log}
 
     if steps is not None:
-        current = start
-        for step in steps:
+
+        def follow(step: Any) -> dict[str, Any] | None:
+            current = path[-1]
             to, event = (step.get("to"), step.get("event")) if isinstance(step, dict) else (step, None)
             to_edges = [e for e in edges.get(current, []) if e["to"] == to]
             # Fail loud whenever the step omits the event on an
@@ -1855,18 +1970,18 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                                  "specify 'event' to disambiguate",
                                  table=table_id)
             blocked = take(candidates[0])
-            if blocked is not None:
-                return result("blocked", blocked)
-            current = path[-1]
-        return result("completed")
+            return None if blocked is None else result("blocked", blocked)
+
+        stopped = kernel.first(follow, steps)
+        return result("completed") if stopped is None else stopped
 
     terminal = set(entry.get("terminal") or [])
-    while True:
-        current = path[-1]
+
+    def walk(current: str) -> str | kernel.Land[dict[str, Any]]:
         if current in terminal:
-            return result("terminal")
+            return kernel.Land(result("terminal"))
         if len(path) - 1 >= max_steps:
-            return result("truncated")
+            return kernel.Land(result("truncated"))
         # Revisits/self-transitions are legitimate: forbid re-taking an
         # *edge* already in this walk, not a state already in the path.
         # Try candidates in sorted (to, event) order — including a
@@ -1876,14 +1991,19 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         candidates = [e for e in edges.get(current, [])
                       if (e["from"], e["to"], e["event"]) not in used_edges]
         if not candidates:
-            return result("incomplete")
-        first_blocked = None
-        for cand in candidates:
+            return kernel.Land(result("incomplete"))
+        first_blocked = len(skipped_log)
+
+        def try_edge(cand: dict[str, Any]) -> str | None:
             blocked = take(cand)
             if blocked is None:
-                break
+                return path[-1]
             skipped_log.append(blocked)
-            if first_blocked is None:
-                first_blocked = blocked
-        else:
-            return result("blocked", first_blocked)
+            return None
+
+        reached = kernel.first(try_edge, candidates)
+        if reached is None:
+            return kernel.Land(result("blocked", skipped_log[first_blocked]))
+        return reached
+
+    return kernel.drive(walk, start)

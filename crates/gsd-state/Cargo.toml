@@ -9,6 +9,7 @@ categories = ["database", "storage", "data-structures"]
 keywords = ["state", "storage", "checkpoint", "branch", "merge"]
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 tokio = { workspace = true }
 gsd-runtime = { path = "../gsd-runtime" }
 gsd-proto = { path = "../gsd-proto" }

@@ -67,10 +67,12 @@ impl EpochTicker {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         thread::spawn(move || {
-            while !flag.load(Ordering::Acquire) {
-                thread::sleep(EPOCH_SLICE);
-                engine.increment_epoch();
-            }
+            std::iter::repeat(())
+                .take_while(|()| !flag.load(Ordering::Acquire))
+                .for_each(|()| {
+                    thread::sleep(EPOCH_SLICE);
+                    engine.increment_epoch();
+                });
         });
         Self { stop }
     }

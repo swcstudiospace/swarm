@@ -35,16 +35,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="exit 1 when a prompt is stale; write nothing")
     args = parser.parse_args(argv)
     doc = load_document()
-    stale: list[str] = []
-    for agent in json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]:
+
+    def refresh(agent) -> bool:
+        """True when the agent's prompt was stale; rewrites it unless --check."""
         tools = [t for _c, t in iter_entries(doc) if isinstance(t, dict) and agent["id"] in (t.get("permitted_callers") or [])]
         path = ROOT / agent["prompt"]
         old = path.read_text(encoding="utf-8")
         new = updated(old, render_agent_tools_xml(agent["id"], tools))
-        if new != old:
-            stale.append(agent["prompt"])
-            if not args.check:
-                path.write_text(new, encoding="utf-8")
+        if new == old:
+            return False
+        if not args.check:
+            path.write_text(new, encoding="utf-8")
+        return True
+
+    agents = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
+    stale = [agent["prompt"] for agent in agents if refresh(agent)]
     if stale:
         print(("stale: " if args.check else "wrote: ") + ", ".join(stale))
     return 1 if (stale and args.check) else 0

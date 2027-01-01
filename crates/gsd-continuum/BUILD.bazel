@@ -1,0 +1,39 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+
+rust_library(
+    name = "gsd-continuum",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-continuum",
+        "CARGO_PKG_NAME": "gsd-continuum",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:pin-project-lite",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-continuum_test",
+    crate = ":gsd-continuum",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-continuum",
+        "CARGO_PKG_NAME": "gsd-continuum",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:pin-project-lite",
+    ],
+    visibility = ["//visibility:private"],
+)

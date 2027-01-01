@@ -7,7 +7,7 @@ difference is exactly what the differential test is there to find). Names this s
 `load(telemetry)` executes the source in a copy of the live module's namespace and returns the frozen functions.
 
 One deliberate behaviour change is mirrored here: the wait-kind run states (`waiting_dependency`, `waiting_input`, ...) count
-as `waiting`, age the pool stall and carry their `wait_kind` on derived rows.
+as `waiting`, age the pool stall and carry their `wait_kind` on derived rows (a `dependency` one only with the `deps` it waits for).
 """
 from __future__ import annotations
 
@@ -373,11 +373,13 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "last_tool": clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": t.get("parent_id"),
             "handover_in": handover_in.get(t["task_id"]), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
         }
-        if state in _WAITING_STATES:
-            kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY)
-            row["wait_kind"] = kind
-            if kind == WAIT_DEPENDENCY and deps:
+        kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY) if state in _WAITING_STATES else None
+        if kind == WAIT_DEPENDENCY:
+            if deps:
+                row["wait_kind"] = kind
                 row["deps"] = list(deps)
+        elif kind is not None:
+            row["wait_kind"] = kind
         rows.append(row)
 
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))

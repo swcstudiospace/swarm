@@ -16,11 +16,14 @@ import json
 import math
 import re
 from collections.abc import Callable
+from functools import reduce
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
 
 from swarm import handover as ho
+from swarm.continuum import kernel
 from swarm.clock import SYSTEM_CLOCK, Clock
 from swarm.paths import latest_correlation, swarm_dir
 from swarm.redact import redact_text
@@ -78,12 +81,9 @@ def _clip(value: object, limit: int = 300) -> str:
 
 def _lease_ids(*rows: Report | None) -> set[str]:
     """Lease ids mirrored in the given task rows: the values that must never appear in an output."""
-    found: set[str] = set()
-    for row in rows:
-        lease = ((row or {}).get("notes_json") or {}).get("lease")
-        if isinstance(lease, dict) and isinstance(lease.get("lease_id"), str) and lease["lease_id"]:
-            found.add(lease["lease_id"])
-    return found
+    leases = (((row or {}).get("notes_json") or {}).get("lease") for row in rows)
+    return {lease["lease_id"] for lease in leases
+            if isinstance(lease, dict) and isinstance(lease.get("lease_id"), str) and lease["lease_id"]}
 
 
 def _scrub(value: Report, secrets: set[str]) -> Report:
@@ -99,8 +99,7 @@ def _replace(value: object, secrets: set[str]) -> object:
     if isinstance(value, list):
         return [_replace(v, secrets) for v in value]
     if isinstance(value, str):
-        for secret in secrets:
-            value = value.replace(secret, "[REDACTED]")
+        return reduce(lambda text, secret: text.replace(secret, "[REDACTED]"), secrets, value)
     return value
 
 
@@ -109,18 +108,17 @@ def _agent_of_row(row: Report | None) -> str:
     return agent or ""
 
 
+def _criterion_text(item: object) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("criterion") or item.get("description") or json.dumps(item, sort_keys=True))
+    return str(item)
+
+
 def _acceptance(row: Report | None) -> list[str]:
-    out = []
-    for item in (row or {}).get("acceptance") or []:
-        if isinstance(item, str):
-            text = item
-        elif isinstance(item, dict):
-            text = str(item.get("text") or item.get("criterion") or item.get("description") or json.dumps(item, sort_keys=True))
-        else:
-            text = str(item)
-        if text.strip():
-            out.append(_clip(text))
-    return out
+    texts = map(_criterion_text, (row or {}).get("acceptance") or [])
+    return [_clip(text) for text in texts if text.strip()]
 
 
 def _questions(needs: object) -> list[str]:
@@ -136,9 +134,8 @@ def _questions(needs: object) -> list[str]:
         lead = next((needs[k] for k in ("question", "reason", "summary") if isinstance(needs.get(k), str) and needs[k].strip()), None)
         if lead:
             out.append(lead.strip())
-        for key in ("questions", "needs", "missing"):
-            for item in _questions(needs.get(key)):
-                out.append(f"missing: {item}" if key == "missing" else item)
+        out.extend(f"missing: {item}" if key == "missing" else item
+                   for key in ("questions", "needs", "missing") for item in _questions(needs.get(key)))
         return out or [json.dumps(needs, sort_keys=True)]
     return [str(needs)]
 
@@ -174,11 +171,8 @@ def _history_view(store: ho.StoreReader, task_id: str, row: Report, limit: int =
     transitions = store.transitions(task_id)
     trimmed = [{"from": t.get("from_state") or "", "to": t.get("to_state") or "", "actor": _clip(t.get("actor") or "", 80),
                 "reason": _clip(t.get("reason") or "", 200), "ts": float(t.get("ts") or 0.0)} for t in transitions[-limit:]]
-    last_error = ""
-    for t in reversed(transitions):
-        if t.get("to_state") in _FAILED_TO and (t.get("reason") or "").strip():
-            last_error = _clip(f"{t['to_state']}: {t['reason']}", 300)
-            break
+    last_error = next((_clip(f"{t['to_state']}: {t['reason']}", 300) for t in reversed(transitions)
+                       if t.get("to_state") in _FAILED_TO and (t.get("reason") or "").strip()), "")
     result = (row.get("notes_json") or {}).get("result")
     if not last_error and isinstance(result, dict) and isinstance(result.get("error"), dict):
         err = result["error"]
@@ -330,22 +324,23 @@ def _merge_artifacts(*sources: tuple[str, list[Report]]) -> list[Report]:
     digested = {str(i.get("uri") or "") for _t, items in sources for i in items if i.get("digest")}
     seen: set[tuple[str, str]] = set()
     merged: list[Report] = []
-    for task_id, items in sources:
-        for item in items:
-            key = (str(item.get("uri") or ""), str(item.get("digest") or ""))
-            if key in seen or not key[0] or (not key[1] and key[0] in digested):
-                continue
-            seen.add(key)
-            merged.append({"task_id": task_id, "kind": _clip(item.get("kind") or "artifact", 60), "uri": _clip(key[0], 300),
-                           "digest": key[1], "producer": _clip(item.get("producer") or "", 60)})
+
+    def merge(task_id: str, item: Report) -> None:
+        key = (str(item.get("uri") or ""), str(item.get("digest") or ""))
+        if key in seen or not key[0] or (not key[1] and key[0] in digested):
+            return
+        seen.add(key)
+        merged.append({"task_id": task_id, "kind": _clip(item.get("kind") or "artifact", 60), "uri": _clip(key[0], 300),
+                       "digest": key[1], "producer": _clip(item.get("producer") or "", 60)})
+
+    kernel.each_star(merge, ((task_id, item) for task_id, items in sources for item in items))
     return merged
 
 
 def _verdict_summaries(rows: list[Report], clock: Clock) -> list[Report]:
     from swarm.envelope import verify_envelope  # lazy: only the bundle needs signature checks
 
-    out = []
-    for row in rows:
+    def summarize(row: Report) -> Report:
         envelope = _loads_obj(row.get("envelope_json"))
         if not row.get("sig") or not envelope:
             signature = "absent"
@@ -358,11 +353,12 @@ def _verdict_summaries(rows: list[Report], clock: Clock) -> list[Report]:
         findings: list[Any] = raw_findings if isinstance(raw_findings, list) else []
         blocking = sum(1 for f in findings if isinstance(f, dict) and f.get("severity") in BLOCKING)
         expires = row.get("expires_at")
-        out.append({"gate": str(row.get("gate") or ""), "verdict": str(row.get("verdict") or ""),
-                    "agent": ho.agent_id_of(row.get("agent_id")) or "", "signature": signature,
-                    "expired": bool(isinstance(expires, (int, float)) and expires <= clock.wall()),
-                    "stale": bool(row.get("stale")), "findings": len(findings), "blocking": blocking})
-    return out
+        return {"gate": str(row.get("gate") or ""), "verdict": str(row.get("verdict") or ""),
+                "agent": ho.agent_id_of(row.get("agent_id")) or "", "signature": signature,
+                "expired": bool(isinstance(expires, (int, float)) and expires <= clock.wall()),
+                "stale": bool(row.get("stale")), "findings": len(findings), "blocking": blocking}
+
+    return [summarize(row) for row in rows]
 
 
 def _loads_obj(text: object) -> Report:
@@ -371,6 +367,14 @@ def _loads_obj(text: object) -> Report:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _upstream_summary(up: Report) -> Report:
+    result = (up.get("notes_json") or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    return {"task_id": up["task_id"], "state": up.get("state") or "", "agent": _agent_of_row(up),
+            "satisfied": up.get("state") in SATISFIED_STATES, "summary": _clip(result.get("summary_md") or "", 300),
+            "needs": _upstream_questions(up)[:5]}
 
 
 def _bundle_size(out: Report) -> int:
@@ -389,9 +393,8 @@ def handover_bundle(payload: Report) -> Report:
             upstream_artifacts = [(r["task_id"], store.artifacts(r["task_id"])) for r in upstream_rows]
             verdicts = _verdict_summaries(store.verdicts(task_id, row), clock) if row else []
             attempts = _history_view(store, task_id, row, limit=10) if row else {}
-        questions: list[Report] = []
-        for up in upstream_rows:
-            questions += [{"task_id": up["task_id"], "origin": "upstream", "question": q} for q in _upstream_questions(up) if _unresolved(up)]
+        questions: list[Report] = [{"task_id": up["task_id"], "origin": "upstream", "question": q}
+                                   for up in upstream_rows for q in _upstream_questions(up) if _unresolved(up)]
         if doc:
             questions += [{"task_id": task_id, "origin": "handover", "question": _clip(q)} for q in doc["open_questions"]]
         # the task's own outputs as `artifact_check` judges them (newest digest per uri, superseded ones dropped), then the upstream rows
@@ -399,13 +402,7 @@ def handover_bundle(payload: Report) -> Report:
         sources = [(task_id, [item for item, _inherited in own_current]), *upstream_artifacts]
         artifacts = _merge_artifacts(*sources)
         acceptance = _acceptance(row)
-        upstream = []
-        for up in upstream_rows:
-            result = (up.get("notes_json") or {}).get("result")
-            result = result if isinstance(result, dict) else {}
-            upstream.append({"task_id": up["task_id"], "state": up.get("state") or "", "agent": _agent_of_row(up),
-                             "satisfied": up.get("state") in SATISFIED_STATES, "summary": _clip(result.get("summary_md") or "", 300),
-                             "needs": _upstream_questions(up)[:5]})
+        upstream = [_upstream_summary(up) for up in upstream_rows]
         out = {
             "state": "SUCCESS", "task_known": row is not None, "task": _task_view(row) if row else {},
             "goal": _clip((doc or {}).get("goal") or (row or {}).get("title") or "", 2000),
@@ -441,13 +438,17 @@ def _bound_bundle(out: Report, cap: int) -> Report:
         lambda o: o.update(open_questions=o["open_questions"][:15]),
         lambda o: o.update(upstream=o["upstream"][:3], verdicts=o["verdicts"][:4]),
     )
-    shrunk = False
-    for step in steps:
+
+    def over_cap(_step: object) -> bool:
         out["bytes"] = _bundle_size(out)
-        if out["bytes"] <= cap:
-            break
+        return bool(out["bytes"] > cap)
+
+    def shrink(step: Callable[[Report], object]) -> bool:
         step(out)
-        shrunk = True
+        return True
+
+    # takewhile is lazy: the size is measured again after each step is applied
+    shrunk = any([shrink(step) for step in takewhile(over_cap, steps)])
     document = out["handover"]["document"]
     if document and _bundle_size(out) > cap:
         others = _bundle_size(out) - len(ho.canonical(document))
@@ -464,11 +465,8 @@ def _bound_bundle(out: Report, cap: int) -> Report:
 
 def _settle_bytes(out: Report) -> None:
     """`bytes` is part of the output: settle on its own size."""
-    for _ in range(4):
-        size = _bundle_size(out)
-        if out["bytes"] == size:
-            return
-        out["bytes"] = size
+    sizes = (_bundle_size(out) for _ in range(4))
+    kernel.each(lambda size: out.update(bytes=size), takewhile(lambda size: size != out["bytes"], sizes))
 
 
 def handover_verify(payload: Report) -> Report:
@@ -480,9 +478,11 @@ def handover_verify(payload: Report) -> Report:
             upstream = [{"task_id": d, "state": (r or {}).get("state") or "unknown", "satisfied": bool(r and r.get("state") in SATISFIED_STATES)}
                         for d in (row or {}).get("depends_on") or [] if isinstance(d, str) for r in [store.task(d)]]
         reasons = list(status["reasons"])
-        for up in upstream:
-            if not up["satisfied"]:
-                reasons.append(f"upstream {up['task_id']} is {up['state']}, not yet reviewed or approved")
+        reasons.extend(
+            f"upstream {up['task_id']} is {up['state']}, not yet reviewed or approved"
+            for up in upstream
+            if not up["satisfied"]
+        )
         ready = status["status"] == "ok" and not [r for r in reasons if r not in status["reasons"]]
         out = {"state": "SUCCESS", "task_known": row is not None, "status": status["status"], "reasons": reasons,
                "handover_id": status.get("handover_id", ""), "upstream": upstream, "ready": ready,
@@ -561,9 +561,8 @@ def _local_path(uri: str, kind: str = "") -> tuple[Path | None, str]:
         return None, "not a local file (registry or package reference)"
     path = Path(text)
     resolved = (path if path.is_absolute() else root / path).resolve()
-    for base in (root.resolve(), swarm_dir().resolve()):
-        if resolved == base or base in resolved.parents:
-            return resolved, ""
+    if any(resolved == base or base in resolved.parents for base in (root.resolve(), swarm_dir().resolve())):
+        return resolved, ""
     return None, "outside the workspace and the swarm directory"
 
 
@@ -573,8 +572,7 @@ def _file_digest(path: Path) -> tuple[str, int]:
         raise ho.HandoverInvalid([f"/path: {path.name} is {size} bytes, over the {MAX_FILE_DIGEST_BYTES} byte digest limit"])
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
+        kernel.each(digest.update, iter(lambda: fh.read(1 << 20), b""))
     return "sha256:" + digest.hexdigest(), size
 
 
@@ -653,13 +651,18 @@ def _current_outputs(doc: Report | None, stored: list[Report]) -> tuple[list[tup
     dated = [(float((doc or {}).get("created_wall") or 0), 0, a, origin) for a in (doc or {}).get("artifacts") or [] if isinstance(a, dict)]
     dated += [(float(r.get("ts") or 0), 1, r, "stored result row") for r in stored if isinstance(r, dict)]
     groups: dict[str, list[tuple[tuple[float, int, int], Report, str]]] = {}
-    for index, (ts, source, item, where) in enumerate(sorted(dated, key=lambda d: d[:2])):
+
+    def group_by_target(index: int, entry: tuple[float, int, Report, str]) -> None:
+        ts, source, item, where = entry
         uri = item.get("uri") if isinstance(item.get("uri"), str) else ""
         path, _why = _local_path(uri, item["kind"] if isinstance(item.get("kind"), str) else "") if uri else (None, "")
         groups.setdefault(str(path) if path is not None else uri or f"#{index}", []).append(((ts, source, index), item, where))
+
+    kernel.each_star(group_by_target, enumerate(sorted(dated, key=lambda d: d[:2])))
     ranked: list[tuple[tuple[float, int, int], Report, Report | None]] = []
     notes = []
-    for key, rows in groups.items():
+
+    def rank_target(key: str, rows: list[tuple[tuple[float, int, int], Report, str]]) -> None:
         rank, item, _where = rows[-1]
         reference = next(((r, i, w) for r, i, w in reversed(rows) if isinstance(i.get("digest"), str) and i["digest"]), None)
         inherited = None
@@ -672,6 +675,8 @@ def _current_outputs(doc: Report | None, stored: list[Report]) -> tuple[list[tup
                 notes.append(_clip(f"{item.get('uri') or key}: {len(old)} older digest(s) superseded and not checked: "
                                    f"{', '.join(old)}", 400))
         ranked.append((rank, item, inherited))
+
+    kernel.each_star(rank_target, groups.items())
     return [(item, inherited) for _rank, item, inherited in sorted(ranked, key=lambda v: v[0])], notes
 
 
@@ -719,23 +724,26 @@ _STOP = frozenset(
     "also have has had does do done make made ensure ensures".split())
 _NEGATIVE = re.compile(r"\b(not|never|without|fail(ed|s|ing|ure)?|missing|unmet|todo|pending|incomplete|blocked|unresolved|"
                        r"skipped|broken|outstanding|remaining|remains|unfixed|still|open|"
-                       r"cannot|can't|couldn't|isn't|aren't|didn't|wasn't)\b", re.I)
+                       r"cannot|can't|couldn't|isn't|aren't|didn't|wasn't|"
+                       r"crashed|timed out|traceback|segfault(ed|s)?|segmentation fault|"
+                       r"[1-9]\d* errors?(?! (?:fixed|resolved))|errors?\s*[:=]\s*[1-9]\d*|"
+                       r"exit(ed)?( with)? (code|status)\s*[:=]?\s*[1-9]\d*)\b", re.I)
 _PASS = frozenset({"pass", "passed", "ok", "met", "verified", "true", "success", "succeeded", "done", "green"})
 _FAIL = frozenset({"fail", "failed", "false", "unmet", "error", "red", "blocked", "missing"})
 _AC_REF = re.compile(r"\b(AC|REQ|US)[-_ ]?(\d+)\b", re.I)
 
 
+def _singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
 def _tokens(text: str) -> set[str]:
-    out = set()
-    for word in re.findall(r"[a-z0-9]+", text.lower()):
-        if word in _STOP or (len(word) < 3 and not any(c.isdigit() for c in word)):
-            continue
-        if len(word) > 4 and word.endswith("ies"):
-            word = word[:-3] + "y"
-        elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-            word = word[:-1]
-        out.add(word)
-    return out
+    return {_singular(word) for word in re.findall(r"[a-z0-9]+", text.lower())
+            if word not in _STOP and (len(word) >= 3 or any(c.isdigit() for c in word))}
 
 
 def _refs(text: str) -> set[str]:
@@ -756,28 +764,23 @@ def _evidence(result: Report) -> list[tuple[str, str, bool]]:
 
     summary = result.get("summary_md")
     if isinstance(summary, str):
-        for raw in summary.splitlines():
-            line("summary_md", raw)
-    for key in ("completed",):
-        if isinstance(result.get(key), list):
-            for entry in result[key]:
-                if isinstance(entry, str):
-                    line(key, entry)
-    for key in ("remaining", "blockers"):
-        if isinstance(result.get(key), list):
-            for entry in result[key]:
-                if isinstance(entry, str) and entry.strip():
-                    items.append((key, entry.strip(), False))
-    for output in result.get("outputs") or []:
-        if isinstance(output, dict):
-            text = f"{output.get('kind', '')} {output.get('uri', '')}".strip()
-            if text:
-                items.append(("outputs", text, True))
+        kernel.each_star(line, (("summary_md", raw) for raw in summary.splitlines()))
+    if isinstance(result.get("completed"), list):
+        kernel.each_star(line, (("completed", entry) for entry in result["completed"] if isinstance(entry, str)))
+    items.extend(
+        (key, entry.strip(), False)
+        for key in ("remaining", "blockers") if isinstance(result.get(key), list)
+        for entry in result[key] if isinstance(entry, str) and entry.strip()
+    )
+    outputs = (f"{output.get('kind', '')} {output.get('uri', '')}".strip()
+               for output in result.get("outputs") or [] if isinstance(output, dict))
+    items.extend(("outputs", text, True) for text in outputs if text)
     checks = list(result.get("checks") or [])
     verification = result.get("verification")
     if isinstance(verification, dict):
         checks += list(verification.get("checks") or [])
-    for check in checks:
+
+    def add_check(check: Any) -> None:
         if isinstance(check, str):
             line("checks", check)
         elif isinstance(check, dict):
@@ -787,18 +790,20 @@ def _evidence(result: Report) -> list[tuple[str, str, bool]]:
                 items.append(("checks", text, True))
             elif text and flag in _FAIL:
                 items.append(("checks", text, False))
+
+    kernel.each(add_check, checks)
     metrics = result.get("metrics")
     if isinstance(metrics, dict):
-        for name, value in metrics.items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
-                bad = bool(re.search(r"fail|error", str(name), re.I))
-                items.append(("metrics", f"{name} {value}", not bad))
+        items.extend(
+            ("metrics", f"{name} {value}", not re.search(r"fail|error", str(name), re.I))
+            for name, value in metrics.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value
+        )
     verdicts = result.get("verdicts")
     if isinstance(verdicts, dict):
-        for gate, entry in verdicts.items():
-            verdict = str((entry or {}).get("verdict", "")).lower() if isinstance(entry, dict) else ""
-            if verdict in ("pass", "fail"):
-                items.append(("verdicts", f"{gate} gate verdict {verdict}", verdict == "pass"))
+        gates = ((gate, str(entry.get("verdict", "")).lower()) for gate, entry in verdicts.items() if isinstance(entry, dict))
+        items.extend(("verdicts", f"{gate} gate verdict {verdict}", verdict == "pass")
+                     for gate, verdict in gates if verdict in ("pass", "fail"))
     return items
 
 
@@ -809,13 +814,10 @@ def _judge(criterion: str, evidence: list[tuple[str, str, bool]]) -> Report:
         out["reason"] = "the criterion has no checkable terms"
         return out
     need = min(len(tokens), max(2, math.ceil(0.6 * len(tokens)))) if tokens else 0
-    support: list[str] = []
-    against: list[str] = []
-    for source, text, affirmative in evidence:
-        matched = (refs and refs & _refs(text)) or (tokens and len(tokens & _tokens(text)) >= need)
-        if not matched:
-            continue
-        (support if affirmative else against).append(f"{source}: {_clip(text, 160)}")
+    matched = [(affirmative, f"{source}: {_clip(text, 160)}") for source, text, affirmative in evidence
+               if (refs and refs & _refs(text)) or (tokens and len(tokens & _tokens(text)) >= need)]
+    support = [item for affirmative, item in matched if affirmative]
+    against = [item for affirmative, item in matched if not affirmative]
     if against:
         out["evidence"], out["reason"] = against[:3], "contradicting or outstanding evidence"
     elif support:
@@ -847,6 +849,18 @@ def dod_check(payload: Report) -> Report:
 
 
 # ---- Task Store views ------------------------------------------------------------------------------------------
+def _finding_view(verdict: Report, finding: Report, now: float) -> Report:
+    severity = str(finding.get("severity") or "info")
+    expires = verdict.get("expires_at")
+    return {
+        "gate": str(verdict.get("gate") or ""), "agent": ho.agent_id_of(verdict.get("agent_id")) or "",
+        "id": _clip(finding.get("id") or "", 80), "severity": severity, "kind": _clip(finding.get("kind") or "", 60),
+        "summary": _clip(finding.get("summary") or "", 300), "location": _clip(finding.get("location") or "", 200),
+        "ac_ref": _clip(finding.get("ac_ref") or "", 60), "blocking": severity in BLOCKING,
+        "stale": bool(verdict.get("stale")),
+        "expires_in_s": round(float(expires) - now, 1) if isinstance(expires, (int, float)) else 0.0}
+
+
 def open_findings(payload: Report) -> Report:
     def work() -> Report:
         task_id = _task_id(payload)
@@ -854,22 +868,13 @@ def open_findings(payload: Report) -> Report:
         with ho.StoreReader() as store:
             row = store.task(task_id)
             rows = store.verdicts(task_id, row) if row else []
-        findings: list[Report] = []
-        for verdict in rows:
+
+        def is_open(verdict: Report) -> bool:
             expires = verdict.get("expires_at")
-            if verdict.get("verdict") != "fail" or (isinstance(expires, (int, float)) and expires <= now):
-                continue
-            for f in verdict.get("findings") or []:
-                if not isinstance(f, dict):
-                    continue
-                severity = str(f.get("severity") or "info")
-                findings.append({
-                    "gate": str(verdict.get("gate") or ""), "agent": ho.agent_id_of(verdict.get("agent_id")) or "",
-                    "id": _clip(f.get("id") or "", 80), "severity": severity, "kind": _clip(f.get("kind") or "", 60),
-                    "summary": _clip(f.get("summary") or "", 300), "location": _clip(f.get("location") or "", 200),
-                    "ac_ref": _clip(f.get("ac_ref") or "", 60), "blocking": severity in BLOCKING,
-                    "stale": bool(verdict.get("stale")),
-                    "expires_in_s": round(float(expires) - now, 1) if isinstance(expires, (int, float)) else 0.0})
+            return verdict.get("verdict") == "fail" and not (isinstance(expires, (int, float)) and expires <= now)
+
+        findings = [_finding_view(verdict, f, now) for verdict in rows if is_open(verdict)
+                    for f in verdict.get("findings") or [] if isinstance(f, dict)]
         findings.sort(key=lambda f: (_SEVERITY_ORDER.get(f["severity"], 5), f["gate"], f["id"]))
         out = {"state": "SUCCESS", "task_known": row is not None, "findings": findings[:MAX_FINDINGS], "count": len(findings),
                "blocking": sum(1 for f in findings if f["blocking"]), "truncated": len(findings) > MAX_FINDINGS,

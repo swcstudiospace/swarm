@@ -550,13 +550,11 @@ impl RunConfig {
                 u64::from(self.internal_failure_limit),
             ),
         ];
-        for (name, value) in counts {
-            if value == 0 {
-                return Err(SchedError::new(
-                    SchedCode::Input,
-                    format!("{name} must be >= 1"),
-                ));
-            }
+        if let Some((name, _)) = counts.into_iter().find(|&(_, value)| value == 0) {
+            return Err(SchedError::new(
+                SchedCode::Input,
+                format!("{name} must be >= 1"),
+            ));
         }
         let durations = [
             ("cooldown_s", self.cooldown_s, true),
@@ -569,15 +567,15 @@ impl RunConfig {
             ("kill_grace_s", self.kill_grace_s, true),
             ("kill_settle_s", self.kill_settle_s, true),
         ];
-        for (name, value, zero_is_valid) in durations {
-            let in_range = (0.0..=MAX_SECONDS).contains(&value);
-            if !in_range || (value == 0.0 && !zero_is_valid) {
-                let bound = if zero_is_valid { ">= 0" } else { "> 0" };
-                return Err(SchedError::new(
-                    SchedCode::Input,
-                    format!("{name} must be a number of seconds {bound} and at most {MAX_SECONDS}"),
-                ));
-            }
+        let invalid = durations.into_iter().find(|&(_, value, zero_is_valid)| {
+            !(0.0..=MAX_SECONDS).contains(&value) || (value == 0.0 && !zero_is_valid)
+        });
+        if let Some((name, _, zero_is_valid)) = invalid {
+            let bound = if zero_is_valid { ">= 0" } else { "> 0" };
+            return Err(SchedError::new(
+                SchedCode::Input,
+                format!("{name} must be a number of seconds {bound} and at most {MAX_SECONDS}"),
+            ));
         }
         Ok(())
     }

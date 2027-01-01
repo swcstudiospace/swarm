@@ -20,6 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol
 
 from swarm.claims import parse_claims
@@ -30,6 +31,7 @@ from swarm.results import reconcile
 from swarm.retry import is_transient
 from swarm.runlog import log_phase
 from swarm.taskstore import TaskState as S
+from swarm.continuum import kernel
 
 if TYPE_CHECKING:
     from swarm.claims import ClaimStore
@@ -251,28 +253,30 @@ class _Ports:
         self._ready = {task["task_id"]: task for task in ready}
         self._agents = {}
         queue_depth = len(ready)
-        for task in store.list(correlation_id=corr):
-            if stop():
-                break  # the rows gathered so far are returned; the native loop admits nothing once a stop is seen
+
+        def note_task(task: dict[str, Any]) -> None:
             tid = task["task_id"]
             if tid in c.inflight:
-                continue
+                return
             if tid in self._ready:
                 c.book.seen(task, waiting=False, queue_depth=queue_depth)
             elif task["state"] in (S.CREATED.value, S.VALIDATED.value, S.PLANNED.value, S.RETRY.value):
                 c.book.seen(task, waiting=True, queue_depth=queue_depth)
+
+        # A stop ends the walk: the native loop admits nothing once it has seen one.
+        kernel.each(note_task, takewhile(lambda _: not stop(), store.list(correlation_id=corr)))
         return [_row(task) for task in ready]
 
     def observe_pass(self, info: dict[str, Any]) -> None:
         c = self._c
         c.rounds = info["round"]
         # Oracle: Scheduler._release_unsubmitted. A pair already in flight belongs to its worker.
-        for task_id, _agent_id in info["unsubmitted"]:
-            if task_id in c.inflight:
-                continue
+        def release(task_id: str) -> None:
             c.claims.release(task_id)
             if c.leases is not None:
                 c.leases.settle(task_id)
+
+        kernel.each(release, (task_id for task_id, _agent_id in info["unsubmitted"] if task_id not in c.inflight))
         effective = int(info["effective_parallel"])
         self._check_effective(effective)
         skipped: dict[str, str] = {task_id: reason for task_id, reason in info["skipped"]}

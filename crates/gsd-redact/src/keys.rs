@@ -196,9 +196,9 @@ fn is_vendor_key_skip(w: &str) -> bool {
 /// cannot be in any word set then). Tokens only hold `[A-Za-z0-9]`, so the lowercase is ASCII.
 fn lowered<'b>(tok: &[char], buf: &'b mut [u8; MAX_WORD]) -> Option<&'b str> {
     let dst = buf.get_mut(..tok.len())?;
-    for (d, c) in dst.iter_mut().zip(tok) {
-        *d = u8::try_from(c.to_ascii_lowercase()).ok()?;
-    }
+    dst.iter_mut()
+        .zip(tok)
+        .try_for_each(|(d, c)| u8::try_from(c.to_ascii_lowercase()).ok().map(|b| *d = b))?;
     std::str::from_utf8(dst).ok()
 }
 
@@ -271,13 +271,14 @@ impl<'a> Iterator for Tokens<'a> {
                 .skip(self.pos)
                 .take_while(|&&c| !is_alnum(c))
                 .count();
-        let mut end = start + 1;
-        while let (Some(&prev), Some(&cur)) = (name.get(end - 1), name.get(end)) {
-            if !is_alnum(cur) || camel_break(prev, cur, name.get(end + 1).copied()) {
-                break;
-            }
-            end += 1;
+        if start >= name.len() {
+            return None;
         }
+        let end = (start + 1..name.len())
+            .find(|&e| {
+                !is_alnum(name[e]) || camel_break(name[e - 1], name[e], name.get(e + 1).copied())
+            })
+            .unwrap_or(name.len());
         self.pos = end;
         name.get(start..end)
     }
@@ -298,34 +299,26 @@ pub fn name_tokens(name: &[char]) -> Vec<String> {
 /// The first branch is an `if`/`elif` chain: a whole-word match that strict mode skips (`auth`) falls out of the chain without
 /// trying the suffix and previous-token rules (redact.py:103-105), and this keeps that.
 fn sensitive(name: &[char], strict: bool) -> bool {
-    let (mut count, mut last) = (0usize, None);
-    for t in Tokens::new(name) {
-        count += 1;
-        last = Some(t);
-    }
+    let (count, last) = Tokens::new(name).fold((0usize, None), |(n, _), t| (n + 1, Some(t)));
     if count > 1 && last.is_some_and(|t| in_set(t, is_path_token)) {
         return false;
     }
     let mut prev: Option<&[char]> = None;
-    for t in Tokens::new(name) {
+    Tokens::new(name).any(|t| {
+        let before = prev.replace(t);
         if in_set(t, is_sensitive_token) {
-            if !(strict && in_set(t, is_weak_token)) {
-                return true;
-            }
+            !(strict && in_set(t, is_weak_token))
         } else if ends_with_sensitive_suffix(t) {
-            return true;
-        } else if let Some(p) = prev {
-            let key_word = KEY_WORDS.iter().any(|w| eq_ci(t, w));
-            if (key_word && KEY_PREFIXES.iter().any(|w| eq_ci(p, w)))
-                || (in_set(t, is_pass_token) && in_set(p, is_pass_context))
-                || (in_set(t, is_plural_word) && in_set(p, is_plural_context))
-            {
-                return true;
-            }
+            true
+        } else {
+            before.is_some_and(|p| {
+                let key_word = KEY_WORDS.iter().any(|w| eq_ci(t, w));
+                (key_word && KEY_PREFIXES.iter().any(|w| eq_ci(p, w)))
+                    || (in_set(t, is_pass_token) && in_set(p, is_pass_context))
+                    || (in_set(t, is_plural_word) && in_set(p, is_plural_context))
+            })
         }
-        prev = Some(t);
-    }
-    false
+    })
 }
 
 /// `is_sensitive_key(name)` (redact.py:118), the public Python function: the name looks like it names a credential.
@@ -359,11 +352,7 @@ pub fn name_hit(name: &[char], eq: bool) -> bool {
 ///
 /// Serves `_scan` (redact.py:1015) and `_credential_pair`.
 pub fn key_name(name: &[char]) -> bool {
-    let (mut before, mut last): (Option<&[char]>, Option<&[char]>) = (None, None);
-    for t in Tokens::new(name) {
-        before = last;
-        last = Some(t);
-    }
+    let (before, last) = Tokens::new(name).fold((None, None), |(_, last), t| (last, Some(t)));
     match (before, last) {
         (Some(b), Some(l)) => eq_ci(l, "key") && !in_set(b, is_vendor_key_skip),
         _ => false,

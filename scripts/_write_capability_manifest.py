@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from swarm.capability_manifest import build_capability_manifest, render_manifest  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 __all__ = ["TARGETS", "check_files", "check_manifest", "main", "write_manifest"]
 
@@ -24,20 +25,19 @@ def _target_paths(root: Path) -> list[Path]:
     return [root / rel for rel in TARGETS]
 
 
+def _target_problem(rendered: str, target: Path) -> str | None:
+    try:
+        current = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"capability-manifest: cannot read {target}: {exc}"
+    if current != rendered:
+        return f"capability-manifest: {target} is stale; rerun scripts/_write_capability_manifest.py"
+    return None
+
+
 def check_files(rendered: str, targets: list[Path]) -> list[str]:
     """Return one stale/read problem per target whose content is not exactly `rendered`."""
-    problems: list[str] = []
-    for target in targets:
-        try:
-            current = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            problems.append(f"capability-manifest: cannot read {target}: {exc}")
-            continue
-        if current != rendered:
-            problems.append(
-                f"capability-manifest: {target} is stale; rerun scripts/_write_capability_manifest.py"
-            )
-    return problems
+    return [problem for target in targets if (problem := _target_problem(rendered, target)) is not None]
 
 
 def check_manifest(root: Path) -> list[str]:
@@ -49,12 +49,14 @@ def check_manifest(root: Path) -> list[str]:
 def write_manifest(root: Path) -> list[Path]:
     """Write both published manifests byte-identically from a fresh build for `root`."""
     rendered = render_manifest(build_capability_manifest(root))
-    written: list[Path] = []
-    for target in _target_paths(root):
+    targets = _target_paths(root)
+
+    def publish(target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(rendered, encoding="utf-8")
-        written.append(target)
-    return written
+
+    kernel.each(publish, targets)
+    return targets
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,13 +66,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         problems = check_manifest(ROOT)
         if problems:
-            for problem in problems:
-                print(problem, file=sys.stderr)
+            print("\n".join(problems), file=sys.stderr)
             return 1
         print("capability-manifest: up-to-date")
         return 0
-    for target in write_manifest(ROOT):
-        print(f"capability-manifest: wrote {target}")
+    print("\n".join(f"capability-manifest: wrote {target}" for target in write_manifest(ROOT)))
     return 0
 
 

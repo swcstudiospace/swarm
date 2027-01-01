@@ -23,6 +23,9 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Iterator
+from itertools import accumulate, chain, islice
+from operator import truediv
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -30,6 +33,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools.a18_tools import _BOOLEAN_VALUES, _audit_workflow, _f, _is_action_metadata, _pin_kind, _scrub, _secret_name, dockerfile_lint  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_YAML_BYTES = 256 * 1024
@@ -47,6 +51,10 @@ _BLOCK_SCALAR = re.compile(r"[|>][-+]?(?:\s+#.*)?")
 _INLINE_BUILD_ARG = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\$\{\{.*?\}\}|\S*)")
 _USER_OPTION = re.compile(r"(?:^|\s)(?:--user|-u)(?:=|\s+)(root|0)(?::\S*)?(?=\s|$)")
 _PRIVILEGED_OPTION = re.compile(r"(?:^|\s)--privileged(?:=true)?(?=\s|$)")
+_OPTION_RULES = (
+    (_USER_OPTION, "workflow.container-root", "runs as root"),
+    (_PRIVILEGED_OPTION, "workflow.container-privileged", "runs privileged"),
+)
 
 
 def _secret_build_arg(name: str, value: str, at: str) -> dict | None:
@@ -61,42 +69,50 @@ def _secret_build_arg(name: str, value: str, at: str) -> dict | None:
     return None
 
 
+def _line_build_args(block_indent: int | None, line: str) -> tuple[int | None, list[tuple[str, str]]]:
+    """The build args one workflow line passes, and the indent of the `build-args:` block still open after it."""
+    stripped = line.strip()
+    if block_indent is not None:
+        indent = len(line) - len(line.lstrip())
+        if stripped and indent <= block_indent:
+            block_indent = None
+        elif stripped and not stripped.startswith("#"):
+            name, _, value = stripped.lstrip("-").strip().partition("=")
+            return block_indent, [(name.strip(), value.strip())]
+    if stripped.startswith("#"):
+        return block_indent, []
+    match = _BUILD_ARGS_KEY.match(line)
+    if not match:
+        return block_indent, _BUILD_ARG_FLAG.findall(line)
+    inline = match.group(2)
+    if inline and not _BLOCK_SCALAR.fullmatch(inline):  # `build-args: NAME=value` on the key line itself
+        return block_indent, _INLINE_BUILD_ARG.findall(inline)
+    return len(match.group(1)) + (2 if line.lstrip().startswith("- ") else 0), []
+
+
 def workflow_build_arg_findings(text: str, rel: str) -> list[dict]:
     """Secrets passed as build args: `docker build --build-arg` in run steps and `build-args:` of docker/build-push-action."""
-    findings: list[dict] = []
-    lines = text.split("\n")
-    block_indent: int | None = None
-    for number, line in enumerate(lines, 1):
-        stripped = line.strip()
-        at = f"{rel}:{number}"
-        if block_indent is not None:
-            indent = len(line) - len(line.lstrip())
-            if stripped and indent <= block_indent:
-                block_indent = None
-            elif stripped and not stripped.startswith("#"):
-                name, _, value = stripped.lstrip("-").strip().partition("=")
-                finding = _secret_build_arg(name.strip(), value.strip(), at)
-                if finding:
-                    findings.append(finding)
-                continue
-        if stripped.startswith("#"):
-            continue
-        match = _BUILD_ARGS_KEY.match(line)
-        if match:
-            inline = match.group(2)
-            if inline and not _BLOCK_SCALAR.fullmatch(inline):  # `build-args: NAME=value` on the key line itself
-                for name, value in _INLINE_BUILD_ARG.findall(inline):
-                    finding = _secret_build_arg(name, value, at)
-                    if finding:
-                        findings.append(finding)
-            else:
-                block_indent = len(match.group(1)) + (2 if line.lstrip().startswith("- ") else 0)
-            continue
-        for name, value in _BUILD_ARG_FLAG.findall(line):
-            finding = _secret_build_arg(name, value or "", at)
-            if finding:
-                findings.append(finding)
-    return findings
+    states = accumulate(text.split("\n"), lambda state, line: _line_build_args(state[0], line), initial=(None, []))
+    return [
+        finding
+        for number, (_, build_args) in enumerate(islice(states, 1, None), 1)
+        for name, value in build_args
+        if (finding := _secret_build_arg(name, value, f"{rel}:{number}"))
+    ]
+
+
+def _job_option_findings(job_id, job: dict, rel: str) -> list[dict]:
+    containers = [("container", job.get("container"))]
+    services = job.get("services")
+    containers += [(f"services.{name}", svc) for name, svc in sorted(services.items(), key=lambda kv: str(kv[0]))] if isinstance(services, dict) else []
+    return [
+        _f(rule, "major", f"jobs.{job_id}.{label} {effect} via options", rel)
+        for label, spec in containers
+        for options in (spec.get("options") if isinstance(spec, dict) else None,)
+        if isinstance(options, str)
+        for pattern, rule, effect in _OPTION_RULES
+        if pattern.search(options)
+    ]
 
 
 def workflow_option_findings(text: str, rel: str, yaml_module) -> list[dict]:
@@ -108,24 +124,12 @@ def workflow_option_findings(text: str, rel: str, yaml_module) -> list[dict]:
         where = f" at line {mark.line + 1}" if mark is not None else ""
         return [_f("workflow.unparseable", "minor", f"workflow is not valid YAML ({type(exc).__name__}{where})", rel)]
     jobs = document.get("jobs") if isinstance(document, dict) else None
-    findings: list[dict] = []
-    for job_id in sorted(jobs, key=str) if isinstance(jobs, dict) else []:
-        job = jobs[job_id]
-        if not isinstance(job, dict):
-            continue
-        containers = [("container", job.get("container"))]
-        services = job.get("services")
-        containers += [(f"services.{name}", svc) for name, svc in sorted(services.items(), key=lambda kv: str(kv[0]))] if isinstance(services, dict) else []
-        for label, spec in containers:
-            options = spec.get("options") if isinstance(spec, dict) else None
-            if not isinstance(options, str):
-                continue
-            where = rel
-            if _USER_OPTION.search(options):
-                findings.append(_f("workflow.container-root", "major", f"jobs.{job_id}.{label} runs as root via options", where))
-            if _PRIVILEGED_OPTION.search(options):
-                findings.append(_f("workflow.container-privileged", "major", f"jobs.{job_id}.{label} runs privileged via options", where))
-    return findings
+    return [
+        finding
+        for job_id in (sorted(jobs, key=str) if isinstance(jobs, dict) else [])
+        if isinstance(jobs[job_id], dict)
+        for finding in _job_option_findings(job_id, jobs[job_id], rel)
+    ]
 
 
 def _load_yaml():
@@ -151,10 +155,11 @@ def _scan_dockerfile(rel: str, text: str) -> list[dict]:
     result = dockerfile_lint({"content": text, "require_healthcheck": True, "require_digest_pin": False})
     if result["state"] == "INVALID_INPUT":
         return [_f("docker.no-from", "major", "the file has no FROM instruction", rel)]
-    findings = []
-    for f in result["findings"]:
-        number = f["location"].removeprefix("line ")
-        findings.append({**f, "location": f"{rel}:{number}" if number.isdigit() else rel})
+    findings = [
+        {**f, "location": f"{rel}:{number}" if number.isdigit() else rel}
+        for f in result["findings"]
+        for number in (f["location"].removeprefix("line "),)
+    ]
     unlisted = result["findings_total"] - len(result["findings"])  # dockerfile_lint lists at most 200: say so, never undercount silently
     if unlisted > 0:
         findings.append(_f("docker.findings-unlisted", "info", f"{unlisted} further finding(s) are not listed; the listing cap was reached", rel))
@@ -184,75 +189,76 @@ def _is_link(path: Path) -> bool:
     return stat.S_ISLNK(os.lstat(path).st_mode)
 
 
+def _link_reason(path: Path) -> str | None:
+    """Why the walk must not follow `path`, or None when it is not a symlink."""
+    try:
+        return "symlink" if _is_link(path) else None
+    except OSError as exc:
+        return f"unreadable:{type(exc).__name__}"
+
+
+def _read_bounded(path: Path) -> tuple[str | None, str]:
+    """`_read_text` behind the guards that keep the read finite."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None, "unreadable"
+    if not stat.S_ISREG(info.st_mode):  # a FIFO or device named Dockerfile would block the read forever
+        return None, "unreadable"
+    if info.st_size > MAX_FILE_BYTES:
+        return None, "over-1MiB"
+    return _read_text(path)
+
+
 def scan(root: Path, target: Path) -> dict:
     """Walk `target` (inside `root`) and lint every Dockerfile and workflow file. Pure reads, bounded and deterministic."""
     yaml_module = _load_yaml()
     findings: list[dict] = []
     skipped: list[str] = []
     counts = {"dockerfiles": 0, "workflows": 0}
-    scanned = visited = 0
-    truncated = False
 
     def unreadable_directory(error: OSError) -> None:
         skipped.append(f"{Path(error.filename or target).relative_to(root).as_posix()}: unreadable")
 
     walker = [(str(target.parent), [], [target.name])] if target.is_file() else os.walk(target, followlinks=False, onerror=unreadable_directory)
-    for base, dirnames, filenames in walker:
+
+    def enter_directory(entry: tuple[str, list[str], list[str]]) -> Iterator[Path]:
+        base, dirnames, filenames = entry
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for name in dirnames:  # os.walk lists a symlinked directory without descending into it: its files are unseen, so say so
-            child = Path(base, name)
-            try:
-                link = _is_link(child)
-            except OSError as exc:
-                skipped.append(f"{child.relative_to(root).as_posix()}: unreadable:{type(exc).__name__}")
-                continue
-            if link:
-                skipped.append(f"{child.relative_to(root).as_posix()}: symlink")
-        for name in sorted(filenames):
-            visited += 1
-            if visited > MAX_ENTRIES:
-                truncated = True
-                break
-            path = Path(base, name)
-            rel = path.relative_to(root).as_posix()
-            kind = _pin_kind(rel)
-            if kind not in ("dockerfile", "github-actions"):
-                continue
-            try:
-                link = _is_link(path)
-            except OSError as exc:
-                skipped.append(f"{rel}: unreadable:{type(exc).__name__}")
-                continue
-            if link:
-                skipped.append(f"{rel}: symlink")
-                continue
-            if scanned >= MAX_FILES:
-                truncated = True
-                break
-            try:
-                info = path.stat()
-            except OSError:
-                skipped.append(f"{rel}: unreadable")
-                continue
-            if not stat.S_ISREG(info.st_mode):  # a FIFO or device named Dockerfile would block the read forever
-                skipped.append(f"{rel}: unreadable")
-                continue
-            if info.st_size > MAX_FILE_BYTES:
-                skipped.append(f"{rel}: over-1MiB")
-                continue
-            text, reason = _read_text(path)
-            if text is None:
-                skipped.append(f"{rel}: {reason}")
-                continue
-            scanned += 1
-            if kind == "dockerfile":
-                counts["dockerfiles"] += 1
-                findings += _scan_dockerfile(rel, text)
-            else:
-                counts["workflows"] += 1
-                findings += _scan_workflow(rel, text, yaml_module, skipped)
-        if truncated:
-            break
+        # os.walk lists a symlinked directory without descending into it: its files are unseen, so say so
+        skipped.extend(
+            f"{child.relative_to(root).as_posix()}: {reason}"
+            for child in (Path(base, name) for name in dirnames)
+            if (reason := _link_reason(child))
+        )
+        return (Path(base, name) for name in sorted(filenames))
+
+    def scan_file(number: int, path: Path) -> bool | None:
+        """Lint or skip one walked file; True when a bound stops the scan."""
+        if number > MAX_ENTRIES:
+            return True
+        rel = path.relative_to(root).as_posix()
+        kind = _pin_kind(rel)
+        if kind not in ("dockerfile", "github-actions"):
+            return None
+        if reason := _link_reason(path):
+            skipped.append(f"{rel}: {reason}")
+            return None
+        if sum(counts.values()) >= MAX_FILES:
+            return True
+        text, reason = _read_bounded(path)
+        if text is None:
+            skipped.append(f"{rel}: {reason}")
+        elif kind == "dockerfile":
+            counts["dockerfiles"] += 1
+            findings.extend(_scan_dockerfile(rel, text))
+        else:
+            counts["workflows"] += 1
+            findings.extend(_scan_workflow(rel, text, yaml_module, skipped))
+        return None
+
+    files = chain.from_iterable(map(enter_directory, walker))
+    truncated = kernel.first_star(scan_file, enumerate(files, 1)) is not None
     shown = [_scrub(entry) for entry in skipped]  # output boundary for paths: skipped entries, reasons and locations are redacted here
     reasons = list(shown)
     bound = f"scan stopped at its bounds ({MAX_FILES} files, {MAX_ENTRIES} entries)"
@@ -260,7 +266,7 @@ def scan(root: Path, target: Path) -> dict:
         reasons.append(bound)
         findings.append(_f("scan.truncated", "info", bound, ""))
     findings = [{**f, "location": _scrub(f["location"])} for f in findings]
-    findings += [{**f, "location": ""} for f in incomplete_findings(reasons, scanned)]
+    findings += [{**f, "location": ""} for f in incomplete_findings(reasons, sum(counts.values()))]
     findings.sort(key=lambda f: (RANK[f["severity"]], f["location"], f["id"], f["summary"]))
     blocking = sum(1 for f in findings if RANK[f["severity"]] <= RANK["major"])
     return {
@@ -278,11 +284,9 @@ def scan(root: Path, target: Path) -> dict:
 
 def _no_symlink_on_path(root: Path, relative: str) -> None:
     """Symlinks are never followed: refuse a --path whose own components cross one, as the walk does not follow them either."""
-    current = root
-    for part in Path(relative).parts:
-        current = current / part
-        if current.is_symlink():
-            raise SwarmError(ErrorCode.E_INPUT, f"--path {_scrub(relative)!r} crosses a symlink; symlinks are never followed")
+    prefixes = islice(accumulate(Path(relative).parts, truediv, initial=root), 1, None)
+    if any(prefix.is_symlink() for prefix in prefixes):
+        raise SwarmError(ErrorCode.E_INPUT, f"--path {_scrub(relative)!r} crosses a symlink; symlinks are never followed")
 
 
 def _failed(exc: Exception) -> dict:

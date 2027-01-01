@@ -185,6 +185,14 @@ pub trait ApprovalSource: Send + Sync + fmt::Debug {
     /// `ts` of the write and is only a lower bound here. There is no default: an implementation that returned `requested_now` would
     /// accept a verdict that expired during the wait.
     fn clock(&self, requested_now: f64) -> f64;
+
+    /// The `now` of the whole decision (`verdicts_since`, `updated_at`, audit `ts`), read ONCE, INSIDE the transaction, right after
+    /// the write lock was taken: Python reads `time.time()` inside its transaction, so a row another writer committed while the
+    /// call waited for the lock is older than this call's stamps. `requested_now` is the call's own reading and the lower bound; a
+    /// source without a wall clock keeps it.
+    fn decision_clock(&self, requested_now: f64) -> f64 {
+        requested_now
+    }
 }
 
 /// The host's check of its own approval answer (phase 14.5, pin P2): the sandbox verifies, inside the writer's transaction, the answer
@@ -219,6 +227,10 @@ impl ApprovalSource for EnvApprovalSource {
             .duration_since(UNIX_EPOCH)
             .map_or(requested_now, |elapsed| elapsed.as_secs_f64());
         wall.max(requested_now)
+    }
+
+    fn decision_clock(&self, requested_now: f64) -> f64 {
+        self.clock(requested_now)
     }
 }
 
@@ -390,42 +402,53 @@ pub(crate) async fn gather(
             }
         }
     }
-    for entry in rows
-        .iter_mut()
+    rows.iter_mut()
         .filter(|entry| verify.contains(&entry.row.id))
-    {
-        entry.sig_ok = keys.row_sig_ok(entry)?;
-    }
+        .try_for_each(|entry| -> Result<(), WriterError> {
+            entry.sig_ok = keys.row_sig_ok(entry)?;
+            Ok(())
+        })?;
 
     let now = source.clock(requested_now);
     let reasons = missing_gate_reasons(&target, &rows, now).map_err(unsupported)?;
 
     // The issuer rule reads the state of each gate task a passing current row names, in this same transaction.
     let mut issuers: Vec<IssuerState> = Vec::new();
-    for (gate, entry) in latest_rows(&target, &rows, false) {
-        let required = target.required_gates.iter().any(|name| name == gate);
-        let reported = reasons.iter().any(|(name, _)| name == gate);
-        if !required || reported || !entry.sig_ok {
-            continue;
-        }
-        let EnvelopeState::Valid(envelope) = &entry.envelope else {
-            continue;
-        };
-        let GateTask::Task(issuer) = &envelope.gate_task else {
-            continue;
-        };
-        if issuers.iter().any(|known| known.task_id == *issuer) {
-            continue;
-        }
-        if let Some(row) = tx.task(issuer).await? {
-            if let Some(state) = text_column(&row, "state")? {
-                issuers.push(IssuerState {
-                    task_id: issuer.clone(),
-                    state: state.to_string(),
-                });
+    let target = &target;
+    let reasons = &reasons;
+    let _ = gsd_continuum::try_fold_async(
+        latest_rows(target, &rows, false),
+        (&mut issuers, &mut *tx),
+        move |(issuers, tx), (gate, entry)| async move {
+            let required = target.required_gates.iter().any(|name| name == gate);
+            let reported = reasons.iter().any(|(name, _)| name == gate);
+            let issuer = match &entry.envelope {
+                EnvelopeState::Valid(envelope) if required && !reported && entry.sig_ok => {
+                    match &envelope.gate_task {
+                        GateTask::Task(issuer)
+                            if !issuers.iter().any(|known| known.task_id == *issuer) =>
+                        {
+                            Some(issuer)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(issuer) = issuer {
+                if let Some(row) = tx.task(issuer).await? {
+                    if let Some(state) = text_column(&row, "state")? {
+                        issuers.push(IssuerState {
+                            task_id: issuer.clone(),
+                            state: state.to_string(),
+                        });
+                    }
+                }
             }
-        }
-    }
+            Ok::<_, WriterError>(std::ops::ControlFlow::<(), _>::Continue((issuers, tx)))
+        },
+    )
+    .await?;
 
     let inputs = Inputs {
         now,

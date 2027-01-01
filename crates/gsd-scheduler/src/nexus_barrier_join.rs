@@ -20,6 +20,8 @@
 //! [`NexusPlan::engines`] is refused with `E-CONTRACT` before anything is published.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use gsd_failure::{ErrorCode, FailureError};
@@ -238,41 +240,47 @@ where
         .map(|task| plan.engines.get(task_id_of(task)).copied().unwrap_or(pin));
     guard.check_steps(declared)?;
 
-    let mut stages: Vec<StageMerge> = Vec::with_capacity(plan.stages.len());
-    for (index, tasks) in plan.stages.iter().enumerate() {
-        let stage = u32::try_from(index)
-            .map_err(|_| invalid(format!("stage index {index} does not fit in u32")))?;
-        let contributions = run_stage(
-            stage,
-            tasks,
-            &plan.join_id,
-            config,
-            &transport,
-            &build_request,
-            &stages,
-        )
-        .await;
-        stages.push(merge_stage(stage, contributions));
-    }
+    let transport = &transport;
+    let build_request = &build_request;
+    // Stages run strictly in order: each one's requests are built from the stages merged before it.
+    let ControlFlow::Continue(stages) = gsd_continuum::try_fold_async(
+        plan.stages.iter().enumerate(),
+        Vec::with_capacity(plan.stages.len()),
+        move |mut stages: Vec<StageMerge>, (index, tasks)| async move {
+            let stage = u32::try_from(index)
+                .map_err(|_| invalid(format!("stage index {index} does not fit in u32")))?;
+            let contributions = run_stage(
+                stage,
+                tasks,
+                &plan.join_id,
+                config,
+                transport,
+                build_request,
+                &stages,
+            )
+            .await;
+            stages.push(merge_stage(stage, contributions));
+            Ok::<_, SchedulerError>(ControlFlow::<Infallible, _>::Continue(stages))
+        },
+    )
+    .await?;
 
     let timeout = ErrorCode::Timeout.as_str();
     let mut partial_timeouts = Vec::new();
     let mut failed = Vec::new();
-    for merge in &stages {
-        for record in merge.log.records() {
-            let id = record.key.task_id.as_str();
-            let timed_out =
-                matches!(&record.outcome, TaskOutcome::Failed { code, .. } if *code == timeout);
-            let failed_outcome =
-                matches!(&record.outcome, TaskOutcome::Failed { code, .. } if *code != timeout);
-            if timed_out {
-                partial_timeouts.push(id.to_string());
+    stages
+        .iter()
+        .flat_map(|merge| merge.log.records())
+        .for_each(|record| {
+            if let TaskOutcome::Failed { code, .. } = &record.outcome {
+                let ids = if *code == timeout {
+                    &mut partial_timeouts
+                } else {
+                    &mut failed
+                };
+                ids.push(record.key.task_id.clone());
             }
-            if failed_outcome {
-                failed.push(id.to_string());
-            }
-        }
-    }
+        });
     let terminal = if partial_timeouts.is_empty() && failed.is_empty() {
         JoinTerminal::Complete
     } else {
@@ -360,7 +368,7 @@ where
 {
     let mut contributions = Vec::with_capacity(tasks.len());
     let mut pending: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
-    for (creation, task) in tasks.iter().enumerate() {
+    tasks.iter().enumerate().for_each(|(creation, task)| {
         let id = task_id_of(task);
         let message = NexusMessage {
             topic: wire.request_topic.clone(),
@@ -380,36 +388,41 @@ where
                 format!("request publish failed: {error}"),
             )),
         }
-    }
+    });
 
     // Fan-in. The deadline is checked on every pass, so a flood of replies cannot hold the barrier.
     let deadline = Instant::now() + wire.config.stage_deadline;
-    loop {
-        if pending.is_empty() {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match transport.inbox.receive(&wire.reply_topic) {
-            Some(message) => {
-                if let Some(creation) = pending.remove(&message.correlation_id) {
-                    contributions.push(from_reply(
-                        wire.stage,
-                        creation,
-                        &tasks[creation],
-                        attempt,
-                        &message.payload,
-                    ));
-                }
+    gsd_continuum::drive(
+        (&mut pending, &mut contributions),
+        move |(pending, contributions)| async move {
+            if pending.is_empty() {
+                return ControlFlow::Break(());
             }
-            None => sleep(remaining.min(wire.config.poll_interval)).await,
-        }
-    }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ControlFlow::Break(());
+            }
+            match transport.inbox.receive(&wire.reply_topic) {
+                Some(message) => {
+                    if let Some(creation) = pending.remove(&message.correlation_id) {
+                        contributions.push(from_reply(
+                            wire.stage,
+                            creation,
+                            &tasks[creation],
+                            attempt,
+                            &message.payload,
+                        ));
+                    }
+                }
+                None => sleep(remaining.min(wire.config.poll_interval)).await,
+            }
+            ControlFlow::Continue((pending, contributions))
+        },
+    )
+    .await;
 
-    for (id, creation) in pending {
-        contributions.push(failure(
+    contributions.extend(pending.into_iter().map(|(id, creation)| {
+        failure(
             wire.stage,
             creation,
             &tasks[creation],
@@ -419,8 +432,8 @@ where
                 "partial-join timeout: task {id} missed the stage {} barrier deadline of {:?}",
                 wire.stage, wire.config.stage_deadline
             ),
-        ));
-    }
+        )
+    }));
     contributions
 }
 
@@ -428,12 +441,14 @@ where
 fn merge_stage(stage: u32, contributions: Vec<Contribution>) -> StageMerge {
     let mut outputs = BTreeMap::new();
     let mut records = Vec::with_capacity(contributions.len());
-    for Contribution { record, output } in contributions {
-        if let Some(bytes) = output {
-            outputs.insert(record.key.task_id.clone(), bytes);
-        }
-        records.push(record);
-    }
+    contributions
+        .into_iter()
+        .for_each(|Contribution { record, output }| {
+            if let Some(bytes) = output {
+                outputs.insert(record.key.task_id.clone(), bytes);
+            }
+            records.push(record);
+        });
     StageMerge {
         stage,
         log: CompletionLog::from_records(records),
@@ -536,26 +551,29 @@ fn validate(plan: &NexusPlan, config: NexusJoinConfig) -> SchedulerResult<()> {
             "stage deadline and poll interval must be non-zero; a barrier without a deadline is refused",
         ));
     }
-    for (index, tasks) in plan.stages.iter().enumerate() {
-        let mut ids = HashSet::with_capacity(tasks.len());
-        for task in tasks {
-            let id = task_id_of(task);
-            if id.is_empty() {
-                return Err(invalid(format!("a task in stage {index} has no id")));
-            }
-            if !ids.insert(id) {
-                return Err(invalid(format!(
-                    "task id {id} appears twice in stage {index}"
-                )));
-            }
-            if agent_of(task).is_empty() {
-                return Err(invalid(format!(
-                    "task {id} has no subagent type, so it has no producer"
-                )));
-            }
-        }
-    }
-    Ok(())
+    plan.stages
+        .iter()
+        .enumerate()
+        .try_for_each(|(index, tasks)| {
+            let mut ids = HashSet::with_capacity(tasks.len());
+            tasks.iter().try_for_each(|task| {
+                let id = task_id_of(task);
+                if id.is_empty() {
+                    return Err(invalid(format!("a task in stage {index} has no id")));
+                }
+                if !ids.insert(id) {
+                    return Err(invalid(format!(
+                        "task id {id} appears twice in stage {index}"
+                    )));
+                }
+                if agent_of(task).is_empty() {
+                    return Err(invalid(format!(
+                        "task {id} has no subagent type, so it has no producer"
+                    )));
+                }
+                Ok(())
+            })
+        })
 }
 
 fn stage_request_topic(join_id: &str, stage: u32) -> String {

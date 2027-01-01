@@ -61,24 +61,17 @@ pub fn topo_order(
 
 /// Deterministic FNV-1a receipt for a validated graph. Pure, no I/O.
 pub fn submission_receipt(nodes: &[String], edges: &[(String, String)]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(GRAPH_API_VERSION.as_bytes());
-    for node in nodes {
-        mix(node.as_bytes());
-        mix(b"\n");
-    }
-    for (from, to) in edges {
-        mix(from.as_bytes());
-        mix(b"->");
-        mix(to.as_bytes());
-        mix(b"\n");
-    }
+    let hash = GRAPH_API_VERSION
+        .bytes()
+        .chain(nodes.iter().flat_map(|node| node.bytes().chain(*b"\n")))
+        .chain(
+            edges
+                .iter()
+                .flat_map(|(from, to)| from.bytes().chain(*b"->").chain(to.bytes()).chain(*b"\n")),
+        )
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
     format!("{GRAPH_API_VERSION}:{hash:016x}")
 }
 

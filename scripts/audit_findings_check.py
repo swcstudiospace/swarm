@@ -21,7 +21,10 @@ import json
 import os
 import stat
 import sys
+from functools import partial, reduce
+from itertools import chain, islice, starmap
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
@@ -29,6 +32,7 @@ from swarm.gates import make_finding  # noqa: E402
 from swarm.scan_status import incomplete_findings, scan_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.tools import a27_tools  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 MAX_FILE_BYTES = 1 << 20
 MAX_FILES = 2000
@@ -95,31 +99,36 @@ def _discover(root: Path, target: Path) -> tuple[list[Path], list[str], bool]:
         return [], [f"skipped:not-regular: {_rel(root, target)}"], False
     found: list[Path] = []
     reasons: list[str] = []
-    visited = 0
-    for current, dirs, names in os.walk(target, followlinks=False, onerror=_unlistable(root, reasons)):
-        kept = []
-        for d in sorted(dirs):
-            path = Path(current) / d
-            if path.is_symlink():
-                reasons.append(f"skipped:symlink: {_rel(root, path)}")
-            elif d not in SILENT_SKIP_DIRS:
-                kept.append(d)
-        dirs[:] = kept
-        for name in sorted(names):
-            visited += 1
-            if visited > MAX_FILES:
-                reasons.append(f"file-limit: scan stopped after {MAX_FILES} files")
-                return found, reasons, True
-            path = Path(current) / name
-            if path.suffix.lower() not in SUFFIXES or "findings" not in name.lower():
-                continue
-            if path.is_symlink():
-                reasons.append(f"skipped:symlink: {_rel(root, path)}")
-            elif _regular(path):
-                found.append(path)
-            else:
-                reasons.append(f"skipped:not-regular: {_rel(root, path)}")
-    return found, reasons, False
+
+    def descend(current: str, name: str) -> bool:
+        path = Path(current) / name
+        if path.is_symlink():
+            reasons.append(f"skipped:symlink: {_rel(root, path)}")
+            return False
+        return name not in SILENT_SKIP_DIRS
+
+    def file_names(current: str, dirs: list[str], names: list[str]):
+        dirs[:] = [d for d in sorted(dirs) if descend(current, d)]  # in place: this is what prunes os.walk
+        return ((current, name) for name in sorted(names))
+
+    def consider(current: str, name: str) -> None:
+        path = Path(current) / name
+        if path.suffix.lower() not in SUFFIXES or "findings" not in name.lower():
+            return
+        if path.is_symlink():
+            reasons.append(f"skipped:symlink: {_rel(root, path)}")
+        elif _regular(path):
+            found.append(path)
+        else:
+            reasons.append(f"skipped:not-regular: {_rel(root, path)}")
+
+    walk = os.walk(target, followlinks=False, onerror=_unlistable(root, reasons))
+    visits = chain.from_iterable(starmap(file_names, walk))
+    kernel.each_star(consider, islice(visits, MAX_FILES))
+    truncated = next(visits, None) is not None
+    if truncated:
+        reasons.append(f"file-limit: scan stopped after {MAX_FILES} files")
+    return found, reasons, truncated
 
 
 def _incomplete(reasons: list[str], analysed: int) -> list[dict]:
@@ -177,9 +186,10 @@ def _check_finding(root: Path, rel: str, index: int, item, seen: set[str], out: 
     def add(rule: str, severity: str, summary: str) -> None:
         out.append(make_finding(f"{rule}:{rel}:{label}", severity, rule, summary, location=rel))
 
-    for key in REQUIRED:
-        if _blank(item.get(key)):
-            add("missing-field", "major", f"{label}: required field {key!r} is missing or empty")
+    def report_missing(key: str) -> None:
+        add("missing-field", "major", f"{label}: required field {key!r} is missing or empty")
+
+    kernel.each(report_missing, (key for key in REQUIRED if _blank(item.get(key))))
     if isinstance(item.get("id"), str) and item["id"].strip():
         if item["id"] in seen:
             add("duplicate-id", "major", f"{label}: id is used by more than one finding")
@@ -247,16 +257,14 @@ def _check_finding(root: Path, rel: str, index: int, item, seen: set[str], out: 
 
 
 def _duplicates(rel: str, items: list, out: list[dict], reasons: list[str]) -> None:
-    rows = []
-    for item in items:
-        if not isinstance(item, dict) or any(_blank(item.get(k)) for k in ("id", "title", "category", "location")) or item.get("severity") not in a27_tools.SEVERITIES:
-            continue
-        rows.append(
-            {
-                "id": item["id"], "title": item["title"], "category": item["category"], "file": item["location"].split(":", 1)[0] or item["location"],
-                "severity": item["severity"],
-            }
-        )
+    rows = [
+        {
+            "id": item["id"], "title": item["title"], "category": item["category"], "file": item["location"].split(":", 1)[0] or item["location"],
+            "severity": item["severity"],
+        }
+        for item in items
+        if isinstance(item, dict) and not any(_blank(item.get(k)) for k in ("id", "title", "category", "location")) and item.get("severity") in a27_tools.SEVERITIES
+    ]
     ids = [row["id"] for row in rows]
     rows = [row for index, row in enumerate(rows) if row["id"] not in ids[:index]]  # first occurrence wins; duplicate ids are reported separately
     if len(rows) > MAX_DEDUPE:
@@ -266,13 +274,62 @@ def _duplicates(rel: str, items: list, out: list[dict], reasons: list[str]) -> N
     if not rows:
         return
     result = a27_tools.dedupe_findings({"findings": rows})
-    for group in result.get("groups", []):
-        out.append(
-            make_finding(
-                f"possible-duplicate:{rel}:{group['primary_id']}", "minor", "possible-duplicate",
-                f"{group['primary_id']} duplicates {', '.join(group['duplicate_ids'])}" + ("; severities differ" if group["severity_conflict"] else ""), location=rel,
-            )
+    out.extend(
+        make_finding(
+            f"possible-duplicate:{rel}:{group['primary_id']}", "minor", "possible-duplicate",
+            f"{group['primary_id']} duplicates {', '.join(group['duplicate_ids'])}" + ("; severities differ" if group["severity_conflict"] else ""), location=rel,
         )
+        for group in result.get("groups", [])
+    )
+
+
+class _FileTally(NamedTuple):
+    """What one findings file adds to the run totals."""
+
+    checked: int = 0
+    analysed: int = 0
+    findings: int = 0
+
+
+def _check_file(root: Path, path: Path, out: list[dict], reasons: list[str], skipped: list[str], stats: dict) -> _FileTally:
+    rel = _rel(root, path)
+    try:
+        document, skip, error = _load(path)
+    except OSError as exc:
+        skipped.append(f"skipped:unreadable: {rel} ({type(exc).__name__})")
+        return _FileTally()
+    if skip:
+        skipped.append(f"skipped:{skip}: {rel}" + (" (yaml needs PyYAML)" if skip == "tool-missing" else ""))
+        return _FileTally()
+    if error:
+        out.append(make_finding(f"unparseable:{rel}", "major", "unparseable", f"{rel}: {error}", location=rel))
+        reasons.append(f"unparseable: {rel}")
+        return _FileTally(checked=1)
+    items = document.get("findings") if isinstance(document, dict) else document
+    if not isinstance(items, list):
+        out.append(make_finding(f"bad-shape:{rel}", "major", "bad-shape", f"{rel}: expected a list of findings or an object with a 'findings' list", location=rel))
+        reasons.append(f"bad-shape: {rel}")
+        return _FileTally(checked=1)
+    seen: set[str] = set()
+
+    def check_item(index: int, item: object) -> None:
+        _check_finding(root, rel, index, item, seen, out, stats)
+
+    kernel.each_star(check_item, enumerate(items))
+    _duplicates(rel, items, out, reasons)
+    return _FileTally(checked=1, analysed=1, findings=len(items))
+
+
+def _follow(root: Path, argument: str, current: Path, part: str) -> Path:
+    """One component of the --path walk: refuses a symbolic link below the root."""
+    if part == "..":
+        return current.parent
+    if part == ".":
+        return current
+    nxt = current / part
+    if nxt != root and nxt.is_relative_to(root) and nxt.is_symlink():
+        raise SwarmError(ErrorCode.E_INPUT, f"--path {_shown(argument)} is or passes through a symbolic link; symlinks are never followed")
+    return nxt
 
 
 def run(args, ctx) -> dict:
@@ -285,50 +342,18 @@ def run(args, ctx) -> dict:
     target = (root / args.path).resolve()
     if not target.is_relative_to(root):
         raise SwarmError(ErrorCode.E_INPUT, f"--path {_shown(args.path)} leaves the repository root")
-    cur = Path((root / args.path).anchor)
-    for part in (root / args.path).parts[1:]:
-        if part == "..":
-            cur = cur.parent
-            continue
-        if part == ".":
-            continue
-        nxt = cur / part
-        if nxt != root and nxt.is_relative_to(root) and nxt.is_symlink():
-            raise SwarmError(ErrorCode.E_INPUT, f"--path {_shown(args.path)} is or passes through a symbolic link; symlinks are never followed")
-        cur = nxt
+    given = root / args.path
+    reduce(partial(_follow, root, args.path), given.parts[1:], Path(given.anchor))
     if not target.exists():
         raise SwarmError(ErrorCode.E_INPUT, f"--path {_shown(args.path)} does not exist under {root}")
     files, reasons, truncated = _discover(root, target)
     out: list[dict] = []
     skipped: list[str] = []
     stats = {"by_category": {}, "by_severity": {}, "by_status": {}}
-    checked = total = analysed = 0
-    for path in files:
-        rel = _rel(root, path)
-        try:
-            document, skip, error = _load(path)
-        except OSError as exc:
-            skipped.append(f"skipped:unreadable: {rel} ({type(exc).__name__})")
-            continue
-        if skip:
-            skipped.append(f"skipped:{skip}: {rel}" + (" (yaml needs PyYAML)" if skip == "tool-missing" else ""))
-            continue
-        checked += 1
-        if error:
-            out.append(make_finding(f"unparseable:{rel}", "major", "unparseable", f"{rel}: {error}", location=rel))
-            reasons.append(f"unparseable: {rel}")
-            continue
-        items = document.get("findings") if isinstance(document, dict) else document
-        if not isinstance(items, list):
-            out.append(make_finding(f"bad-shape:{rel}", "major", "bad-shape", f"{rel}: expected a list of findings or an object with a 'findings' list", location=rel))
-            reasons.append(f"bad-shape: {rel}")
-            continue
-        analysed += 1
-        seen: set[str] = set()
-        for index, item in enumerate(items):
-            _check_finding(root, rel, index, item, seen, out, stats)
-        total += len(items)
-        _duplicates(rel, items, out, reasons)
+    tallies = [_check_file(root, path, out, reasons, skipped, stats) for path in files]
+    checked = sum(tally.checked for tally in tallies)
+    analysed = sum(tally.analysed for tally in tallies)
+    total = sum(tally.findings for tally in tallies)
     reasons.extend(skipped)
     if not files:
         out.append(make_finding("no-findings-file", "info", "no-findings-file", f"no *findings*.json|yaml|yml file found under {_clean(args.path)}"))

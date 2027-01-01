@@ -213,25 +213,35 @@ def test_comment_line_property_snippets_leak_no_planted_secret_and_match_typescr
 
 
 
-@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
-def test_megabyte_inputs_are_scanned_in_linear_time():
+def _scan_linear(build, what, size: int = 1_000_000) -> str:
+    """Scan `build(size // 4)` then `build(size)` and return the second output. 4x the input costs about 4x when the scan is linear
+    and 16x when it is quadratic, so the bound sits between them: a ratio, because coverage tracing and a slow or shared runner
+    multiply both times alike. The 50 ms floor keeps timer noise on a tiny scan out of the ratio, the 20 s ceiling is the
+    absolute budget per megabyte, and a failed measurement is retried so one stall does not fail the test."""
     import time
+    small_text, big_text = build(size // 4), build(size)
+    for _ in range(3):
+        started = time.perf_counter()
+        redact_text(small_text)
+        small = time.perf_counter() - started
+        started = time.perf_counter()
+        out = redact_text(big_text)
+        big = time.perf_counter() - started
+        if big < min(max(small, 0.05) * 10, 20.0):
+            return out
+    raise AssertionError((what, small, big))
+
+
+def test_megabyte_inputs_are_scanned_in_linear_time():
     for unit in ("a://b:b:b:", "--password ", "mode=fast ", "'a':'", "Authorization: Basic ", "-----BEGIN PRIVATE KEY-----", "Bearer ", "a.b-",
                  "SWARM_ED25519_KEY=", "SWARM_ED25519_KEY_FILE=", "a,", "k=a,", "--ed25519-key ", "ed25519.seed.", "Cookie: ", "Authorization:x",
                  "--mode a;", "-v ", "password=a,token = ", "token=a,--password ", 'Cookie: a="', "x=-u=", '-u "', "A_KEY=", "STRIPE_KEY=A_KEY=",
                  "a://u:", 'password="', "-u=a:", 'Cookie: a="b" ', "-u a:", "--user=-u="):
-        text = unit * (1_000_000 // len(unit))
-        started = time.perf_counter()
-        redact_text(text)
-        assert time.perf_counter() - started < 3.0, unit  # a quadratic scan of 1 MB takes minutes
+        _scan_linear(lambda n: unit * (n // len(unit)), unit)
 
 
-@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_megabyte_comma_separated_secret_value_is_redacted_whole_and_fast():
-    import time
-    started = time.perf_counter()
-    out = redact_text("API_TOKEN=" + "q," * 500_000 + " done")
-    assert time.perf_counter() - started < 3.0
+    out = _scan_linear(lambda n: "API_TOKEN=" + "q," * (n // 2) + " done", "q,")
     assert "qq" not in out and "q,q" not in out and out.endswith(f"{REDACTED} done")
 
 
@@ -532,12 +542,11 @@ def test_a_backslash_in_a_bare_value_is_still_consumed_unless_it_starts_an_escap
     assert redact_text(r"C:\x --password a\b\c") == rf"C:\x --password {REDACTED}"
 
 
-@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 @pytest.mark.parametrize("filler", ['\\"' * 500_000, "\\" * 1_000_000, '"\\' * 500_000, 'a=\\"' * 250_000])
 def test_escaped_quote_floods_scan_in_bounded_time(filler):
-    # 500k quote marks: the quote lexer keeps five arrays and a stack per mark (about 1 us each); the documented budget is 3 s per MB
-    assert _timed("DB_PASSWORD=" + filler) < 2.0
-    assert _timed("--password " + filler) < 2.0
+    # 500k quote marks: the quote lexer keeps five arrays and a stack per mark (about 1 us each)
+    for lead in ("DB_PASSWORD=", "--password "):
+        _scan_linear(lambda n: lead + filler[:n], lead)
 
 
 # ---- randomized option lists: a benign assignment must never hide a later sensitive one ---------------------------------
@@ -731,27 +740,17 @@ def test_value_scanning_is_idempotent_on_generated_cases():
         assert redact_text(once) == once
 
 
-@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_megabyte_assignment_floods_are_scanned_in_linear_time_and_still_find_the_password():
-    import time
     for unit in ("a=", "a=a=", "user=a,", "user=a;", "x=1&"):
-        text = unit * (1_000_000 // len(unit)) + "password=hunter2"
-        started = time.perf_counter()
-        out = redact_text(text)
-        assert time.perf_counter() - started < 3.0, unit
+        out = _scan_linear(lambda n: unit * (n // len(unit)) + "password=hunter2", unit)
         assert out.endswith("password=" + REDACTED) and "hunter2" not in out, unit
 
 
 # ---- RV-J fixes: new carriers (the same shapes run as shared vectors in both implementations) -----------------------------
-@pytest.mark.no_cover  # wall-clock budget: line tracing under --cov is not what it measures
 def test_new_carrier_flood_inputs_are_linear_and_still_find_the_password():
-    import time
     for unit in ("mysql ", "docker login ", "sshpass -p ", "-u a:b ", "- name: PASSWORD\n  value: ", "password: |\n  ", "STRIPE_KEY=",
                  "redis-cli ", "- name: ", "name: PASSWORD\n", "password:  "):
-        text = unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
-        out = redact_text(text)
-        assert time.perf_counter() - started < 3.0, unit
+        out = _scan_linear(lambda n: unit * (n // len(unit)) + "\npassword=hunter2", unit)
         assert out.endswith("password=" + REDACTED) and "hunter2" not in out, unit
 
 
@@ -861,11 +860,7 @@ def test_a_credential_value_that_swallowed_the_next_sensitive_name_still_masks_t
 @pytest.mark.parametrize("unit", ["mysql -u a ", "docker login x ", "`--user a:", "docker login -p ", "redis-cli -a ", "-passin pass:", "--cmd=mysql ", "-u=-u=",
                                   "x -u ", "-u  ", "mysql -p'", 'sshpass -p "', "docker login -u a: -p ", "sqlcmd -P ", "ssh-keygen -N ", "__-u a:", "(-u a:"])
 def test_command_line_floods_are_linear_and_still_find_the_trailing_password(unit):
-    import time
-    text = unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-    started = time.perf_counter()
-    out = redact_text(text)
-    assert time.perf_counter() - started < 3.0, unit
+    out = _scan_linear(lambda n: unit * (n // len(unit)) + "\npassword=hunter2", unit)
     assert out.endswith("password=" + REDACTED) and "hunter2" not in out, unit
 
 
@@ -1436,12 +1431,8 @@ def test_a_prose_quote_around_a_flag_is_still_not_a_password():
 
 
 def test_quoting_forms_scan_in_linear_time():
-    import time
     for unit in ('mysql -p" ', "mysql -p\\\" ", "-u me:'", "x --password $'", 'DB_PASSWORD="', "mysql -p\\\\\\\" ", '"password": "', '\\"password\\": \\"', "a\\"):
-        text = unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
-        out = redact_text(text)
-        assert time.perf_counter() - started < 3.0, unit
+        out = _scan_linear(lambda n: unit * (n // len(unit)) + "\npassword=hunter2", unit)
         assert "hunter2" not in out, unit
 
 
@@ -1649,3 +1640,9 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     big = _best_seconds(comment(1_000_000), 2)
     assert big / max(small, 1e-3) < 9, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up
+
+
+def test_an_escaped_blank_stays_inside_a_comment_value():
+    # `\\ ` does not end a value word, so the whole of `pa\\ ss` is the secret; a plain blank ends it
+    assert redact_text("# PASSWORD=pa\\ ss") == "# PASSWORD=[REDACTED]"
+    assert redact_text("# PASSWORD=pa ss") == "# PASSWORD=[REDACTED] ss"

@@ -34,11 +34,15 @@ import ipaddress
 import math
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from fractions import Fraction
+from itertools import chain, combinations, starmap
+from operator import itemgetter
 from typing import Any, overload
 
+from swarm.continuum import kernel
 from swarm.redact import redact_text
 from swarm.tools.support import respond
 
@@ -154,11 +158,7 @@ def _nested(inner: _Network, outer: _Network) -> bool:
 
 
 def _duplicates(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    dupes: set[str] = set()
-    for value in values:
-        (dupes if value in seen else seen).add(value)
-    return sorted(dupes)
+    return sorted(value for value, times in Counter(values).items() if times > 1)
 
 
 # --- secret-shaped identifiers ---------------------------------------------------------------------------------
@@ -326,21 +326,24 @@ def twelve_factor_audit(payload: Payload) -> dict[str, object]:
 
     def work() -> dict[str, object]:
         service = payload["service"]
-        for key, (low, high) in (("startup_seconds", STARTUP_RANGE_S), ("deploy_gap_days", DEPLOY_GAP_RANGE_DAYS)):
-            if key in service and _outside_range(service[key], low, high):
-                return _invalid(key, f"{key} must be a number from {low} to {high}")
+        ranges = (("startup_seconds", STARTUP_RANGE_S), ("deploy_gap_days", DEPLOY_GAP_RANGE_DAYS))
+        out_of_range = next((_invalid(key, f"{key} must be a number from {low} to {high}") for key, (low, high) in ranges
+                             if key in service and _outside_range(service[key], low, high)), None)
+        if out_of_range is not None:
+            return out_of_range
         passed = dict.fromkeys(FACTOR_NAMES, 0)
         total = dict.fromkeys(FACTOR_NAMES, 0)
-        findings: list[dict[str, str]] = []
-        for factor, key, passes, severity, summary in TWELVE_FACTOR_CHECKS:
+        def check(factor: int, key: str, passes: Callable[[object], bool], severity: str, summary: str) -> dict[str, str] | None:
             total[factor] += 1
             if key not in service:  # not demonstrated is not conformant, but it is not a known violation either
-                findings.append(_finding(f"factor-{factor:02d}:{key}", "minor" if severity == "minor" else "major",
-                                         f"factor {factor} {FACTOR_NAMES[factor]}: {key} is not declared"))
-            elif passes(service[key]):
+                return _finding(f"factor-{factor:02d}:{key}", "minor" if severity == "minor" else "major",
+                                f"factor {factor} {FACTOR_NAMES[factor]}: {key} is not declared")
+            if passes(service[key]):
                 passed[factor] += 1
-            else:
-                findings.append(_finding(f"factor-{factor:02d}:{key}", severity, f"factor {factor} {FACTOR_NAMES[factor]}: {summary}"))
+                return None
+            return _finding(f"factor-{factor:02d}:{key}", severity, f"factor {factor} {FACTOR_NAMES[factor]}: {summary}")
+
+        findings = list(filter(None, starmap(check, TWELVE_FACTOR_CHECKS)))
         factors = [
             {"factor": factor, "name": FACTOR_NAMES[factor], "passed": passed[factor], "total": total[factor],
              "score_pct": _pct(Decimal(passed[factor] * 100) / Decimal(total[factor]))}
@@ -394,47 +397,55 @@ def composite_availability(payload: Payload) -> dict[str, object]:
         dupes = _duplicates([tier["id"] for tier in tiers])
         if dupes:
             return _invalid("tiers", f"tier ids must be unique: {', '.join(dupes)}")
-        for tier in tiers:
+        def count_error(tier: Payload) -> dict[str, object] | None:
             if _number_error(tier["replicas"], 1, 50, integer=True):
                 return _invalid("replicas", f"tier {tier['id']}: replicas must be an integer from 1 to 50")
             if _number_error(tier["min_required"], 0, 50, integer=True):
                 return _invalid("min_required", f"tier {tier['id']}: min_required must be an integer from 0 to 50")
-        for tier in tiers:
-            if tier["min_required"] > tier["replicas"]:
-                return _invalid("tiers", f"tier {tier['id']}: min_required {tier['min_required']} exceeds replicas {tier['replicas']}")
-        for tier in tiers:
+            return None
+
+        def availability_error(tier: Payload) -> dict[str, object] | None:
             # 100 gives 0**0 in the k-of-n term (no replica down), and so does 0 when no replica is needed (no replica up)
             if _number_error(tier["availability_pct"], 0, 100, high_open=True):
                 return _invalid("availability_pct", f"tier {tier['id']}: availability_pct must be at least 0 and below 100")
             if _dec(tier["availability_pct"]) == 0 and tier["min_required"] == 0:
                 return _invalid("availability_pct", f"tier {tier['id']}: availability_pct 0 needs min_required of at least 1")
+            return None
+
+        if (invalid := kernel.first(count_error, tiers)) is not None:
+            return invalid
+        over = next((tier for tier in tiers if tier["min_required"] > tier["replicas"]), None)
+        if over is not None:
+            return _invalid("tiers", f"tier {over['id']}: min_required {over['min_required']} exceeds replicas {over['replicas']}")
+        if (invalid := kernel.first(availability_error, tiers)) is not None:
+            return invalid
         # the target is an open interval: 0 makes every chain pass and 100 makes every chain fail
         if _number_error(payload["target_pct"], 0, 100, low_open=True, high_open=True):
             return _invalid("target_pct", "target_pct must be above 0 and below 100")
         with localcontext() as ctx:
             ctx.prec = COMPOSITE_PRECISION
             target = _dec(payload["target_pct"]) / 100
-            effective: list[tuple[Decimal, str, Payload]] = []
-            for tier in tiers:
+            def effective_tier(tier: Payload) -> tuple[Decimal, str, Payload]:
                 single = _dec(tier["availability_pct"]) / 100
                 # replicas in one failure domain fail together: no redundancy credit is given
                 value = single if tier["shared_failure_domain"] else _k_of_n(single, tier["replicas"], tier["min_required"])
-                effective.append((value, tier["id"], tier))
-            composite = Decimal(1)
-            for value, _, _ in effective:
-                composite *= value
+                return value, tier["id"], tier
+
+            effective = [effective_tier(tier) for tier in tiers]
+            composite = math.prod((value for value, _, _ in effective), start=Decimal(1))
             unavailability = Decimal(1) - composite
             nines = _nines(unavailability)
             effective.sort(key=lambda item: (item[0], item[1]))
             meets = composite >= target
-            findings: list[dict[str, str]] = []
-            for value, tier_id, tier in effective:
+            def tier_findings(value: Decimal, tier_id: str, tier: Payload) -> Iterator[dict[str, str]]:
                 if value < target:
-                    findings.append(_finding(f"tier-below-target:{tier_id}", "major",
-                                             f"tier {tier_id} offers {_pct(value * 100, 6)}% which caps the chain below the {payload['target_pct']}% target"))
+                    yield _finding(f"tier-below-target:{tier_id}", "major",
+                                   f"tier {tier_id} offers {_pct(value * 100, 6)}% which caps the chain below the {payload['target_pct']}% target")
                 if tier["shared_failure_domain"] and tier["replicas"] > 1:
-                    findings.append(_finding(f"redundancy-not-credited:{tier_id}", "info",
-                                             f"tier {tier_id} replicas share a failure domain, so redundancy gives no availability credit"))
+                    yield _finding(f"redundancy-not-credited:{tier_id}", "info",
+                                   f"tier {tier_id} replicas share a failure domain, so redundancy gives no availability credit")
+
+            findings = [finding for entry in effective for finding in tier_findings(*entry)]
             if not meets and not any(item["severity"] == "major" for item in findings):
                 findings.append(_finding("chain-below-target", "major",
                                          f"no single tier misses the target but the series product {_pct(composite * 100, 6)}% does"))
@@ -471,9 +482,9 @@ def _dr_model(strategy: str, payload: Payload) -> tuple[Decimal, Decimal] | str:
     base = _dec(payload["detect_decide_min"]) + _dec(payload["traffic_cutover_min"])
     validation = _dec(payload["validation_min"])
     if strategy == "backup_restore":
-        for key in ("backup_interval_min", "infra_provision_min", "data_restore_min"):
-            if key not in payload:
-                return key
+        missing = next((key for key in ("backup_interval_min", "infra_provision_min", "data_restore_min") if key not in payload), None)
+        if missing is not None:
+            return missing
         return (base + validation + _dec(payload["infra_provision_min"]) + _dec(payload["data_restore_min"]),
                 _dec(payload["backup_interval_min"]))
     lag = _replication_rpo_min(payload)
@@ -504,15 +515,9 @@ def dr_feasibility(payload: Payload) -> dict[str, object]:
         rto, rpo = declared
         rto_target, rpo_target = _dec(payload["rto_target_min"]), _dec(payload["rpo_target_min"])
         meets_rto, meets_rpo = rto <= rto_target, rpo <= rpo_target
-        evaluated: list[str] = []
-        sufficient = ""
-        for name in DR_STRATEGIES:
-            model = _dr_model(name, payload)
-            if isinstance(model, str):
-                continue
-            evaluated.append(name)
-            if not sufficient and model[0] <= rto_target and model[1] <= rpo_target:
-                sufficient = name
+        models = {name: model for name in DR_STRATEGIES if not isinstance(model := _dr_model(name, payload), str)}
+        evaluated = list(models)
+        sufficient = next((name for name, (name_rto, name_rpo) in models.items() if name_rto <= rto_target and name_rpo <= rpo_target), "")
         findings: list[dict[str, str]] = []
         if not meets_rto:
             findings.append(_finding("rto-missed", "blocker", f"{strategy} recovers in {_pct(rto, 4)} min, target is {payload['rto_target_min']} min"))
@@ -577,9 +582,9 @@ def data_residency(payload: Payload) -> dict[str, object]:
             return _invalid("rules", "allowed_jurisdictions must not contain blank entries")
         tally: dict[str, list[int]] = {}
         findings: list[dict[str, str]] = []
-        violations = unruled = 0
         taken: dict[str, int] = {}
-        for index, place in enumerate(payload["placements"]):
+
+        def judge(index: int, place: Payload) -> dict[str, object] | None:
             region = place["region"]
             if region not in jurisdiction_of:
                 return _invalid("placements", f"placement {index} ({place['resource']}) uses region {region} that is not in regions")
@@ -588,16 +593,20 @@ def data_residency(payload: Payload) -> dict[str, object]:
             counts[0] += 1
             allowed = allowed_of.get(data_class)
             if allowed is None:
-                unruled += 1
                 findings.append(_finding(_unique(f"no-rule:{data_class}:{place['resource']}", taken), "major",
                                          f"{place['resource']} holds data class {data_class}, which has no residency rule (fail closed)"))
             elif "*" not in allowed and jurisdiction_of[region] not in allowed:
-                violations += 1
                 counts[1] += 1
                 severity = "blocker" if place["kind"] in PERSISTENT_KINDS else "major"
                 findings.append(_finding(_unique(f"residency-violation:{place['resource']}:{region}", taken), severity,
                                          f"{place['kind']} of {data_class} in {region} ({jurisdiction_of[region]}) is outside "
                                          f"{', '.join(sorted(allowed))}"))
+            return None
+
+        if (invalid := kernel.first_star(judge, enumerate(payload["placements"]))) is not None:
+            return invalid
+        violations = sum(violating for _, violating in tally.values())
+        unruled = sum(placed for data_class, (placed, _) in tally.items() if data_class not in allowed_of)
         findings = _ordered(findings)
         return {
             "state": "SUCCESS",
@@ -638,15 +647,17 @@ def landing_zone_lint(payload: Payload) -> dict[str, object]:
         dupes = _duplicates([item["id"] for item in accounts])
         if dupes:
             return _invalid("accounts", f"account ids must be unique: {', '.join(dupes)}")
-        for item in accounts:
-            if any(not part.strip() for part in item["ou"].split("/")) and item["ou"] != "":
-                return _invalid("accounts", f"account {item['id']}: ou must be '' (root) or a path of non-empty OU names like Workloads/Prod")
+        malformed = next((item for item in accounts if any(not part.strip() for part in item["ou"].split("/")) and item["ou"] != ""), None)
+        if malformed is not None:
+            return _invalid("accounts", f"account {malformed['id']}: ou must be '' (root) or a path of non-empty OU names like Workloads/Prod")
         # canonical OU paths: surrounding whitespace is not part of an OU name, so 'Workloads/Prod ' is the OU 'Workloads/Prod'
         accounts = [{**item, "ou": "/".join(part.strip() for part in item["ou"].split("/"))} for item in accounts]
         findings: list[dict[str, str]] = []
         by_role: dict[str, list[Payload]] = {role: [] for role in LANDING_ROLES}
-        for item in accounts:
+        def file_by_role(item: Payload) -> None:
             by_role[item["role"]].append(item)
+
+        kernel.each(file_by_role, accounts)
         count = len(by_role["management"])
         if count == 0:
             findings.append(_finding("no-management-account", "blocker", "no management account is declared"))
@@ -657,34 +668,39 @@ def landing_zone_lint(payload: Payload) -> dict[str, object]:
         if not by_role["security_audit"]:
             findings.append(_finding("no-security-audit-account", "major", "no dedicated security/audit account is declared"))
         ous: dict[str, set[str]] = {}
-        ou_set: set[str] = set()
-        for item in accounts:
-            ou_set.update(_ou_paths(item["ou"]))
+        ou_set = {path for item in accounts for path in _ou_paths(item["ou"])}
+
+        def note_role(item: Payload) -> None:
             ous.setdefault(item["ou"], set()).add(item["role"])
-        for path in sorted(ous):
-            if {"workload_prod", "workload_nonprod"} <= ous[path]:
-                findings.append(_finding(f"prod-nonprod-shared-ou:{path or '(root)'}", "major",
-                                         f"OU {path or '(root)'} mixes prod and non-prod workload accounts"))
+
+        kernel.each(note_role, accounts)
+        findings.extend(
+            _finding(f"prod-nonprod-shared-ou:{path or '(root)'}", "major", f"OU {path or '(root)'} mixes prod and non-prod workload accounts")
+            for path in sorted(ous) if {"workload_prod", "workload_nonprod"} <= ous[path])
         required_total = required_present = 0
-        for item in sorted(accounts, key=lambda a: a["id"]):
+
+        def account_findings(item: Payload) -> Iterator[dict[str, str]]:
+            nonlocal required_total, required_present
             if not item["root_mfa"]:
-                findings.append(_finding(f"root-mfa-missing:{item['id']}", "blocker",
-                                         f"account {item['id']} has no MFA on its root user (declare root_mfa true only when MFA is on, or the root "
-                                         "credentials were removed centrally)"))
+                yield _finding(f"root-mfa-missing:{item['id']}", "blocker",
+                               f"account {item['id']} has no MFA on its root user (declare root_mfa true only when MFA is on, or the root "
+                               "credentials were removed centrally)")
             if item["iam_users"] > 0:
-                findings.append(_finding(f"iam-users-present:{item['id']}", "minor",
-                                         f"account {item['id']} has {item['iam_users']} IAM users; use federated access"))
+                yield _finding(f"iam-users-present:{item['id']}", "minor",
+                               f"account {item['id']} has {item['iam_users']} IAM users; use federated access")
             if item["role"] != "management" and item["ou"] == "":
-                findings.append(_finding(f"account-at-root:{item['id']}", "minor", f"account {item['id']} sits directly under the organization root"))
+                yield _finding(f"account-at-root:{item['id']}", "minor", f"account {item['id']} sits directly under the organization root")
             if item["role"] == "management":
-                continue  # service control policies do not restrict the management account
+                return  # service control policies do not restrict the management account
             have = set(item["guardrails"])
             need = _required_guardrails(item["role"])
             missing = [name for name in need if name not in have]
             required_total += len(need)
             required_present += len(need) - len(missing)
             if missing:
-                findings.append(_finding(f"guardrail-missing:{item['id']}", "major", f"account {item['id']} ({item['role']}) lacks {', '.join(missing)}"))
+                yield _finding(f"guardrail-missing:{item['id']}", "major", f"account {item['id']} ({item['role']}) lacks {', '.join(missing)}")
+
+        findings.extend(finding for item in sorted(accounts, key=itemgetter("id")) for finding in account_findings(item))
         glass = payload["break_glass"]
         if not glass["configured"]:
             findings.append(_finding("break-glass-missing", "blocker", "no break-glass access path is configured"))
@@ -735,21 +751,22 @@ def wellarch_scorecard(payload: Payload) -> dict[str, object]:
             return _invalid("answers", f"every pillar needs at least one answer, missing: {', '.join(missing)}")
         pillar_weight = {name: 1 for name in PILLARS}
         pillar_weight.update(payload.get("pillar_weights", {}))
-        results: list[Payload] = []
-        remediation: list[tuple[Any, int, Any, str, Any]] = []
-        for name in PILLARS:
+        def pillar_result(name: str) -> Payload:
             rows = [a for a in answers if a["pillar"] == name]
             weight_sum = sum(a["weight"] for a in rows)
             risk_sum = sum(a["weight"] * RISK_FACTOR[a["risk"]] for a in rows)
             score = 100 * (1 - risk_sum / weight_sum)
-            results.append({"pillar": name, "score": score, "answered": len(rows),
-                            "high_risk": sum(1 for a in rows if a["risk"] == "high"),
-                            "medium_risk": sum(1 for a in rows if a["risk"] == "medium")})
-            for a in rows:
-                if a["risk"] != "none":
-                    severity = ("blocker" if a["weight"] >= 4 else "major") if a["risk"] == "high" else "minor"
-                    remediation.append((-(a["weight"] * RISK_FACTOR[a["risk"]]), PILLARS.index(name), a["question"], severity, a))
-        remediation.sort(key=lambda item: item[:3])
+            return {"pillar": name, "score": score, "answered": len(rows),
+                    "high_risk": sum(1 for a in rows if a["risk"] == "high"),
+                    "medium_risk": sum(1 for a in rows if a["risk"] == "medium")}
+
+        results = [pillar_result(name) for name in PILLARS]
+        remediation = sorted(
+            ((-(a["weight"] * RISK_FACTOR[a["risk"]]), position, a["question"],
+              ("blocker" if a["weight"] >= 4 else "major") if a["risk"] == "high" else "minor", a)
+             for position, name in enumerate(PILLARS)
+             for a in answers if a["pillar"] == name and a["risk"] != "none"),
+            key=lambda item: item[:3])
         total_weight = sum(pillar_weight.values())
         overall = sum(r["score"] * pillar_weight[r["pillar"]] for r in results) / total_weight
         weakest = min(results, key=lambda r: (r["score"], PILLARS.index(r["pillar"])))
@@ -796,66 +813,60 @@ def blast_radius(payload: Payload) -> dict[str, object]:
         if dupes:
             return _invalid("services", f"service ids must be unique: {', '.join(dupes)}")
         known = set(ids)
-        for s in services:
-            unknown = sorted(set(s["depends_on"]) - known)
-            if unknown:
-                return _invalid("services", f"service {s['id']} depends on unknown services: {', '.join(unknown)}")
+        dangling = next((s for s in services if set(s["depends_on"]) - known), None)
+        if dangling is not None:
+            unknown = sorted(set(dangling["depends_on"]) - known)
+            return _invalid("services", f"service {dangling['id']} depends on unknown services: {', '.join(unknown)}")
         total_weight = sum(s["criticality"] for s in services)
         by_id = {s["id"]: s for s in services}
         # instances of each service per failure domain, keyed by tuples so that no separator inside a name can merge two domains;
         # a service is out when a domain holds all of its instances
-        counts: dict[str, dict[tuple[str, ...], int]] = {}
-        domains: set[tuple[str, ...]] = set()
-        for s in services:
-            per: dict[tuple[str, ...], int] = {}
-            for inst in s["instances"]:
-                keys = [("az", inst["region"], inst["az"]), ("region", inst["region"])]
-                if inst.get("cell"):
-                    keys.append(("cell", inst["cell"]))
-                for key in keys:
-                    per[key] = per.get(key, 0) + 1
-            counts[s["id"]] = per
-            domains.update(per)
+        def instance_domains(inst: Payload) -> list[tuple[str, ...]]:
+            keys = [("az", inst["region"], inst["az"]), ("region", inst["region"])]
+            if inst.get("cell"):
+                keys.append(("cell", inst["cell"]))
+            return keys
+
+        counts = {s["id"]: Counter(key for inst in s["instances"] for key in instance_domains(inst)) for s in services}
+        domains = {key for per in counts.values() for key in per}
         dependents: dict[str, list[str]] = {sid: [] for sid in ids}
-        for s in services:
-            for dep in s["depends_on"]:
-                dependents[dep].append(s["id"])
-        evaluated: list[Payload] = []
+
+        def link(service: Payload) -> None:
+            kernel.each(lambda dep: dependents[dep].append(service["id"]), service["depends_on"])
+
+        kernel.each(link, services)
         spof: set[str] = set()
-        for key in sorted(domains):
+
+        def propagate(walk: tuple[frozenset[str], frozenset[str]]) -> tuple[frozenset[str], frozenset[str]] | kernel.Land[frozenset[str]]:
+            # hard dependencies propagate; each service joins the frontier once, so dependency cycles terminate
+            down, frontier = walk
+            reached = frozenset(dependent for sid in frontier for dependent in dependents[sid]) - down
+            return (down | reached, reached) if reached else kernel.Land(down)
+
+        def evaluate(key: tuple[str, ...]) -> Payload:
             scope = key[0]
-            direct_down, degraded = set(), set()
-            for s in services:
-                lost = counts[s["id"]].get(key, 0)
-                if lost == len(s["instances"]):
-                    direct_down.add(s["id"])
-                elif lost:
-                    degraded.add(s["id"])
-            down = set(direct_down)
-            queue = sorted(direct_down)
-            while queue:  # hard dependencies propagate; each service is queued once, so dependency cycles terminate
-                for dependent in dependents[queue.pop()]:
-                    if dependent not in down:
-                        down.add(dependent)
-                        queue.append(dependent)
+            direct_down = frozenset(s["id"] for s in services if counts[s["id"]].get(key, 0) == len(s["instances"]))
+            degraded = {s["id"] for s in services if (lost := counts[s["id"]].get(key, 0)) and lost != len(s["instances"])}
+            down = kernel.drive(propagate, (direct_down, direct_down))
             degraded -= down
             if scope in ("az", "cell"):
-                spof |= direct_down
+                spof.update(direct_down)
             lost_weight = sum(by_id[i]["criticality"] for i in down)
-            evaluated.append({"scope": scope, "domain": _domain_label(key), "down": sorted(down), "degraded": len(degraded),
-                              "blast": Decimal(lost_weight * 100) / Decimal(total_weight)})
+            return {"scope": scope, "domain": _domain_label(key), "down": sorted(down), "degraded": len(degraded),
+                    "blast": Decimal(lost_weight * 100) / Decimal(total_weight)}
+
+        evaluated = [evaluate(key) for key in sorted(domains)]
         affecting = [e for e in evaluated if e["down"] or e["degraded"]]
         scope_order = {"cell": 0, "az": 1, "region": 2}
         affecting.sort(key=lambda e: (-e["blast"], -e["degraded"], scope_order[e["scope"]], e["domain"]))
         limit = _dec(payload["max_az_blast_pct"])
-        findings: list[dict[str, str]] = []
-        for e in affecting:
-            if e["scope"] in ("az", "cell") and e["blast"] > limit:
-                findings.append(_finding(f"blast-exceeds-limit:{e['domain']}", "major",
-                                         f"losing {e['domain']} takes down {_pct(e['blast'])}% of criticality, limit is {payload['max_az_blast_pct']}%"))
-        for sid in sorted(spof):
-            findings.append(_finding(f"spof:{sid}", "major" if by_id[sid]["criticality"] >= 8 else "minor",
-                                     f"service {sid} is entirely inside one AZ or cell and goes down when it fails"))
+        findings: list[dict[str, str]] = [
+            _finding(f"blast-exceeds-limit:{e['domain']}", "major",
+                     f"losing {e['domain']} takes down {_pct(e['blast'])}% of criticality, limit is {payload['max_az_blast_pct']}%")
+            for e in affecting if e["scope"] in ("az", "cell") and e["blast"] > limit]
+        findings.extend(_finding(f"spof:{sid}", "major" if by_id[sid]["criticality"] >= 8 else "minor",
+                                 f"service {sid} is entirely inside one AZ or cell and goes down when it fails")
+                        for sid in sorted(spof))
         findings = _ordered(findings)
         top = affecting[:RANKING_LIMIT]
         return {
@@ -893,10 +904,15 @@ def cell_capacity(payload: Payload) -> dict[str, object]:
     """Cells for a projected load at a target utilisation, plus spare cells (N+1 style), the per-cell blast radius and the gap to the deployed count."""
 
     def work() -> dict[str, object]:
-        for field, (low, high, low_open, integer) in CELL_BOUNDS.items():
+        def bound_error(field: str, bounds: tuple[int, int, bool, bool]) -> dict[str, object] | None:
+            low, high, low_open, integer = bounds
             if _number_error(payload[field], low, high, low_open=low_open, integer=integer):
                 kind = "an integer" if integer else "a number"
                 return _invalid(field, f"{field} must be {kind} from {low} to {high}" + (", with 0 excluded" if low_open else ""))
+            return None
+
+        if (invalid := kernel.first_star(bound_error, CELL_BOUNDS.items())) is not None:
+            return invalid
         usable = Fraction(_dec(payload["cell_max_rps"])) * Fraction(_dec(payload["target_utilisation_pct"])) / 100
         projected = Fraction(_dec(payload["load_rps"])) * (100 + Fraction(_dec(payload["growth_pct"]))) / 100
         for_load = max(1, math.ceil(projected / usable))  # exact rational ceil: a load of exactly k cells needs k, not k+1
@@ -962,7 +978,7 @@ def cidr_plan(payload: Payload) -> dict[str, object]:
         if dupes:
             return _invalid("networks", f"network names must be unique: {', '.join(dupes)}")
         parsed: list[tuple[Payload, _Network]] = []
-        for n in nets:
+        def parse(n: Payload) -> dict[str, object] | None:
             if not CIDR_FORM.fullmatch(n["cidr"]):
                 return _invalid("networks", f"network {n['name']}: not an IPv4 or IPv6 address/prefix-length")
             try:
@@ -970,34 +986,46 @@ def cidr_plan(payload: Payload) -> dict[str, object]:
             except ValueError:  # the text is address/prefix-shaped: say which rule it broke, never repeat the value
                 return _invalid("networks", f"network {n['name']}: host bits are set; give the network address with its prefix length"
                                 if _is_network(n["cidr"]) else f"network {n['name']}: not an IPv4 or IPv6 address/prefix-length")
+            return None
+
+        if (invalid := kernel.first(parse, nets)) is not None:
+            return invalid
         reserved = payload.get("reserved_addresses", DEFAULT_RESERVED_ADDRESSES)
         headroom = 1 + Fraction(_dec(payload.get("headroom_pct", 0))) / 100
-        findings: list[dict[str, str]] = []
-        overlaps = undersized = 0
-        for i, (a, na) in enumerate(parsed):
-            for b, nb in parsed[i + 1:]:
-                if na.version != nb.version or not na.overlaps(nb):
-                    continue
-                both_routable = a["routable"] and b["routable"]
-                if not (both_routable or (a.get("group") and a.get("group") == b.get("group"))):
-                    continue  # unrouted ranges in different groups may legitimately reuse an address space
-                overlaps += 1
-                first, second = sorted((a["name"], b["name"]))
-                left, right = (na, nb) if a["name"] == first else (nb, na)
-                findings.append(_finding(f"overlap:{first}:{second}", "blocker" if both_routable else "major",
-                                         f"{first} ({left}) {_relation(left, right)} {second} ({right})"))
-        for n, net in parsed:
+        def overlap_finding(one: tuple[Payload, _Network], other: tuple[Payload, _Network]) -> dict[str, str] | None:
+            (a, na), (b, nb) = one, other
+            if na.version != nb.version or not na.overlaps(nb):
+                return None
+            both_routable = a["routable"] and b["routable"]
+            if not (both_routable or (a.get("group") and a.get("group") == b.get("group"))):
+                return None  # unrouted ranges in different groups may legitimately reuse an address space
+            first, second = sorted((a["name"], b["name"]))
+            left, right = (na, nb) if a["name"] == first else (nb, na)
+            return _finding(f"overlap:{first}:{second}", "blocker" if both_routable else "major",
+                            f"{first} ({left}) {_relation(left, right)} {second} ({right})")
+
+        findings = list(filter(None, starmap(overlap_finding, combinations(parsed, 2))))
+        overlaps = len(findings)
+
+        def range_finding(n: Payload, net: _Network) -> dict[str, str] | None:
             if not any(_nested(net, p) for p in PRIVATE_NETWORKS) and not (
                     net.version == 6 and _nested(net, GLOBAL_UNICAST_V6) and not net.overlaps(DOCUMENTATION_V6)):
-                findings.append(_finding(f"public-range:{n['name']}", "minor", f"{n['name']} ({net}) is outside RFC 1918, RFC 6598 and RFC 4193 private space"))
+                return _finding(f"public-range:{n['name']}", "minor", f"{n['name']} ({net}) is outside RFC 1918, RFC 6598 and RFC 4193 private space")
+            return None
+
+        def size_finding(n: Payload, net: _Network) -> dict[str, str] | None:
             required = n.get("required_addresses")
             if required is not None:
                 usable = max(0, net.num_addresses - reserved)
                 if usable < Fraction(required) * headroom:
-                    undersized += 1
-                    findings.append(_finding(f"undersized:{n['name']}", "major",
-                                             f"{n['name']} ({net}) has {usable} usable addresses after {reserved} reserved, "
-                                             f"{required} required with {payload.get('headroom_pct', 0)}% headroom"))
+                    return _finding(f"undersized:{n['name']}", "major",
+                                    f"{n['name']} ({net}) has {usable} usable addresses after {reserved} reserved, "
+                                    f"{required} required with {payload.get('headroom_pct', 0)}% headroom")
+            return None
+
+        checks = [(range_finding(n, net), size_finding(n, net)) for n, net in parsed]
+        findings.extend(filter(None, chain.from_iterable(checks)))
+        undersized = sum(size is not None for _, size in checks)
         findings = _ordered(findings)
         return {
             "state": "SUCCESS",
@@ -1044,9 +1072,8 @@ def managed_vs_self_hosted(payload: Payload) -> dict[str, object]:
             recommendation = "managed" if managed > hosted else "self_hosted"
         deltas = sorted(((c["weight"] * abs(c["managed_score"] - c["self_hosted_score"]), c["id"]) for c in criteria if c["managed_score"] != c["self_hosted_score"]),
                         key=lambda item: (-item[0], item[1]))
-        findings: list[dict[str, str]] = []
-        for option in out:
-            findings.append(_finding(f"knocked-out:{option}", "info", f"{option} scores 1 on a critical criterion and is disqualified"))
+        findings: list[dict[str, str]] = [
+            _finding(f"knocked-out:{option}", "info", f"{option} scores 1 on a critical criterion and is disqualified") for option in out]
         if recommendation == "none":
             findings.append(_finding("no-viable-option", "blocker", "both options fail a critical criterion"))
         elif recommendation == "tie":
@@ -1073,13 +1100,13 @@ def managed_vs_self_hosted(payload: Payload) -> dict[str, object]:
 
 def _min_azs(total: int, failures: int, required_live: int) -> int:
     """Smallest AZ count whose balanced spread of `total` replicas keeps `required_live` after losing the `failures` largest AZs; -1 if none."""
-    for azs in range(1, total + 1):
+    def keeps_quorum(azs: int) -> bool:
         base, extra = divmod(total, azs)
         lost_azs = min(failures, azs)
         lost = min(lost_azs, extra) * (base + 1) + max(0, lost_azs - extra) * base
-        if total - lost >= required_live:
-            return azs
-    return -1
+        return total - lost >= required_live
+
+    return next(filter(keeps_quorum, range(1, total + 1)), -1)
 
 
 @_safe
@@ -1097,11 +1124,15 @@ def replica_placement(payload: Payload) -> dict[str, object]:
         if mode == "majority":
             required_live = total // 2 + 1
         else:
-            for key in ("read_quorum", "write_quorum"):
+            def quorum_error(key: str) -> dict[str, object] | None:
                 if key not in payload:
                     return _invalid(key, f"{key} is required when quorum_mode is explicit")
                 if payload[key] > total:
                     return _invalid(key, f"{key} {payload[key]} exceeds the {total} replicas")
+                return None
+
+            if (invalid := kernel.first(quorum_error, ("read_quorum", "write_quorum"))) is not None:
+                return invalid
             read, write = payload["read_quorum"], payload["write_quorum"]
             required_live = max(read, write)
             intersects = read + write > total and 2 * write > total
@@ -1156,15 +1187,16 @@ def latency_budget(payload: Payload) -> dict[str, object]:
         dupes = _duplicates([h["name"] for h in hops])
         if dupes:
             return _invalid("hops", f"hop names must be unique: {', '.join(dupes)}")
-        for h in hops:
-            if h["p50_ms"] > h["p99_ms"]:
-                return _invalid("hops", f"hop {h['name']}: p50_ms {h['p50_ms']} exceeds p99_ms {h['p99_ms']}")
+        inverted = next((h for h in hops if h["p50_ms"] > h["p99_ms"]), None)
+        if inverted is not None:
+            return _invalid("hops", f"hop {inverted['name']}: p50_ms {inverted['p50_ms']} exceeds p99_ms {inverted['p99_ms']}")
         names = {h["name"] for h in hops}
-        for h in hops:
-            if h.get("group") and f"group:{h['group']}" in names:
-                return _invalid("hops", f"hop name group:{h['group']} collides with the stage name of a parallel group")
+        clash = next((h for h in hops if h.get("group") and f"group:{h['group']}" in names), None)
+        if clash is not None:
+            return _invalid("hops", f"hop name group:{clash['group']} collides with the stage name of a parallel group")
         stages: dict[str, list[Decimal]] = {}  # stage name -> [p99 contribution, p50 contribution]
-        for h in hops:
+
+        def add_hop(h: Payload) -> None:
             group = h.get("group", "")
             name = f"group:{group}" if group else h["name"]
             p99, p50 = _dec(h["p99_ms"]) * h["calls"], _dec(h["p50_ms"]) * h["calls"]
@@ -1172,6 +1204,8 @@ def latency_budget(payload: Payload) -> dict[str, object]:
                 stages[name] = [max(stages[name][0], p99), max(stages[name][1], p50)]
             else:
                 stages[name] = [p99, p50]
+
+        kernel.each(add_hop, hops)
         target = _dec(payload["p99_target_ms"])
         total99 = sum((v[0] for v in stages.values()), Decimal(0))
         total50 = sum((v[1] for v in stages.values()), Decimal(0))
@@ -1183,9 +1217,8 @@ def latency_budget(payload: Payload) -> dict[str, object]:
         findings: list[dict[str, str]] = []
         if total99 > target:
             findings.append(_finding("over-budget", "major", f"critical path p99 {_pct(total99, 3)} ms exceeds the {payload['p99_target_ms']} ms target"))
-        for name, (p99, _) in ranked:
-            if p99 > target * DOMINANT_STAGE_SHARE:
-                findings.append(_finding(f"dominant-stage:{name}", "minor", f"{name} alone uses {_pct(p99, 3)} ms, over half of the target"))
+        findings.extend(_finding(f"dominant-stage:{name}", "minor", f"{name} alone uses {_pct(p99, 3)} ms, over half of the target")
+                        for name, (p99, _) in ranked if p99 > target * DOMINANT_STAGE_SHARE)
         if tail >= TAIL_AMPLIFICATION_PCT:
             findings.append(_finding("tail-amplification", "minor", f"{calls} hop calls put {_pct(tail)}% of requests on at least one hop above its p99"))
         findings = _ordered(findings)
