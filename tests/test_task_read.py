@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from swarm import task_read
 from swarm.errors import SwarmError
 from swarm.task_read import list_tasks, main, task_history
 from swarm.taskstore import TaskStore
@@ -159,3 +160,67 @@ def test_store_list_rejects_bad_limit_offset(tmp_path: Path, kwargs):
         with pytest.raises(SwarmError) as ei:
             store.list(**kwargs)
     assert str(ei.value).startswith("E-INPUT")
+
+
+def test_total_and_page_come_from_one_snapshot(tmp_path: Path, monkeypatch):
+    db = _seed(tmp_path)
+    count = TaskStore.count
+
+    with TaskStore(db) as writer:
+        # WAL: the writer can commit while the read transaction is open, so only the snapshot keeps the two reads alike
+        assert writer.conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def count_then_write(self, **kwargs):
+            total = count(self, **kwargs)
+            writer.create(task_id="T-6", correlation_id="c-2", capability="code.backend", title="T-6")
+            return total
+
+        monkeypatch.setattr(TaskStore, "count", count_then_write)
+        page = list_tasks(db)
+        monkeypatch.undo()
+        assert page["total"] == 5 and _ids(page) == ["T-1", "T-2", "T-3", "T-4", "T-5"]
+        assert list_tasks(db)["total"] == 6  # the write landed; only the running read was shielded from it
+
+
+@pytest.mark.parametrize("read", [lambda db: list_tasks(db), lambda db: task_history(db, "T-4")], ids=["list", "history"])
+def test_a_read_over_its_time_budget_is_typed_e_dep(tmp_path: Path, monkeypatch, read):
+    db = _seed(tmp_path)
+    monkeypatch.setattr(task_read, "_PROGRESS_OPS", 1)
+    monkeypatch.setattr(task_read, "_SCAN_BUDGET_S", -1.0)
+    with pytest.raises(SwarmError) as ei:
+        read(db)
+    assert str(ei.value).startswith("E-DEP") and "time budget" in str(ei.value)
+
+
+def test_read_snapshot_joins_a_transaction_it_does_not_own(tmp_path: Path):
+    db = _seed(tmp_path)
+    with TaskStore(db, read_only=True) as store:
+        store.conn.execute("BEGIN")
+        with task_read._read_snapshot(store):
+            assert store.count() == 5
+        assert store.conn.in_transaction  # still the caller's to end
+        store.conn.execute("ROLLBACK")
+        with task_read._read_snapshot(store):
+            assert store.conn.in_transaction
+        assert not store.conn.in_transaction
+
+
+@pytest.mark.parametrize("sql", ["UPDATE tasks SET depends_on='{not json' WHERE task_id='T-4'", "ALTER TABLE tasks RENAME TO gone"],
+                         ids=["corrupt-cell", "missing-table"])
+def test_a_damaged_store_is_typed_e_dep_without_its_path(tmp_path: Path, capsys, sql):
+    import sqlite3
+    db = _seed(tmp_path)
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute(sql)
+    conn.close()
+    for argv in (["--store", str(db)], ["--store", str(db), "--task-id", "T-4"]):
+        assert main(argv) == 1
+        error = json.loads(capsys.readouterr().out)["error"]
+        assert error.startswith("E-DEP") and str(tmp_path) not in error
+
+
+@pytest.mark.parametrize("argv", [[], ["--store"], ["--store", "x.db", "--nope"], ["--store", "x.db", "stray"]])
+def test_cli_argument_errors_are_typed_e_input(capsys, argv):
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")

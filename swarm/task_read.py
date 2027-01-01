@@ -23,6 +23,8 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -33,8 +35,8 @@ __all__ = ["list_tasks", "task_history", "DEFAULT_LIMIT", "MAX_LIMIT"]
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 1000
-_INT64_MAX = 2**63 - 1
-_SCAN_BUDGET_S = 5.0
+_SCAN_BUDGET_S = 5.0  # wall time one request may spend reading the store
+_PROGRESS_OPS = 1000  # SQLite VM instructions between two looks at the clock
 _STATES = frozenset(s.value for s in TaskState)
 
 
@@ -89,6 +91,46 @@ def _open(store_path: str | Path) -> TaskStore:
         raise SwarmError(ErrorCode.E_DEP, f"task store unavailable: {exc}") from exc
 
 
+@contextmanager
+def _read_snapshot(store: TaskStore) -> Iterator[None]:
+    """Run the body's reads on one store snapshot and within one time budget.
+
+    The deferred read transaction makes ``total`` and the page agree under a
+    concurrent write. The progress handler interrupts a scan that outlives
+    ``_SCAN_BUDGET_S``, so a large store cannot tie up a request. A connection
+    that is already in a transaction keeps it: the reads join that snapshot and
+    its owner ends it. Store failures leave as typed ``E-DEP``.
+    """
+    deadline = time.monotonic() + _SCAN_BUDGET_S
+    over_budget = False
+
+    def expired() -> int:
+        nonlocal over_budget
+        over_budget = time.monotonic() > deadline
+        return int(over_budget)
+
+    conn = store.conn
+    owned = False
+    conn.set_progress_handler(expired, _PROGRESS_OPS)
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+            owned = True
+        yield
+    except sqlite3.Error as exc:
+        if over_budget:
+            raise SwarmError(ErrorCode.E_DEP,
+                             f"task store read exceeded its {_SCAN_BUDGET_S:g} s time budget") from exc
+        raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
+    except json.JSONDecodeError as exc:  # a corrupt JSON cell refuses the read (TaskStore._row)
+        raise SwarmError(ErrorCode.E_DEP, "task store holds a malformed row") from exc
+    finally:
+        conn.set_progress_handler(None, 0)
+        if owned:
+            with suppress(sqlite3.Error):  # already rolled back: never mask the outcome
+                conn.execute("ROLLBACK")
+
+
 def list_tasks(
     store_path: str | Path,
     *,
@@ -104,31 +146,9 @@ def list_tasks(
     """
     correlation_id, state, lim, off = _validate(
         correlation_id=correlation_id, state=state, limit=limit, offset=offset)
-    with _open(store_path) as store:
-        # One deferred read transaction: count and page read the same snapshot,
-        # so a concurrent write cannot make total disagree with the page.
-        # Bounded scan: a progress-handler deadline aborts COUNT/LIST on a
-        # large store instead of unbounded sort work per request.
-        deadline = time.monotonic() + _SCAN_BUDGET_S
-        store.conn.set_progress_handler(
-            lambda: 1 if time.monotonic() > deadline else 0, 1000)
-        begun = False
-        try:
-            store.conn.execute("BEGIN")
-            begun = True
-            total = store.count(correlation_id=correlation_id, state=state)
-            rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
-        except OverflowError as exc:
-            raise SwarmError(ErrorCode.E_INPUT, "invalid integer parameter") from exc
-        except sqlite3.Error as exc:
-            raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
-        finally:
-            store.conn.set_progress_handler(None, 0)
-            if begun:
-                try:
-                    store.conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass  # no transaction / already rolled back: never mask the outcome
+    with _open(store_path) as store, _read_snapshot(store):
+        total = store.count(correlation_id=correlation_id, state=state)
+        rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
     return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 
@@ -136,7 +156,7 @@ def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:
     """``{"task_id", "history"}`` for one task; unknown task is typed ``E-INPUT``."""
     if not isinstance(task_id, str) or not task_id.strip():
         raise SwarmError(ErrorCode.E_INPUT, f"task_id must be a non-empty string, got {task_id!r}")
-    with _open(store_path) as store:
+    with _open(store_path) as store, _read_snapshot(store):
         store.get(task_id)  # typed refusal for unknown tasks; history alone would return []
         history = store.history(task_id)
     return {"task_id": task_id, "history": history}
@@ -178,9 +198,6 @@ def main(argv: list[str] | None = None) -> int:
                              limit=args.limit, offset=args.offset))
     except SwarmError as exc:
         print(json.dumps({"error": str(exc)}))
-        return 1
-    except (ValueError, OverflowError):
-        print(json.dumps({"error": "E-INPUT: invalid integer parameter"}))
         return 1
     print(json.dumps(result))
     return 0

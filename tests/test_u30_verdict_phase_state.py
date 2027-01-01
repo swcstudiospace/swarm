@@ -198,6 +198,20 @@ def test_redelivery_missing_or_mismatched_payload_is_e_contract(store):
     assert ei.value.code is ErrorCode.E_CONTRACT
 
 
+@pytest.mark.parametrize("unset", ["SWARM_ATTESTATION_MINT_TOKEN", "SWARM_SIGNING_KEY"])
+@pytest.mark.parametrize("verdict", [PhaseVerdict.PASSED, PhaseVerdict.PASSED_WITH_DEBT])
+def test_a_passed_verdict_needs_owner_authority_and_a_real_key(store, monkeypatch, verdict, unset):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    monkeypatch.delenv(unset)
+    if unset == "SWARM_SIGNING_KEY":  # the public dev key never attests a passed verdict, whatever the mint token says
+        monkeypatch.setenv("SWARM_ALLOW_INSECURE_DEV_KEY", "1")
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("9", verdict, correlation_id="c1", **_kwargs(verdict))
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("9")["verdict"] == "unverified"
+
+
 def test_forged_verdict_owner_bool_is_refused(store):
     store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
                            "correlation_id": "seed"})

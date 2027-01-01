@@ -539,6 +539,49 @@ def test_derive_snapshot_maps_task_states_to_run_states(env):
     assert snap["runs"][0]["state"] == "failed"
 
 
+def test_derived_waiting_rows_carry_their_wait_kind_and_a_dependency_one_its_deps(env):
+    store = _store(env)
+    _task(store, "T-dep", ["VALIDATED", "PLANNED"])
+    _task(store, "T-wait", ["VALIDATED", "PLANNED"], depends_on=["T-dep"])
+    _task(store, "T-new", [])
+    _task(store, "T-changes", ["VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED"])
+    snap = env.tel.derive_snapshot(env.root, clock=_wallclock(env, 5))
+    _assert_valid(env, snap)
+    by = {r["task_id"]: r for r in snap["runs"]}
+    assert by["T-wait"]["wait_kind"] == "dependency" and by["T-wait"]["deps"] == ["T-dep"]
+    assert by["T-wait"]["waiting_reason"] == {"kind": "deps", "detail": {"blocking": ["T-dep"]}}
+    assert by["T-new"]["state"] == "waiting_dependency"  # waits for planning, not for a task: no dependency is claimed
+    assert "wait_kind" not in by["T-new"] and "deps" not in by["T-new"]
+    assert by["T-changes"]["state"] == "waiting_input" and by["T-changes"]["wait_kind"] == "input" and "deps" not in by["T-changes"]
+    assert snap["swarm"]["waiting"] == 3
+
+
+@pytest.mark.parametrize("state", [["waiting"], {"state": "waiting"}, None, 7, True, "running", "no-such-state"])
+def test_a_row_state_that_is_no_wait_has_no_waiting_reason(env, state):
+    row = {"state": state, "state_elapsed_s": 9.0, "wait_kind": "input"}
+    assert env.tel._waiting_reason(row) is None
+    assert env.tel._longest_waiting_s([row]) == 0.0
+
+
+def test_every_wait_state_has_a_waiting_reason_and_ages_the_wait(env):
+    lifecycle = importlib.import_module("swarm.lifecycle")
+    for state in (lifecycle.RunState.WAITING, *lifecycle.WAIT_KIND_STATES.values()):
+        for value in (state, state.value):
+            row = {"state": value, "state_elapsed_s": 9.0}
+            assert env.tel._waiting_reason(row)["kind"] in env.tel.WAITING_REASON_KINDS
+            assert env.tel._longest_waiting_s([row]) == 9.0
+
+
+def test_leaving_a_wait_needs_mint_authority_and_changes_nothing_without_it(env, monkeypatch):
+    t, _ = _running(env)
+    t.transition("T1-be.a1", "await_input", reason="need answer", wait_kind="input")
+    monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    with pytest.raises(env.errors.SwarmError) as ei:
+        t.transition("T1-be.a1", "input_received")
+    assert ei.value.code is env.errors.ErrorCode.E_POLICY
+    assert t.snapshot()["runs"][0]["state"] == "waiting_input"
+
+
 def test_derive_snapshot_is_empty_and_idle_without_a_store(env):
     snap = env.tel.derive_snapshot(env.root)
     _assert_valid(env, snap)
