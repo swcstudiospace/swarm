@@ -396,6 +396,18 @@ _COUNTER_OF = {RunState.RUNNING: "running", RunState.HANDING_OFF: "running", Run
                RunState.WAITING: "waiting", RunState.COMPLETED: "completed", RunState.FAILED: "failed",
                RunState.CANCELLED: "cancelled", RunState.TIMED_OUT: "timed_out"}
 _COUNTER_OF.update({state: "waiting" for state in WAIT_KIND_STATES.values()})
+#: every run state that is a wait (legacy `waiting` and the wait-kind states), as members and as values
+_WAITING_STATES = frozenset({RunState.WAITING, *WAIT_KIND_STATES.values()})
+_WAITING_VALUES = frozenset(state.value for state in _WAITING_STATES)
+
+
+def _is_waiting(state: object) -> bool:
+    """True when a run row's `state` is a wait. Rows can come from a parsed document, so any value is accepted, unhashable
+    ones included; only a state string (or a `RunState` member) can be a wait."""
+    value = state.value if isinstance(state, RunState) else state
+    return isinstance(value, str) and value in _WAITING_VALUES
+
+
 _COUNTER = {state.value: counter for state, counter in _COUNTER_OF.items()}
 _RANK.update({state: 6 for state in WAIT_KIND_STATES.values()})
 _RANK_OF = {state.value: rank for state, rank in _RANK.items()}
@@ -403,9 +415,7 @@ _RANK_OF = {state.value: rank for state, rank in _RANK.items()}
 
 def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
     def waited(r: dict[str, Any]) -> float:
-        run_state = r.get("state")
-        run_state = run_state.value if isinstance(run_state, RunState) else run_state
-        if run_state == "waiting" or run_state in _KIND_OF_STATE_VALUE:
+        if _is_waiting(r.get("state")):
             elapsed = r.get("state_elapsed_s")
             if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
                 return float(elapsed)
@@ -443,13 +453,13 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
     `wait_kind` (`dependency` -> `deps` with the row's `deps` as blocking ids, `input` -> `input`).
     Fallback (documented): a waiting run with neither a reason nor a usable `wait_kind` is truly unknown;
     it is emitted as `kind="capacity"` with `detail={"reason": "unclassified"}` so the schema always holds,
-    never as a guessed `deps`/`input`. `waiting_reason` is present iff state is `waiting`.
+    never as a guessed `deps`/`input`. `waiting_reason` is present iff the state is a wait (`waiting` or a wait-kind state).
     """
     state = row.get("state")
     state = state.value if isinstance(state, RunState) else state
-    kind_of_state = _KIND_OF_STATE_VALUE.get(state) if isinstance(state, str) else None
-    if state != "waiting" and kind_of_state is None:
+    if not _is_waiting(state):
         return None
+    kind_of_state = _KIND_OF_STATE_VALUE.get(state)  # type: ignore[arg-type]
     explicit = row.get("waiting_reason")
     if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
         detail = explicit.get("detail")
@@ -627,7 +637,7 @@ class _Run:
         self.parent: str | None = None
         self.finished_emitted = False
         self.wait_detail: dict[str, Any] | None = None  # SW-9: the foreign state attached to a wait
-        self.wait_episode = 1 if state is RunState.WAITING else 0  # increments per waiting episode
+        self.wait_episode = 1 if state in _WAITING_STATES else 0  # increments per waiting episode
 
 
 class Telemetry:
@@ -774,12 +784,11 @@ class Telemetry:
                              "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after
         run.state_mono = now
-        _after_waiting = after is RunState.WAITING or after in WAIT_KIND_OF_STATE
-        _before_waiting = before is RunState.WAITING or before in WAIT_KIND_OF_STATE
-        if _after_waiting and not _before_waiting:
+        waiting = after in _WAITING_STATES
+        if waiting and before not in _WAITING_STATES:
             run.wait_episode = getattr(run, "wait_episode", 0) + 1
-        run.wait_kind = (WAIT_KIND_OF_STATE.get(after) or (wait_kind or WAIT_INPUT)) if _after_waiting else None
-        run.wait_detail = dict(wait_detail) if _after_waiting and isinstance(wait_detail, dict) else None
+        run.wait_kind = WAIT_KIND_OF_STATE.get(after) or ((wait_kind or WAIT_INPUT) if waiting else None)
+        run.wait_detail = dict(wait_detail) if waiting and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
             run.activity_mono = now  # entering `running` starts a fresh activity window
             run.stalled = False
@@ -969,7 +978,7 @@ class Telemetry:
             "tool_calls": run.tool_calls, "last_tool": run.last_tool, "parent": run.parent,
             "handover_in": run.handover_in, "handover_out": run.handover_out, "error": run.error,
         }
-        if run.state is RunState.WAITING or run.state in WAIT_KIND_OF_STATE:
+        if run.state in _WAITING_STATES:
             row["wait_kind"] = run.wait_kind or WAIT_KIND_OF_STATE.get(run.state)
             row["wait_detail"] = dict(run.wait_detail) if run.wait_detail else {}
             row["deps"] = list(run.deps)
@@ -1440,9 +1449,13 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "last_tool": None if lp is None else clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": parent_id,
             "handover_in": handover_in.get(task_id), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
         }
-        if state is RunState.WAITING and deps:
-            row["wait_kind"] = WAIT_DEPENDENCY
-            row["deps"] = list(deps)
+        kind = WAIT_KIND_OF_STATE.get(state, WAIT_DEPENDENCY) if state in _WAITING_STATES else None
+        if kind == WAIT_DEPENDENCY:
+            if deps:  # a dependency `wait_kind` on a derived row always comes with the dependencies it waits for
+                row["wait_kind"] = kind
+                row["deps"] = list(deps)
+        elif kind is not None:
+            row["wait_kind"] = kind
         return row
 
     # stable: ties keep the store's order
@@ -1459,7 +1472,7 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
     kernel.each(attach_lane_states, pools)
     return _document(counts, stalled_count, runs, empty=not tasks, correlation_id=corr, seq=0, updated_wall=now_wall, elapsed_s=elapsed,
                      max_parallel=max_parallel, effective_parallel=effective, degraded=degraded,
-                     longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] is RunState.WAITING or item[2] in WAIT_KIND_OF_STATE),
+                     longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] in _WAITING_STATES),
                                            default=0.0),
                      pools=pools)
 

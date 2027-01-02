@@ -1,7 +1,7 @@
 """Unit tests for the Graph Quality Gate backend (T2484-be, A05).
 
 Covers API-GsdQualityGate 1.2.0 (18 operations) against the Python oracle
-with native parity where the 30-symbol surface applies. Tests never assume
+with native parity where the 31-symbol surface applies. Tests never assume
 the native build is present: parity asserts skip when ``swarm._native``
 cannot be imported, and fallback behavior is asserted instead.
 """

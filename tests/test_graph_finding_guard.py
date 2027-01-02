@@ -413,7 +413,7 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
     assert excinfo.value.reason == "bad-approver-proof"
-    # F-50: the legacy unbound token is refused, never transformed/minted.
+    # F-50: a token not bound to this finding is refused, never transformed/minted.
     with pytest.raises(GraphFindingGuardError) as unbound_exc:
         anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
     assert unbound_exc.value.reason == "bad-approver-proof"
