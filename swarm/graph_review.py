@@ -132,7 +132,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
             adjacency[frm].append(to)
 
     # Import-free module: a generator consumed by all() is the same continuum without a package import.
-    all((add_edge(frm, to) or True) for frm, to in edges)
+    all(bool(add_edge(frm, to)) or True for frm, to in edges)
 
     # Tarjan's strongly connected components, with an explicit work stack instead of recursion.
     stack: list[str] = []
@@ -181,7 +181,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
             enter(root)
             all(iter(explore, False))
 
-    all((search_from(root) or True) for root in adjacency)
+    all(bool(search_from(root)) or True for root in adjacency)
     return cycles
 
 
@@ -203,7 +203,7 @@ def check_anti_patterns(graph: Any) -> list[dict[str, Any]]:
         if isinstance(state, str) and state.strip().lower() in WAITING_STATES and not _decorated_waiting(node):
             violations.append({"kind": "undecorated-waiting", "nodes": [node["id"]]})
 
-    all((check_node(node) or True) for node in nodes)
+    all(bool(check_node(node)) or True for node in nodes)
     return violations
 
 
@@ -387,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             sub_parser.add_argument("--reviewer", required=True)
             sub_parser.add_argument("--verdict", required=True, help="approve|reject")
 
-    all((add_command(command) or True) for command in ("check", "request", "record"))
+    all(bool(add_command(command)) or True for command in ("check", "request", "record"))
     args = parser.parse_args(argv)
     reviews_path = Path(reviews_value) if reviews_value else DEFAULT_REVIEWS_PATH
     try:

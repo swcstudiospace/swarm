@@ -224,7 +224,7 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
         by_id[node.node_id] = node
 
     # Import-free module: a generator consumed by all() is the same continuum without a package import.
-    all((index(node) or True) for node in nodes)
+    all(bool(index(node)) or True for node in nodes)
     ordered: list[UpliftNode] = []
     done: set[str] = set()
 
@@ -369,6 +369,6 @@ def execute_uplift_dag(
 
         emit(nid, NodeState.NODE_COMPLETED, {})
 
-    all((run_node(node) or True) for node in _topological(nodes))
+    all(bool(run_node(node)) or True for node in _topological(nodes))
 
     return result

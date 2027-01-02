@@ -191,7 +191,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
             adjacency[frm].append(to)
 
     # Import-free module: a generator consumed by all() is the same continuum without a package import.
-    all((link(frm, to) or True) for frm, to in edges)
+    all(bool(link(frm, to)) or True for frm, to in edges)
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
@@ -238,9 +238,9 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if root in index:
             return
         enter(root)
-        all((search_step() or True) for _ in takewhile(lambda _: work, repeat(())))
+        all(bool(search_step()) or True for _ in takewhile(lambda _: work, repeat(())))
 
-    all((explore(root) or True) for root in adjacency)
+    all(bool(explore(root)) or True for root in adjacency)
     return cycles
 
 
