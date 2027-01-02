@@ -1473,6 +1473,7 @@ dependencies = [
  "anyhow",
  "dashmap",
  "gsd-codes",
+ "gsd-continuum",
  "gsd-proto",
  "gsd-runtime",
  "parking_lot",
@@ -1572,6 +1573,7 @@ dependencies = [
 name = "gsd-sandbox"
 version = "0.1.0"
 dependencies = [
+ "gsd-continuum",
  "gsd-failure",
  "gsd-route",
  "gsd-security",

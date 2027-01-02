@@ -537,7 +537,7 @@ class _JsonCompare:
 
             nodes = ((index, self._with_siblings(beside, alt, ss, f"{path}<alt{index}>", out))
                      for index, alt in enumerate(sub_alts))
-            # deque(starmap()) rather than kernel.each_star where `compare` recurses: no extra Python frame per level
+            # C-level drain rather than a kernel helper: this walk recurses, so a generator frame per level costs depth.
             deque(starmap(self.compare, ((node, ss, sup, ps, f"{path}<alt{index}>", out)
                                          for index, node in nodes if node is not None)), maxlen=0)
             return
@@ -1242,7 +1242,7 @@ def _asyncapi_message(message: Any, where: str, chain: tuple[int, ...], walk: _A
     if not isinstance(message, dict):
         walk.raw.append(("major", f"{where}: message must be an object"))
     elif isinstance(message.get("oneOf"), list):
-        # deque(starmap()) calls the walk straight from C: a deep oneOf chain spends no extra frames of the recursion limit.
+        # C-level drain calls the walk straight from C: a deep oneOf chain spends no extra frames of the recursion limit.
         deque(starmap(_asyncapi_message, ((alt, f"{where}/oneOf/{index}", chain, walk)
                                           for index, alt in enumerate(message["oneOf"]))), maxlen=0)
     else:

@@ -19,6 +19,7 @@ rust_library(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-proto:gsd-proto",
         "//crates/gsd-runtime:gsd-runtime",
         "@crates//:anyhow",
@@ -43,6 +44,7 @@ rust_test(
     },
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-proto:gsd-proto",
         "//crates/gsd-runtime:gsd-runtime",
         "@crates//:anyhow",
@@ -73,6 +75,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-proto:gsd-proto",
         "//crates/gsd-runtime:gsd-runtime",
         ":gsd-pool",
@@ -104,6 +107,7 @@ rust_test(
     edition = "2021",
     deps = [
         "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-continuum:gsd-continuum",
         "//crates/gsd-proto:gsd-proto",
         "//crates/gsd-runtime:gsd-runtime",
         ":gsd-pool",

@@ -14,14 +14,14 @@ import json
 import subprocess
 import sys
 import time
-from collections import deque
-from itertools import repeat, starmap
+from itertools import repeat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from swarm import _native_loader  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 
 
 def _fresh_import_ms() -> float:
@@ -56,8 +56,8 @@ def measure(iterations: int = 1000) -> dict[str, object]:
         fn = getattr(module, call_name)
         fn()  # warm one call outside the timing loop
         start = time.perf_counter()
-        # C-level driver: no Python frame of our own inside the timed region.
-        deque(starmap(fn, repeat((), iterations)), maxlen=0)
+        # The continuum kernel drives fn() iterations times; the timed region stays inside this call.
+        kernel.each_star(fn, repeat((), iterations))
         call_ms = (time.perf_counter() - start) * 1000.0
         calls = max(iterations, 0)
     report.update(

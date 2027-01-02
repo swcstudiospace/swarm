@@ -16,7 +16,6 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-from collections import deque
 from itertools import starmap
 
 EXCLUDED = {
@@ -110,10 +109,10 @@ def record_features(line: str) -> None:
     FEATURES.setdefault(package.split()[0], set()).update(features.split(" ")[0].split(","))
 
 
-deque(map(record_features, filter(None, cargo(
+all((record_features(line) or True) for line in filter(None, cargo(
     "tree", "--workspace", "--edges", "normal,build", "--target", "all",
     "--prefix", "none", "--format", "{p}|{f}",
-).splitlines())), maxlen=0)
+).splitlines()))
 
 
 def resolve_dep(dep_name, spec):
@@ -189,7 +188,7 @@ def emit_crate(d: str, m: dict) -> None:
             bins.append((bname, bpath))
 
     found = glob.glob(os.path.join(bin_dir, "*.rs")) + glob.glob(os.path.join(bin_dir, "*", "main.rs"))
-    deque(map(discover_bin, sorted(found)), maxlen=0)
+    all((discover_bin(source) or True) for source in sorted(found))
 
     has_build_rs_pre = os.path.exists(os.path.join("crates", d, "build.rs"))
 
@@ -392,7 +391,7 @@ def emit_crate(d: str, m: dict) -> None:
         out.append(")")
         out.append("")
 
-    deque(starmap(emit_binary, bins), maxlen=0)
+    all((emit_binary(*binary) or True) for binary in bins)
     if has_lib and not cdylib_only:
         out.append("rust_test(")
         out.append(f'    name = "{name}_test",')
@@ -485,7 +484,7 @@ def emit_crate(d: str, m: dict) -> None:
             out.append(")")
             out.append("")
 
-        deque(map(emit_suite, sorted(suites)), maxlen=0)
+        all((emit_suite(suite) or True) for suite in sorted(suites))
     # Load only the rules this package instantiates.
     rules = {line[:-1] for line in out if line.startswith(("rust_", "cargo_")) and line.endswith("(")}
 
@@ -501,4 +500,4 @@ def emit_crate(d: str, m: dict) -> None:
     print(f"{name}: lib={has_lib} bins={[b[0] for b in bins]} deps={len(deps)} devdeps={len(dev_deps)} features={all_features} buildrs={has_build_rs}")
 
 
-deque(starmap(emit_crate, sorted(manifests.items())), maxlen=0)
+all((emit_crate(name, manifest) or True) for name, manifest in sorted(manifests.items()))

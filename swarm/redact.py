@@ -50,12 +50,12 @@ import re
 import threading
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from itertools import accumulate, chain, compress, islice, repeat, takewhile
 from operator import gt, itemgetter
 
 from ._native_loader import load_native, pure_python_requested
+from .continuum.kernel import each, each_star
 
 REDACTED = "[REDACTED]"
 
@@ -99,8 +99,6 @@ _CONTEXT_PAIRS = frozenset(
     for before in contexts
     for token in tokens)
 _Add = Callable[[tuple[int, int]], None]  # the span sink every detector reports into (the spans list's append)
-# Runs an iterator to its end for the side effects of producing its items (`map(step, ...)`, `iter(step, False)`); keeps nothing.
-_consume: Callable[[Iterable[object]], None] = deque[object](maxlen=0).extend
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
@@ -336,7 +334,7 @@ class _Comment:
         if self.due < len(starts) and starts[self.due][0] <= p:
             due = bisect_right(starts, (p, True), self.due)
             if not quoted:
-                _consume(map(self._start_value, starts[self.due:due]))
+                each(self._start_value, starts[self.due:due])
             self.due = due
         if self.word_open and not quoted and p > self.scanned:
             self.word_open = not _word_break(self.s, self.scanned, p, self.joins)
@@ -362,10 +360,10 @@ def _end_above(depth: int, i: int, cut: bool, stack: list[int], kstack: list[int
                how: bytearray) -> None:
     """Mark i ends the open quotes above the lowest `depth` ones; `cut` records an enclosing close (else `how` stays UNCLOSED)."""
     ended = stack[depth:]
-    _consume(map(link.__setitem__, ended, repeat(i)))
+    each_star(link.__setitem__, zip(ended, repeat(i)))
     if cut:
-        _consume(map(how.__setitem__, ended, repeat(_CUT)))
-    _consume(map(_uncount, repeat(cnt), kstack[depth:]))
+        each_star(how.__setitem__, zip(ended, repeat(_CUT)))
+    each_star(_uncount, zip(repeat(cnt), kstack[depth:]))
     del stack[depth:], kstack[depth:]
 
 
@@ -386,7 +384,7 @@ class _Comments:
         self.current = None
         if self.stack:
             # the mark that ends them is number `i`; `how` stays UNCLOSED, so the values they opened run to the end of their lines
-            _consume(map(self.link.__setitem__, self.stack, repeat(i)))
+            each_star(self.link.__setitem__, zip(self.stack, repeat(i)))
             self.stack.clear()
             self.kstack.clear()
             self.cnt.clear()
@@ -400,7 +398,7 @@ class _Comments:
 
     def take(self, due: int, i: int) -> None:
         """Deal with the `#`s before number `due`, all of them ahead of mark `i`."""
-        _consume(map(self._hash, self.hashes[self.done:due], repeat(i)))
+        each_star(self._hash, zip(self.hashes[self.done:due], repeat(i)))
         self.done = due
 
     def advance(self, p: int, i: int) -> None:
@@ -490,7 +488,7 @@ class _Lexer:
                 kstack.append(key)
                 cnt[key] = cnt.get(key, 0) + 1
 
-        _consume(map(mark, range(n), pos))
+        each_star(mark, zip(range(n), pos))
         if comments is not None:  # a `#` after the last mark can still end the comment that left quotes open
             comments.take(len(comments.hashes), n)
         self.pos, self.lvl, self.role, self.link, self.how = pos, lvl, role, link, how
@@ -512,7 +510,7 @@ class _Lexer:
                 stack.append(i)
             top[i] = stack[-1] if stack else -1
 
-        _consume(map(visit, range(n)))
+        each(visit, range(n))
         self._top, self._par = top, par
         return top, par
 
@@ -560,7 +558,7 @@ class _Lexer:
                 else:
                     lastk[k] = i
 
-            _consume(map(visit, range(n - 1, -1, -1)))
+            each(visit, range(n - 1, -1, -1))
             self.nx0, self.nxl = nx0, nxl
         return self.nx0, self.nxl
 
@@ -725,7 +723,7 @@ class _Reader:
                 return False
             return True
 
-        _consume(iter(segment, False))
+        all(iter(segment, False))
         return end, close
 
     def prose_end(self, qpos: int) -> tuple[int, int]:
@@ -958,7 +956,7 @@ def _cli_option_spans(s: str, add: _Add, rd: _Reader) -> None:
             add((start, end))
             pushed_end = end
 
-    _consume(map(option, _CLI_OPTION_RE.finditer(s)))
+    each(option, _CLI_OPTION_RE.finditer(s))
 
 
 def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -1012,7 +1010,7 @@ def _cli_command_spans(s: str, add: _Add, rd: _Reader) -> None:
             elif base in _CLI_TWO_WORD:
                 pending = _CLI_TWO_WORD[base]
 
-    _consume(map(read_word, _CLI_WORD_RE.finditer(s)))
+    each(read_word, _CLI_WORD_RE.finditer(s))
 
 
 def _cli_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -1077,7 +1075,7 @@ def _yaml_pairs(s: str, add: _Add, rd: _Reader, rx: re.Pattern[str], indent_grou
             add((start, end))
             last = end
 
-    _consume(map(report, rx.finditer(s)))
+    each(report, rx.finditer(s))
 
 
 def _continuation(s: str, pos: int, end: int, bare_re: re.Pattern[str], rd: _Reader) -> int:
@@ -1170,7 +1168,7 @@ def _scan(s: str, sep_re: re.Pattern[str], bare_re: re.Pattern[str], eq_sep: boo
         cursor = _tail_name_start(s, pos, end)
         return True
 
-    _consume(iter(step, False))
+    all(iter(step, False))
 
 
 def _pair_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -1211,9 +1209,9 @@ def _pair_spans(s: str, add: _Add, rd: _Reader) -> None:
             cursor = end
         return True
 
-    _consume(iter(pair, False))
+    all(iter(pair, False))
     cursor = 0
-    _consume(iter(escaped_pair, False))
+    all(iter(escaped_pair, False))
 
 
 def _subscript_spans(s: str, add: _Add, rd: _Reader) -> None:
@@ -1236,7 +1234,7 @@ def _subscript_spans(s: str, add: _Add, rd: _Reader) -> None:
                 cursor = end
         return True
 
-    _consume(iter(assignment, False))
+    all(iter(assignment, False))
 
 
 def _header_end(rd: _Reader, value_start: int) -> int:
@@ -1263,7 +1261,7 @@ def _header_spans(s: str, add: _Add, rd: _Reader) -> None:
         add((m.end(), cursor))
         return True
 
-    _consume(iter(header, False))
+    all(iter(header, False))
 
 
 _TOKEN_SHAPE_RES = (_JWT_RE, *_TOKEN_RES)

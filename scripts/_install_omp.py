@@ -18,8 +18,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, TextIO, TypeVar
-from collections import deque
+from typing import Mapping, TextIO
 from functools import reduce
 from itertools import accumulate, chain, repeat, takewhile
 
@@ -27,6 +26,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 PKG = (ROOT / "omp").resolve()
+
+from swarm.continuum import kernel  # noqa: E402
 
 COPY_WARNING = (
     "WARNING copy mode: agents and skills only — no tools (swarm_*), no guard (tool_call), no /swarm command, "
@@ -109,13 +110,6 @@ def _flow(rest: str) -> list[str] | None:
 
 
 _BOM = "\ufeff"
-
-_T = TypeVar("_T")
-
-
-def _each(apply: Callable[[_T], object], items: Iterable[_T]) -> None:
-    """Call `apply` on every item, in order, for its effect."""
-    deque((apply(item) for item in items), maxlen=0)
 
 
 def _key_re(key: str) -> str:
@@ -312,7 +306,7 @@ def _frontmatter(path: Path) -> dict[str, tuple[str, list[str]]] | None:
         else:
             key = None
 
-    _each(read_line, (line for line in lines[1:end] if not _skip(line)))
+    kernel.each(read_line, (line for line in lines[1:end] if not _skip(line)))
     return out
 
 
@@ -514,23 +508,23 @@ def shadow_scan(
                 seen.add(f)
                 found.append(Shadow(kind, name, f, level, custom))
 
-        _each(consider, sorted(d.glob(pattern)))
+        kernel.each(consider, sorted(d.glob(pattern)))
 
     # agents: nearest project dir (walks to /), the one user dir, earlier extension roots
     project_agents = _nearest(ws, ".omp/agents")
     if project_agents:
         scan(project_agents, "agent", "project")
     scan(_user_agents_dir(home, env), "agent", "user")
-    _each(lambda root: scan(Path(root) / "agents", "agent", "extension"), before)
+    kernel.each(lambda root: scan(Path(root) / "agents", "agent", "extension"), before)
     # skills: ws and ancestors, the agent dir, earlier extension roots, skills.customDirectories
-    _each(lambda d: scan(d / ".omp" / "skills", "skill", "project"), _skill_ancestors(ws, home))
+    kernel.each(lambda d: scan(d / ".omp" / "skills", "skill", "project"), _skill_ancestors(ws, home))
     scan(user_dir(home, env) / "skills", "skill", "user")
-    _each(lambda root: scan(Path(root) / "skills", "skill", "extension"), before)
+    kernel.each(lambda root: scan(Path(root) / "skills", "skill", "extension"), before)
 
     def scan_custom(level: str, cfg: Path | None, base: Path) -> None:
         text = _read(cfg) if cfg else None
         entries = (_read_list(text, "skills", "customDirectories") or []) if text else []
-        _each(lambda entry: scan(_resolve_entry(entry, base, home), "skill", level, custom=True), entries)
+        kernel.each(lambda entry: scan(_resolve_entry(entry, base, home), "skill", level, custom=True), entries)
 
     scan_custom("project", ws / ".omp" / "config.yml", ws)
     scan_custom("user", _user_yaml(home, env), home)
@@ -750,7 +744,7 @@ def _revalidate_destinations(
         if found := next((reason for reason in map(problem, reversed(chain)) if reason), None):
             reasons.append(found)
 
-    _each(revalidate, dests)
+    kernel.each(revalidate, dests)
     return list(dict.fromkeys(reasons)), baseline
 
 
@@ -871,7 +865,7 @@ def _safe_ensure_parent(ws: Path, dest: Path, baseline: dict[str, tuple[int, int
             cur_fd = fd
             cur = nxt
 
-        _each(enter, rel.parts)
+        kernel.each(enter, rel.parts)
     except BaseException:
         os.close(cur_fd)
         raise
@@ -1114,14 +1108,14 @@ def install_omp(
         )
     if mode == "copy" and plan.linked:
         say(f"WARNING copy mode: {plan.config} also links the package ({plan.linked}); the copies in {ws / '.omp'} shadow it")
-    _each(say, (shadow.line() for shadow in plan.shadows))
+    kernel.each(say, (shadow.line() for shadow in plan.shadows))
     if mode == "copy":
-        _each(say, (shadow.line() for shadow in plan.copy_blockers))
+        kernel.each(say, (shadow.line() for shadow in plan.copy_blockers))
     if mode == "copy":
         say(COPY_WARNING)
         changed = 0
         if dry_run:
-            _each(say, (f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}" for src, dest in plan.copies))
+            kernel.each(say, (f"dry-run: would copy {src.relative_to(ROOT)} -> {dest}" for src, dest in plan.copies))
         else:
             written: list[Path] = []
             failed: Path | None = None
@@ -1145,7 +1139,7 @@ def install_omp(
                         os.close(parent_fd)
                     failed = None
 
-                deque((copy_one(*copy) for copy in plan.copies), maxlen=0)
+                kernel.each_star(copy_one, plan.copies)
                 changed = len(written)
             except InstallError as exc:
                 say(_partial_error(ws, exc, written, failed) if written else _error(ws, exc))

@@ -9,7 +9,6 @@ at most `MAX_PENDING` at once; what does not fit or is not accepted is counted i
 from __future__ import annotations
 
 import atexit
-import collections
 import hashlib
 import json
 import logging
@@ -23,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from . import substrate_client, substrate_tee, workspace
+from .continuum.kernel import each
 from .paths import swarm_dir
 from .redact import redact_text
 
@@ -147,7 +147,7 @@ def flush(timeout_s: float = FLUSH_S) -> None:
     deadline = time.monotonic() + timeout_s
     with _lock:
         waiting = list(_pending)
-    collections.deque(map(lambda worker: worker.join(max(0.0, deadline - time.monotonic())), waiting), maxlen=0)
+    each(lambda worker: worker.join(max(0.0, deadline - time.monotonic())), waiting)
 
 
 atexit.register(flush)

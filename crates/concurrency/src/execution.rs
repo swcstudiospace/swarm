@@ -495,12 +495,14 @@ impl ThreadPool {
         backoff_base_ms: u64,
         backoff_cap_ms: u64,
     ) {
-        // Poll so that shutdown is re-checked between receives; receive errors just poll again.
-        std::iter::from_fn(|| {
-            (!shutdown.load(Ordering::SeqCst)).then(|| rx.recv_timeout(WORKER_POLL_INTERVAL))
-        })
-        .filter_map(Result::ok)
-        .for_each(|job| {
+        // Explicit-state continuum: poll for work until shutdown, handling every received job.
+        gsd_continuum::unfold(|| {
+            if shutdown.load(Ordering::SeqCst) {
+                return Some(());
+            }
+            let Ok(job) = rx.recv_timeout(WORKER_POLL_INTERVAL) else {
+                return None;
+            };
             active.fetch_add(1, Ordering::SeqCst);
 
             // Dispatch to subagent worker: Idle/Init -> Active transition (pool lifecycle mgmt)
@@ -586,6 +588,7 @@ impl ThreadPool {
 
             active.fetch_sub(1, Ordering::SeqCst);
             progress.notify_all();
+            None
         });
         progress.notify_all();
     }
@@ -735,12 +738,14 @@ impl ThreadPool {
         self.shutdown.store(true, Ordering::SeqCst);
 
         let start = Instant::now();
-        std::iter::repeat(())
-            .take_while(|()| self.active.load(Ordering::SeqCst) > 0 && start.elapsed() < grace)
-            .for_each(|()| {
-                thread::sleep(Duration::from_millis(5));
-                self.progress.notify_all();
-            });
+        gsd_continuum::unfold(|| {
+            if self.active.load(Ordering::SeqCst) == 0 || start.elapsed() >= grace {
+                return Some(());
+            }
+            thread::sleep(Duration::from_millis(5));
+            self.progress.notify_all();
+            None
+        });
 
         let mut w = self.workers.lock();
         w.drain(..).for_each(|h| {

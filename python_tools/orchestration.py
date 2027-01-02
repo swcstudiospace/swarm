@@ -16,7 +16,6 @@ from decomposition import decompose_task
 import threading
 import queue
 import time
-from collections import deque
 from itertools import repeat, takewhile
 
 # Optional wave5 validation (enhance without hard fail if absent)
@@ -122,7 +121,7 @@ class SubagentPool:
     def _worker_loop(self) -> None:
         """Worker loop for submitting to parallel executor or Rust."""
 
-        deque((self._accept_next() for _ in takewhile(lambda _: self._running, repeat(None))), maxlen=0)
+        all((self._accept_next() or True) for _ in takewhile(lambda _: self._running, repeat(None)))
 
     def _accept_next(self) -> None:
         """Submit the next queued subtask; collect finished futures when the queue stays empty."""
@@ -145,8 +144,8 @@ class SubagentPool:
         """Check completed futures and collect results. Called always."""
         with self.lock:
             done = [entry for entry in self._futures if entry[1].done()]
-            deque((self._record_result(task_id, fut) for task_id, fut in done), maxlen=0)
-            deque((self._futures.remove(entry) for entry in done), maxlen=0)
+            all((self._record_result(task_id, fut) or True) for task_id, fut in done)
+            all((self._futures.remove(entry) or True) for entry in done)
 
     def _record_result(self, task_id: str, fut: concurrent.futures.Future) -> None:
         """Append a finished future's outcome; the caller holds the lock."""

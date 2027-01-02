@@ -25,7 +25,6 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
-from collections import deque
 from itertools import accumulate, islice
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -504,7 +503,7 @@ def _strip_rust_comments_and_strings(text: str) -> str:
         out.append(blank)
         return True
 
-    deque(iter(blank_next, False), maxlen=0)
+    all(iter(blank_next, False))
     return "".join(out)
 
 
@@ -579,7 +578,7 @@ def _is_unconditional(body: str, offset: int) -> bool:
         if _CLOSURE_OR_FN.search(_block_header(prefix, opening))
     )
     spans = [slice(opening, end + 1) for opening, end in closures if end >= 0]
-    deque((probe_chars.__setitem__(span, _spaces(prefix[span])) for span in spans), maxlen=0)
+    all((probe_chars.__setitem__(span, _spaces(prefix[span])) or True) for span in spans)
     return not re.search(
         r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)\s*!\s*\("
         r"|\bprocess\s*::\s*exit\s*\(|\bexit\s*\("
