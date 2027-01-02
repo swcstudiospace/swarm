@@ -403,7 +403,7 @@ def test_dry_run_prints_omp_invocation(tmp_path):
     while tokens[i] == "-u":
         unset.append(tokens[i + 1])
         i += 2
-    assert set(unset) == {*KEY_VARS, *CONTROL_SECRET_ENV, "SWARM_TASK_ID", "SWARM_CORRELATION_ID"}
+    assert set(unset) == {*KEY_VARS, *CONTROL_SECRET_ENV, "SWARM_TASK_ID", "SWARM_CORRELATION_ID", "SWARM_OWNERSHIP_GENERATION"}
     while "=" in tokens[i]:
         i += 1
     argv, (redirect, stdin) = tokens[i:-2], tokens[-2:]

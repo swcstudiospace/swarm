@@ -108,7 +108,7 @@ Observed behaviour of the handler (`omp/src/swarm_status.ts`):
 |---|---|---|
 | `MAX_LINE_BYTES` | 65536 | Content of one request line, excluding its newline. An oversized line is discarded without being held in memory and answered with an invalid-request error naming the cap. (`read_request`, `main`.) |
 | `MAX_JSON_DEPTH` | 32 | A message nested past this depth gets an invalid-request error (a notification or a response gets no reply). Depth is counted iteratively. (`_json_depth`, `_refused_for_depth`.) |
-| `BACKEND_STDOUT_MAX_BYTES` | 1048576 | Backend stdout is read to EOF under this cap; past it the child is killed and a "wrote more than" reason is returned. (`_capture_stdout`, `_run_backend`.) |
+| `BACKEND_STDOUT_MAX_BYTES` | 1048576 | Backend stdout is read to EOF under this cap; past it the backend process group is killed and a "wrote more than" reason is returned. (`_capture_stdout`, `_run_backend`.) |
 | `BACKEND_TIMEOUT_S` | 10.0 | The backend child must finish within this deadline, else it is killed and a timeout reason is returned. (`_run_backend`.) |
 | `SUMMARY_MAX_CHARS` | 512 | Diagnostics returned to a client are stripped of control characters and truncated to this length. (`_clean`.) |
 
@@ -116,6 +116,16 @@ Observed behaviour of the handler (`omp/src/swarm_status.ts`):
   present) plus fixed `LANG`, `SWARM_PURE_PYTHON=1`, `PYTHONPATH` set
   to the repo root, and bytecode/unbuffered flags. Signing material is
   never copied. (`_child_env` in `scripts/swarm_mcp.py`.)
+- Owner lifetime (AC-14.7-12): the backend runs in its own process group
+  (`start_new_session=True`), is registered while active, and its whole
+  group is SIGKILLed on stdin EOF, SIGTERM/SIGINT, timeout, or stdout
+  overflow. Signal handlers write only to stderr/exit, never protocol
+  stdout. (`scripts/swarm_mcp.py` `_spawn_backend`, `_stop_backend`,
+  `_install_signal_handlers`; proofs in `tests/test_mcp_hardening_proofs.py`.)
+- Diagnostics are stripped of control characters, redacted through
+  `swarm.redact.redact_text`, and bounded by `SUMMARY_MAX_CHARS`; a
+  summary containing `Traceback` is replaced by the sanitized exit-status
+  message. (`_clean`, `_safe_summary` in `scripts/swarm_mcp.py`.)
 - `--dry-run` prints a status record (agent `A01`, script `swarm_mcp`,
   protocol versions, server info) and exits 0 without reading stdin.
   (`main` in `scripts/swarm_mcp.py`.)
@@ -157,10 +167,20 @@ Observed behaviour of the handler (`omp/src/swarm_status.ts`):
   layer), zero automatic MCP starts in child contexts (`SWARM_CHILD=1` /
   `SWARM_AGENT_SESSION` refuse exit 2, AC-14.7-13), health
   backend/native readiness fields (AC-14.7-16 status part), serial/parallel
-  measurements artifact (AC-14.7-17, phase evidence). Runner dispatch
-  (AC-14.7-10), owner lifetime (AC-14.7-12), launch authority (AC-14.7-14)
-  and pumps (AC-14.7-15) rest on existing bridge/scheduler machinery
-  cited in the phase verification addendum; full-lifetime proofs remain.
+  measurements artifact (AC-14.7-17, phase evidence).
+- Added 2027-01-02 (14.7-03 gap closure): `TaskStore` optional ownership
+  generation binding (`ownership_generation`, `bind_ownership`, env
+  `SWARM_OWNERSHIP_GENERATION`) rejects stale task/verdict/artifact writes
+  with `E_INPUT` inside the mutation transaction; `swarm_run` claims
+  `runner:<pid>` ownership before dispatch and propagates the generation
+  to scheduler/worker/gate-script stores while stripping it from agent
+  sessions. The MCP server now kills its backend process group on owner
+  shutdown, timeout and overflow and sanitizes/redacts diagnostics.
+  Proofs: `tests/test_admission.py` and `tests/test_mcp_hardening_proofs.py`.
+  Residuals accepted in the v2.4 audit debt appendix: host-only AC-01
+  discovery/visibility observations, AC-06 narrowed read-route side effects,
+  ambient-config child-exclusion proof for AC-13, and full authorization /
+  budget matrix breadth for AC-14/AC-15.
 
 - The phase contract records Wave 2 as four plans (14.7-W2-01 to
   14.7-W2-04), every one "NOT STARTED", and states "Wave 2 has no code

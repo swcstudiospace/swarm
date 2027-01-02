@@ -89,7 +89,7 @@ sys.path.insert(0, str(ROOT))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
 from swarm.observability import emit_gsd_omp, stream_subagent_status  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
-from swarm.taskstore import LEGAL_TRANSITIONS, TaskStore, TaskState as S  # noqa: E402
+from swarm.taskstore import LEGAL_TRANSITIONS, OWNERSHIP_GENERATION_ENV, TaskStore, TaskState as S  # noqa: E402
 from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
@@ -133,7 +133,16 @@ AGENT_SESSION_STRIPPED = (
     "SWARM_ATTESTATION_MINT_TOKEN",
     "SWARM_TASK_ID",
     "SWARM_CORRELATION_ID",
+    "SWARM_OWNERSHIP_GENERATION",
 )
+_MISSING_OWNERSHIP = object()
+
+
+def _open_store(path, args) -> TaskStore:
+    """A TaskStore for a worker path: bound to the runner's generation when one is on `args`,
+    else opened with the TaskStore default (including the ownership env binding)."""
+    generation = getattr(args, "_ownership_generation", _MISSING_OWNERSHIP)
+    return TaskStore(path) if generation is _MISSING_OWNERSHIP else TaskStore(path, ownership_generation=generation)
 
 # Deny-only guard policy, never a signer loading reference. Keep the bounds aligned
 # with the OMP extension parser; rejecting overflow avoids silently losing a denial.
@@ -1519,7 +1528,8 @@ def canned_result(task: dict, agent: dict) -> str:
     return f"dry-run\n```json\n{json.dumps(payload)}\n```"
 
 
-def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, timeout=300, on_process=None) -> None:
+def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, timeout=300, on_process=None,
+                    ownership_generation: int | None = None) -> None:
     """Run the gate task's real gate script on its own id with the runner's keys (D-12/D-13): with --dry-run in a
     runner dry-run, otherwise after the agent session while the gate task is still leased. The script derives and
     records the verdict; per_target_findings adds the agent's findings as gate input. `on_process` works as
@@ -1550,8 +1560,14 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
         cmd += ["--per-target-findings", str(per_target_findings)]
     # the autonomous hook starts this runner with SWARM_CHILD=1; the runner's own gate run must still record
     # T-06-19: the gate's own --task-id and --correlation-id are passed below; an inherited default must not name the parent's task
-    env = {k: v for k, v in os.environ.items() if k not in ("SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_TASK_ID", "SWARM_CORRELATION_ID")}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_TASK_ID", "SWARM_CORRELATION_ID", OWNERSHIP_GENERATION_ENV)
+    }
     env["SWARM_DIR"] = str(Path(sdir).resolve())
+    generation = ownership_generation if ownership_generation is not None else os.environ.get(OWNERSHIP_GENERATION_ENV)
+    if generation is not None:
+        env[OWNERSHIP_GENERATION_ENV] = str(generation)
     group = ChildGroup(cmd, cwd=None, env=env, stdin=subprocess.DEVNULL)
     try:
         if on_process is not None:
@@ -2215,7 +2231,7 @@ def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=
         fleet = getattr(args, "_dataplane", None)
         try:
             if fleet is not None:
-                with TaskStore(store_path) as done:
+                with _open_store(store_path, args) as done:
                     row = done.get(task["task_id"])
                     note = str(row["notes_json"].get("feedback") or "") or last_failure(done, task["task_id"])
                 fleet.attempt_ended(task["task_id"], agent["id"], row["state"], note)
@@ -2247,7 +2263,7 @@ def _clear_running(store: TaskStore, tid: str, attempt: int, token: str) -> None
 
 
 def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
-    store = TaskStore(store_path)  # sqlite: one connection per thread
+    store = _open_store(store_path, args)  # sqlite: one connection per thread
     sdir = store.path.parent
     tid = task["task_id"]
     # Realm sandbox lane (W3): resolve BEFORE the claim. Inactive or unreachable => typed lane
@@ -2411,7 +2427,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
                 handle.started("dry-run")
             meta = dry_run_invocation(task, agent, repo, sdir, args)
             if task["notes_json"].get("gate"):
-                run_gate_script(task, repo, sdir, dry_run=True)
+                run_gate_script(task, repo, sdir, dry_run=True, ownership_generation=getattr(args, "_ownership_generation", None))
             text = canned_result(task, agent)
         elif task["notes_json"].get("role") == "join":
             # the runner merges the lane branches; a model is not required for the join itself
@@ -2474,6 +2490,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
                 timeout=args.task_timeout,
                 per_target_findings=gate_findings_file(task, text, sdir, ctx.emit),
                 on_process=watch.attach,
+                ownership_generation=getattr(args, "_ownership_generation", None),
             )
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": meta})
         store.set_notes(tid, meta=meta)
@@ -2544,7 +2561,7 @@ def hedge_session(store_path: Path, args, ctx) -> dataplane_runner.RunSession:
     """A second attempt at a stalled task in its own worktree (CF-SWARM-16). It writes no task state: the primary's
     thread applies its result if it wins."""
     def run_one(task: dict, agent: dict, workspace: Path, watch) -> tuple[str, dict, dict | None]:
-        with TaskStore(store_path) as store:
+        with _open_store(store_path, args) as store:
             prompt = assignment_prompt(store, task, agent, workspace)
             text, meta = run_guarded_session(store, task, agent, prompt, workspace, args, ctx, watch)
         if meta.get("is_error") or meta.get("returncode") or meta.get("yield_error") or meta.get("extension_error"):
@@ -3704,7 +3721,7 @@ class Scheduler:
         outcome = S.FAILED.value
         store = None
         try:
-            store = TaskStore(self.store_path)
+            store = _open_store(self.store_path, getattr(self, "args", None))
             with store.transaction():
                 row = store.get(tid)
                 state = row["state"]
@@ -4071,6 +4088,9 @@ def run(args, ctx) -> dict:
             ErrorCode.E_INPUT,
             f"no tasks for correlation {corr} in {store_path}; plan with orch_plan.py --repo <same repo> (or export one SWARM_DIR)",
         )
+    ownership_generation = store.claim_ownership(correlation_id=corr, owner=f"runner:{os.getpid()}")
+    store.bind_ownership(ownership_generation)
+    setattr(args, "_ownership_generation", ownership_generation)
     mode = scheduler_mode()
     engine = scheduler_engine()
     delegated = os.environ.get(scheduler_delegate.ENV_FLAG, "").strip().lower() == "gsd-server"
