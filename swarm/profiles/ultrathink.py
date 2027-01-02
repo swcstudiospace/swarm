@@ -223,8 +223,8 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
             raise ValueError(f"node {node.node_id!r}: unknown wait_kind {node.wait_kind!r}")
         by_id[node.node_id] = node
 
-    # Import-free module: a generator consumed by all() is the same continuum without a package import.
-    all(bool(index(node)) or True for node in nodes)
+    # Import-free module: map under all() is the same continuum without a package import.
+    all(True for _ in map(index, nodes))
     ordered: list[UpliftNode] = []
     done: set[str] = set()
 
@@ -369,6 +369,6 @@ def execute_uplift_dag(
 
         emit(nid, NodeState.NODE_COMPLETED, {})
 
-    all(bool(run_node(node)) or True for node in _topological(nodes))
+    all(True for _ in map(run_node, _topological(nodes)))
 
     return result

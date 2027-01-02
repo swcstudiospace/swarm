@@ -285,7 +285,7 @@ def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> di
         else:
             misses += 1
 
-    all(bool(replay(index)) or True for index in range(replays))
+    all(True for _ in map(replay, range(replays)))
     try:
         plane.delete(frontier_cache._frontier_key(graph))
     except Exception:
@@ -416,7 +416,7 @@ def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12, client: Any =
         else:
             misses += 1
 
-    all(bool(replay(index)) or True for index in range(replays))
+    all(True for _ in map(replay, range(replays)))
     frontier_cache.reset()
     hit_rate = hits / replays if replays else 0.0
     before_ms = replays * _SIM["index_ms"]
@@ -477,7 +477,7 @@ def bench_timescale_index(
     def post(token: str, doc_id: str) -> None:
         inverted.setdefault(token, []).append(doc_id)
 
-    all(bool(post(token, doc.doc_id)) or True for doc in corpus for token in doc.template)
+    all(True for _ in starmap(post, ((token, doc.doc_id) for doc in corpus for token in doc.template)))
 
     def timed(fn: Any) -> float:
         def sample(_: int) -> float:
@@ -503,7 +503,7 @@ def bench_timescale_index(
         after_ms += timed(indexed)
         match_counts.append(len(_scan_query(corpus, template)))
 
-    all(bool(measure(template_text, text)) or True for template_text, text in queries)
+    all(True for _ in starmap(measure, queries))
     return _lever(
         "timescale_index",
         before={"scan_ms_per_query_set": round(before_ms, 4), "queries": len(queries)},
@@ -662,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  after=%s" % lever["after"])
             print("  %s" % lever["methodology"])
 
-        all(bool(print_lever(lever)) or True for lever in report["levers"])
+        all(True for _ in map(print_lever, report["levers"]))
     return 0
 
 

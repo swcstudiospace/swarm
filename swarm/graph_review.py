@@ -39,6 +39,7 @@ import hashlib
 import json
 import sys
 import time
+from itertools import starmap
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -131,8 +132,8 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
 
-    # Import-free module: a generator consumed by all() is the same continuum without a package import.
-    all(bool(add_edge(frm, to)) or True for frm, to in edges)
+    # Import-free module: map/starmap under all() is the same continuum without a package import.
+    all(True for _ in starmap(add_edge, edges))
 
     # Tarjan's strongly connected components, with an explicit work stack instead of recursion.
     stack: list[str] = []
@@ -181,7 +182,7 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
             enter(root)
             all(iter(explore, False))
 
-    all(bool(search_from(root)) or True for root in adjacency)
+    all(True for _ in map(search_from, adjacency))
     return cycles
 
 
@@ -203,7 +204,7 @@ def check_anti_patterns(graph: Any) -> list[dict[str, Any]]:
         if isinstance(state, str) and state.strip().lower() in WAITING_STATES and not _decorated_waiting(node):
             violations.append({"kind": "undecorated-waiting", "nodes": [node["id"]]})
 
-    all(bool(check_node(node)) or True for node in nodes)
+    all(True for _ in map(check_node, nodes))
     return violations
 
 
@@ -387,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
             sub_parser.add_argument("--reviewer", required=True)
             sub_parser.add_argument("--verdict", required=True, help="approve|reject")
 
-    all(bool(add_command(command)) or True for command in ("check", "request", "record"))
+    all(True for _ in map(add_command, ("check", "request", "record")))
     args = parser.parse_args(argv)
     reviews_path = Path(reviews_value) if reviews_value else DEFAULT_REVIEWS_PATH
     try:
