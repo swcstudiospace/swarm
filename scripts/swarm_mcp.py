@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ os.environ.setdefault("SWARM_PURE_PYTHON", "1")  # importing swarm.* must not lo
 from swarm.mcp_projection import PAGE_SIZE, Page, empty_page, parse_page, project_page, success_result  # noqa: E402
 from swarm.continuum import kernel  # noqa: E402
 from swarm import tool_receipt  # noqa: E402
+from swarm.redact import redact_text  # noqa: E402
 
 STRUCTURED_REVISION = "2025-06-18"
 PROTOCOL_VERSIONS = (STRUCTURED_REVISION, "2024-11-05")  # newest first; an unknown request is answered with the first
@@ -122,6 +124,123 @@ class _Overflow(Exception):
     """The backend wrote more stdout than BACKEND_STDOUT_MAX_BYTES allows."""
 
 
+class _ShutdownRequested(BaseException):
+    """An owner termination signal arrived: unwind, kill backend groups, then exit by that signal."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+_ACTIVE_BACKENDS: set[subprocess.Popen[bytes]] = set()
+_HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+_SHUTDOWN_SIGNAL: int | None = None
+
+
+def _on_shutdown_signal(signum: int, _frame: object) -> None:
+    """Signal handler: never writes to stdout; interrupts the main thread once so cleanup can run."""
+    global _SHUTDOWN_SIGNAL
+    if _SHUTDOWN_SIGNAL is None:
+        _SHUTDOWN_SIGNAL = signum
+        raise _ShutdownRequested(signum)
+
+
+def _install_signal_handlers() -> dict[int, Any]:
+    global _SHUTDOWN_SIGNAL
+    _SHUTDOWN_SIGNAL = None
+    previous = {signum: signal.getsignal(signum) for signum in _HANDLED_SIGNALS}
+    try:
+        signal.signal(signal.SIGTERM, _on_shutdown_signal)
+        signal.signal(signal.SIGINT, _on_shutdown_signal)
+    except ValueError:  # main() was called off the main thread: signals cannot interrupt it here
+        return {}
+    return previous
+
+
+def _restore_signal_handlers(previous: dict[int, Any]) -> None:
+    kernel.each_star(lambda signum, handler: signal.signal(signum, handler), tuple(previous.items()))
+
+
+def _exit_by_signal(signum: int) -> int:
+    """Terminate by signum with the default disposition after cleanup, without a Python traceback."""
+    try:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    except (OSError, ValueError):
+        pass
+    return 128 + signum
+
+
+def _kill_backend_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill every process in the backend's group (start_new_session made proc.pid its pgid)."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        return
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _wait_backend_group_gone(pgid: int, timeout_s: float = 0.5) -> None:
+    """Give reparented grandchildren a bounded moment to disappear after the group kill."""
+    if os.name != "posix":
+        return
+    deadline = time.monotonic() + timeout_s
+
+    def settle(_state: None) -> None | kernel.Land[bool]:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return kernel.Land(True)
+        if time.monotonic() >= deadline:
+            return kernel.Land(False)
+        time.sleep(0.01)
+        return None
+
+    kernel.drive(settle, None)
+
+
+def _stop_backend(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the backend's whole process group and reap its direct child."""
+    _kill_backend_group(proc)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+    _wait_backend_group_gone(proc.pid)
+
+
+def _kill_active_backends() -> None:
+    active = tuple(_ACTIVE_BACKENDS)
+    _ACTIVE_BACKENDS.clear()
+    kernel.each(_stop_backend, active)
+
+
+def _spawn_backend(command: list[str]) -> subprocess.Popen[bytes]:
+    """Start one backend in its own process group, registering it before shutdown signals can be delivered."""
+    mask = getattr(signal, "pthread_sigmask", None)
+    previous = mask(signal.SIG_BLOCK, set(_HANDLED_SIGNALS)) if mask is not None else None
+    try:
+        proc = subprocess.Popen(command, env=_child_env(), cwd=ROOT, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, start_new_session=True)
+        _ACTIVE_BACKENDS.add(proc)
+        return proc
+    finally:
+        if mask is not None and previous is not None:
+            mask(signal.SIG_SETMASK, previous)
+
+
 def _child_env() -> dict[str, str]:
     """The backend's environment: an allowlist of names, the pure-Python authority, and no signing material. ROUTE_KEY_ENV-class
     variables are never copied, and the import path is the repository, never an inherited one."""
@@ -156,13 +275,14 @@ def _capture_stdout(proc: subprocess.Popen[bytes], deadline: float) -> bytes:
 
 def _run_backend(correlation_id: str | None) -> tuple[int, bytes] | str:
     """Runs the read route for one correlation (or the latest when it is None): (exit status, stdout), or the reason it could not
-    finish. The child's stderr is inherited, so its diagnostics go to this server's stderr and never to the protocol stdout."""
+    finish. The child's stderr is inherited, so its diagnostics go to this server's stderr and never to the protocol stdout.
+    The backend runs in its own process group, which is killed on timeout, overflow, or any unwinding shutdown."""
     try:
         command = [sys.executable, str(ORCH_STATUS)]
         if correlation_id is not None:
             command.append(f"--correlation-id={correlation_id}")
         command.append("--json")
-        proc = subprocess.Popen(command, env=_child_env(), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        proc = _spawn_backend(command)
     except OSError as exc:
         return f"orch_status could not start ({type(exc).__name__})"
     deadline = time.monotonic() + BACKEND_TIMEOUT_S
@@ -170,21 +290,33 @@ def _run_backend(correlation_id: str | None) -> tuple[int, bytes] | str:
         stdout = _capture_stdout(proc, deadline)
         proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        _stop_backend(proc)
         return f"orch_status did not finish within {BACKEND_TIMEOUT_S:g} s"
     except _Overflow:
-        proc.kill()
-        proc.wait()
+        _stop_backend(proc)
         return f"orch_status wrote more than {BACKEND_STDOUT_MAX_BYTES} bytes"
+    except BaseException:
+        _stop_backend(proc)
+        raise
     finally:
+        _ACTIVE_BACKENDS.discard(proc)
+        _kill_backend_group(proc)
+        _wait_backend_group_gone(proc.pid)
         proc.stdout.close()
     return proc.returncode, stdout
 
 
 def _clean(text: str) -> str:
-    """A diagnostic that is safe to return to a client: no control characters, bounded length."""
-    return "".join(ch if ch.isprintable() else " " for ch in text)[:SUMMARY_MAX_CHARS]
+    """A diagnostic that is safe to return to a client: no control characters, no secret-shaped text, bounded length."""
+    printable = "".join(ch if ch.isprintable() else " " for ch in text)
+    return redact_text(printable)[:SUMMARY_MAX_CHARS]
+
+
+def _safe_summary(summary: object) -> str | None:
+    """The backend's summary as safe client text, or None when it is blank or carries a traceback."""
+    if isinstance(summary, str) and summary.strip() and "traceback" not in summary.lower():
+        return _clean(summary)
+    return None
 
 
 def _read_payload(correlation_id: str | None) -> dict[str, Any] | str:
@@ -199,10 +331,8 @@ def _read_payload(correlation_id: str | None) -> dict[str, Any] | str:
         payload = None
     failed = code != 0 or (isinstance(payload, dict) and payload.get("status") == "error")
     if failed:
-        summary = payload.get("summary") if isinstance(payload, dict) else None
-        if isinstance(summary, str) and summary.strip() and "Traceback" not in summary:
-            return _clean(summary)
-        return f"orch_status failed with exit status {code}"
+        summary = _safe_summary(payload.get("summary") if isinstance(payload, dict) else None)
+        return summary if summary is not None else f"orch_status failed with exit status {code}"
     if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
         return "orch_status answered without a task list"
     return payload
@@ -243,8 +373,9 @@ def _swarm_health() -> dict[str, Any] | str:
     result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id,
                               "latest_pointer_present": correlation_id is not None, "task_count": len(tasks),
                               "backend_ready": True, "native_ready": native_ready}
-    if isinstance(payload.get("summary"), str):
-        result["summary"] = _clean(payload["summary"])
+    summary = _safe_summary(payload.get("summary"))
+    if summary is not None:
+        result["summary"] = summary
     return result
 
 
@@ -399,7 +530,16 @@ def main(argv: list[str]) -> int:
             sys.stdout.buffer.flush()
         return session
 
-    return kernel.drive(serve, Session())
+    previous_handlers = _install_signal_handlers()
+    try:
+        try:
+            return kernel.drive(serve, Session())
+        except _ShutdownRequested as exc:
+            _kill_active_backends()
+            return _exit_by_signal(exc.signum)
+    finally:
+        _kill_active_backends()
+        _restore_signal_handlers(previous_handlers)
 
 
 if __name__ == "__main__":

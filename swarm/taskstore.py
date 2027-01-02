@@ -569,9 +569,45 @@ def transition_guards(to_state: TaskState) -> list[str]:
     return guards
 
 
+OWNERSHIP_GENERATION_ENV = "SWARM_OWNERSHIP_GENERATION"
+_OWNERSHIP_FROM_ENV: Any = object()
+
+
+def _ownership_generation_from_env() -> int | None:
+    raw = os.environ.get(OWNERSHIP_GENERATION_ENV)
+    if raw is None:
+        return None
+    try:
+        value = int(raw.strip())
+    except (TypeError, ValueError):
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"{OWNERSHIP_GENERATION_ENV} must be a non-negative integer, got {raw!r}",
+        ) from None
+    if value < 0:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"{OWNERSHIP_GENERATION_ENV} must be a non-negative integer, got {raw!r}",
+        )
+    return value
+
+
+def _checked_ownership_generation(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SwarmError(ErrorCode.E_INPUT, f"ownership generation must be a non-negative integer, got {value!r}")
+    return value
+
+
 class TaskStore:
     def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False,
-                 retry_budgets: Mapping[object, Any] | None = None):
+                 retry_budgets: Mapping[object, Any] | None = None,
+                 ownership_generation: int | None = _OWNERSHIP_FROM_ENV):
+        if ownership_generation is _OWNERSHIP_FROM_ENV:
+            self._ownership_generation: int | None = _ownership_generation_from_env()
+        elif ownership_generation is None:
+            self._ownership_generation = None
+        else:
+            self._ownership_generation = _checked_ownership_generation(ownership_generation)
         # U9: validate per-edge retry budget overrides eagerly (loud on
         # unknown edges/fields) and keep the canonicalised copies.
         self._retry_budgets: dict[tuple[TaskState, TaskState], dict[str, Any]] = {}
@@ -612,6 +648,13 @@ class TaskStore:
 
     def close(self) -> None:
         self.conn.close()
+
+    def bind_ownership(self, generation: int | None) -> None:
+        """Bind this store to `generation` (None unbinds): later task mutations verify
+        the correlation's current ownership generation inside their write transaction."""
+        checked = None if generation is None else _checked_ownership_generation(generation)
+        with self._tx_lock:
+            self._ownership_generation = checked
 
     def __enter__(self) -> TaskStore:
         return self
@@ -776,6 +819,35 @@ class TaskStore:
         # Outside the thread lock: a mirror runs subprocesses and must not stall other writers.
         each_star(self._mirror_transition, mirrors)
 
+    def _check_ownership(self, correlation_id: str) -> None:
+        bound = self._ownership_generation
+        if bound is None:
+            return
+        current = self.current_generation(correlation_id)
+        if current != bound:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"stale generation {bound} for correlation {correlation_id}: current generation is {current}",
+            )
+
+    def _check_task_ownership(self, task_id: str) -> None:
+        if self._ownership_generation is None:
+            return
+        row = self.conn.execute("SELECT correlation_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is not None:
+            self._check_ownership(str(row["correlation_id"]))
+
+    def _check_create_ownership(self, correlation_id: str) -> None:
+        bound = self._ownership_generation
+        if bound is None or not correlation_id:
+            return
+        current = self.current_generation(correlation_id)
+        if current != 0 and current != bound:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"stale generation {bound} for correlation {correlation_id}: current generation is {current}",
+            )
+
     # ---- CRUD -------------------------------------------------------------
     def create(
         self,
@@ -797,33 +869,35 @@ class TaskStore:
         notes: dict[str, Any] | None = None,
     ) -> TaskRow:
         now = time.time()
-        self.conn.execute(
-            "INSERT INTO tasks (task_id, correlation_id, parent_id, dag_depth, capability, agent_id, title,"
-            " inputs, acceptance, budget, risk_class, priority, state, depends_on, max_attempts,"
-            " notes, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                task_id,
-                correlation_id,
-                parent_id,
-                dag_depth,
-                capability,
-                agent_id,
-                title,
-                json.dumps(inputs or []),
-                json.dumps(acceptance or []),
-                json.dumps(budget or {"max_tokens": 200000, "max_wall_s": 1800, "max_cost_usd": 5}),
-                risk_class,
-                priority,
-                S.CREATED.value,
-                json.dumps(depends_on or []),
-                max_attempts,
-                json.dumps(notes or {}),
-                now,
-                now,
-            ),
-        )
-        self._log(task_id, None, S.CREATED, "system", "created")
-        self._commit()
+        with self.transaction():
+            self._check_create_ownership(correlation_id)
+            self.conn.execute(
+                "INSERT INTO tasks (task_id, correlation_id, parent_id, dag_depth, capability, agent_id, title,"
+                " inputs, acceptance, budget, risk_class, priority, state, depends_on, max_attempts,"
+                " notes, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    task_id,
+                    correlation_id,
+                    parent_id,
+                    dag_depth,
+                    capability,
+                    agent_id,
+                    title,
+                    json.dumps(inputs or []),
+                    json.dumps(acceptance or []),
+                    json.dumps(budget or {"max_tokens": 200000, "max_wall_s": 1800, "max_cost_usd": 5}),
+                    risk_class,
+                    priority,
+                    S.CREATED.value,
+                    json.dumps(depends_on or []),
+                    max_attempts,
+                    json.dumps(notes or {}),
+                    now,
+                    now,
+                ),
+            )
+            self._log(task_id, None, S.CREATED, "system", "created")
+            self._commit()
         return self.get(task_id)
 
     def get(self, task_id: str) -> TaskRow:
@@ -1711,8 +1785,10 @@ class TaskStore:
         cols.append("updated_at=?")
         args.append(time.time())
         args.append(task_id)
-        self.conn.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE task_id=?", args)
-        self._commit()
+        with self.transaction():
+            self._check_task_ownership(task_id)
+            self.conn.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE task_id=?", args)
+            self._commit()
         return self.get(task_id)
 
     # ---- state machine (A01 only) ----------------------------------------
@@ -1729,6 +1805,7 @@ class TaskStore:
         # concurrent callers serialize and a state change never commits without its audit row.
         with self.transaction():
             task = self.get(task_id)
+            self._check_ownership(task["correlation_id"])
             from_state = TaskState(task["state"])
             try:
                 # E3: shared fail-closed guard (swarm.fsm) behind LEGAL_TRANSITIONS. The ValueError
@@ -1979,37 +2056,39 @@ class TaskStore:
         p = validate_verdict(envelope)
         if p["task_id"] != task_id:
             raise SwarmError(ErrorCode.E_CONTRACT, f"verdict names {p['task_id']!r}, recorded on {task_id!r}", task_id=task_id)
-        self.get(task_id)
-        now = time.time()
-        self.conn.execute(
-            "INSERT INTO verdicts (task_id, gate, verdict, agent_id, findings, expires_at, ts,"
-            " envelope_json, sig) VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                task_id,
-                p["gate"],
-                p["verdict"],
-                envelope["source"],
-                json.dumps(p["findings"]),
-                now + p["expires_s"],
-                now,
-                json.dumps(envelope),
-                envelope["sig"],
-            ),
-        )
-        try:
-            from . import ledger_gates, runlog
+        with self.transaction():
+            task = self.get(task_id)
+            self._check_ownership(task["correlation_id"])
+            now = time.time()
+            self.conn.execute(
+                "INSERT INTO verdicts (task_id, gate, verdict, agent_id, findings, expires_at, ts,"
+                " envelope_json, sig) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    task_id,
+                    p["gate"],
+                    p["verdict"],
+                    envelope["source"],
+                    json.dumps(p["findings"]),
+                    now + p["expires_s"],
+                    now,
+                    json.dumps(envelope),
+                    envelope["sig"],
+                ),
+            )
+            try:
+                from . import ledger_gates, runlog
 
-            state_dir = self.path.parent
-            assessment = ledger_gates.assess_verdict(
-                envelope, verifier=ledger_gates.RunlogLedgerVerifier(state_dir=state_dir))
-            correlation = envelope.get("correlation_id")
-            runlog.emit("gate.assessment", ledger_gates.assessment_event(assessment),
-                        source="swarm.taskstore",
-                        correlation_id=correlation if isinstance(correlation, str) else None,
-                        task_id=task_id, state_dir=state_dir)
-        except Exception:  # noqa: BLE001 - the assessment never blocks verdict intake
-            pass
-        self._commit()
+                state_dir = self.path.parent
+                assessment = ledger_gates.assess_verdict(
+                    envelope, verifier=ledger_gates.RunlogLedgerVerifier(state_dir=state_dir))
+                correlation = envelope.get("correlation_id")
+                runlog.emit("gate.assessment", ledger_gates.assessment_event(assessment),
+                            source="swarm.taskstore",
+                            correlation_id=correlation if isinstance(correlation, str) else None,
+                            task_id=task_id, state_dir=state_dir)
+            except Exception:  # noqa: BLE001 - the assessment never blocks verdict intake
+                pass
+            self._commit()
 
     def latest_verdicts(self, task_id: str, *, include_stale: bool = False, verified_only: bool = False) -> dict[str, TaskRow]:
         """Latest verdict per gate. Verdicts issued before the task's last rework loop are stale
@@ -2181,11 +2260,12 @@ class TaskStore:
     # ---- artifacts --------------------------------------------------------
     def add_artifact(self, task_id: str, *, kind: str, uri: str, version: str = "1", digest: str = "", producer: str = "") -> None:
         with self.transaction():
+            task = self.get(task_id)
+            self._check_ownership(task["correlation_id"])
             self.conn.execute(
                 "INSERT INTO artifacts (task_id, kind, uri, version, digest, producer, ts) VALUES (?,?,?,?,?,?,?)",
                 (task_id, kind, uri, version, digest, producer, time.time()),
             )
-            task = self.get(task_id)
             outputs = task["outputs"] + [{"kind": kind, "uri": uri, "version": version, "digest": digest}]
             self.update(task_id, outputs=outputs)
 
@@ -2224,7 +2304,9 @@ class TaskStore:
     def set_notes(self, task_id: str, **kv: object) -> TaskRow:
         """Merge kv into notes; re-read and write under one write lock so concurrent writers keep each other's keys."""
         with self.transaction():
-            notes = self.get(task_id)["notes_json"]
+            task = self.get(task_id)
+            self._check_ownership(task["correlation_id"])
+            notes = task["notes_json"]
             notes.update(kv)
             self.update(task_id, notes=json.dumps(notes))
         return self.get(task_id)
@@ -2232,7 +2314,9 @@ class TaskStore:
     def append_feedback(self, task_id: str, entry: dict[str, Any]) -> TaskRow:
         """Append entry to notes.feedback in one transaction; parallel gate scripts and runner threads lose none."""
         with self.transaction():
-            notes = self.get(task_id)["notes_json"]
+            task = self.get(task_id)
+            self._check_ownership(task["correlation_id"])
+            notes = task["notes_json"]
             notes.setdefault("feedback", []).append(entry)
             self.update(task_id, notes=json.dumps(notes))
         return self.get(task_id)

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from swarm.errors import ErrorCode, SwarmError
+from swarm.gates import make_verdict
 from swarm.taskstore import TaskStore
 
 
@@ -249,3 +250,137 @@ def test_empty_correlation_rejected_by_cancel_and_ownership(tmp_path: Path) -> N
             store.current_generation("")
     finally:
         store.close()
+
+
+def _owned_db(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.delenv("SWARM_OWNERSHIP_GENERATION", raising=False)
+    path = tmp_path / "tasks.db"
+    with TaskStore(path) as store:
+        store.create(task_id="T-1", correlation_id="c-1", capability="code.backend", title="T-1")
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-a") == 1
+    return path
+
+
+def _verdict(task_id: str = "T-1", correlation_id: str = "c-1") -> dict:
+    return make_verdict(gate="review", task_id=task_id, agent_id="A09", correlation_id=correlation_id, audit=False)
+
+
+def test_stale_generation_rejects_authoritative_mutations(tmp_path: Path, monkeypatch) -> None:
+    path = _owned_db(tmp_path, monkeypatch)
+    with TaskStore(path, ownership_generation=1) as store:
+        before = store.get("T-1")
+        before_verdicts = store.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
+        before_artifacts = store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        with TaskStore(path) as newer:
+            assert newer.claim_ownership(correlation_id="c-1", owner="owner-b") == 2
+        mutations = (
+            ("update", lambda: store.update("T-1", title="changed")),
+            ("transition", lambda: store.transition("T-1", "VALIDATED")),
+            ("set_notes", lambda: store.set_notes("T-1", flag=True)),
+            ("append_feedback", lambda: store.append_feedback("T-1", {"note": "stale"})),
+            ("add_artifact", lambda: store.add_artifact("T-1", kind="patch", uri="file:///stale")),
+            ("record_verdict", lambda: store.record_verdict("T-1", _verdict())),
+            ("create", lambda: store.create(task_id="T-2", correlation_id="c-1", capability="code.backend")),
+        )
+        for name, mutate in mutations:
+            with pytest.raises(SwarmError) as exc:
+                mutate()
+            assert exc.value.code is ErrorCode.E_INPUT, name
+            assert "stale generation" in str(exc.value), name
+        after = store.get("T-1")
+        assert after == before
+        assert after["notes_json"] == before["notes_json"]
+        assert after["outputs"] == before["outputs"]
+        assert store.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == before_verdicts
+        assert store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == before_artifacts
+        assert [t["task_id"] for t in store.list(correlation_id="c-1")] == ["T-1"]
+        assert [h["to_state"] for h in store.history("T-1")] == ["CREATED"]
+
+
+def test_current_generation_allows_authoritative_mutations(tmp_path: Path, monkeypatch) -> None:
+    path = _owned_db(tmp_path, monkeypatch)
+    with TaskStore(path, ownership_generation=1) as store:
+        assert store.transition("T-1", "VALIDATED")["state"] == "VALIDATED"
+        assert store.update("T-1", title="new title")["title"] == "new title"
+        assert store.set_notes("T-1", flag=True)["notes_json"]["flag"] is True
+        assert store.append_feedback("T-1", {"note": "ok"})["notes_json"]["feedback"] == [{"note": "ok"}]
+        store.add_artifact("T-1", kind="patch", uri="file:///ok")
+        assert store.get("T-1")["outputs"] == [
+            {"kind": "patch", "uri": "file:///ok", "version": "1", "digest": ""}
+        ]
+        store.record_verdict("T-1", _verdict())
+        assert set(store.latest_verdicts("T-1")) == {"review"}
+        assert store.create(task_id="T-2", correlation_id="c-1", capability="code.backend")["task_id"] == "T-2"
+        assert store.create(task_id="T-3", correlation_id="c-other", capability="code.backend")["task_id"] == "T-3"
+
+
+def test_claim_ownership_increments_and_bind_tracks_generation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("SWARM_OWNERSHIP_GENERATION", raising=False)
+    path = tmp_path / "tasks.db"
+    with TaskStore(path) as store:
+        store.create(task_id="T-1", correlation_id="c-1", capability="code.backend")
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-a") == 1
+        store.bind_ownership(1)
+        assert store.update("T-1", title="gen-1")["title"] == "gen-1"
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-b") == 2
+        with pytest.raises(SwarmError) as exc:
+            store.update("T-1", title="stale")
+        assert exc.value.code is ErrorCode.E_INPUT
+        assert "stale generation" in str(exc.value)
+        store.bind_ownership(2)
+        assert store.update("T-1", title="gen-2")["title"] == "gen-2"
+        store.bind_ownership(None)
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-c") == 3
+        assert store.update("T-1", title="unbound")["title"] == "unbound"
+
+
+def test_env_ownership_generation_binds_store_and_rejects_invalid_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SWARM_OWNERSHIP_GENERATION", "1")
+    path = tmp_path / "tasks.db"
+    with TaskStore(path) as store:
+        store.create(task_id="T-1", correlation_id="c-1", capability="code.backend")
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-a") == 1
+        assert store.transition("T-1", "VALIDATED")["state"] == "VALIDATED"
+        with TaskStore(path) as newer:
+            assert newer.claim_ownership(correlation_id="c-1", owner="owner-b") == 2
+        with pytest.raises(SwarmError) as exc:
+            store.update("T-1", title="stale")
+        assert exc.value.code is ErrorCode.E_INPUT
+        assert "stale generation" in str(exc.value)
+    invalid_values = ("not-a-number", "-1", "")
+    for raw in invalid_values:
+        monkeypatch.setenv("SWARM_OWNERSHIP_GENERATION", raw)
+        with pytest.raises(SwarmError) as exc:
+            TaskStore(path)
+        assert exc.value.code is ErrorCode.E_INPUT
+
+
+def test_unbound_store_mutations_and_admission_behavior_preserved(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("SWARM_OWNERSHIP_GENERATION", raising=False)
+    path = tmp_path / "tasks.db"
+    with TaskStore(path) as store:
+        store.create(task_id="T-1", correlation_id="c-1", capability="code.backend")
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-a") == 1
+        assert store.claim_ownership(correlation_id="c-1", owner="owner-b") == 2
+        assert store.transition("T-1", "VALIDATED")["state"] == "VALIDATED"
+        assert store.set_notes("T-1", ok=True)["notes_json"]["ok"] is True
+        receipt = store.admit(key="k-1", correlation_id="c-1", payload={"a": 1})
+        assert receipt["generation"] == 2
+        assert receipt["owner"] == "owner-b"
+        assert store.get_admission("k-1")["state"] == "ADMITTED"
+
+
+def test_invalid_ownership_generation_argument_rejected(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("SWARM_OWNERSHIP_GENERATION", raising=False)
+    path = tmp_path / "tasks.db"
+    with pytest.raises(SwarmError) as exc:
+        TaskStore(path, ownership_generation=-1)
+    assert exc.value.code is ErrorCode.E_INPUT
+    with TaskStore(path, ownership_generation=0) as store:
+        with pytest.raises(SwarmError):
+            store.bind_ownership(True)
+        with pytest.raises(SwarmError):
+            store.bind_ownership(-1)
+        assert store.current_generation("c-1") == 0
+        store.create(task_id="T-1", correlation_id="c-1", capability="code.backend")
+        assert store.transition("T-1", "VALIDATED")["state"] == "VALIDATED"
