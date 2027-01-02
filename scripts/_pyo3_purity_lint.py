@@ -29,9 +29,8 @@ import importlib.util
 import json
 import re
 import sys
-from collections import deque
 from collections.abc import Iterator
-from itertools import accumulate, starmap
+from itertools import accumulate
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,7 +93,7 @@ def _blank(text: str, keep_strings: bool) -> str:
             return
         _blank_span(out, i, min(resume, len(text)))
 
-    deque(map(blank_token, _OPENERS.finditer(text)), maxlen=0)
+    all((blank_token(match) or True) for match in _OPENERS.finditer(text))
     return "".join(out)
 
 
@@ -155,7 +154,7 @@ def _blank_test_items(text: str) -> str:
     """Blank ``#[cfg(test)]`` items and ``#[test]`` fns (brace/semicolon terminated)."""
     out = list(text)
     spans = ((m.start(), _item_end(text, m.end())) for marker in _TEST_MARKERS for m in marker.finditer(text))
-    deque((_blank_span(out, start, end) for start, end in spans if end is not None), maxlen=0)
+    all((_blank_span(out, start, end) or True) for start, end in spans if end is not None)
     return "".join(out)
 
 
@@ -220,7 +219,7 @@ def rust_export_registrations(root: Path) -> dict[str, tuple[Path, int]]:
         for rel in (path.relative_to(root),)
         for name, offset in _registrations(text, rename_fn, rename_class)
     )
-    deque(starmap(exports.setdefault, found), maxlen=0)  # first registration wins
+    all((exports.setdefault(name, value) or True) for name, value in found)  # first registration wins
     return exports
 
 

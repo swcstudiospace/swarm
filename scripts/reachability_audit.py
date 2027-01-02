@@ -10,7 +10,6 @@ import argparse
 import ast
 import json
 from pathlib import Path
-from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -113,7 +112,7 @@ def audit_reachability(root: Path) -> dict[str, Any]:
         reachable.update(found)
         queue.extend(found)
 
-    deque(map(follow, queue), maxlen=0)  # breadth first: the queue grows while it is walked
+    all((follow(node) or True) for node in queue)  # breadth first: all() consumes the live queue as it grows
     orphans = [
         {"module": name, "path": modules[name].relative_to(root).as_posix()}
         for name in sorted(known - reachable)

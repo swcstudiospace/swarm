@@ -13,6 +13,8 @@ First-party source has no `for`, `while`, `do` or `loop` statements. The [loop g
 2. Use a kernel only for what those cannot say: an effect per item, an early exit that carries a value, repetition until a condition, or a state machine.
 3. Do not use recursion to traverse data in Python: CPython has no tail calls.
 
+Package modules use the helpers below for effects and repetition. Modules that must load standalone (no intra-package import) use the same continuum forms directly with stdlib iterators: `all((apply(item) or True) for item in items)` for an effect per item and `all(iter(step, False))` for repetition until `step` returns `False`. A recursive walk that must spend no extra Python frame per level (schema comparison, AsyncAPI message expansion, Tarjan, Falco macro expansion) keeps a C-level `deque(map/starmap(...), maxlen=0)` drain at the call site; the kernel helpers add a generator frame, which would lower the recursion ceiling and change behaviour on deep inputs.
+
 ## Kernels
 
 ### Python: `swarm/continuum/kernel.py`

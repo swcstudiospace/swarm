@@ -35,7 +35,6 @@ consumes (``state`` / ``seq`` / ``origin`` / ``at``).
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
@@ -224,8 +223,8 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
             raise ValueError(f"node {node.node_id!r}: unknown wait_kind {node.wait_kind!r}")
         by_id[node.node_id] = node
 
-    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
-    deque(map(index, nodes), maxlen=0)
+    # Import-free module: map under all() is the same continuum without a package import.
+    all(True for _ in map(index, nodes))
     ordered: list[UpliftNode] = []
     done: set[str] = set()
 
@@ -253,7 +252,7 @@ def _topological(nodes: Sequence[UpliftNode]) -> list[UpliftNode]:
         pending = waiting
         return True
 
-    deque(iter(sweep, False), maxlen=0)
+    all(iter(sweep, False))
     return ordered
 
 
@@ -370,6 +369,6 @@ def execute_uplift_dag(
 
         emit(nid, NodeState.NODE_COMPLETED, {})
 
-    deque(map(run_node, _topological(nodes)), maxlen=0)
+    all(True for _ in map(run_node, _topological(nodes)))
 
     return result

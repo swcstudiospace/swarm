@@ -3,7 +3,6 @@ and never stops a dispatch.
 """
 from __future__ import annotations
 
-import collections
 import logging
 import os
 import subprocess
@@ -23,7 +22,7 @@ from ..manifest import get_agent
 from ..taskstore import TaskStore
 from . import fleet, hedge, outbox, relay, subagents, triggers
 from .config import Settings, settings
-from ..continuum.kernel import each
+from ..continuum.kernel import each, emit_while
 from .core import Actor, Plane
 from .remote import Remote
 
@@ -138,8 +137,8 @@ class RunnerPlane:
             self._beater.start()
 
     def _beats(self) -> None:
-        collections.deque((self._safe("heartbeat", self.beat) for _ in iter(lambda: self._halt.wait(BEAT_S), True)),
-                          maxlen=0)
+        each(lambda _: self._safe("heartbeat", self.beat),
+             emit_while(lambda: not self._halt.wait(BEAT_S), lambda: (None,)))
 
     def beat(self) -> None:
         each(lambda item: self._beat(*item), list(self.flights.items()))

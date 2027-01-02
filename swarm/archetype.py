@@ -43,7 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter, deque
+from collections import Counter
 from itertools import repeat, starmap, takewhile
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
@@ -190,8 +190,8 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if frm in adjacency and to not in adjacency[frm]:
             adjacency[frm].append(to)
 
-    # Import-free module (loaded standalone), so `map`, not `kernel.each`: these callables raise no StopIteration.
-    deque(starmap(link, edges), maxlen=0)
+    # Import-free module: map/starmap under all() is the same continuum without a package import.
+    all(True for _ in starmap(link, edges))
     stack: list[str] = []
     lowlink: dict[str, int] = {}
     index: dict[str, int] = {}
@@ -238,9 +238,9 @@ def find_cycles(nodes: list[dict[str, Any]], edges: list[tuple[str, str]]) -> li
         if root in index:
             return
         enter(root)
-        deque(starmap(search_step, takewhile(lambda _: work, repeat(()))), maxlen=0)
+        all(True for _ in starmap(search_step, takewhile(lambda _: work, repeat(()))))
 
-    deque(map(explore, adjacency), maxlen=0)
+    all(True for _ in map(explore, adjacency))
     return cycles
 
 

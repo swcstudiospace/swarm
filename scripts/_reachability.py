@@ -40,7 +40,6 @@ import json
 import subprocess
 import sys
 import tomllib
-from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -170,7 +169,7 @@ def reachability(root: Path) -> dict:
         )
         return len(doors) > before
 
-    deque(iter(reach_libraries, False), maxlen=0)
+    all(iter(reach_libraries, False))
 
     crates = [
         {"crate": name, "door": door, "via": via}

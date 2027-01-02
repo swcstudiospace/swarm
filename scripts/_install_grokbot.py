@@ -52,7 +52,7 @@ from _install_cursor import (  # noqa: E402
     require_real_dirs,
 )
 from _install_omp import UnsafeDestination, unsafe_destinations  # noqa: E402
-from collections import deque  # noqa: E402
+from swarm.continuum import kernel  # noqa: E402
 from functools import partial  # noqa: E402
 from itertools import chain, starmap  # noqa: E402
 
@@ -118,7 +118,7 @@ def export_sources(source: Path | None = None) -> dict[str, str]:
                 return
             files[rel] = skill.read_text(encoding="utf-8")
 
-        deque((export_skill(p) for p in sorted(skills.glob("swarm-*/SKILL.md"))), maxlen=0)
+        kernel.each(export_skill, sorted(skills.glob("swarm-*/SKILL.md")))
     else:
         missing.append("grokbot/skills")
     if DISPATCH_REL not in files:
@@ -269,7 +269,7 @@ def plan_install(target: Path, sources: dict[str, str]) -> tuple[dict[str, str],
             else:
                 kept.append(rel)
 
-        deque((retire(r) for r in sorted(recorded)), maxlen=0)
+        kernel.each(retire, sorted(recorded))
     if refusals:
         return {}, refusals, [], []
     return writes, [], removals, kept
@@ -318,7 +318,7 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
         def publish(rel: str) -> None:
             _publish(_dest(dest_root, rel), writes[rel], replaced, dest_root)
 
-        deque((publish(r) for r in sorted(r for r in writes if r != STAMP_REL)), maxlen=0)
+        kernel.each(publish, sorted(r for r in writes if r != STAMP_REL))
 
         def remove(rel: str) -> None:
             if not _managed(rel):
@@ -341,7 +341,7 @@ def _apply(dest_root: Path, writes: dict[str, str], removals: list[str]) -> None
                 raise
             removed.append((path, data))
 
-        deque((remove(r) for r in removals), maxlen=0)
+        kernel.each(remove, removals)
         if STAMP_REL in writes:
             _publish(_dest(dest_root, STAMP_REL), writes[STAMP_REL], replaced, dest_root)
     except (OSError, UnsafeDestination, ExistingBackup) as exc:
@@ -408,7 +408,7 @@ def install_grokbot(
         return 2
     paths = sorted(writes)
     kept_lines = (f"kept: {rel} ({'symlink' if _dest(dest_root, rel).is_symlink() else 'local edits'}; left in place)" for rel in kept)
-    deque((print(line, file=stderr) for line in kept_lines), maxlen=0)
+    kernel.each(lambda line: print(line, file=stderr), kept_lines)
     say = partial(print, file=stdout)
     removal_lines = (f"remove: {rel}" for rel in removals)
     if check:
@@ -416,10 +416,10 @@ def install_grokbot(
             print("stale:", ", ".join(paths), file=stdout)
         else:
             print("up-to-date", ", ".join(paths), file=stdout)
-        deque((say(line) for line in removal_lines), maxlen=0)
+        kernel.each(say, removal_lines)
         return 1 if paths or removals else 0
     if dry_run:
-        deque((say(line) for line in chain(paths, removal_lines)), maxlen=0)
+        kernel.each(say, chain(paths, removal_lines))
         if not paths and not removals:
             print("up-to-date", file=stderr)
         return 0

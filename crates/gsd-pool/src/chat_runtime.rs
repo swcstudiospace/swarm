@@ -214,17 +214,19 @@ pub(crate) fn builtin_executor() -> Executor {
 
 /// Holds for `hold_ms`, checking `cancel` after each slice, and returns the payload.
 fn run_builtin(msg: &ChatMessage, cancel: &CancelToken) -> Result<Vec<u8>, String> {
-    std::iter::successors(Some(msg.hold_ms), |left| {
-        Some(left.saturating_sub(HOLD_SLICE_MS))
-    })
-    .take_while(|&left| left > 0)
-    .try_for_each(|left| {
-        thread::sleep(Duration::from_millis(left.min(HOLD_SLICE_MS)));
-        if cancel.is_cancelled() {
-            return Err("cancelled".to_string());
+    let mut left = msg.hold_ms;
+    let outcome: Result<(), String> = gsd_continuum::unfold(|| {
+        if left == 0 {
+            return Some(Ok(()));
         }
-        Ok(())
-    })?;
+        thread::sleep(Duration::from_millis(left.min(HOLD_SLICE_MS)));
+        left = left.saturating_sub(HOLD_SLICE_MS);
+        if cancel.is_cancelled() {
+            return Some(Err("cancelled".to_string()));
+        }
+        None
+    });
+    outcome?;
     Ok(msg.payload.clone())
 }
 
@@ -605,9 +607,13 @@ impl Drop for WorkerExit {
 /// Body of one worker thread: take a job, run it, report it, repeat until closed and empty.
 fn worker_loop(shared: Arc<Shared>) {
     let _exit = WorkerExit(Arc::clone(&shared));
-    std::iter::from_fn(|| next_job(&shared)).for_each(|(msg_ref, ticket, cancel, msg)| {
+    gsd_continuum::unfold(|| {
+        let Some((msg_ref, ticket, cancel, msg)) = next_job(&shared) else {
+            return Some(());
+        };
         let outcome = run_job(&shared, &msg, &cancel);
         finish(&shared, &msg_ref, &ticket, &cancel, outcome);
+        None
     });
 }
 

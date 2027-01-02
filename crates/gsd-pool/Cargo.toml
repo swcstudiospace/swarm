@@ -10,6 +10,7 @@ keywords = ["thread-pool", "subagent", "orchestration", "lifecycle"]
 
 [dependencies]
 tokio = { workspace = true }
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-runtime = { path = "../gsd-runtime" }
 gsd-proto = { path = "../gsd-proto" }
 gsd-codes = { path = "../gsd-codes" }

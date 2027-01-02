@@ -13,6 +13,7 @@ repository = "https://github.com/swcstudiospace/agent-swarm"
 write-routes = []
 
 [dependencies]
+gsd-continuum = { path = "../gsd-continuum" }
 gsd-failure = { path = "../gsd-failure" }
 gsd-security = { path = "../gsd-security" }
 serde = { workspace = true }
